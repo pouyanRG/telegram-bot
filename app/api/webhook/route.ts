@@ -4,6 +4,7 @@ import { webhookCallback } from "grammy";
 import type { Update } from "grammy/types";
 import { getBot } from "@/lib/bot";
 import { isAdmin } from "@/lib/adminAuth";
+import { maybeRunDueCryptoAlerts } from "@/lib/cryptoAlerts";
 import { logOperationalError } from "@/lib/operationalErrors";
 
 export const runtime = "nodejs";
@@ -85,6 +86,7 @@ export async function POST(req: Request) {
 
   // ۲) پردازش
   try {
+    after(() => maybeRunDueCryptoAlerts());
     return ACK_FIRST ? await ackFirst(req) : await classicHandler()(req);
   } catch (e) {
     // اگر 5xx برگردد، تلگرام همان آپدیت را بارها دوباره می‌فرستد (و پیام‌ها تکراری پردازش می‌شوند)
