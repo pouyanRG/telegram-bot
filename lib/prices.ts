@@ -286,6 +286,78 @@ export function formatTopMovers(s: Snapshot, direction: "gainers" | "losers") {
   return [`${RLM}🏆 <b>${title}</b>`, "", ...lines].join("\n");
 }
 
+export type CryptoQuickView =
+  | "fear-greed"
+  | "market-cap"
+  | "bitcoin-dominance"
+  | "top"
+  | "trending"
+  | "popular"
+  | "usdt";
+
+export function formatCryptoQuickView(snapshot: Snapshot, view: CryptoQuickView) {
+  const rows = COINS.map((coin) => ({ ...coin, price: snapshot.coins[coin.id] })).filter(
+    (coin) => coin.price
+  );
+  const global = snapshot.global;
+
+  if (view === "fear-greed") {
+    const fearGreed = snapshot.fng;
+    if (!fearGreed) return "😨 <b>شاخص ترس و طمع</b>\n\nدادهٔ این شاخص فعلاً در دسترس نیست.";
+    const translated = FNG_FA[fearGreed.label] ?? { text: esc(fearGreed.label), icon: "⬜️" };
+    return [
+      "😨 <b>شاخص ترس و طمع</b>",
+      "",
+      `${translated.icon} وضعیت فعلی: <b>${translated.text}</b>`,
+      `امتیاز: <b>${fearGreed.value} از ۱۰۰</b>`,
+      `<code>${gauge(fearGreed.value)}</code>`,
+    ].join("\n");
+  }
+
+  if (view === "market-cap") {
+    if (!global) return "💰 <b>حجم کل مارکت</b>\n\nدادهٔ بازار جهانی فعلاً در دسترس نیست.";
+    return [
+      "💰 <b>حجم کل مارکت</b>",
+      "",
+      `ارزش کل بازار: <b>${fmtUsd(global.marketCap)}</b>`,
+      `حجم معاملات ۲۴ ساعت: <b>${fmtUsd(global.volume)}</b>`,
+      `ارزهای فعال: <b>${global.active.toLocaleString("fa-IR")}</b>`,
+    ].join("\n");
+  }
+
+  if (view === "bitcoin-dominance") {
+    if (!global) return "👑 <b>دامیننس بیت‌کوین</b>\n\nدادهٔ بازار جهانی فعلاً در دسترس نیست.";
+    return [
+      "👑 <b>دامیننس بیت‌کوین</b>",
+      "",
+      `بیت‌کوین: <b>${global.btcDom.toFixed(2)}%</b>`,
+      `اتریوم: <b>${global.ethDom.toFixed(2)}%</b>`,
+      `آلت‌کوین‌ها: <b>${(100 - global.btcDom).toFixed(2)}%</b>`,
+    ].join("\n");
+  }
+
+  if (view === "usdt") {
+    return snapshot.usdtToman
+      ? `💲 <b>قیمت تتر امروز</b>\n\nهر تتر: <b>${snapshot.usdtToman.toLocaleString("fa-IR")} تومان</b>`
+      : "💲 <b>قیمت تتر امروز</b>\n\nدادهٔ تتر فعلاً در دسترس نیست.";
+  }
+
+  const ordered = [...rows].sort((left, right) => {
+    const leftChange = left.price!.usd_24h_change ?? 0;
+    const rightChange = right.price!.usd_24h_change ?? 0;
+    if (view === "trending") return rightChange - leftChange;
+    if (view === "popular") return Math.abs(rightChange) - Math.abs(leftChange);
+    return COINS.findIndex((coin) => coin.id === left.id) - COINS.findIndex((coin) => coin.id === right.id);
+  });
+  const title = view === "top" ? "🏆 ارزهای برتر" : view === "trending" ? "🔥 ارزهای ترند" : "👀 محبوب‌ترین‌ها";
+  const subtitle = view === "trending" ? "بر پایهٔ بیشترین رشد در میان ارزهای منتخب" : "";
+  const list = ordered.slice(0, 8).map((coin, index) => {
+    const change = coin.price!.usd_24h_change;
+    return `${index + 1}. <b>${coin.symbol}</b> · $${fmtPrice(coin.price!.usd)}${change === undefined ? "" : ` · ${pctText(change)}`}`;
+  });
+  return [title, subtitle, "", ...list].filter(Boolean).join("\n");
+}
+
 // ---------- جستجوی تک‌ارز ----------
 
 export type CoinInfo = {

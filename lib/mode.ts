@@ -13,6 +13,10 @@ export async function setMediaMode(userId: number, mode: "media_stickers" | "med
   await setMode(userId, mode);
 }
 
+export async function setCryptoCalculatorMode(userId: number) {
+  await setMode(userId, "crypto_calculator");
+}
+
 async function setMode(userId: number, mode: string) {
   const data = { mode };
   await getDb()

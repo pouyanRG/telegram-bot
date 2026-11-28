@@ -24,6 +24,17 @@ export const BTN = {
   mediaVideoNote: label("mediaVideoNote"),
   settings: label("settings"),
   menu: label("menu"),
+  cryptoMarket: "وضعیت بازار 📈",
+  cryptoFearGreed: "شاخص ترس و طمع 😨",
+  cryptoMarketCap: "حجم کل مارکت 💰",
+  cryptoDominance: "دامیننس بیت‌کوین 👑",
+  cryptoGainers: "بیشترین رشد (24H) 📈",
+  cryptoLosers: "بیشترین ریزش (24H) 📉",
+  cryptoTop: "ارزهای برتر 🏆",
+  cryptoTrending: "ارزهای ترند 🔥",
+  cryptoPopular: "محبوب‌ترین‌ها 👀",
+  cryptoUsdt: "قیمت تتر امروز 💲",
+  cryptoCalculator: "محاسبه قیمت یک ارز 🧮",
 } as const;
 
 export function mainMenu(isAdmin = false) {
@@ -39,5 +50,21 @@ export function mainMenu(isAdmin = false) {
     keyboard,
     resize_keyboard: true,
     input_field_placeholder: "menu",
+  };
+}
+
+/** منوی زمینه‌ای بخش رمزارزها؛ دقیقاً پس از ورود به این بخش جای منوی اصلی را می‌گیرد. */
+export function cryptoMenu() {
+  return {
+    keyboard: [
+      [BTN.cryptoMarket, BTN.cryptoFearGreed],
+      [BTN.cryptoMarketCap, BTN.cryptoDominance],
+      [BTN.cryptoLosers, BTN.cryptoGainers],
+      [BTN.cryptoTop, BTN.cryptoTrending, BTN.cryptoPopular],
+      [BTN.cryptoCalculator, BTN.cryptoUsdt],
+      [BTN.menu],
+    ],
+    resize_keyboard: true,
+    input_field_placeholder: "نام یا نماد رمزارز را بنویس",
   };
 }

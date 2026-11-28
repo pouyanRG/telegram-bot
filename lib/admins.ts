@@ -9,6 +9,7 @@ export const ADMIN_PERMISSIONS = [
   { key: "users_manage", label: "مسدودسازی کاربران" },
   { key: "audit_view", label: "گزارش اقدامات ادمین‌ها" },
   { key: "sticker_manage", label: "تنظیم استیکر پردازش" },
+  { key: "help_manage", label: "ویرایش متن راهنما" },
   { key: "feedback_manage", label: "مدیریت بازخوردها" },
   { key: "maintenance_manage", label: "حالت تعمیرات" },
   { key: "features_manage", label: "فعال/غیرفعال‌کردن قابلیت‌ها" },

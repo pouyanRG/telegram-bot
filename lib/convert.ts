@@ -4,6 +4,7 @@ import ffmpegPath from "ffmpeg-static";
 
 export type ConversionKind =
   | "video-note"
+  | "video-voice"
   | "video-animation"
   | "video-sticker"
   | "photo-sticker"
@@ -146,6 +147,17 @@ export async function convertMedia(
     ]);
   } else if (kind === "video-note") {
     await runFfmpeg(videoNoteArgs(inputPath, outputPath));
+  } else if (kind === "video-voice") {
+    await runFfmpeg([
+      "-i", inputPath,
+      "-t", "60",
+      "-vn",
+      "-c:a", "libmp3lame",
+      "-b:a", "96k",
+      "-ar", "48000",
+      "-ac", "1",
+      outputPath,
+    ]);
   } else if (kind === "sticker-animation") {
     await runFfmpeg([
       "-i", inputPath,
@@ -185,6 +197,7 @@ export async function convertMedia(
 
 export function conversionExtension(kind: ConversionKind) {
   switch (kind) {
+    case "video-voice": return ".mp3";
     case "video-sticker": return ".webm";
     case "photo-sticker": return ".webp";
     case "sticker-image": return ".png";

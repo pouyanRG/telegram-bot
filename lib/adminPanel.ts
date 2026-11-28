@@ -22,12 +22,15 @@ import {
 } from "./admins";
 import {
   getAdminRateLimit,
+  getCustomHelpText,
   getMaintenanceMode,
   isFeatureEnabled,
   MANAGED_FEATURES,
   setAdminRateLimit,
+  setCustomHelpText,
   setFeatureEnabled,
   setMaintenanceMode,
+  resetCustomHelpText,
 } from "./adminControls";
 import {
   admins,
@@ -71,6 +74,7 @@ const ADMIN_PRESETS: Record<
       "maintenance_manage",
       "features_manage",
       "rate_limit_manage",
+      "help_manage",
       "audit_view",
     ],
   },
@@ -148,17 +152,24 @@ async function promptInput(ctx: Context, prompt: string, state: PendingInput) {
 
 function settingsKeyboard(allowed: Set<AdminPermission>, owner: boolean) {
   const kb = new InlineKeyboard();
-  if (allowed.has("dashboard")) kb.text("📊 داشبورد و آمار", "admin:dashboard").row();
-  if (allowed.has("users_view")) kb.text("👥 کاربران", "admin:users").row();
-  if (allowed.has("feedback_manage")) kb.text("📮 بازخوردها", "admin:feedback").row();
-  if (allowed.has("sticker_manage")) kb.text("🎞 استیکر پردازش", "admin:sticker").row();
-  if (allowed.has("maintenance_manage")) kb.text("🛠 حالت تعمیرات", "admin:maintenance").row();
-  if (allowed.has("features_manage")) kb.text("🎛 قابلیت‌ها", "admin:features").row();
-  if (allowed.has("rate_limit_manage")) kb.text("⏱ محدودیت نرخ", "admin:rate").row();
-  if (allowed.has("audit_view")) kb.text("🧾 گزارش اقدامات", "admin:audit").row();
-  if (allowed.has("health_view")) kb.text("🩺 سلامت سرویس‌ها", "admin:health").row();
-  if (allowed.has("errors_view")) kb.text("🚨 خطاهای مهم", "admin:errors").row();
-  if (allowed.has("export_data")) kb.text("📤 خروجی و پشتیبان", "admin:export").row();
+  if (allowed.has("dashboard")) kb.text("📊 داشبورد و آمار", "admin:dashboard");
+  if (allowed.has("users_view")) kb.text("👥 کاربران", "admin:users");
+  if (allowed.has("dashboard") || allowed.has("users_view")) kb.row();
+  if (allowed.has("feedback_manage")) kb.text("📮 بازخوردها", "admin:feedback");
+  if (allowed.has("help_manage")) kb.text("📝 متن راهنما", "admin:help");
+  if (allowed.has("feedback_manage") || allowed.has("help_manage")) kb.row();
+  if (allowed.has("features_manage")) kb.text("🎛 قابلیت‌ها", "admin:features");
+  if (allowed.has("maintenance_manage")) kb.text("🛠 حالت تعمیرات", "admin:maintenance");
+  if (allowed.has("features_manage") || allowed.has("maintenance_manage")) kb.row();
+  if (allowed.has("sticker_manage")) kb.text("🎞 استیکر پردازش", "admin:sticker");
+  if (allowed.has("rate_limit_manage")) kb.text("⏱ محدودیت نرخ", "admin:rate");
+  if (allowed.has("sticker_manage") || allowed.has("rate_limit_manage")) kb.row();
+  if (allowed.has("health_view")) kb.text("🩺 سلامت سرویس‌ها", "admin:health");
+  if (allowed.has("errors_view")) kb.text("🚨 خطاهای مهم", "admin:errors");
+  if (allowed.has("health_view") || allowed.has("errors_view")) kb.row();
+  if (allowed.has("audit_view")) kb.text("🧾 گزارش اقدامات", "admin:audit");
+  if (allowed.has("export_data")) kb.text("📤 خروجی و پشتیبان", "admin:export");
+  if (allowed.has("audit_view") || allowed.has("export_data")) kb.row();
   if (owner) kb.text("🛡 مدیریت ادمین‌ها", "admin:staff:list").row();
   return kb.text("🏠 منوی اصلی", "menu:home");
 }
@@ -510,6 +521,20 @@ export function registerAdminPanel(bot: Bot) {
       return;
     }
 
+    if (state.kind === "help") {
+      if (!(await hasAdminPermission(ctx.from.id, "help_manage"))) {
+        return void (await ctx.reply("⛔️ دسترسی ویرایش راهنما برای شما فعال نیست."));
+      }
+      if ([...text].length < 1 || [...text].length > 3500 || /[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(text)) {
+        await promptInput(ctx, "متن راهنما باید بین ۱ تا ۳۵۰۰ نویسه باشد؛ دوباره بفرست.", state);
+        return;
+      }
+      await setCustomHelpText(text);
+      await recordAdminAction(ctx.from.id, "help.update", null, { length: [...text].length });
+      await ctx.reply("✅ متن راهنما ذخیره شد و از این لحظه برای کاربران نمایش داده می‌شود.");
+      return;
+    }
+
     return next();
   });
 
@@ -532,6 +557,40 @@ export function registerAdminPanel(bot: Bot) {
     if (!(await permitted(ctx, "dashboard"))) return;
     await ctx.answerCallbackQuery();
     await showDashboard(ctx);
+  });
+
+  bot.callbackQuery("admin:help", async (ctx) => {
+    if (!(await permitted(ctx, "help_manage"))) return;
+    const custom = await getCustomHelpText();
+    await ctx.answerCallbackQuery();
+    await edit(
+      ctx,
+      [
+        "📝 <b>متن راهنما</b>",
+        "متنی که اینجا ذخیره می‌کنی برای همهٔ کاربران در «راهنما» نمایش داده می‌شود.",
+        "",
+        custom ? `<blockquote>${escapeHtml(custom).slice(0, 1500)}</blockquote>` : "فعلاً متن پیش‌فرض ربات فعال است.",
+      ].join("\n"),
+      new InlineKeyboard()
+        .text("✏️ تغییر متن", "admin:help:edit")
+        .text("↩️ متن پیش‌فرض", "admin:help:reset")
+        .row()
+        .text("🔙 بازگشت", "menu:settings")
+    );
+  });
+
+  bot.callbackQuery("admin:help:edit", async (ctx) => {
+    if (!(await permitted(ctx, "help_manage"))) return;
+    await ctx.answerCallbackQuery();
+    await promptInput(ctx, "متن جدید راهنما را در یک پیام بفرست (۱ تا ۳۵۰۰ نویسه).", { kind: "help" });
+  });
+
+  bot.callbackQuery("admin:help:reset", async (ctx) => {
+    if (!(await permitted(ctx, "help_manage"))) return;
+    await resetCustomHelpText();
+    await recordAdminAction(ctx.from.id, "help.reset");
+    await ctx.answerCallbackQuery({ text: "متن پیش‌فرض فعال شد." });
+    await ctx.reply("✅ راهنمای کاربران به متن پیش‌فرض برگشت.");
   });
 
   bot.callbackQuery("admin:users", async (ctx) => {

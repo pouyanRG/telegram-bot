@@ -33,6 +33,19 @@ async function setSetting(key: string, value: unknown) {
   runtimeCache.set(key, { value, expiresAt: Date.now() + CACHE_MS });
 }
 
+export async function getCustomHelpText() {
+  return getSetting<string | null>("admin:help_text", null);
+}
+
+export async function setCustomHelpText(text: string) {
+  await setSetting("admin:help_text", text);
+}
+
+export async function resetCustomHelpText() {
+  await getDb().delete(cache).where(eq(cache.key, "admin:help_text"));
+  runtimeCache.delete("admin:help_text");
+}
+
 export async function getMaintenanceMode() {
   return getSetting("admin:maintenance", false);
 }

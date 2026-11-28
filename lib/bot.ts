@@ -23,7 +23,15 @@ import { registerAdminPanel } from "./adminPanel";
 import { registerMediaConvert } from "./mediaConvert";
 import { SETTINGS, quotaExceededMessage } from "./config";
 import { consumeQuota, refundQuota } from "./quota";
-import { getCoinPrices, getPrices, formatPrices, formatTopMovers, findCoin, formatCoin } from "./prices";
+import {
+  getCoinPrices,
+  getPrices,
+  formatPrices,
+  formatTopMovers,
+  findCoin,
+  formatCoin,
+  formatCryptoQuickView,
+} from "./prices";
 import {
   clearPendingPriceAlert,
   createPriceAlert,
@@ -38,11 +46,11 @@ import {
   type PriceAlert,
 } from "./crypto";
 import { dedupeUpdates, featureGuard, userGuard, throttle } from "./middleware";
-import { isFeatureEnabled } from "./adminControls";
+import { getCustomHelpText, isFeatureEnabled } from "./adminControls";
 import { logOperationalError } from "./operationalErrors";
-import { mainMenu, BTN } from "./menu";
+import { cryptoMenu, mainMenu, BTN } from "./menu";
 import { handleVoice, voiceGuide } from "./voice";
-import { clearMode, setVoiceMode } from "./mode";
+import { clearMode, getMode, setCryptoCalculatorMode, setVoiceMode } from "./mode";
 import {
   addAdmin,
   isAdminUser,
@@ -80,6 +88,11 @@ const HELP_OWNER = [
   "▫️ /removeadmin <code>آیدی</code> — حذف ادمین فرعی",
   "▫️ /admins — فهرست ادمین‌ها",
 ].join("\n");
+
+async function userHelpText() {
+  const custom = await getCustomHelpText();
+  return custom ? escapeHtml(custom) : HELP_USER;
+}
 
 const RULES_TEXT = [
   "📜 <b>قوانین ربات</b>",
@@ -216,8 +229,6 @@ function newsCardKeyboard(
   if (index > 0 || index + 1 < stories.length) kb.row();
   kb.text(isFavorite ? "⭐ ذخیره‌شده" : "☆ ذخیره خبر", `news:favorite:${storyId}`)
     .row()
-    .url("🔗 متن کامل خبر", stories[index].url)
-    .row()
     .text("⬅️ فهرست خبرها", `news:list:${listKind}:${Math.floor(index / NEWS_PAGE_SIZE)}`)
     .text("⭐ ذخیره‌ها", "news:list:favorites:0")
     .row()
@@ -321,12 +332,23 @@ async function resetState(ctx: Context) {
 }
 
 async function sendPrices(ctx: Context) {
+  await ctx.reply("📊 منوی رمزارزها فعال شد.", { reply_markup: cryptoMenu() });
   await ctx.replyWithChatAction("typing");
   try {
     const { data, updatedAt } = await getPrices();
     await ctx.reply(formatPrices(data, updatedAt), { ...HTML, reply_markup: pricesKb });
   } catch {
     await ctx.reply("⚠️ الان نمی‌توانم اطلاعات را بگیرم. کمی بعد دوباره امتحان کن.");
+  }
+}
+
+async function sendCryptoQuickView(ctx: Context, view: Parameters<typeof formatCryptoQuickView>[1]) {
+  await ctx.replyWithChatAction("typing");
+  try {
+    const { data } = await getPrices();
+    await ctx.reply(formatCryptoQuickView(data, view), { ...HTML, reply_markup: pricesKb });
+  } catch {
+    await ctx.reply("⚠️ الان نمی‌توانم اطلاعات بازار را بگیرم. کمی بعد دوباره امتحان کن.");
   }
 }
 
@@ -601,7 +623,7 @@ export function getBot() {
   bot.command("help", async (ctx) => {
     await resetState(ctx);
     const id = ctx.from?.id;
-    let text = HELP_USER;
+    let text = await userHelpText();
     if (id && (await isAdminUser(id))) text += "\n" + HELP_ADMIN;
     if (id && isOwner(id)) text += "\n" + HELP_OWNER;
     await ctx.reply(text, { ...HTML, reply_markup: await menuFor(ctx) });
@@ -624,7 +646,7 @@ export function getBot() {
   bot.hears(BTN.help, async (ctx) => {
     await resetState(ctx);
     const id = ctx.from?.id;
-    let text = HELP_USER;
+    let text = await userHelpText();
     if (id && (await isAdminUser(id))) text += "\n" + HELP_ADMIN;
     if (id && isOwner(id)) text += "\n" + HELP_OWNER;
     await ctx.reply(text, { ...HTML, reply_markup: await menuFor(ctx) });
@@ -633,6 +655,54 @@ export function getBot() {
   bot.hears(BTN.prices, async (ctx) => {
     await resetState(ctx);
     await sendPrices(ctx);
+  });
+
+  bot.hears(BTN.cryptoMarket, async (ctx) => {
+    await resetState(ctx);
+    await sendPrices(ctx);
+  });
+  bot.hears(BTN.cryptoFearGreed, async (ctx) => {
+    await resetState(ctx);
+    await sendCryptoQuickView(ctx, "fear-greed");
+  });
+  bot.hears(BTN.cryptoMarketCap, async (ctx) => {
+    await resetState(ctx);
+    await sendCryptoQuickView(ctx, "market-cap");
+  });
+  bot.hears(BTN.cryptoDominance, async (ctx) => {
+    await resetState(ctx);
+    await sendCryptoQuickView(ctx, "bitcoin-dominance");
+  });
+  bot.hears(BTN.cryptoGainers, async (ctx) => {
+    await resetState(ctx);
+    await renderTopMovers(ctx, "gainers");
+  });
+  bot.hears(BTN.cryptoLosers, async (ctx) => {
+    await resetState(ctx);
+    await renderTopMovers(ctx, "losers");
+  });
+  bot.hears(BTN.cryptoTop, async (ctx) => {
+    await resetState(ctx);
+    await sendCryptoQuickView(ctx, "top");
+  });
+  bot.hears(BTN.cryptoTrending, async (ctx) => {
+    await resetState(ctx);
+    await sendCryptoQuickView(ctx, "trending");
+  });
+  bot.hears(BTN.cryptoPopular, async (ctx) => {
+    await resetState(ctx);
+    await sendCryptoQuickView(ctx, "popular");
+  });
+  bot.hears(BTN.cryptoUsdt, async (ctx) => {
+    await resetState(ctx);
+    await sendCryptoQuickView(ctx, "usdt");
+  });
+  bot.hears(BTN.cryptoCalculator, async (ctx) => {
+    const userId = ctx.from?.id;
+    if (userId === undefined) return;
+    await resetState(ctx);
+    await setCryptoCalculatorMode(userId);
+    await ctx.reply("🧮 مقدار و نماد ارز را بفرست؛ نمونه: <code>2.5 BTC</code> یا <code>100 usdt</code>.", HTML);
   });
 
   bot.hears(BTN.news, async (ctx) => {
@@ -662,7 +732,7 @@ export function getBot() {
   bot.callbackQuery("menu:help", async (ctx) => {
     await ctx.answerCallbackQuery();
     await resetState(ctx);
-    let text = HELP_USER;
+    let text = await userHelpText();
     if (await isAdminUser(ctx.from.id)) text += "\n" + HELP_ADMIN;
     if (isOwner(ctx.from.id)) text += "\n" + HELP_OWNER;
     await ctx.reply(text, { ...HTML, reply_markup: await menuFor(ctx) });
@@ -1052,6 +1122,28 @@ export function getBot() {
   // متن آزاد: نام یا نماد ارز (باید بعد از همه‌ی hears/commandها بیاید)
   bot.on("message:text", async (ctx) => {
     const userId = ctx.from.id;
+    if ((await getMode(userId)) === "crypto_calculator") {
+      const match = /^\s*(\d+(?:[.,]\d+)?)\s*([a-zA-Z]{2,20})\s*$/.exec(ctx.message.text);
+      if (!match) {
+        return void (await ctx.reply("فرمت درست: <code>2.5 BTC</code> یا <code>100 usdt</code>. برای خروج «🏠 منوی اصلی» را بزن.", HTML));
+      }
+      const amount = Number(match[1].replace(",", "."));
+      const coin = await findCoin(match[2]);
+      if (!coin || !Number.isFinite(amount) || amount <= 0) {
+        return void (await ctx.reply("مقدار یا نماد ارز معتبر نیست. یک نمونه: <code>2.5 BTC</code>", HTML));
+      }
+      await clearMode(userId);
+      const total = amount * coin.usd;
+      return void (await ctx.reply(
+        [
+          "🧮 <b>محاسبهٔ قیمت</b>",
+          "",
+          `${amount.toLocaleString("en-US", { maximumFractionDigits: 8 })} ${escapeHtml(coin.symbol)} × $${coin.usd.toLocaleString("en-US", { maximumFractionDigits: 8 })}`,
+          `= <b>$${total.toLocaleString("en-US", { maximumFractionDigits: 8 })}</b>`,
+        ].join("\n"),
+        HTML
+      ));
+    }
     const pendingAlert = await getPendingPriceAlert(userId);
     if (pendingAlert) {
       const price = parsePriceInput(ctx.message.text.trim());

@@ -34,6 +34,7 @@ type ConversionState = {
   fileId: string;
   kind: ConversionKind;
   pack: boolean;
+  packName?: string;
   expiresAt: number;
 };
 
@@ -65,7 +66,8 @@ async function createConversion(
   userId: number,
   fileId: string,
   kind: ConversionKind,
-  pack = false
+  pack = false,
+  packName?: string
 ) {
   const token = randomBytes(12).toString("hex");
   const key = `media_conversion:${token}`;
@@ -74,10 +76,22 @@ async function createConversion(
     fileId,
     kind,
     pack,
+    packName,
     expiresAt: Date.now() + CONVERSION_TTL_MS,
   };
   await getDb().insert(cache).values({ key, data });
   return token;
+}
+
+async function getConversion(token: string, userId: number) {
+  const key = `media_conversion:${token}`;
+  const [row] = await getDb().select({ data: cache.data }).from(cache).where(eq(cache.key, key));
+  const state = row?.data as ConversionState | undefined;
+  if (!state || state.userId !== userId || state.expiresAt <= Date.now()) {
+    if (state?.expiresAt && state.expiresAt <= Date.now()) await getDb().delete(cache).where(eq(cache.key, key));
+    return null;
+  }
+  return state;
 }
 
 async function takeConversion(token: string, userId: number) {
@@ -151,7 +165,7 @@ function mediaGuide(mode: "media_stickers" | "media_video_note") {
         keyboard,
       }
     : {
-        text: "📽️ <b>ویدیو مسیج</b>\nیک ویدیو بفرست تا به ویدیو مسیج تبدیل شود. ویدیوهای بیشتر از ۶۰ ثانیه خودکار تا ۶۰ ثانیه بریده می‌شوند.",
+        text: "<b>🎬کافیه ویدیوت رو ارسال کنی برام</b>\n\nتا تبدیلش کنم به:\n<blockquote>🔹ویدئو مسیج\n🔹ویس\n🔹گیف</blockquote>\n\n<b>⚡ سریع و بدون دردسر!</b>",
         keyboard,
       };
 }
@@ -164,6 +178,8 @@ async function deliver(ctx: Context, path: string, kind: ConversionKind) {
   const file = new InputFile(path, outputName(kind));
   if (kind === "video-note") {
     await ctx.replyWithVideoNote(file, { length: 640 });
+  } else if (kind === "video-voice") {
+    await ctx.replyWithVoice(file);
   } else if (kind === "video-animation" || kind === "photo-animation" || kind === "sticker-animation") {
     await ctx.replyWithAnimation(file);
   } else if (kind === "video-sticker" || kind === "photo-sticker") {
@@ -173,43 +189,133 @@ async function deliver(ctx: Context, path: string, kind: ConversionKind) {
   }
 }
 
-function stickerName(userId: number, kind: "static" | "video", botUsername: string) {
+function legacyStickerName(userId: number, kind: "static" | "video", botUsername: string) {
   const userHash = createHash("sha256").update(String(userId)).digest("hex").slice(0, 12);
   return `media_${kind === "static" ? "s" : "v"}_${userHash}_by_${botUsername}`;
 }
 
-async function addToStickerPack(ctx: Context, path: string, kind: ConversionKind) {
+type StickerPack = { name: string; format: "static" | "video"; title: string };
+
+const stickerPackKey = (userId: number) => `sticker-packs:${userId}`;
+
+async function getStickerPacks(ctx: Context, format: "static" | "video") {
+  const userId = ctx.from!.id;
+  const [row] = await getDb().select({ data: cache.data }).from(cache).where(eq(cache.key, stickerPackKey(userId)));
+  const packs = Array.isArray((row?.data as { packs?: unknown } | undefined)?.packs)
+    ? ((row!.data as { packs: StickerPack[] }).packs.filter((pack) =>
+        pack && typeof pack.name === "string" && pack.format === format && typeof pack.title === "string"
+      ))
+    : [];
+  const me = await ctx.api.getMe();
+  if (me.username) {
+    const legacyName = legacyStickerName(userId, format, me.username);
+    if (!packs.some((pack) => pack.name === legacyName)) {
+      try {
+        const legacy = await ctx.api.getStickerSet(legacyName);
+        packs.unshift({ name: legacyName, format, title: legacy.title });
+      } catch (error) {
+        if (!(error instanceof GrammyError) || error.error_code !== 400) throw error;
+      }
+    }
+  }
+  return packs;
+}
+
+async function saveStickerPack(userId: number, pack: StickerPack) {
+  const [row] = await getDb().select({ data: cache.data }).from(cache).where(eq(cache.key, stickerPackKey(userId)));
+  const existing = Array.isArray((row?.data as { packs?: unknown } | undefined)?.packs)
+    ? ((row!.data as { packs: StickerPack[] }).packs.filter((item) => item && typeof item.name === "string"))
+    : [];
+  const packs = [pack, ...existing.filter((item) => item.name !== pack.name)].slice(0, 30);
+  await getDb().insert(cache).values({ key: stickerPackKey(userId), data: { packs } })
+    .onConflictDoUpdate({ target: cache.key, set: { data: { packs }, updatedAt: new Date() } });
+}
+
+async function addToStickerPack(ctx: Context, path: string, kind: ConversionKind, selectedName?: string) {
   const format: "static" | "video" = kind === "photo-sticker" ? "static" : "video";
   const me = await ctx.api.getMe();
   if (!me.username) throw new Error("Bot username is required to create a sticker set");
 
-  const name = stickerName(ctx.from!.id, format, me.username);
+  const previous = await getStickerPacks(ctx, format);
+  const selected = selectedName ? previous.find((pack) => pack.name === selectedName) : undefined;
+  if (selectedName && !selected) throw new UserError("پک انتخاب‌شده پیدا نشد؛ دوباره تلاش کن.");
+  const userHash = createHash("sha256").update(String(ctx.from!.id)).digest("hex").slice(0, 8);
+  const suffix = randomBytes(3).toString("hex");
+  const name = selected?.name ?? `user_${userHash}_${format}_${suffix}_by_${me.username}`;
+  const title = selected?.title ?? `استیکرهای ${ctx.from!.first_name}`.slice(0, 64);
   const sticker = {
     sticker: new InputFile(path, outputName(kind)),
     format,
     emoji_list: ["🙂"],
   };
 
-  let stickerSetExists = true;
-  try {
-    await ctx.api.getStickerSet(name);
-  } catch (error) {
-    if (!(error instanceof GrammyError) || error.error_code !== 400) throw error;
-    stickerSetExists = false;
-  }
-
-  if (stickerSetExists) {
+  if (selected) {
     await ctx.api.addStickerToSet(ctx.from!.id, name, sticker);
   } else {
     await ctx.api.createNewStickerSet(
       ctx.from!.id,
       name,
-      "استیکرهای ساخته‌شده",
+      title,
       [sticker]
     );
+    await saveStickerPack(ctx.from!.id, { name, format, title });
   }
 
   return `https://t.me/addstickers/${name}`;
+}
+
+async function showPackPicker(ctx: Context, token: string, state: ConversionState) {
+  const format: "static" | "video" = state.kind === "photo-sticker" ? "static" : "video";
+  const packs = await getStickerPacks(ctx, format);
+  const keyboard = new InlineKeyboard().text("➕ ساخت پک جدید", `p:${token}:new`).row();
+  packs.forEach((pack, index) => {
+    keyboard.text(`📦 ${pack.title}`.slice(0, 58), `p:${token}:${index}`).row();
+  });
+  keyboard.text("❌ لغو", "media:cancel");
+  await ctx.reply(
+    packs.length
+      ? "📦 استیکر را به کدام پک اضافه کنم؟ می‌توانی یک پک قبلی را انتخاب کنی یا پک جدید بسازی."
+      : "📦 هنوز پکی نداری؛ اولین پک را برای خودت می‌سازم.",
+    { reply_markup: keyboard }
+  );
+}
+
+async function processConversion(ctx: Context, state: ConversionState) {
+  const action = Object.values(actions).flat().find(
+    (item) => item.kind === state.kind && Boolean("pack" in item && item.pack) === state.pack
+  );
+  let directory: string | null = null;
+  try {
+    directory = await mkdtemp(join(tmpdir(), "telegram-media-"));
+    const inputPath = join(directory, "input");
+    const outputPath = join(directory, `output${conversionExtension(state.kind)}`);
+    const input = await downloadTelegramFile(ctx.api, state.fileId, MAX_INPUT_BYTES, 30_000);
+    await writeFile(inputPath, input, { flag: "wx" });
+    const size = await convertMedia(inputPath, outputPath, state.kind);
+    if ((state.kind === "video-sticker" || state.kind === "photo-sticker") && size > MAX_STICKER_BYTES) {
+      throw new UserError("استیکر خروجی باید کمتر از ۲۵۶ کیلوبایت باشد؛ این رسانه قابل فشرده‌سازی کافی نبود.");
+    }
+    if (size > MAX_OUTPUT_BYTES) throw new UserError("فایل خروجی بیش از سقف ۱۰ مگابایت است.");
+    if (state.pack) {
+      const stickerSetUrl = await addToStickerPack(ctx, outputPath, state.kind, state.packName);
+      await ctx.reply(`${action?.message ?? "استیکر به پک اضافه شد."}\n${stickerSetUrl}`);
+    } else {
+      await deliver(ctx, outputPath, state.kind);
+      await ctx.reply(action?.message ?? "✅ تبدیل کامل شد.");
+    }
+  } catch (error) {
+    if (!(error instanceof UserError)) {
+      console.error("media conversion failed:", error instanceof Error ? error.message : "unknown");
+      await logOperationalError("media.convert", error);
+    }
+    await ctx.reply(userFacingError(error));
+  } finally {
+    if (directory) {
+      await rm(directory, { recursive: true, force: true }).catch((error) => {
+        console.error("media temp cleanup failed:", error instanceof Error ? error.message : "unknown");
+      });
+    }
+  }
 }
 
 function userFacingError(error: unknown) {
@@ -259,7 +365,11 @@ export function registerMediaConvert(bot: Bot) {
         ctx,
         "media_video_note",
         { fileId: video.file_id, size: video.file_size },
-        [{ kind: "video-note", label: "📽️ تبدیل به ویدیو مسیج", message: "ویدیو مسیج آماده شد." }],
+        [
+          { kind: "video-note", label: "🔹 ویدئو مسیج", message: "ویدئو مسیج آماده شد." },
+          { kind: "video-voice", label: "🔹 ویس", message: "ویس آماده شد." },
+          { kind: "video-animation", label: "🔹 گیف", message: "گیف آماده شد." },
+        ],
         "",
         ctx.message.message_id
       );
@@ -334,48 +444,49 @@ export function registerMediaConvert(bot: Bot) {
   });
 
   bot.callbackQuery(/^c:(\w+)$/, async (ctx) => {
-    const state = await takeConversion(ctx.match[1], ctx.from.id);
+    const token = ctx.match[1];
+    const preview = await getConversion(token, ctx.from.id);
+    if (!preview) {
+      await ctx.answerCallbackQuery({ text: "این گزینه منقضی یا قبلاً استفاده شده است.", show_alert: true });
+      return;
+    }
+    if (preview.pack && !preview.packName) {
+      await ctx.answerCallbackQuery();
+      await showPackPicker(ctx, token, preview);
+      return;
+    }
+    const state = await takeConversion(token, ctx.from.id);
     if (!state) {
       await ctx.answerCallbackQuery({ text: "این گزینه منقضی یا قبلاً استفاده شده است.", show_alert: true });
       return;
     }
-
     await ctx.answerCallbackQuery({ text: "در حال تبدیل رسانه…" });
-    const action = Object.values(actions).flat().find(
-      (item) => item.kind === state.kind && Boolean("pack" in item && item.pack) === state.pack
-    );
-    let directory: string | null = null;
-    try {
-      directory = await mkdtemp(join(tmpdir(), "telegram-media-"));
-      const inputPath = join(directory, "input");
-      const outputPath = join(directory, `output${conversionExtension(state.kind)}`);
-      const input = await downloadTelegramFile(ctx.api, state.fileId, MAX_INPUT_BYTES, 30_000);
-      await writeFile(inputPath, input, { flag: "wx" });
-      const size = await convertMedia(inputPath, outputPath, state.kind);
-      if ((state.kind === "video-sticker" || state.kind === "photo-sticker") && size > MAX_STICKER_BYTES) {
-        throw new UserError("استیکر خروجی باید کمتر از ۲۵۶ کیلوبایت باشد؛ این رسانه قابل فشرده‌سازی کافی نبود.");
-      }
-      if (size > MAX_OUTPUT_BYTES) throw new UserError("فایل خروجی بیش از سقف ۱۰ مگابایت است.");
-      if (state.pack) {
-        const stickerSetUrl = await addToStickerPack(ctx, outputPath, state.kind);
-        await ctx.reply(`${action?.message ?? "استیکر به پک اضافه شد."}\n${stickerSetUrl}`);
-      } else {
-        await deliver(ctx, outputPath, state.kind);
-        await ctx.reply(action?.message ?? "✅ تبدیل کامل شد.");
-      }
-    } catch (error) {
-      if (!(error instanceof UserError)) {
-        console.error("media conversion failed:", error instanceof Error ? error.message : "unknown");
-        await logOperationalError("media.convert", error);
-      }
-      await ctx.reply(userFacingError(error));
-    } finally {
-      if (directory) {
-        await rm(directory, { recursive: true, force: true }).catch((error) => {
-          console.error("media temp cleanup failed:", error instanceof Error ? error.message : "unknown");
-        });
-      }
+    await processConversion(ctx, state);
+  });
+
+  bot.callbackQuery(/^p:(\w+):(new|\d+)$/, async (ctx) => {
+    const token = ctx.match[1];
+    const preview = await getConversion(token, ctx.from.id);
+    if (!preview?.pack) {
+      await ctx.answerCallbackQuery({ text: "این انتخاب منقضی شده است.", show_alert: true });
+      return;
     }
+    const format: "static" | "video" = preview.kind === "photo-sticker" ? "static" : "video";
+    const packs = await getStickerPacks(ctx, format);
+    const choice = ctx.match[2];
+    const selected = choice === "new" ? undefined : packs[Number(choice)];
+    if (choice !== "new" && !selected) {
+      await ctx.answerCallbackQuery({ text: "پک انتخاب‌شده دیگر موجود نیست.", show_alert: true });
+      return;
+    }
+    const state = await takeConversion(token, ctx.from.id);
+    if (!state) {
+      await ctx.answerCallbackQuery({ text: "این انتخاب منقضی شده است.", show_alert: true });
+      return;
+    }
+    state.packName = selected?.name;
+    await ctx.answerCallbackQuery({ text: "در حال تبدیل رسانه…" });
+    await processConversion(ctx, state);
   });
 
   bot.callbackQuery(/^c:/, async (ctx) => {
