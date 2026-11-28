@@ -3,9 +3,10 @@ import { getDb } from "./db";
 import { cache } from "./schema";
 
 export const MANAGED_FEATURES = [
-  { key: "voice", label: "ویس به متن" },
-  { key: "coin", label: "جستجوی ارز" },
-  { key: "news", label: "اخبار روز" },
+  { key: "voice", label: "ویس به متن", emoji: "🎙" },
+  { key: "coin", label: "رمزارزها و قیمت", emoji: "💰" },
+  { key: "news", label: "اخبار روز", emoji: "📰" },
+  { key: "media", label: "تبدیل رسانه", emoji: "🎨" },
 ] as const;
 
 export type ManagedFeature = (typeof MANAGED_FEATURES)[number]["key"];
@@ -13,6 +14,10 @@ export type ManagedFeature = (typeof MANAGED_FEATURES)[number]["key"];
 type RuntimeSetting = { value: unknown; expiresAt: number };
 const runtimeCache = new Map<string, RuntimeSetting>();
 const CACHE_MS = 5000;
+
+export function clearAdminRuntimeCache() {
+  runtimeCache.clear();
+}
 
 async function getSetting<T>(key: string, fallback: T): Promise<T> {
   const cached = runtimeCache.get(key);
@@ -43,7 +48,7 @@ export async function setCustomHelpText(text: string) {
 
 export async function resetCustomHelpText() {
   await getDb().delete(cache).where(eq(cache.key, "admin:help_text"));
-  runtimeCache.delete("admin:help_text");
+  runtimeCache.set("admin:help_text", { value: null, expiresAt: Date.now() + CACHE_MS });
 }
 
 export async function getMaintenanceMode() {
@@ -62,7 +67,27 @@ export async function setFeatureEnabled(feature: ManagedFeature, enabled: boolea
   await setSetting(`admin:feature:${feature}`, enabled);
 }
 
+export async function getAllFeatureStates() {
+  return Promise.all(
+    MANAGED_FEATURES.map(async (feature) => ({
+      ...feature,
+      enabled: await isFeatureEnabled(feature.key),
+    }))
+  );
+}
+
+export async function enableAllFeatures() {
+  await Promise.all(MANAGED_FEATURES.map((feature) => setFeatureEnabled(feature.key, true)));
+}
+
 export type RateLimitSettings = { limit: number; windowSeconds: number };
+
+export const RATE_LIMIT_PRESETS: { label: string; limit: number; windowSeconds: number }[] = [
+  { label: "سخت‌گیرانه (۵ در ۵ ثانیه)", limit: 5, windowSeconds: 5 },
+  { label: "پیش‌فرض (۱۰ در ۵ ثانیه)", limit: 10, windowSeconds: 5 },
+  { label: "روان (۲۰ در ۵ ثانیه)", limit: 20, windowSeconds: 5 },
+  { label: "آزاد (۳۰ در ۱۰ ثانیه)", limit: 30, windowSeconds: 10 },
+];
 
 export async function getAdminRateLimit(): Promise<RateLimitSettings> {
   const value = await getSetting<RateLimitSettings>("admin:rate_limit", {
@@ -70,6 +95,7 @@ export async function getAdminRateLimit(): Promise<RateLimitSettings> {
     windowSeconds: 5,
   });
   if (
+    !value ||
     !Number.isInteger(value.limit) ||
     value.limit < 1 ||
     value.limit > 100 ||

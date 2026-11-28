@@ -2,14 +2,31 @@ import type { Context, NextFunction } from "grammy";
 import { eq, sql } from "drizzle-orm";
 import { getDb } from "./db";
 import { getMaintenanceMode, isFeatureEnabled, type ManagedFeature } from "./adminControls";
-import { isAdminUser } from "./admins";
+import { expireStaleBans, isAdminUser, isOwner } from "./admins";
+import { BTN } from "./menu";
 import { bans, processedUpdates, users } from "./schema";
 import { checkRate, shouldWarn } from "./rateLimit";
+
+const CRYPTO_MENU_TEXTS = new Set<string>([
+  BTN.prices,
+  BTN.cryptoMarket,
+  BTN.cryptoFearGreed,
+  BTN.cryptoMarketCap,
+  BTN.cryptoDominance,
+  BTN.cryptoGainers,
+  BTN.cryptoLosers,
+  BTN.cryptoTop,
+  BTN.cryptoTrending,
+  BTN.cryptoPopular,
+  BTN.cryptoUsdt,
+  BTN.cryptoCalculator,
+]);
 
 // ---------- پاک‌سازی دوره‌ای ----------
 
 async function housekeeping() {
   const db = getDb();
+  await expireStaleBans().catch((e) => console.error("housekeeping expireStaleBans error:", e));
   const steps = [
     sql`delete from processed_updates where created_at < now() - interval '2 days'`,
     sql`delete from cache
@@ -92,7 +109,11 @@ export async function userGuard(ctx: Context, next: NextFunction) {
       .where(eq(users.telegramId, from.id));
 
     let isBanned: boolean;
-    if (cur?.isBanned && cur.banUntil && cur.banUntil.getTime() <= Date.now()) {
+    const owner = isOwner(from.id);
+    if (
+      cur?.isBanned &&
+      (owner || (cur.banUntil && cur.banUntil.getTime() <= Date.now()))
+    ) {
       await db.transaction(async (tx) => {
         await tx
           .update(users)
@@ -111,7 +132,7 @@ export async function userGuard(ctx: Context, next: NextFunction) {
       cur.language === language &&
       Date.now() - cur.lastSeenAt.getTime() < TOUCH_MS
     ) {
-      isBanned = cur.isBanned;
+      isBanned = owner ? false : cur.isBanned;
     } else {
       const [row] = await db
         .insert(users)
@@ -121,7 +142,7 @@ export async function userGuard(ctx: Context, next: NextFunction) {
           set: { username, firstName, language, lastSeenAt: sql`now()` },
         })
         .returning({ isBanned: users.isBanned });
-      isBanned = !!row?.isBanned;
+      isBanned = owner ? false : !!row?.isBanned;
     }
 
     if (isBanned) {
@@ -150,16 +171,34 @@ export async function userGuard(ctx: Context, next: NextFunction) {
 function updateFeature(ctx: Context): ManagedFeature | null {
   const data = ctx.callbackQuery?.data;
   if (data === "menu:voice" || data?.startsWith("voice:")) return "voice";
-  if (data === "menu:prices" || data?.startsWith("prices:") || data?.startsWith("coin:") || data?.startsWith("crypto:")) return "coin";
-  if (data === "menu:news" || data?.startsWith("news:")) return "news";
   if (
-    ctx.message &&
-    "text" in ctx.message &&
-    typeof ctx.message.text === "string" &&
-    /^\/prices(?:@\w+)?(?:\s|$)/.test(ctx.message.text)
+    data === "menu:prices" ||
+    data?.startsWith("prices:") ||
+    data?.startsWith("coin:") ||
+    data?.startsWith("crypto:")
   ) {
     return "coin";
   }
+  if (data === "menu:news" || data?.startsWith("news:")) return "news";
+  if (
+    data === "menu:media:stickers" ||
+    data === "menu:media:video_note" ||
+    data?.startsWith("c:") ||
+    data?.startsWith("p:")
+  ) {
+    return "media";
+  }
+
+  if (ctx.message && "text" in ctx.message && typeof ctx.message.text === "string") {
+    const text = ctx.message.text;
+    if (text === BTN.voice) return "voice";
+    if (text === BTN.news) return "news";
+    if (text === BTN.mediaStickers || text === BTN.mediaVideoNote) return "media";
+    if (CRYPTO_MENU_TEXTS.has(text) || /^\/prices(?:@\w+)?(?:\s|$)/.test(text)) {
+      return "coin";
+    }
+  }
+
   if (ctx.message && ("voice" in ctx.message || "audio" in ctx.message)) return "voice";
   return null;
 }

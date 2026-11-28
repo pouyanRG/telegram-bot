@@ -1,41 +1,62 @@
-import { and, count, desc, eq, gt, ilike, isNull, or, sql } from "drizzle-orm";
+import { and, count, desc, eq, gt, ilike, inArray, isNotNull, isNull, lt, or, sql } from "drizzle-orm";
 import { Bot, GrammyError, InlineKeyboard, InputFile, type Context } from "grammy";
 import { getDb } from "./db";
 import {
   ADMIN_PERMISSIONS,
+  ADMIN_PRESETS,
+  ALL_PERMISSION_KEYS,
   addAdmin,
+  banUserAccount,
+  cleanUserSearchTerm,
+  clearAdminInput,
   clearThinkingSticker,
-  getAdminTitle,
+  expireStaleBans,
+  formatAuditAction,
+  getAdminInput,
+  getAdminProfile,
+  getAdminsWithPermission,
   getThinkingSticker,
+  getUserQuotaSummary,
   hasAdminPermission,
   isAdminUser,
   isOwner,
+  isUserActivelyBanned,
   listAdmins,
+  normalizeDigits,
   ownerId,
+  parsePositiveInt,
   recordAdminAction,
   removeAdmin,
+  resetUserDailyQuota,
+  setAdminInput,
   setPendingSticker,
   setThinkingSticker,
+  takeAdminInput,
   takePendingSticker,
+  unbanUserAccount,
   updateAdmin,
+  updateUserPro,
   type AdminPermission,
+  type PendingAdminInput,
 } from "./admins";
 import {
+  enableAllFeatures,
   getAdminRateLimit,
+  getAllFeatureStates,
   getCustomHelpText,
   getMaintenanceMode,
   isFeatureEnabled,
   MANAGED_FEATURES,
+  RATE_LIMIT_PRESETS,
+  resetCustomHelpText,
   setAdminRateLimit,
   setCustomHelpText,
   setFeatureEnabled,
   setMaintenanceMode,
-  resetCustomHelpText,
 } from "./adminControls";
 import {
   admins,
   adminAuditLogs,
-  bans,
   cache,
   feedback,
   operationalErrors,
@@ -43,62 +64,72 @@ import {
   voiceJobs,
 } from "./schema";
 import { BTN, mainMenu } from "./menu";
-import { clearMode } from "./mode";
+import { clearMode, getMode } from "./mode";
 import { buildAdminExport, collectHealthChecks } from "./adminObservability";
 
 const HTML = { parse_mode: "HTML" as const };
 const PAGE_SIZE = 8;
-const BACK = new InlineKeyboard().text("🔙 بازگشت", "menu:settings");
-type PendingInput = { kind: string; target?: number };
+const FEEDBACK_PAGE_SIZE = 6;
+const BACK = new InlineKeyboard().text("🔙 بازگشت به پنل", "menu:settings");
 
-const ADMIN_PRESETS: Record<
-  string,
-  { title: string; permissions: AdminPermission[]; label: string }
-> = {
-  support: {
-    title: "پشتیبان",
-    label: "پشتیبان",
-    permissions: ["users_view", "feedback_manage"],
-  },
-  moderator: {
-    title: "ناظر",
-    label: "ناظر",
-    permissions: ["dashboard", "users_view", "users_manage", "audit_view"],
-  },
-  operator: {
-    title: "مدیر فنی",
-    label: "مدیر فنی",
-    permissions: [
-      "dashboard",
-      "sticker_manage",
-      "maintenance_manage",
-      "features_manage",
-      "rate_limit_manage",
-      "help_manage",
-      "audit_view",
-    ],
-  },
-  custom: {
-    title: "ادمین",
-    label: "بدون قالب",
-    permissions: [],
-  },
-};
+const ALL_MENU_BUTTONS = new Set<string>(Object.values(BTN));
+
+type UserFilter = "all" | "active" | "pro" | "banned" | "admins" | "new";
+type UsersBrowseState = { search: string; filter: UserFilter; page: number };
+type AuditCategory = "all" | "users" | "settings" | "staff";
+
+const USER_FILTERS: { key: UserFilter; label: string }[] = [
+  { key: "all", label: "همه" },
+  { key: "active", label: "🟢 فعال ۲۴س" },
+  { key: "pro", label: "💎 پرو" },
+  { key: "banned", label: "⛔️ مسدود" },
+  { key: "new", label: "🆕 جدیدترین" },
+  { key: "admins", label: "🛡 ادمین‌ها" },
+];
 
 const escapeHtml = (value: string) =>
   value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
+const escapeLike = (value: string) => value.replace(/[\\%_]/g, "\\$&");
 
 function fromId(ctx: Context) {
   if (!ctx.from) throw new Error("Telegram user is required for admin interaction");
   return ctx.from.id;
 }
 
-function parseId(raw: unknown) {
-  const id = Number(String(raw ?? "").trim());
-  return Number.isSafeInteger(id) && id > 0 ? id : null;
+function formatFaDate(date: Date) {
+  return date.toLocaleDateString("fa-IR", { timeZone: "Asia/Tehran" });
 }
 
-async function edit(ctx: Context, text: string, keyboard: InlineKeyboard) {
+function formatFaDateTime(date: Date) {
+  return date.toLocaleString("fa-IR", { timeZone: "Asia/Tehran" });
+}
+
+function relativeTimeFa(date: Date): string {
+  const diffSec = Math.max(0, Math.floor((Date.now() - date.getTime()) / 1000));
+  if (diffSec < 60) return "چند لحظه پیش";
+  const mins = Math.floor(diffSec / 60);
+  if (mins < 60) return `${mins} دقیقه پیش`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return `${hours} ساعت پیش`;
+  const days = Math.floor(hours / 24);
+  if (days < 30) return `${days} روز پیش`;
+  const months = Math.floor(days / 30);
+  return `${months} ماه پیش`;
+}
+
+function remainingDaysFa(until: Date): string {
+  const diffMs = until.getTime() - Date.now();
+  if (diffMs <= 0) return "منقضی‌شده";
+  const days = Math.ceil(diffMs / (24 * 60 * 60 * 1000));
+  return `${days} روز مانده`;
+}
+
+async function render(ctx: Context, text: string, keyboard: InlineKeyboard) {
+  if (!ctx.callbackQuery) {
+    await ctx.reply(text, { ...HTML, reply_markup: keyboard });
+    return;
+  }
   try {
     await ctx.editMessageText(text, { ...HTML, reply_markup: keyboard });
   } catch (error) {
@@ -113,251 +144,613 @@ async function edit(ctx: Context, text: string, keyboard: InlineKeyboard) {
 
 async function permitted(ctx: Context, permission: AdminPermission) {
   if (await hasAdminPermission(fromId(ctx), permission)) return true;
-  await ctx.answerCallbackQuery({ text: "⛔️ دسترسی این بخش برای شما فعال نیست.", show_alert: true })
+  await ctx
+    .answerCallbackQuery({ text: "⛔️ دسترسی این بخش برای شما فعال نیست.", show_alert: true })
     .catch(() => {});
   return false;
 }
 
-function inputKey(id: number) {
-  return `admin_input:${id}`;
+async function clearTransientAdminStates(userId: number) {
+  await Promise.all([clearAdminInput(userId), takePendingSticker(userId)]).catch(() => {});
 }
 
-async function setInput(id: number, value: { kind: string; target?: number }) {
-  const db = getDb();
-  const data = value;
-  await db
+async function promptInput(
+  ctx: Context,
+  prompt: string,
+  state: PendingAdminInput,
+  cancelBack = "menu:settings"
+) {
+  await takePendingSticker(fromId(ctx)).catch(() => {});
+  await setAdminInput(fromId(ctx), { ...state, back: cancelBack });
+  const kb = new InlineKeyboard().text("❌ انصراف", `admin:input:cancel:${cancelBack}`);
+  await ctx.reply(prompt, { ...HTML, reply_markup: kb });
+}
+
+// ---------- وضعیت مرور فهرست کاربران برای هر ادمین ----------
+
+const usersStateKey = (adminId: number) => `admin_search:${adminId}`;
+
+async function getUsersBrowseState(adminId: number): Promise<UsersBrowseState> {
+  const [row] = await getDb().select({ data: cache.data }).from(cache).where(eq(cache.key, usersStateKey(adminId)));
+  const raw = row?.data as { value?: string; search?: string; filter?: UserFilter; page?: number } | undefined;
+  const search = typeof raw?.search === "string" ? raw.search : typeof raw?.value === "string" ? raw.value : "";
+  const filter: UserFilter = USER_FILTERS.some((f) => f.key === raw?.filter) ? raw!.filter! : "all";
+  const page = Number.isInteger(raw?.page) && (raw?.page ?? 0) >= 0 ? raw!.page! : 0;
+  return { search, filter, page };
+}
+
+async function setUsersBrowseState(adminId: number, patch: Partial<UsersBrowseState>) {
+  const current = await getUsersBrowseState(adminId);
+  const data: UsersBrowseState = { ...current, ...patch };
+  await getDb()
     .insert(cache)
-    .values({ key: inputKey(id), data })
-    .onConflictDoUpdate({
-      target: cache.key,
-      set: { data, updatedAt: new Date() },
-    });
+    .values({ key: usersStateKey(adminId), data })
+    .onConflictDoUpdate({ target: cache.key, set: { data, updatedAt: new Date() } });
+  return data;
 }
 
-async function takeInput(id: number) {
-  const [row] = await getDb()
-    .delete(cache)
-    .where(eq(cache.key, inputKey(id)))
-    .returning({ data: cache.data });
-  const data = row?.data as PendingInput | undefined;
-  return data && typeof data.kind === "string" ? data : null;
-}
-
-async function promptInput(ctx: Context, prompt: string, state: PendingInput) {
-  await setInput(fromId(ctx), state);
-  await ctx.reply(prompt, {
-    reply_markup: new InlineKeyboard().text("❌ انصراف", "admin:input:cancel"),
-  });
-}
-
-function settingsKeyboard(allowed: Set<AdminPermission>, owner: boolean) {
-  const kb = new InlineKeyboard();
-  if (allowed.has("dashboard")) kb.text("📊 داشبورد و آمار", "admin:dashboard");
-  if (allowed.has("users_view")) kb.text("👥 کاربران", "admin:users");
-  if (allowed.has("dashboard") || allowed.has("users_view")) kb.row();
-  if (allowed.has("feedback_manage")) kb.text("📮 بازخوردها", "admin:feedback");
-  if (allowed.has("help_manage")) kb.text("📝 متن راهنما", "admin:help");
-  if (allowed.has("feedback_manage") || allowed.has("help_manage")) kb.row();
-  if (allowed.has("features_manage")) kb.text("🎛 قابلیت‌ها", "admin:features");
-  if (allowed.has("maintenance_manage")) kb.text("🛠 حالت تعمیرات", "admin:maintenance");
-  if (allowed.has("features_manage") || allowed.has("maintenance_manage")) kb.row();
-  if (allowed.has("sticker_manage")) kb.text("🎞 استیکر پردازش", "admin:sticker");
-  if (allowed.has("rate_limit_manage")) kb.text("⏱ محدودیت نرخ", "admin:rate");
-  if (allowed.has("sticker_manage") || allowed.has("rate_limit_manage")) kb.row();
-  if (allowed.has("health_view")) kb.text("🩺 سلامت سرویس‌ها", "admin:health");
-  if (allowed.has("errors_view")) kb.text("🚨 خطاهای مهم", "admin:errors");
-  if (allowed.has("health_view") || allowed.has("errors_view")) kb.row();
-  if (allowed.has("audit_view")) kb.text("🧾 گزارش اقدامات", "admin:audit");
-  if (allowed.has("export_data")) kb.text("📤 خروجی و پشتیبان", "admin:export");
-  if (allowed.has("audit_view") || allowed.has("export_data")) kb.row();
-  if (owner) kb.text("🛡 مدیریت ادمین‌ها", "admin:staff:list").row();
-  return kb.text("🏠 منوی اصلی", "menu:home");
-}
-
-async function showSettings(ctx: Context) {
-  const id = fromId(ctx);
-  const title = await getAdminTitle(id);
-  const allowed = new Set<AdminPermission>();
-  for (const permission of ADMIN_PERMISSIONS) {
-    if (await hasAdminPermission(id, permission.key)) allowed.add(permission.key);
-  }
-  const text = `⚙️ <b>مدیریت ربات</b>\nدسترسی: ${escapeHtml(title)}\nگزینه‌های قابل‌دسترسی برای حساب شما:`;
-  const keyboard = settingsKeyboard(allowed, isOwner(id));
-  if (ctx.callbackQuery) {
-    await edit(ctx, text, keyboard);
-  } else {
-    await ctx.reply(text, { ...HTML, reply_markup: keyboard });
-  }
-}
-
-async function showDashboard(ctx: Context) {
-  const db = getDb();
-  const [[total], [active], [banned], [feedbackPending], [failedJobs]] =
-    await Promise.all([
-      db.select({ value: count() }).from(users),
-      db.select({ value: count() }).from(users).where(gt(users.lastSeenAt, sql`now() - interval '24 hours'`)),
-      db.select({ value: count() }).from(users).where(eq(users.isBanned, true)),
-      db.select({ value: count() }).from(feedback).where(eq(feedback.status, "pending")),
-      db.select({ value: count() }).from(voiceJobs).where(
-        and(eq(voiceJobs.status, "failed"), gt(voiceJobs.createdAt, sql`now() - interval '24 hours'`))
-      ),
-    ]);
-
-  await edit(
-    ctx,
-    [
-      "📊 <b>داشبورد مدیریت</b>",
-      "",
-      `👥 کاربران: ${total.value}`,
-      `🟢 فعال در ۲۴ ساعت اخیر: ${active.value}`,
-      `⛔️ مسدود: ${banned.value}`,
-      `📮 بازخوردهای بررسی‌نشده: ${feedbackPending.value}`,
-      `⚠️ کارهای ویس ناموفق در ۲۴ ساعت: ${failedJobs.value}`,
-    ].join("\n"),
-    new InlineKeyboard().text("🔄 بروزرسانی", "admin:dashboard").row().text("🔙 بازگشت", "menu:settings")
-  );
-}
-
-const escapeLike = (value: string) => value.replace(/[\\%_]/g, "\\$&");
-
-async function showUsers(ctx: Context, page: number, search: string) {
-  const term = search.trim().replace(/^@/, "");
-  const numericId = Number(term);
-  const where = term
-    ? or(
-        ilike(users.username, `%${escapeLike(term)}%`),
-        ilike(users.firstName, `%${escapeLike(term)}%`),
-        Number.isSafeInteger(numericId) ? eq(users.telegramId, numericId) : undefined
-      )
-    : undefined;
-  const db = getDb();
-  const [matched] = await db.select({ value: count() }).from(users).where(where);
-  const totalPages = Math.max(1, Math.ceil(matched.value / PAGE_SIZE));
-  const currentPage = Math.min(Math.max(0, page), totalPages - 1);
-  const rows = await db
+async function getUserNamesMap(ids: number[]): Promise<Map<number, string>> {
+  const unique = [...new Set(ids.filter((id) => Number.isSafeInteger(id) && id > 0))];
+  if (!unique.length) return new Map();
+  const rows = await getDb()
     .select({
       id: users.telegramId,
       username: users.username,
       firstName: users.firstName,
-      banned: users.isBanned,
-      lastSeen: users.lastSeenAt,
     })
     .from(users)
-    .where(where)
-    .orderBy(desc(users.lastSeenAt))
-    .limit(PAGE_SIZE)
-    .offset(currentPage * PAGE_SIZE);
-
-  const keyboard = new InlineKeyboard();
-  for (const user of rows) {
-    const name = user.username ? `@${user.username}` : (user.firstName ?? String(user.id));
-    keyboard.text(`${user.banned ? "⛔️" : "👤"} ${name}`.slice(0, 60), `admin:user:${user.id}`).row();
+    .where(inArray(users.telegramId, unique));
+  const map = new Map<number, string>();
+  for (const r of rows) {
+    const label = r.username
+      ? `@${r.username}`
+      : r.firstName
+        ? r.firstName
+        : String(r.id);
+    map.set(r.id, label);
   }
+  return map;
+}
+
+// ---------- صفحهٔ اصلی پنل مدیریت ----------
+
+function settingsKeyboard(
+  allowed: Set<AdminPermission>,
+  owner: boolean,
+  badges: {
+    maintenance: boolean;
+    disabledFeatures: number;
+    pendingFeedback: number;
+    openErrors: number;
+  }
+) {
+  const kb = new InlineKeyboard();
+
+  if (allowed.has("users_view")) {
+    kb.text("🔎 جستجوی سریع کاربر", "admin:users:search").text("👥 کاربران", "admin:users").row();
+  }
+
+  const fbLabel =
+    badges.pendingFeedback > 0
+      ? `📮 بازخوردها (${badges.pendingFeedback})`
+      : "📮 بازخوردها";
+  if (allowed.has("dashboard")) kb.text("📊 داشبورد و آمار", "admin:dashboard");
+  if (allowed.has("feedback_manage")) kb.text(fbLabel, "admin:feedback");
+  if (allowed.has("dashboard") || allowed.has("feedback_manage")) kb.row();
+
+  const featLabel =
+    badges.disabledFeatures > 0
+      ? `🎛 قابلیت‌ها (${badges.disabledFeatures} متوقف)`
+      : "🎛 قابلیت‌ها";
+  const maintLabel = badges.maintenance ? "🛠 تعمیرات: 🔴 فعال" : "🛠 تعمیرات: خاموش";
+  if (allowed.has("features_manage")) kb.text(featLabel, "admin:features");
+  if (allowed.has("maintenance_manage")) kb.text(maintLabel, "admin:maintenance");
+  if (allowed.has("features_manage") || allowed.has("maintenance_manage")) kb.row();
+
+  if (allowed.has("help_manage")) kb.text("📝 متن راهنما", "admin:help");
+  if (allowed.has("sticker_manage")) kb.text("🎞 استیکر پردازش", "admin:sticker");
+  if (allowed.has("help_manage") || allowed.has("sticker_manage")) kb.row();
+
+  if (allowed.has("rate_limit_manage")) kb.text("⏱ محدودیت نرخ", "admin:rate");
+  if (allowed.has("health_view")) kb.text("🩺 سلامت سرویس‌ها", "admin:health");
+  if (allowed.has("rate_limit_manage") || allowed.has("health_view")) kb.row();
+
+  const errLabel =
+    badges.openErrors > 0 ? `🚨 خطاها (${badges.openErrors})` : "🚨 خطاهای مهم";
+  if (allowed.has("errors_view")) kb.text(errLabel, "admin:errors");
+  if (allowed.has("audit_view")) kb.text("🧾 گزارش اقدامات", "admin:audit");
+  if (allowed.has("errors_view") || allowed.has("audit_view")) kb.row();
+
+  if (allowed.has("export_data")) kb.text("📤 خروجی و پشتیبان", "admin:export");
+  if (owner) kb.text("🛡 مدیریت ادمین‌ها", "admin:staff:list");
+  if (allowed.has("export_data") || owner) kb.row();
+
+  return kb.text("🔄 بروزرسانی پنل", "menu:settings").text("🏠 منوی اصلی", "menu:home");
+}
+
+async function showSettings(ctx: Context) {
+  const id = fromId(ctx);
+  await clearTransientAdminStates(id);
+  const profile = await getAdminProfile(id);
+  if (!profile.isAdmin) {
+    await ctx.reply("⛔️ فقط ادمین.");
+    return;
+  }
+
+  const db = getDb();
+  const canStats = profile.permissions.has("dashboard") || profile.permissions.has("users_view");
+  const canFb = profile.permissions.has("feedback_manage") || profile.permissions.has("dashboard");
+  const canErr = profile.permissions.has("errors_view") || profile.permissions.has("dashboard");
+
+  const [maintenance, features, totalUsers, activeUsers, pendingFb, openErrs] = await Promise.all([
+    getMaintenanceMode(),
+    getAllFeatureStates(),
+    canStats ? db.select({ value: count() }).from(users).then((r) => r[0]?.value ?? 0) : Promise.resolve(null),
+    canStats
+      ? db
+          .select({ value: count() })
+          .from(users)
+          .where(gt(users.lastSeenAt, sql`now() - interval '24 hours'`))
+          .then((r) => r[0]?.value ?? 0)
+      : Promise.resolve(null),
+    canFb
+      ? db
+          .select({ value: count() })
+          .from(feedback)
+          .where(eq(feedback.status, "pending"))
+          .then((r) => r[0]?.value ?? 0)
+      : Promise.resolve(0),
+    canErr
+      ? db
+          .select({ value: count() })
+          .from(operationalErrors)
+          .where(isNull(operationalErrors.resolvedAt))
+          .then((r) => r[0]?.value ?? 0)
+      : Promise.resolve(0),
+  ]);
+
+  const pausedFeatures = features.filter((f) => !f.enabled);
+  const lines = [
+    "⚙️ <b>پنل مدیریت ربات</b>",
+    `👤 نقش شما: <b>${escapeHtml(profile.title)}</b>`,
+    `📡 وضعیت: ${maintenance ? "🛠 <b>حالت تعمیرات فعال</b> (کاربران عادی مسدودند)" : "🟢 <b>فعال و عادی</b>"}`,
+  ];
+
+  if (pausedFeatures.length > 0) {
+    lines.push(`⏸ بخش‌های متوقف: ${pausedFeatures.map((f) => f.label).join("، ")}`);
+  }
+
+  const quickItems: string[] = [];
+  if (totalUsers !== null && activeUsers !== null) {
+    quickItems.push(`👥 ${totalUsers} کاربر (${activeUsers} فعال ۲۴س)`);
+  }
+  if (canFb && pendingFb > 0) quickItems.push(`📮 ${pendingFb} بازخورد جدید`);
+  if (canErr && openErrs > 0) quickItems.push(`🚨 ${openErrs} خطای باز`);
+  if (quickItems.length > 0) {
+    lines.push("", quickItems.join(" · "));
+  }
+
+  lines.push("", "💡 <i>دسترسی سریع از هرجا:</i> <code>/admin</code> · <i>کاربر فوری:</i> <code>/user</code>");
+
+  const keyboard = settingsKeyboard(profile.permissions, profile.isOwner, {
+    maintenance,
+    disabledFeatures: pausedFeatures.length,
+    pendingFeedback: pendingFb,
+    openErrors: openErrs,
+  });
+
+  await render(ctx, lines.join("\n"), keyboard);
+}
+
+// ---------- داشبورد و آمار ----------
+
+async function showDashboard(ctx: Context) {
+  await expireStaleBans();
+  const db = getDb();
+  const profile = await getAdminProfile(fromId(ctx));
+
+  const [
+    [total],
+    [active24h],
+    [active7d],
+    [joined24h],
+    [proActive],
+    [banned],
+    [feedbackPending],
+    [openErrors],
+    [doneJobs],
+    [failedJobs],
+    maintenance,
+    features,
+  ] = await Promise.all([
+    db.select({ value: count() }).from(users),
+    db.select({ value: count() }).from(users).where(gt(users.lastSeenAt, sql`now() - interval '24 hours'`)),
+    db.select({ value: count() }).from(users).where(gt(users.lastSeenAt, sql`now() - interval '7 days'`)),
+    db.select({ value: count() }).from(users).where(gt(users.createdAt, sql`now() - interval '24 hours'`)),
+    db.select({ value: count() }).from(users).where(gt(users.proUntil, sql`now()`)),
+    db.select({ value: count() }).from(users).where(eq(users.isBanned, true)),
+    db.select({ value: count() }).from(feedback).where(eq(feedback.status, "pending")),
+    db.select({ value: count() }).from(operationalErrors).where(isNull(operationalErrors.resolvedAt)),
+    db
+      .select({ value: count() })
+      .from(voiceJobs)
+      .where(and(eq(voiceJobs.status, "done"), gt(voiceJobs.createdAt, sql`now() - interval '24 hours'`))),
+    db
+      .select({ value: count() })
+      .from(voiceJobs)
+      .where(and(eq(voiceJobs.status, "failed"), gt(voiceJobs.createdAt, sql`now() - interval '24 hours'`))),
+    getMaintenanceMode(),
+    getAllFeatureStates(),
+  ]);
+
+  const paused = features.filter((f) => !f.enabled);
+  const kb = new InlineKeyboard();
+  if (feedbackPending.value > 0 && profile.permissions.has("feedback_manage")) {
+    kb.text(`📮 بازخوردهای منتظر (${feedbackPending.value})`, "admin:feedback");
+  }
+  if (openErrors.value > 0 && profile.permissions.has("errors_view")) {
+    kb.text(`🚨 خطاهای باز (${openErrors.value})`, "admin:errors");
+  }
+  if (
+    (feedbackPending.value > 0 && profile.permissions.has("feedback_manage")) ||
+    (openErrors.value > 0 && profile.permissions.has("errors_view"))
+  ) {
+    kb.row();
+  }
+  if (profile.permissions.has("users_view")) {
+    kb.text("🟢 کاربران فعال ۲۴س", "admin:users:f:active")
+      .text("💎 کاربران پرو", "admin:users:f:pro")
+      .row();
+  }
+  kb.text("🔄 بروزرسانی", "admin:dashboard").text("🔙 بازگشت", "menu:settings");
+
+  await render(
+    ctx,
+    [
+      "📊 <b>داشبورد مدیریت</b>",
+      "",
+      "<b>👥 کاربران</b>",
+      `▫️ کل کاربران: <b>${total.value}</b> (عضویت ۲۴س اخیر: +${joined24h.value})`,
+      `▫️ فعال ۲۴ ساعت: <b>${active24h.value}</b> · فعال ۷ روز: <b>${active7d.value}</b>`,
+      `▫️ اشتراک Pro فعال: <b>${proActive.value}</b>`,
+      `▫️ مسدود فعلی: <b>${banned.value}</b>`,
+      "",
+      "<b>⚙️ عملکرد ۲۴ ساعت اخیر</b>",
+      `▫️ تبدیل ویس موفق: <b>${doneJobs.value}</b> · ناموفق: <b>${failedJobs.value}</b>`,
+      `▫️ بازخوردهای منتظر بررسی: <b>${feedbackPending.value}</b>`,
+      `▫️ خطاهای عملیاتی باز: <b>${openErrors.value}</b>`,
+      "",
+      "<b>📡 وضعیت سرویس</b>",
+      `▫️ حالت تعمیرات: ${maintenance ? "🔴 فعال" : "🟢 غیرفعال"}`,
+      `▫️ قابلیت‌ها: ${paused.length === 0 ? "همه فعال ✅" : `متوقف: ${paused.map((p) => p.label).join("، ")}`}`,
+    ].join("\n"),
+    kb
+  );
+}
+
+// ---------- کاربران، فیلتر سریع و جستجو ----------
+
+async function buildUsersWhere(search: string, filter: UserFilter) {
+  const term = cleanUserSearchTerm(search);
+  const numericId = /^\d+$/.test(term) ? Number(term) : NaN;
+  const conditions = [];
+
+  if (term) {
+    conditions.push(
+      or(
+        ilike(users.username, `%${escapeLike(term)}%`),
+        ilike(users.firstName, `%${escapeLike(term)}%`),
+        Number.isSafeInteger(numericId) && numericId > 0 ? eq(users.telegramId, numericId) : undefined
+      )
+    );
+  }
+
+  if (filter === "active") {
+    conditions.push(gt(users.lastSeenAt, sql`now() - interval '24 hours'`));
+  } else if (filter === "pro") {
+    conditions.push(gt(users.proUntil, sql`now()`));
+  } else if (filter === "banned") {
+    conditions.push(eq(users.isBanned, true));
+  } else if (filter === "admins") {
+    const staffRows = await listAdmins();
+    const ids = staffRows.map((a) => a.userId);
+    const owner = ownerId();
+    if (owner) ids.push(owner);
+    conditions.push(ids.length > 0 ? inArray(users.telegramId, ids) : sql`false`);
+  }
+
+  return conditions.length > 0 ? and(...conditions) : undefined;
+}
+
+async function showUsers(ctx: Context, stateOverride?: Partial<UsersBrowseState>) {
+  await expireStaleBans();
+  const adminId = fromId(ctx);
+  const state = stateOverride
+    ? await setUsersBrowseState(adminId, stateOverride)
+    : await getUsersBrowseState(adminId);
+
+  const db = getDb();
+  const where = await buildUsersWhere(state.search, state.filter);
+  const [matched] = await db.select({ value: count() }).from(users).where(where);
+  const totalPages = Math.max(1, Math.ceil(matched.value / PAGE_SIZE));
+  const currentPage = Math.min(Math.max(0, state.page), totalPages - 1);
+  if (currentPage !== state.page) {
+    await setUsersBrowseState(adminId, { page: currentPage });
+  }
+
+  const orderBy = state.filter === "new" ? desc(users.createdAt) : desc(users.lastSeenAt);
+  const [rows, staffRows] = await Promise.all([
+    db
+      .select({
+        id: users.telegramId,
+        username: users.username,
+        firstName: users.firstName,
+        banned: users.isBanned,
+        banUntil: users.banUntil,
+        proUntil: users.proUntil,
+        lastSeen: users.lastSeenAt,
+      })
+      .from(users)
+      .where(where)
+      .orderBy(orderBy)
+      .limit(PAGE_SIZE)
+      .offset(currentPage * PAGE_SIZE),
+    listAdmins(),
+  ]);
+
+  const staffSet = new Set(staffRows.map((s) => s.userId));
+  const now = Date.now();
+  const keyboard = new InlineKeyboard();
+
+  // ردیف فیلترهای سریع
+  USER_FILTERS.forEach((f, idx) => {
+    const active = state.filter === f.key;
+    keyboard.text(active ? `• ${f.label} •` : f.label, `admin:users:f:${f.key}`);
+    if (idx === 3 || idx === USER_FILTERS.length - 1) keyboard.row();
+  });
+
+  // فهرست کاربران
+  for (const user of rows) {
+    const activelyBanned = isUserActivelyBanned(
+      { isBanned: user.banned, banUntil: user.banUntil },
+      user.id
+    );
+    const isPro = !!user.proUntil && user.proUntil.getTime() > now;
+    const isRecent = now - user.lastSeen.getTime() < 24 * 60 * 60 * 1000;
+    const icon = isOwner(user.id)
+      ? "👑"
+      : staffSet.has(user.id)
+        ? "🛡"
+        : activelyBanned
+          ? "⛔️"
+          : isPro
+            ? "💎"
+            : isRecent
+              ? "🟢"
+              : "👤";
+    const name = user.username
+      ? `@${user.username}`
+      : user.firstName
+        ? `${user.firstName} (${user.id})`
+        : String(user.id);
+    keyboard.text(`${icon} ${name}`.slice(0, 60), `admin:user:${user.id}`).row();
+  }
+
   if (currentPage > 0) keyboard.text("⬅️ قبلی", `admin:users:page:${currentPage - 1}`);
   if (currentPage + 1 < totalPages) keyboard.text("بعدی ➡️", `admin:users:page:${currentPage + 1}`);
   if (currentPage > 0 || currentPage + 1 < totalPages) keyboard.row();
-  keyboard
-    .text("🔎 جستجو", "admin:users:search")
-    .text("🧹 پاک‌کردن جستجو", "admin:users:clear")
-    .row()
-    .text("🔙 بازگشت", "menu:settings");
 
-  const label = term ? `\nجستجو: <code>${escapeHtml(term)}</code>` : "";
-  await edit(
+  keyboard.text("🔎 جستجو", "admin:users:search");
+  if (state.search || state.filter !== "all") {
+    keyboard.text("🧹 پاک‌کردن فیلتر/جستجو", "admin:users:clear");
+  }
+  keyboard.row().text("🔙 بازگشت به پنل", "menu:settings");
+
+  const filterMeta = USER_FILTERS.find((f) => f.key === state.filter)?.label ?? "همه";
+  const searchLine = state.search ? `\n🔎 جستجو: <code>${escapeHtml(state.search)}</code>` : "";
+  await render(
     ctx,
-    `👥 <b>کاربران</b>${label}\n${matched.value} نتیجه · صفحه ${currentPage + 1} از ${totalPages}`,
+    [
+      `👥 <b>مدیریت کاربران</b> · فیلتر: <b>${filterMeta}</b>${searchLine}`,
+      `${matched.value} کاربر · صفحه ${currentPage + 1} از ${totalPages}`,
+      matched.value === 0 ? "\n<i>کاربری با این مشخصات پیدا نشد.</i>" : "",
+    ]
+      .filter(Boolean)
+      .join("\n"),
     keyboard
   );
 }
 
-async function showUser(ctx: Context, id: number) {
-  const [user] = await getDb().select().from(users).where(eq(users.telegramId, id));
+async function showUser(ctx: Context, id: number, backTarget = "admin:users:back") {
+  await expireStaleBans();
+  const db = getDb();
+  const viewerId = fromId(ctx);
+  const viewer = await getAdminProfile(viewerId);
+
+  const [[user], [adminRow]] = await Promise.all([
+    db.select().from(users).where(eq(users.telegramId, id)),
+    db.select().from(admins).where(eq(admins.userId, id)),
+  ]);
+
   if (!user) {
-    await edit(ctx, "کاربر پیدا نشد.", new InlineKeyboard().text("⬅️ کاربران", "admin:users"));
+    await render(
+      ctx,
+      "⚠️ کاربری با این شناسه در دیتابیس ربات پیدا نشد (احتمالاً هنوز ربات را استارت نزده است).",
+      new InlineKeyboard().text("⬅️ بازگشت به کاربران", "admin:users:back").row().text("⚙️ پنل", "menu:settings")
+    );
     return;
   }
+
+  const quota = await getUserQuotaSummary(id, user.proUntil);
+  const activelyBanned = isUserActivelyBanned(user, id);
+  const targetIsOwner = isOwner(id);
+  const targetIsAdmin = targetIsOwner || !!adminRow;
+
   const keyboard = new InlineKeyboard();
-  if (isOwner(fromId(ctx))) {
-    const [existingAdmin] = await getDb().select({ userId: admins.userId }).from(admins).where(eq(admins.userId, id));
-    if (!existingAdmin && !isOwner(id)) {
-      keyboard.text("➕ افزودن به ادمین‌ها", `admin:staff:add:${id}`).row();
+
+  if (viewer.permissions.has("users_manage")) {
+    // اشتراک پرو
+    keyboard
+      .text("💎 +۷ روز", `admin:user:pro:${id}:7`)
+      .text("💎 +۳۰ روز", `admin:user:pro:${id}:30`)
+      .text("💎 +۹۰ روز", `admin:user:pro:${id}:90`);
+    if (quota.isPro) {
+      keyboard.row().text("❌ لغو اشتراک Pro", `admin:user:pro:${id}:0`);
+    }
+    keyboard.row();
+
+    // سهمیه و پیام مستقیم
+    keyboard
+      .text("🔄 ریست سهمیه امروز", `admin:user:qreset:${id}`)
+      .text("✉️ پیام به کاربر", `admin:user:msg:${id}`)
+      .row();
+
+    // مسدودسازی (فقط برای کاربران غیر ادمین و غیر خود)
+    if (!targetIsAdmin && id !== viewerId) {
+      if (activelyBanned) {
+        keyboard.text("✅ رفع مسدودی فوری", `admin:user:unban:${id}`).row();
+      } else {
+        keyboard
+          .text("⛔️ ۱ ساعت", `admin:user:ban:${id}:1`)
+          .text("⛔️ ۲۴ ساعت", `admin:user:ban:${id}:24`)
+          .text("⛔️ ۷ روز", `admin:user:ban:${id}:168`)
+          .row()
+          .text("⛔️ مسدودی دائمی…", `admin:user:ban_ask:${id}`)
+          .row();
+      }
     }
   }
-  if (await hasAdminPermission(fromId(ctx), "users_manage")) {
-    if (user.isBanned) {
-      keyboard.text("✅ رفع مسدودی", `admin:user:unban:${id}`).row();
+
+  // مدیریت نقش ادمین (ویژه ادمین اصلی)
+  if (viewer.isOwner && !targetIsOwner) {
+    if (adminRow) {
+      keyboard.text(`🛡 تنظیمات دسترسی ادمین (${adminRow.title ?? "ادمین"})`, `admin:staff:open:${id}`).row();
     } else {
-      keyboard
-        .text("⛔️ ۲۴ ساعت", `admin:user:ban:${id}:24`)
-        .text("⛔️ ۷ روز", `admin:user:ban:${id}:168`)
-        .row()
-        .text("⛔️ دائمی", `admin:user:ban:${id}:0`)
-        .row();
+      keyboard.text("➕ ارتقا به ادمین", `admin:staff:add:${id}`).row();
     }
   }
-  keyboard.text("⬅️ کاربران", "admin:users").row().text("⚙️ مدیریت", "menu:settings");
-  const when = user.banUntil?.toLocaleString("fa-IR", { timeZone: "Asia/Tehran" }) ?? "دائمی";
-  await edit(
+
+  keyboard
+    .text("🔄 بروزرسانی", `admin:user:${id}`)
+    .text("⬅️ بازگشت", backTarget)
+    .row()
+    .text("⚙️ پنل مدیریت", "menu:settings");
+
+  const roleText = targetIsOwner
+    ? "👑 ادمین اصلی"
+    : adminRow
+      ? `🛡 ادمین (${escapeHtml(adminRow.title ?? "ادمین")})`
+      : "👤 کاربر عادی";
+
+  const proText =
+    quota.isPro && user.proUntil
+      ? `💎 فعال تا ${formatFaDate(user.proUntil)} (${remainingDaysFa(user.proUntil)})`
+      : "ندارد";
+
+  const banWhen = user.banUntil ? `تا ${formatFaDateTime(user.banUntil)}` : "دائمی";
+  const banReasonText = quota.activeBanReason ? ` · دلیل: ${escapeHtml(quota.activeBanReason)}` : "";
+  const statusText = activelyBanned
+    ? `⛔️ مسدود (${banWhen}${banReasonText})`
+    : "✅ فعال";
+
+  await render(
     ctx,
     [
-      `👤 <b>کاربر ${user.username ? `@${escapeHtml(user.username)}` : ""}</b>`,
-      `شناسه: <code>${user.telegramId}</code>`,
-      `نام: ${escapeHtml(user.firstName ?? "—")}`,
-      `زبان: ${escapeHtml(user.language ?? "—")}`,
-      `عضویت: ${user.createdAt.toLocaleDateString("fa-IR", { timeZone: "Asia/Tehran" })}`,
-      `آخرین فعالیت: ${user.lastSeenAt.toLocaleString("fa-IR", { timeZone: "Asia/Tehran" })}`,
-      `اشتراک Pro تا: ${user.proUntil?.toLocaleDateString("fa-IR", { timeZone: "Asia/Tehran" }) ?? "—"}`,
-      `وضعیت: ${user.isBanned ? `مسدود (تا ${when})` : "فعال"}`,
+      `👤 <b>پروفایل کاربر</b> ${user.username ? `@${escapeHtml(user.username)}` : ""}`,
+      `▫️ شناسه: <code>${user.telegramId}</code>`,
+      `▫️ نام: ${escapeHtml(user.firstName ?? "—")} · زبان: ${escapeHtml(user.language ?? "—")}`,
+      `▫️ نقش: ${roleText}`,
+      `▫️ وضعیت: ${statusText}${quota.totalBans > 0 ? ` (سابقه مسدودی: ${quota.totalBans})` : ""}`,
+      "",
+      `💎 <b>اشتراک Pro:</b> ${proText}`,
+      `📊 <b>مصرف امروز:</b> توکن ویس ${quota.tokensUsed}/${quota.tokensLimit} · ارز ${quota.coinUsed}/${quota.coinLimit}`,
+      `🎙 <b>ویس ۲۴س اخیر:</b> ${quota.voiceJobs24h} مورد`,
+      "",
+      `📅 عضویت: ${formatFaDate(user.createdAt)}`,
+      `🕒 آخرین فعالیت: ${relativeTimeFa(user.lastSeenAt)} (${formatFaDateTime(user.lastSeenAt)})`,
     ].join("\n"),
     keyboard
   );
 }
 
-async function banUser(actorId: number, userId: number, hours: number | null) {
-  const until = hours === null ? null : new Date(Date.now() + hours * 60 * 60 * 1000);
-  await getDb().transaction(async (tx) => {
-    const [existing] = await tx.select({ id: users.telegramId }).from(users).where(eq(users.telegramId, userId));
-    if (!existing) return;
-    await tx.update(users).set({ isBanned: true, banUntil: until }).where(eq(users.telegramId, userId));
-    await tx
-      .update(bans)
-      .set({ unbannedAt: new Date() })
-      .where(and(eq(bans.userId, userId), isNull(bans.unbannedAt)));
-    await tx.insert(bans).values({
-      userId,
-      reason: hours === null ? "admin_permanent" : `admin_${hours}h`,
-      bannedBy: String(actorId),
-      banUntil: until,
-    });
-  });
-}
+// ---------- مدیریت ادمین‌های فرعی ----------
 
-async function unbanUser(userId: number) {
-  await getDb().transaction(async (tx) => {
-    await tx.update(users).set({ isBanned: false, banUntil: null }).where(eq(users.telegramId, userId));
-    await tx
-      .update(bans)
-      .set({ unbannedAt: new Date() })
-      .where(and(eq(bans.userId, userId), isNull(bans.unbannedAt)));
-  });
+async function showStaffList(ctx: Context) {
+  const list = await listAdmins();
+  const names = await getUserNamesMap(list.map((a) => a.userId));
+  const keyboard = new InlineKeyboard().text("➕ افزودن ادمین جدید", "admin:staff:new").row();
+
+  for (const admin of list) {
+    const userLabel = names.get(admin.userId) ?? String(admin.userId);
+    keyboard
+      .text(
+        `🛡 ${admin.title ?? "ادمین"} · ${userLabel} (${admin.permissions.length})`.slice(0, 60),
+        `admin:staff:open:${admin.userId}`
+      )
+      .row();
+  }
+  keyboard.text("🔙 بازگشت به پنل", "menu:settings");
+
+  await render(
+    ctx,
+    [
+      "🛡 <b>مدیریت ادمین‌ها</b>",
+      `👑 ادمین اصلی: <code>${ownerId() ?? "تنظیم نشده"}</code>`,
+      `👥 تعداد ادمین‌های فرعی: <b>${list.length}</b>`,
+      "",
+      list.length
+        ? "برای تغییر مجوزها، قالب نقش یا لقب روی نام هر ادمین بزن:"
+        : "هنوز ادمین فرعی اضافه نشده است. با دکمهٔ «➕ افزودن ادمین جدید» به سادگی اضافه کن.",
+    ].join("\n"),
+    keyboard
+  );
 }
 
 async function showStaff(ctx: Context, userId: number) {
   const [admin] = await getDb().select().from(admins).where(eq(admins.userId, userId));
-  if (!admin) return void (await edit(ctx, "ادمین پیدا نشد.", BACK));
+  if (!admin) return void (await render(ctx, "⚠️ این کاربر در فهرست ادمین‌ها نیست.", BACK));
+
+  const names = await getUserNamesMap([userId]);
+  const userLabel = names.get(userId) ?? "نامشخص";
+
   const keyboard = new InlineKeyboard();
+  // نوار تغییر سریع قالب
+  keyboard
+    .text("📮 پشتیبان", `admin:staff:setup:${userId}:support`)
+    .text("🛡 ناظر", `admin:staff:setup:${userId}:moderator`)
+    .text("⚙️ مدیر فنی", `admin:staff:setup:${userId}:operator`)
+    .row()
+    .text("🌟 همه مجوزها", `admin:staff:setup:${userId}:full`)
+    .text("▫️ بدون مجوز", `admin:staff:setup:${userId}:custom`)
+    .row();
+
+  // تک‌تک مجوزها
   for (const permission of ADMIN_PERMISSIONS) {
     const enabled = admin.permissions.includes(permission.key);
     keyboard
       .text(`${enabled ? "✅" : "▫️"} ${permission.label}`, `admin:staff:toggle:${userId}:${permission.key}`)
       .row();
   }
-  keyboard.text("✏️ تغییر لقب", `admin:staff:title:${userId}`).row();
-  keyboard.text("🗑 حذف دسترسی ادمین", `admin:staff:remove:${userId}`).row();
-  keyboard.text("⬅️ فهرست ادمین‌ها", "admin:staff:list");
-  await edit(
+
+  keyboard
+    .text("✏️ تغییر لقب", `admin:staff:title:${userId}`)
+    .text("👤 پروفایل کاربر", `admin:user:${userId}`)
+    .row()
+    .text("🗑 حذف دسترسی ادمین…", `admin:staff:rm_ask:${userId}`)
+    .row()
+    .text("⬅️ فهرست ادمین‌ها", "admin:staff:list")
+    .text("⚙️ پنل", "menu:settings");
+
+  await render(
     ctx,
-    `🛡 <b>مدیریت ادمین</b>\nشناسه: <code>${userId}</code>\nلقب: ${escapeHtml(admin.title ?? "ادمین فرعی")}\n\nدسترسی‌ها را جداگانه فعال یا غیرفعال کن.`,
+    [
+      "🛡 <b>تنظیمات دسترسی ادمین</b>",
+      `▫️ کاربر: ${escapeHtml(userLabel)} (<code>${userId}</code>)`,
+      `▫️ لقب فعلی: <b>${escapeHtml(admin.title ?? "ادمین")}</b>`,
+      `▫️ مجوزهای فعال: <b>${admin.permissions.length}</b> از ${ADMIN_PERMISSIONS.length}`,
+      "",
+      "می‌توانی با یک دکمه قالب آماده اعمال کنی یا مجوزها را تک‌به‌تک تغییر دهی:",
+    ].join("\n"),
     keyboard
   );
 }
@@ -368,6 +761,8 @@ function addAdminWizardKeyboard(userId: number) {
     .text("🛡 ناظر", `admin:staff:setup:${userId}:moderator`)
     .row()
     .text("⚙️ مدیر فنی", `admin:staff:setup:${userId}:operator`)
+    .text("🌟 دسترسی کامل", `admin:staff:setup:${userId}:full`)
+    .row()
     .text("🎛 انتخاب دستی", `admin:staff:setup:${userId}:custom`)
     .row()
     .text("❌ انصراف", "admin:staff:list");
@@ -375,60 +770,478 @@ function addAdminWizardKeyboard(userId: number) {
 
 async function beginAddAdmin(ctx: Context, userId: number) {
   if (!Number.isSafeInteger(userId) || userId <= 0 || isOwner(userId)) {
-    await ctx.answerCallbackQuery({ text: "شناسهٔ کاربر معتبر نیست.", show_alert: true }).catch(() => {});
+    if (ctx.callbackQuery) {
+      await ctx.answerCallbackQuery({ text: "شناسهٔ کاربر معتبر نیست.", show_alert: true }).catch(() => {});
+    } else {
+      await ctx.reply("⚠️ شناسهٔ کاربر معتبر نیست یا متعلق به ادمین اصلی است.");
+    }
     return;
   }
   const [existing] = await getDb().select({ userId: admins.userId }).from(admins).where(eq(admins.userId, userId));
   if (existing) {
-    await ctx.answerCallbackQuery({ text: "این کاربر از قبل ادمین است." }).catch(() => {});
+    if (ctx.callbackQuery) {
+      await ctx.answerCallbackQuery({ text: "این کاربر از قبل ادمین است." }).catch(() => {});
+    }
     await showStaff(ctx, userId);
     return;
   }
-  await ctx.answerCallbackQuery().catch(() => {});
-  await edit(
+  if (ctx.callbackQuery) await ctx.answerCallbackQuery().catch(() => {});
+  const names = await getUserNamesMap([userId]);
+  const nameInfo = names.get(userId);
+  await render(
     ctx,
-    `➕ <b>افزودن ادمین</b>\nکاربر: <code>${userId}</code>\n\nیک قالب دسترسی انتخاب کن. بعد از افزودن می‌توانی مجوزها و لقب را جداگانه ویرایش کنی.`,
+    [
+      "➕ <b>افزودن ادمین جدید</b>",
+      `کاربر: ${nameInfo ? `${escapeHtml(nameInfo)} · ` : ""}<code>${userId}</code>`,
+      "",
+      "یک قالب نقش انتخاب کن (بعداً هم می‌توانی هر مجوز و لقب را جداگانه ویرایش کنی):",
+    ].join("\n"),
     addAdminWizardKeyboard(userId)
   );
 }
 
-async function showFeedback(ctx: Context) {
+// ---------- بازخوردها و پاسخ مستقیم ----------
+
+async function showFeedback(ctx: Context, statusFilter: "pending" | "resolved" = "pending", page = 0) {
   const db = getDb();
-  const [pending] = await db.select({ value: count() }).from(feedback).where(eq(feedback.status, "pending"));
+  const [[pendingCount], [resolvedCount]] = await Promise.all([
+    db.select({ value: count() }).from(feedback).where(eq(feedback.status, "pending")),
+    db.select({ value: count() }).from(feedback).where(eq(feedback.status, "resolved")),
+  ]);
+
+  const total = statusFilter === "pending" ? pendingCount.value : resolvedCount.value;
+  const totalPages = Math.max(1, Math.ceil(total / FEEDBACK_PAGE_SIZE));
+  const currentPage = Math.min(Math.max(0, page), totalPages - 1);
+
   const rows = await db
     .select()
     .from(feedback)
-    .where(eq(feedback.status, "pending"))
-    .orderBy(feedback.id)
-    .limit(8);
-  const keyboard = new InlineKeyboard();
-  for (const item of rows) {
-    keyboard.text(`📮 #${item.id} · ${item.userId}`, `admin:feedback:item:${item.id}`).row();
-  }
-  keyboard.text("🔙 بازگشت", "menu:settings");
-  await edit(ctx, `📮 <b>بازخوردها</b>\nدر انتظار بررسی: ${pending.value}`, keyboard);
-}
+    .where(eq(feedback.status, statusFilter))
+    .orderBy(statusFilter === "pending" ? feedback.id : desc(feedback.id))
+    .limit(FEEDBACK_PAGE_SIZE)
+    .offset(currentPage * FEEDBACK_PAGE_SIZE);
 
-async function showFeedbackItem(ctx: Context, id: number) {
-  const [item] = await getDb().select().from(feedback).where(eq(feedback.id, id));
-  if (!item) return void (await edit(ctx, "این بازخورد پیدا نشد.", BACK));
+  const names = await getUserNamesMap(rows.map((r) => r.userId));
   const keyboard = new InlineKeyboard()
-    .text("✅ بستن بازخورد", `admin:feedback:close:${id}`)
-    .row()
-    .text("⬅️ فهرست بازخوردها", "admin:feedback");
-  await edit(
+    .text(
+      `${statusFilter === "pending" ? "• " : ""}⏳ در انتظار (${pendingCount.value})`,
+      "admin:fb:list:pending:0"
+    )
+    .text(
+      `${statusFilter === "resolved" ? "• " : ""}✅ بررسی‌شده (${resolvedCount.value})`,
+      "admin:fb:list:resolved:0"
+    )
+    .row();
+
+  for (const item of rows) {
+    const who = names.get(item.userId) ?? String(item.userId);
+    const snippet = item.message.replace(/\s+/g, " ").slice(0, 24);
+    keyboard
+      .text(`📮 #${item.id} · ${who}: ${snippet}`.slice(0, 60), `admin:feedback:item:${item.id}`)
+      .row();
+  }
+
+  if (currentPage > 0) {
+    keyboard.text("⬅️ قبلی", `admin:fb:list:${statusFilter}:${currentPage - 1}`);
+  }
+  if (currentPage + 1 < totalPages) {
+    keyboard.text("بعدی ➡️", `admin:fb:list:${statusFilter}:${currentPage + 1}`);
+  }
+  if (currentPage > 0 || currentPage + 1 < totalPages) keyboard.row();
+  keyboard.text("🔙 بازگشت به پنل", "menu:settings");
+
+  await render(
     ctx,
-    `📮 <b>بازخورد #${id}</b>\nکاربر: <code>${item.userId}</code>\nزمان: ${item.createdAt.toLocaleString("fa-IR", { timeZone: "Asia/Tehran" })}\n\n${escapeHtml(item.message)}`,
+    [
+      "📮 <b>مدیریت بازخوردها</b>",
+      `وضعیت: <b>${statusFilter === "pending" ? "در انتظار بررسی" : "بررسی‌شده"}</b> · صفحه ${currentPage + 1} از ${totalPages}`,
+      total === 0 ? "\n✅ موردی در این بخش وجود ندارد." : "\nبرای مشاهدهٔ متن کامل و پاسخ‌دادن به کاربر روی مورد دلخواه بزن:",
+    ].join("\n"),
     keyboard
   );
 }
 
+async function showFeedbackItem(ctx: Context, id: number) {
+  const [item] = await getDb().select().from(feedback).where(eq(feedback.id, id));
+  if (!item) return void (await render(ctx, "⚠️ این بازخورد پیدا نشد.", BACK));
+
+  const viewer = await getAdminProfile(fromId(ctx));
+  const names = await getUserNamesMap([item.userId, ...(item.handledBy ? [item.handledBy] : [])]);
+  const senderLabel = names.get(item.userId) ?? String(item.userId);
+
+  const keyboard = new InlineKeyboard().text("💬 پاسخ به کاربر", `admin:fb:reply:${id}`);
+  if (item.status === "pending") {
+    keyboard.text("✅ بستن بدون پاسخ", `admin:feedback:close:${id}`);
+  } else {
+    keyboard.text("↩️ بازگشایی", `admin:fb:reopen:${id}`);
+  }
+  keyboard.row();
+
+  if (viewer.permissions.has("users_view")) {
+    keyboard.text("👤 مشاهده پروفایل کاربر", `admin:fb:user:${item.userId}:${id}`).row();
+  }
+
+  const returnList = item.status === "pending" ? "admin:fb:list:pending:0" : "admin:fb:list:resolved:0";
+  keyboard.text("⬅️ فهرست بازخوردها", returnList).text("⚙️ پنل", "menu:settings");
+
+  const statusLine =
+    item.status === "pending"
+      ? "⏳ در انتظار بررسی"
+      : `✅ بررسی‌شده${item.handledBy ? ` توسط ${escapeHtml(names.get(item.handledBy) ?? String(item.handledBy))}` : ""}`;
+
+  await render(
+    ctx,
+    [
+      `📮 <b>بازخورد #${id}</b>`,
+      `▫️ فرستنده: ${escapeHtml(senderLabel)} (<code>${item.userId}</code>)`,
+      `▫️ وضعیت: ${statusLine}`,
+      `▫️ زمان ثبت: ${formatFaDateTime(item.createdAt)}`,
+      "",
+      `<blockquote>${escapeHtml(item.message).slice(0, 2800)}</blockquote>`,
+    ].join("\n"),
+    keyboard
+  );
+}
+
+// ---------- صفحات تنظیمات، تعمیرات، قابلیت‌ها، نرخ، راهنما، استیکر ----------
+
+async function showMaintenance(ctx: Context) {
+  const enabled = await getMaintenanceMode();
+  await render(
+    ctx,
+    [
+      "🛠 <b>حالت تعمیرات ربات</b>",
+      `وضعیت فعلی: ${enabled ? "🔴 <b>فعال (ربات برای کاربران عادی قفل است)</b>" : "🟢 <b>غیرفعال (ربات برای همه باز است)</b>"}`,
+      "",
+      "در زمان فعال‌بودن حالت تعمیرات، کاربران عادی پیام «در حال تعمیر» دریافت می‌کنند اما ادمین‌ها بدون محدودیت به همهٔ بخش‌ها دسترسی دارند.",
+    ].join("\n"),
+    new InlineKeyboard()
+      .text(
+        enabled ? "🟢 خاموش‌کردن حالت تعمیرات" : "🔴 روشن‌کردن حالت تعمیرات",
+        "admin:maintenance:toggle"
+      )
+      .row()
+      .text("🔙 بازگشت به پنل", "menu:settings")
+  );
+}
+
+async function showFeatures(ctx: Context) {
+  const states = await getAllFeatureStates();
+  const keyboard = new InlineKeyboard();
+  for (const item of states) {
+    keyboard
+      .text(
+        `${item.enabled ? "🟢 فعال" : "⏸ متوقف"} · ${item.emoji} ${item.label}`,
+        `admin:feature:${item.key}`
+      )
+      .row();
+  }
+  if (states.some((s) => !s.enabled)) {
+    keyboard.text("✅ فعال‌سازی همهٔ قابلیت‌ها", "admin:features:enable_all").row();
+  }
+  keyboard.text("🔙 بازگشت به پنل", "menu:settings");
+
+  await render(
+    ctx,
+    [
+      "🎛 <b>مدیریت قابلیت‌های ربات</b>",
+      "با زدن روی هر قابلیت، وضعیت آن برای کاربران عادی فوراً تغییر می‌کند (ادمین‌ها همچنان برای تست دسترسی دارند):",
+    ].join("\n"),
+    keyboard
+  );
+}
+
+async function showRateLimit(ctx: Context) {
+  const settings = await getAdminRateLimit();
+  const redisConfigured = Boolean(
+    (process.env.UPSTASH_REDIS_REST_URL ?? process.env.KV_REST_API_URL) &&
+      (process.env.UPSTASH_REDIS_REST_TOKEN ?? process.env.KV_REST_API_TOKEN)
+  );
+  const kb = new InlineKeyboard();
+  RATE_LIMIT_PRESETS.forEach((p, idx) => {
+    const active = p.limit === settings.limit && p.windowSeconds === settings.windowSeconds;
+    kb.text(`${active ? "✅ " : ""}${p.label}`, `admin:rate:preset:${p.limit}:${p.windowSeconds}`);
+    if (idx % 2 === 1) kb.row();
+  });
+  kb.text("✏️ عدد دلخواه", "admin:rate:set").row().text("🔙 بازگشت به پنل", "menu:settings");
+
+  await render(
+    ctx,
+    [
+      "⏱ <b>محدودیت نرخ پیام ( ضد اسپم )</b>",
+      `▫️ مقدار فعلی: <b>${settings.limit} پیام در ${settings.windowSeconds} ثانیه</b>`,
+      `▫️ وضعیت Redis: ${redisConfigured ? "🟢 متصل و فعال" : "⚠️ تنظیم نشده (محدودیت اعمال نمی‌شود)"}`,
+      "",
+      "یکی از گزینه‌های استاندارد را با یک کلیک انتخاب کن یا مقدار دلخواه بفرست:",
+    ].join("\n"),
+    kb
+  );
+}
+
+async function showHelpManager(ctx: Context) {
+  const custom = await getCustomHelpText();
+  const kb = new InlineKeyboard()
+    .text("✏️ ویرایش متن راهنما", "admin:help:edit");
+  if (custom) {
+    kb.text("↩️ بازگردانی به پیش‌فرض", "admin:help:reset");
+  }
+  kb.row().text("🔙 بازگشت به پنل", "menu:settings");
+
+  await render(
+    ctx,
+    [
+      "📝 <b>مدیریت متن راهنمای کاربران</b>",
+      custom
+        ? "وضعیت: <b>متن سفارشی فعال است</b>"
+        : "وضعیت: <b>متن پیش‌فرض ربات فعال است</b>",
+      "",
+      custom
+        ? `<blockquote>${escapeHtml(custom).slice(0, 2000)}</blockquote>`
+        : "<i>با زدن «ویرایش متن راهنما» می‌توانی متن دلخواه خودت را جایگزین راهنمای پیش‌فرض کنی.</i>",
+    ].join("\n"),
+    kb
+  );
+}
+
+async function showStickerManager(ctx: Context) {
+  const current = await getThinkingSticker();
+  const kb = new InlineKeyboard().text("📤 ارسال استیکر جدید", "admin:sticker:set");
+  if (current) {
+    kb.text("👁 نمایش فعلی", "admin:sticker:preview").row();
+    kb.text("🗑 بازنشانی به 🔎", "admin:sticker:reset").row();
+  } else {
+    kb.row();
+  }
+  kb.text("🔙 بازگشت به پنل", "menu:settings");
+
+  await render(
+    ctx,
+    [
+      "🎞 <b>استیکر پردازش (فکرکردن ربات)</b>",
+      `وضعیت فعلی: ${current ? "<b>استیکر اختصاصی تنظیم شده است ✅</b>" : "<b>پیش‌فرض (ایموجی 🔎)</b>"}`,
+      "",
+      "این استیکر هنگام پردازش ویس نمایش داده می‌شود و پس از آماده شدن پاسخ به صورت خودکار پاک می‌شود.",
+    ].join("\n"),
+    kb
+  );
+}
+
+// ---------- خطاها و گزارش اقدامات ----------
+
+async function showErrors(ctx: Context, filter: "open" | "resolved" = "open", page = 0) {
+  const db = getDb();
+  const where =
+    filter === "open" ? isNull(operationalErrors.resolvedAt) : isNotNull(operationalErrors.resolvedAt);
+
+  const [[openCount], [resolvedCount]] = await Promise.all([
+    db.select({ value: count() }).from(operationalErrors).where(isNull(operationalErrors.resolvedAt)),
+    db.select({ value: count() }).from(operationalErrors).where(isNotNull(operationalErrors.resolvedAt)),
+  ]);
+
+  const total = filter === "open" ? openCount.value : resolvedCount.value;
+  const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+  const currentPage = Math.min(Math.max(0, page), totalPages - 1);
+
+  const rows = await db
+    .select()
+    .from(operationalErrors)
+    .where(where)
+    .orderBy(desc(operationalErrors.lastSeenAt))
+    .limit(PAGE_SIZE)
+    .offset(currentPage * PAGE_SIZE);
+
+  const keyboard = new InlineKeyboard()
+    .text(`${filter === "open" ? "• " : ""}🔴 حل‌نشده (${openCount.value})`, "admin:err:list:open:0")
+    .text(`${filter === "resolved" ? "• " : ""}✅ حل‌شده (${resolvedCount.value})`, "admin:err:list:resolved:0")
+    .row();
+
+  for (const row of rows) {
+    const badge = filter === "open" ? "🚨" : "✅";
+    keyboard
+      .text(`${badge} ${row.source} · ${row.occurrences}×`.slice(0, 60), `admin:error:${row.id}`)
+      .row();
+  }
+
+  if (currentPage > 0) keyboard.text("⬅️ قبلی", `admin:err:list:${filter}:${currentPage - 1}`);
+  if (currentPage + 1 < totalPages) keyboard.text("بعدی ➡️", `admin:err:list:${filter}:${currentPage + 1}`);
+  if (currentPage > 0 || currentPage + 1 < totalPages) keyboard.row();
+
+  if (filter === "open" && openCount.value > 0) {
+    keyboard.text("✅ بستن همهٔ خطاهای باز", "admin:errors:resolve_all");
+  }
+  keyboard.text("🧹 پاک‌سازی +۳۰ روز", "admin:errors:cleanup").row();
+  keyboard.text("🔙 بازگشت به پنل", "menu:settings");
+
+  await render(
+    ctx,
+    [
+      "🚨 <b>خطاهای عملیاتی سامانه</b>",
+      `نمایش: <b>${filter === "open" ? "حل‌نشده" : "حل‌شده"}</b> · صفحه ${currentPage + 1} از ${totalPages}`,
+      total === 0 ? "\n✅ هیچ خطایی در این فهرست وجود ندارد." : "\nبرای مشاهدهٔ جزئیات کامل روی خطا بزن:",
+    ].join("\n"),
+    keyboard
+  );
+}
+
+async function showAuditLogs(ctx: Context, category: AuditCategory = "all", page = 0) {
+  const db = getDb();
+  const where =
+    category === "users"
+      ? ilike(adminAuditLogs.action, "user.%")
+      : category === "staff"
+        ? ilike(adminAuditLogs.action, "admin.%")
+        : category === "settings"
+          ? and(
+              sql`${adminAuditLogs.action} not ilike 'user.%'`,
+              sql`${adminAuditLogs.action} not ilike 'admin.%'`
+            )
+          : undefined;
+
+  const [totalRow] = await db.select({ value: count() }).from(adminAuditLogs).where(where);
+  const totalPages = Math.max(1, Math.ceil(totalRow.value / PAGE_SIZE));
+  const currentPage = Math.min(Math.max(0, page), totalPages - 1);
+
+  const rows = await db
+    .select()
+    .from(adminAuditLogs)
+    .where(where)
+    .orderBy(desc(adminAuditLogs.id))
+    .limit(PAGE_SIZE)
+    .offset(currentPage * PAGE_SIZE);
+
+  const relatedIds: number[] = [];
+  for (const r of rows) {
+    if (r.actorId > 0) relatedIds.push(r.actorId);
+    if (r.targetId && r.targetId > 0) relatedIds.push(r.targetId);
+  }
+  const names = await getUserNamesMap(relatedIds);
+
+  const cats: { key: AuditCategory; label: string }[] = [
+    { key: "all", label: "همه" },
+    { key: "users", label: "👥 کاربران" },
+    { key: "settings", label: "⚙️ تنظیمات" },
+    { key: "staff", label: "🛡 ادمین‌ها" },
+  ];
+
+  const kb = new InlineKeyboard();
+  for (const c of cats) {
+    kb.text(c.key === category ? `• ${c.label} •` : c.label, `admin:audit:${c.key}:0`);
+  }
+  kb.row();
+
+  if (currentPage > 0) kb.text("⬅️ قبلی", `admin:audit:${category}:${currentPage - 1}`);
+  if (currentPage + 1 < totalPages) kb.text("بعدی ➡️", `admin:audit:${category}:${currentPage + 1}`);
+  if (currentPage > 0 || currentPage + 1 < totalPages) kb.row();
+  kb.text("🔄 بروزرسانی", `admin:audit:${category}:${currentPage}`).text("🔙 بازگشت", "menu:settings");
+
+  const body = rows.length
+    ? rows
+        .map((row) => {
+          const actorLabel =
+            row.actorId === 0
+              ? "پنل وب"
+              : `${escapeHtml(names.get(row.actorId) ?? String(row.actorId))}`;
+          const targetPart = row.targetId
+            ? ` ← هدف: <code>${row.targetId}</code>${names.has(row.targetId) ? ` (${escapeHtml(names.get(row.targetId)!)})` : ""}`
+            : "";
+          const descText = escapeHtml(formatAuditAction(row.action, row.details));
+          return `▫️ <b>${descText}</b>\n   توسط ${actorLabel}${targetPart} · ${formatFaDateTime(row.createdAt)}`;
+        })
+        .join("\n\n")
+    : "هنوز اقدامی در این دسته ثبت نشده است.";
+
+  await render(
+    ctx,
+    `🧾 <b>گزارش اقدامات مدیریتی</b> (صفحه ${currentPage + 1} از ${totalPages})\n\n${body}`,
+    kb
+  );
+}
+
+// ---------- جستجوی هوشمند کاربر با آیدی، یوزرنیم یا فوروارد ----------
+
+async function resolveSingleUserByQuery(rawQuery: string): Promise<number | null> {
+  const cleaned = cleanUserSearchTerm(rawQuery);
+  const asId = parsePositiveInt(cleaned);
+  if (asId) {
+    const [u] = await getDb()
+      .select({ id: users.telegramId })
+      .from(users)
+      .where(eq(users.telegramId, asId));
+    return u?.id ?? asId;
+  }
+  if (/^[a-zA-Z0-9_]{3,32}$/.test(cleaned)) {
+    const matches = await getDb()
+      .select({ id: users.telegramId })
+      .from(users)
+      .where(ilike(users.username, escapeLike(cleaned)))
+      .limit(2);
+    if (matches.length === 1) return matches[0].id;
+  }
+  return null;
+}
+
+// ---------- ثبت هندلرهای تلگرام ----------
+
 export function registerAdminPanel(bot: Bot) {
+  // دستورات سریع پنل ادمین از هر کجای ربات
+  const openAdminCmd = async (ctx: Context) => {
+    if (!ctx.from) return;
+    if (!(await isAdminUser(ctx.from.id))) {
+      await ctx.reply("⛔️ این بخش مخصوص ادمین است.");
+      return;
+    }
+    await clearMode(ctx.from.id).catch(() => {});
+    await showSettings(ctx);
+  };
+
+  bot.command("admin", openAdminCmd);
+  bot.command("panel", openAdminCmd);
+
+  // دستور سریع /user برای پیدا کردن فوری کاربر با آیدی، @یوزرنیم یا ریپلای روی پیام فورواردشده
+  bot.command("user", async (ctx) => {
+    if (!ctx.from || !(await isAdminUser(ctx.from.id))) return;
+    if (!(await hasAdminPermission(ctx.from.id, "users_view"))) {
+      await ctx.reply("⛔️ دسترسی مشاهدهٔ کاربران برای شما فعال نیست.");
+      return;
+    }
+    await clearTransientAdminStates(ctx.from.id);
+
+    const forwarded = ctx.message?.reply_to_message?.forward_origin;
+    if (forwarded?.type === "user") {
+      await showUser(ctx, forwarded.sender_user.id);
+      return;
+    }
+    if (forwarded?.type === "hidden_user") {
+      await ctx.reply("⚠️ فوروارد این کاربر مخفی است؛ لطفاً آیدی عددی یا @نام_کاربری او را بنویس: <code>/user 123456</code>", HTML);
+      return;
+    }
+
+    const arg = String(ctx.match ?? "").trim();
+    if (!arg) {
+      await promptInput(
+        ctx,
+        "🔎 <b>جستجوی سریع کاربر</b>\nآیدی عددی، @نام_کاربری، نام کاربر را بفرست یا پیامی از او فوروارد کن:",
+        { kind: "search" },
+        "admin:users:back"
+      );
+      return;
+    }
+
+    const directId = await resolveSingleUserByQuery(arg);
+    if (directId !== null) {
+      await showUser(ctx, directId);
+      return;
+    }
+    await showUsers(ctx, { search: arg, filter: "all", page: 0 });
+  });
+
   bot.hears(BTN.settings, async (ctx) => {
-    if (!(await isAdminUser(fromId(ctx)))) {
+    const uid = fromId(ctx);
+    if (!(await isAdminUser(uid))) {
       await ctx.reply("⛔️ فقط ادمین.");
       return;
     }
+    await clearMode(uid).catch(() => {});
     await showSettings(ctx);
   });
 
@@ -436,33 +1249,78 @@ export function registerAdminPanel(bot: Bot) {
     const userId = fromId(ctx);
     await clearMode(userId);
     await takePendingSticker(userId);
-    await promptInput(ctx, "📮 پیام یا پیشنهادت را در یک پیام بفرست (۱۰ تا ۲۰۰۰ نویسه).", {
-      kind: "feedback",
-    });
+    await promptInput(
+      ctx,
+      "📮 پیام، انتقاد یا پیشنهادت را در یک پیام بفرست (۱۰ تا ۲۰۰۰ نویسه):",
+      { kind: "feedback" },
+      "menu:home"
+    );
   });
 
+  // پشتیبانی از فوروارد پیام غیرمتنی (مثلاً عکس/ویس) هنگام جستجوی کاربر یا افزودن ادمین
+  bot.on("message", async (ctx, next) => {
+    if ("text" in ctx.message && typeof ctx.message.text === "string") return next();
+    const origin = ctx.message.forward_origin;
+    if (!origin) return next();
+
+    const pending = await getAdminInput(ctx.from.id);
+    if (!pending || (pending.kind !== "search" && pending.kind !== "staff_add")) return next();
+
+    if (origin.type === "hidden_user") {
+      await ctx.reply("⚠️ حریم خصوصی فوروارد این کاربر بسته است. لطفاً آیدی عددی یا @نام_کاربری او را بفرست.");
+      return;
+    }
+    if (origin.type === "user") {
+      await takeAdminInput(ctx.from.id);
+      if (pending.kind === "search") {
+        if (await hasAdminPermission(ctx.from.id, "users_view")) {
+          await showUser(ctx, origin.sender_user.id);
+        }
+      } else if (pending.kind === "staff_add" && isOwner(ctx.from.id)) {
+        await beginAddAdmin(ctx, origin.sender_user.id);
+      }
+      return;
+    }
+    return next();
+  });
+
+  // پردازش ورودی‌های متنی منتظر (بدون تداخل با دکمه‌های منو یا دستورات /)
   bot.on("message:text", async (ctx, next) => {
-    const state = await takeInput(ctx.from.id);
-    if (!state || ctx.message.text.startsWith("/")) return next();
-    const text = ctx.message.text.trim();
+    const rawText = ctx.message.text;
+    if (rawText.startsWith("/") || ALL_MENU_BUTTONS.has(rawText)) {
+      await clearAdminInput(ctx.from.id).catch(() => {});
+      return next();
+    }
+
+    const state = await takeAdminInput(ctx.from.id);
+    if (!state) return next();
+    const text = rawText.trim();
+    const origin = ctx.message.forward_origin;
 
     if (state.kind === "feedback") {
       if ([...text].length < 10 || [...text].length > 2000) {
-        await promptInput(ctx, "متن باید بین ۱۰ تا ۲۰۰۰ نویسه باشد؛ دوباره بفرست.", state);
+        await promptInput(ctx, "⚠️ متن باید بین ۱۰ تا ۲۰۰۰ نویسه باشد؛ دوباره بفرست:", state, state.back);
         return;
       }
       const [created] = await getDb()
         .insert(feedback)
         .values({ userId: ctx.from.id, message: text })
         .returning({ id: feedback.id });
-      await ctx.reply("✅ بازخوردت ثبت شد. ممنون از اینکه کمک می‌کنی ربات بهتر شود.", {
+      await ctx.reply("✅ بازخوردت ثبت شد. ممنون از همراهی‌ات!", {
         reply_markup: mainMenu(await isAdminUser(ctx.from.id)),
       });
-      const owner = ownerId();
-      if (owner) {
-        await ctx.api.sendMessage(owner, `📮 بازخورد جدید #${created.id} ثبت شد.`).catch((e) => {
-          console.error("feedback notification error:", e);
-        });
+      const recipients = await getAdminsWithPermission("feedback_manage");
+      const sender = ctx.from.username ? `@${ctx.from.username}` : ctx.from.first_name;
+      for (const adminId of recipients) {
+        if (adminId === ctx.from.id && recipients.length > 1) continue;
+        await ctx.api
+          .sendMessage(adminId, `📮 بازخورد جدید #${created.id} از ${sender} ثبت شد.`, {
+            reply_markup: new InlineKeyboard().text(
+              `📮 مشاهده و پاسخ (#${created.id})`,
+              `admin:feedback:item:${created.id}`
+            ),
+          })
+          .catch((e) => console.error("feedback notification error:", e));
       }
       return;
     }
@@ -471,28 +1329,76 @@ export function registerAdminPanel(bot: Bot) {
       if (!(await hasAdminPermission(ctx.from.id, "users_view"))) {
         return void (await ctx.reply("⛔️ دسترسی جستجوی کاربران برای شما فعال نیست."));
       }
-      if (text.length > 64) {
-        await promptInput(ctx, "عبارت جستجو حداکثر ۶۴ نویسه است؛ دوباره بفرست.", state);
+      if (origin?.type === "user") {
+        await showUser(ctx, origin.sender_user.id);
         return;
       }
-      const data = { value: text };
-      await getDb()
-        .insert(cache)
-        .values({ key: `admin_search:${ctx.from.id}`, data })
-        .onConflictDoUpdate({ target: cache.key, set: { data, updatedAt: new Date() } });
-      await showUsers(ctx, 0, text);
+      if (origin?.type === "hidden_user") {
+        await promptInput(
+          ctx,
+          "⚠️ فوروارد این کاربر مخفی است؛ لطفاً آیدی عددی یا @نام_کاربری او را بفرست:",
+          state,
+          state.back
+        );
+        return;
+      }
+      if (text.length > 64) {
+        await promptInput(ctx, "⚠️ عبارت جستجو حداکثر ۶۴ نویسه است؛ دوباره بفرست:", state, state.back);
+        return;
+      }
+      const cleaned = cleanUserSearchTerm(text);
+      const directId = await resolveSingleUserByQuery(text);
+      if (
+        directId !== null &&
+        (parsePositiveInt(cleaned) !== null || text.startsWith("@") || text.includes("t.me/"))
+      ) {
+        await setUsersBrowseState(ctx.from.id, { search: cleaned, filter: "all", page: 0 });
+        await showUser(ctx, directId);
+        return;
+      }
+      await showUsers(ctx, { search: cleaned, filter: "all", page: 0 });
+      return;
+    }
+
+    if (state.kind === "staff_add") {
+      if (!isOwner(ctx.from.id)) return void (await ctx.reply("⛔️ فقط ادمین اصلی."));
+      if (origin?.type === "user") {
+        await beginAddAdmin(ctx, origin.sender_user.id);
+        return;
+      }
+      if (origin?.type === "hidden_user") {
+        await promptInput(
+          ctx,
+          "⚠️ فوروارد این کاربر مخفی است؛ آیدی عددی یا @نام_کاربری او را بفرست:",
+          state,
+          "admin:staff:list"
+        );
+        return;
+      }
+      const resolved = await resolveSingleUserByQuery(text);
+      if (!resolved) {
+        await promptInput(
+          ctx,
+          "⚠️ کاربر پیدا نشد. آیدی عددی معتبر (یا @نام_کاربری کاربری که ربات را استارت زده) بفرست:",
+          state,
+          "admin:staff:list"
+        );
+        return;
+      }
+      await beginAddAdmin(ctx, resolved);
       return;
     }
 
     if (state.kind === "title" && state.target) {
       if (!isOwner(ctx.from.id)) return void (await ctx.reply("⛔️ فقط ادمین اصلی."));
       if ([...text].length < 2 || [...text].length > 32 || /[\u0000-\u001f]/.test(text)) {
-        await promptInput(ctx, "لقب باید بین ۲ تا ۳۲ نویسه باشد؛ دوباره بفرست.", state);
+        await promptInput(ctx, "⚠️ لقب باید بین ۲ تا ۳۲ نویسه باشد؛ دوباره بفرست:", state, state.back);
         return;
       }
       await updateAdmin(state.target, { title: text });
       await recordAdminAction(ctx.from.id, "admin.title.update", state.target, { title: text });
       await ctx.reply(`✅ لقب ادمین به «${text}» تغییر کرد.`);
+      await showStaff(ctx, state.target);
       return;
     }
 
@@ -500,9 +1406,15 @@ export function registerAdminPanel(bot: Bot) {
       if (!(await hasAdminPermission(ctx.from.id, "rate_limit_manage"))) {
         return void (await ctx.reply("⛔️ دسترسی تغییر محدودیت نرخ را ندارید."));
       }
-      const match = /^(\d{1,3})[\s,،/]+(\d{1,2})$/.exec(text);
+      const normalized = normalizeDigits(text);
+      const match = /^(\d{1,3})[\s,،/:]+(\d{1,2})$/.exec(normalized);
       if (!match) {
-        await promptInput(ctx, "دو عدد بفرست: تعداد در بازه (۱ تا ۱۰۰) و طول بازه به ثانیه (۱ تا ۶۰)، مثل 10 5.", state);
+        await promptInput(
+          ctx,
+          "⚠️ دو عدد بفرست: تعداد پیام (۱ تا ۱۰۰) و بازه به ثانیه (۱ تا ۶۰)، مثلاً <code>10 5</code>:",
+          state,
+          "admin:rate"
+        );
         return;
       }
       const settings = { limit: Number(match[1]), windowSeconds: Number(match[2]) };
@@ -512,12 +1424,13 @@ export function registerAdminPanel(bot: Bot) {
         settings.windowSeconds < 1 ||
         settings.windowSeconds > 60
       ) {
-        await promptInput(ctx, "مقادیر خارج از محدوده‌اند. مثل 10 5 بفرست.", state);
+        await promptInput(ctx, "⚠️ مقادیر خارج از محدوده‌اند (۱..۱۰۰ و ۱..۶۰). نمونه: <code>10 5</code>", state, "admin:rate");
         return;
       }
       await setAdminRateLimit(settings);
       await recordAdminAction(ctx.from.id, "rate_limit.update", null, settings);
-      await ctx.reply(`✅ محدودیت به ${settings.limit} پیام در ${settings.windowSeconds} ثانیه تغییر کرد.`);
+      await ctx.reply(`✅ محدودیت نرخ به ${settings.limit} پیام در ${settings.windowSeconds} ثانیه تغییر کرد.`);
+      await showRateLimit(ctx);
       return;
     }
 
@@ -526,22 +1439,119 @@ export function registerAdminPanel(bot: Bot) {
         return void (await ctx.reply("⛔️ دسترسی ویرایش راهنما برای شما فعال نیست."));
       }
       if ([...text].length < 1 || [...text].length > 3500 || /[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(text)) {
-        await promptInput(ctx, "متن راهنما باید بین ۱ تا ۳۵۰۰ نویسه باشد؛ دوباره بفرست.", state);
+        await promptInput(ctx, "⚠️ متن راهنما باید بین ۱ تا ۳۵۰۰ نویسه باشد؛ دوباره بفرست:", state, "admin:help");
         return;
       }
       await setCustomHelpText(text);
       await recordAdminAction(ctx.from.id, "help.update", null, { length: [...text].length });
-      await ctx.reply("✅ متن راهنما ذخیره شد و از این لحظه برای کاربران نمایش داده می‌شود.");
+      await ctx.reply("✅ متن راهنما ذخیره شد و برای کاربران نمایش داده می‌شود.");
+      await showHelpManager(ctx);
+      return;
+    }
+
+    if (state.kind === "feedback_reply" && state.target) {
+      if (!(await hasAdminPermission(ctx.from.id, "feedback_manage"))) {
+        return void (await ctx.reply("⛔️ دسترسی مدیریت بازخورد برای شما فعال نیست."));
+      }
+      if ([...text].length < 2 || [...text].length > 2000) {
+        await promptInput(ctx, "⚠️ متن پاسخ باید بین ۲ تا ۲۰۰۰ نویسه باشد؛ دوباره بفرست:", state, state.back);
+        return;
+      }
+      const [item] = await getDb().select().from(feedback).where(eq(feedback.id, state.target));
+      if (!item) {
+        await ctx.reply("⚠️ این بازخورد پیدا نشد.");
+        return;
+      }
+      let delivered = true;
+      await ctx.api
+        .sendMessage(
+          item.userId,
+          `📩 <b>پاسخ پشتیبانی به پیام شما (#${item.id}):</b>\n\n${escapeHtml(text)}`,
+          HTML
+        )
+        .catch(() => {
+          delivered = false;
+        });
+      await getDb()
+        .update(feedback)
+        .set({ status: "resolved", handledBy: ctx.from.id, handledAt: new Date() })
+        .where(eq(feedback.id, item.id));
+      await recordAdminAction(ctx.from.id, "feedback.reply", item.userId, {
+        feedbackId: item.id,
+        delivered,
+      });
+      await ctx.reply(
+        delivered
+          ? `✅ پاسخ شما برای کاربر ارسال شد و بازخورد #${item.id} بسته شد.`
+          : `⚠️ ارسال پیام به کاربر ناموفق بود (احتمالاً ربات را بلاک کرده)، اما بازخورد #${item.id} بسته شد.`
+      );
+      await showFeedbackItem(ctx, item.id);
+      return;
+    }
+
+    if (state.kind === "user_message" && state.target) {
+      if (!(await hasAdminPermission(ctx.from.id, "users_manage"))) {
+        return void (await ctx.reply("⛔️ دسترسی ارسال پیام به کاربر برای شما فعال نیست."));
+      }
+      if ([...text].length < 2 || [...text].length > 2000) {
+        await promptInput(ctx, "⚠️ متن پیام باید بین ۲ تا ۲۰۰۰ نویسه باشد؛ دوباره بفرست:", state, state.back);
+        return;
+      }
+      let delivered = true;
+      await ctx.api
+        .sendMessage(
+          state.target,
+          `📩 <b>پیام از طرف مدیریت ربات:</b>\n\n${escapeHtml(text)}`,
+          HTML
+        )
+        .catch(() => {
+          delivered = false;
+        });
+      await recordAdminAction(ctx.from.id, "user.message.send", state.target, { delivered });
+      await ctx.reply(
+        delivered
+          ? "✅ پیام با موفقیت برای کاربر ارسال شد."
+          : "⚠️ ارسال پیام ممکن نشد (کاربر ربات را مسدود یا متوقف کرده است)."
+      );
+      await showUser(ctx, state.target);
       return;
     }
 
     return next();
   });
 
-  bot.callbackQuery("admin:input:cancel", async (ctx) => {
-    await takeInput(ctx.from.id);
-    await ctx.answerCallbackQuery({ text: "لغو شد" });
-    await ctx.reply("عملیات لغو شد.");
+  // انصراف از ورودی متنی (بازگشت مستقیم یک‌کلیکی به همان صفحهٔ قبلی)
+  bot.callbackQuery(/^admin:input:cancel(?::(.+))?$/, async (ctx) => {
+    await clearTransientAdminStates(ctx.from.id);
+    await ctx.answerCallbackQuery({ text: "عملیات لغو شد" });
+    const back = ctx.match[1];
+    if (back && back !== "menu:home" && (await isAdminUser(ctx.from.id))) {
+      if (back === "admin:users:back" || back === "admin:users") {
+        await showUsers(ctx);
+      } else if (back === "admin:help") {
+        await showHelpManager(ctx);
+      } else if (back === "admin:rate") {
+        await showRateLimit(ctx);
+      } else if (back === "admin:staff:list") {
+        await showStaffList(ctx);
+      } else if (back.startsWith("admin:staff:open:")) {
+        await showStaff(ctx, Number(back.slice("admin:staff:open:".length)));
+      } else if (back.startsWith("admin:user:")) {
+        await showUser(ctx, Number(back.slice("admin:user:".length)));
+      } else if (back.startsWith("admin:feedback:item:")) {
+        await showFeedbackItem(ctx, Number(back.slice("admin:feedback:item:".length)));
+      } else {
+        await showSettings(ctx);
+      }
+      return;
+    }
+    await render(ctx, "✅ عملیات لغو شد.", new InlineKeyboard().text("🏠 منوی اصلی", "menu:home"));
+  });
+
+  // هر ناوبری در پنل ادمین حالت‌های موقت رهاشده را پاک می‌کند تا تداخلی پیش نیاید
+  bot.callbackQuery(/^admin:(?!input:cancel|sticker:preview)/, async (ctx, next) => {
+    await clearTransientAdminStates(ctx.from.id);
+    return next();
   });
 
   bot.callbackQuery("menu:settings", async (ctx) => {
@@ -559,65 +1569,74 @@ export function registerAdminPanel(bot: Bot) {
     await showDashboard(ctx);
   });
 
+  // ---------- راهنما ----------
+
   bot.callbackQuery("admin:help", async (ctx) => {
     if (!(await permitted(ctx, "help_manage"))) return;
-    const custom = await getCustomHelpText();
     await ctx.answerCallbackQuery();
-    await edit(
-      ctx,
-      [
-        "📝 <b>متن راهنما</b>",
-        "متنی که اینجا ذخیره می‌کنی برای همهٔ کاربران در «راهنما» نمایش داده می‌شود.",
-        "",
-        custom ? `<blockquote>${escapeHtml(custom).slice(0, 1500)}</blockquote>` : "فعلاً متن پیش‌فرض ربات فعال است.",
-      ].join("\n"),
-      new InlineKeyboard()
-        .text("✏️ تغییر متن", "admin:help:edit")
-        .text("↩️ متن پیش‌فرض", "admin:help:reset")
-        .row()
-        .text("🔙 بازگشت", "menu:settings")
-    );
+    await showHelpManager(ctx);
   });
 
   bot.callbackQuery("admin:help:edit", async (ctx) => {
     if (!(await permitted(ctx, "help_manage"))) return;
     await ctx.answerCallbackQuery();
-    await promptInput(ctx, "متن جدید راهنما را در یک پیام بفرست (۱ تا ۳۵۰۰ نویسه).", { kind: "help" });
+    await promptInput(
+      ctx,
+      "✏️ متن جدید راهنما را در یک پیام بفرست (۱ تا ۳۵۰۰ نویسه):",
+      { kind: "help" },
+      "admin:help"
+    );
   });
 
   bot.callbackQuery("admin:help:reset", async (ctx) => {
     if (!(await permitted(ctx, "help_manage"))) return;
     await resetCustomHelpText();
     await recordAdminAction(ctx.from.id, "help.reset");
-    await ctx.answerCallbackQuery({ text: "متن پیش‌فرض فعال شد." });
-    await ctx.reply("✅ راهنمای کاربران به متن پیش‌فرض برگشت.");
+    await ctx.answerCallbackQuery({ text: "✅ راهنمای پیش‌فرض فعال شد." });
+    await showHelpManager(ctx);
   });
+
+  // ---------- کاربران ----------
 
   bot.callbackQuery("admin:users", async (ctx) => {
     if (!(await permitted(ctx, "users_view"))) return;
     await ctx.answerCallbackQuery();
-    const [row] = await getDb().select().from(cache).where(eq(cache.key, `admin_search:${ctx.from.id}`));
-    await showUsers(ctx, 0, (row?.data as { value?: string } | undefined)?.value ?? "");
+    await showUsers(ctx, { page: 0 });
+  });
+
+  bot.callbackQuery("admin:users:back", async (ctx) => {
+    if (!(await permitted(ctx, "users_view"))) return;
+    await ctx.answerCallbackQuery();
+    await showUsers(ctx);
+  });
+
+  bot.callbackQuery(/^admin:users:f:(all|active|pro|banned|new|admins)$/, async (ctx) => {
+    if (!(await permitted(ctx, "users_view"))) return;
+    await ctx.answerCallbackQuery();
+    await showUsers(ctx, { filter: ctx.match[1] as UserFilter, page: 0 });
   });
 
   bot.callbackQuery("admin:users:search", async (ctx) => {
     if (!(await permitted(ctx, "users_view"))) return;
     await ctx.answerCallbackQuery();
-    await promptInput(ctx, "شناسه، نام یا نام کاربری را بفرست.", { kind: "search" });
+    await promptInput(
+      ctx,
+      "🔎 <b>جستجوی کاربر</b>\nآیدی عددی، @نام_کاربری یا نام کاربر را بفرست (یا پیامی از او فوروارد کن):",
+      { kind: "search" },
+      "admin:users:back"
+    );
   });
 
   bot.callbackQuery("admin:users:clear", async (ctx) => {
     if (!(await permitted(ctx, "users_view"))) return;
-    await getDb().delete(cache).where(eq(cache.key, `admin_search:${ctx.from.id}`));
-    await ctx.answerCallbackQuery();
-    await showUsers(ctx, 0, "");
+    await ctx.answerCallbackQuery({ text: "فیلتر و جستجو پاک شد." });
+    await showUsers(ctx, { search: "", filter: "all", page: 0 });
   });
 
   bot.callbackQuery(/^admin:users:page:(\d+)$/, async (ctx) => {
     if (!(await permitted(ctx, "users_view"))) return;
-    const [row] = await getDb().select().from(cache).where(eq(cache.key, `admin_search:${ctx.from.id}`));
     await ctx.answerCallbackQuery();
-    await showUsers(ctx, Number(ctx.match[1]), (row?.data as { value?: string } | undefined)?.value ?? "");
+    await showUsers(ctx, { page: Number(ctx.match[1]) });
   });
 
   bot.callbackQuery(/^admin:user:(\d+)$/, async (ctx) => {
@@ -626,60 +1645,130 @@ export function registerAdminPanel(bot: Bot) {
     await showUser(ctx, Number(ctx.match[1]));
   });
 
-  bot.callbackQuery(/^admin:user:ban:(\d+):(0|24|168)$/, async (ctx) => {
-    const id = Number(ctx.match[1]);
+  bot.callbackQuery(/^admin:user:pro:(\d+):(0|7|30|90)$/, async (ctx) => {
     if (!(await permitted(ctx, "users_manage"))) return;
-    if (id === ctx.from.id || isOwner(id)) {
-      await ctx.answerCallbackQuery({ text: "این کاربر را نمی‌توان مسدود کرد.", show_alert: true });
+    const id = Number(ctx.match[1]);
+    const days = Number(ctx.match[2]);
+    await updateUserPro({ actorId: ctx.from.id, userId: id, days, via: "telegram" });
+    await ctx.answerCallbackQuery({
+      text: days === 0 ? "اشتراک Pro لغو شد." : `💎 ${days} روز به اشتراک Pro اضافه شد.`,
+    });
+    await showUser(ctx, id);
+  });
+
+  bot.callbackQuery(/^admin:user:qreset:(\d+)$/, async (ctx) => {
+    if (!(await permitted(ctx, "users_manage"))) return;
+    const id = Number(ctx.match[1]);
+    await resetUserDailyQuota({ actorId: ctx.from.id, userId: id, via: "telegram" });
+    await ctx.answerCallbackQuery({ text: "✅ سهمیهٔ امروز کاربر صفر شد." });
+    await showUser(ctx, id);
+  });
+
+  bot.callbackQuery(/^admin:user:msg:(\d+)$/, async (ctx) => {
+    if (!(await permitted(ctx, "users_manage"))) return;
+    const id = Number(ctx.match[1]);
+    await ctx.answerCallbackQuery();
+    await promptInput(
+      ctx,
+      `✉️ متن پیامی که می‌خواهی برای کاربر <code>${id}</code> ارسال شود را بنویس:`,
+      { kind: "user_message", target: id },
+      `admin:user:${id}`
+    );
+  });
+
+  bot.callbackQuery(/^admin:user:ban_ask:(\d+)$/, async (ctx) => {
+    if (!(await permitted(ctx, "users_manage"))) return;
+    const id = Number(ctx.match[1]);
+    if (id === ctx.from.id || isOwner(id) || (await isAdminUser(id))) {
+      await ctx.answerCallbackQuery({ text: "این حساب را نمی‌توان مسدود کرد.", show_alert: true });
       return;
     }
+    await ctx.answerCallbackQuery();
+    await render(
+      ctx,
+      `⚠️ <b>تأیید مسدودی دائمی</b>\nآیا از مسدودکردن دائمی کاربر <code>${id}</code> مطمئنی؟`,
+      new InlineKeyboard()
+        .text("⛔️ بله، مسدود دائمی شود", `admin:user:ban:${id}:0`)
+        .row()
+        .text("↩️ انصراف و بازگشت", `admin:user:${id}`)
+    );
+  });
+
+  bot.callbackQuery(/^admin:user:ban:(\d+):(0|1|24|168)$/, async (ctx) => {
+    const id = Number(ctx.match[1]);
+    if (!(await permitted(ctx, "users_manage"))) return;
     const hours = Number(ctx.match[2]) || null;
-    await banUser(ctx.from.id, id, hours);
-    await recordAdminAction(ctx.from.id, "user.ban", id, { hours });
-    await ctx.answerCallbackQuery({ text: "کاربر مسدود شد." });
+    const result = await banUserAccount({
+      actorId: ctx.from.id,
+      userId: id,
+      hours,
+      via: "telegram",
+    });
+    if (!result.ok) {
+      const msg =
+        result.reason === "admin"
+          ? "کاربر ادمین است؛ ابتدا دسترسی ادمین او را بردارید."
+          : result.reason === "not_found"
+            ? "کاربر پیدا نشد."
+            : "این کاربر را نمی‌توان مسدود کرد.";
+      await ctx.answerCallbackQuery({ text: msg, show_alert: true });
+      return;
+    }
+    await ctx.answerCallbackQuery({ text: "⛔️ کاربر مسدود شد." });
     await showUser(ctx, id);
   });
 
   bot.callbackQuery(/^admin:user:unban:(\d+)$/, async (ctx) => {
     const id = Number(ctx.match[1]);
     if (!(await permitted(ctx, "users_manage"))) return;
-    await unbanUser(id);
-    await recordAdminAction(ctx.from.id, "user.unban", id);
-    await ctx.answerCallbackQuery({ text: "مسدودی برداشته شد." });
+    await unbanUserAccount({ actorId: ctx.from.id, userId: id, via: "telegram" });
+    await ctx.answerCallbackQuery({ text: "✅ مسدودی برداشته شد." });
     await showUser(ctx, id);
   });
+
+  // ---------- ادمین‌های فرعی ----------
 
   bot.callbackQuery("admin:staff:list", async (ctx) => {
     if (!isOwner(ctx.from.id)) {
       await ctx.answerCallbackQuery({ text: "⛔️ فقط ادمین اصلی.", show_alert: true });
       return;
     }
-    const list = await listAdmins();
-    const keyboard = new InlineKeyboard();
-    for (const admin of list) {
-      keyboard.text(
-        `${admin.title ?? "ادمین"} · ${admin.userId}`.slice(0, 60),
-        `admin:staff:open:${admin.userId}`
-      ).row();
-    }
-    keyboard.text("🔙 بازگشت", "menu:settings");
     await ctx.answerCallbackQuery();
-    await edit(ctx, `🛡 <b>ادمین‌های فرعی</b>\nتعداد: ${list.length}\n\nبرای افزودن از دستور /addadmin استفاده کن.`, keyboard);
+    await showStaffList(ctx);
+  });
+
+  bot.callbackQuery("admin:staff:new", async (ctx) => {
+    if (!isOwner(ctx.from.id)) {
+      await ctx.answerCallbackQuery({ text: "⛔️ فقط ادمین اصلی.", show_alert: true });
+      return;
+    }
+    await ctx.answerCallbackQuery();
+    await promptInput(
+      ctx,
+      "➕ <b>افزودن ادمین جدید</b>\nآیدی عددی، @نام_کاربری کاربر را بفرست یا یک پیام از او به اینجا فوروارد کن:",
+      { kind: "staff_add" },
+      "admin:staff:list"
+    );
   });
 
   bot.callbackQuery(/^admin:staff:open:(\d+)$/, async (ctx) => {
-    if (!isOwner(ctx.from.id)) return void (await ctx.answerCallbackQuery({ text: "⛔️ فقط ادمین اصلی.", show_alert: true }));
+    if (!isOwner(ctx.from.id)) {
+      return void (await ctx.answerCallbackQuery({ text: "⛔️ فقط ادمین اصلی.", show_alert: true }));
+    }
     await ctx.answerCallbackQuery();
     await showStaff(ctx, Number(ctx.match[1]));
   });
 
   bot.callbackQuery(/^admin:staff:toggle:(\d+):([a-z_]+)$/, async (ctx) => {
-    if (!isOwner(ctx.from.id)) return void (await ctx.answerCallbackQuery({ text: "⛔️ فقط ادمین اصلی.", show_alert: true }));
+    if (!isOwner(ctx.from.id)) {
+      return void (await ctx.answerCallbackQuery({ text: "⛔️ فقط ادمین اصلی.", show_alert: true }));
+    }
     const targetId = Number(ctx.match[1]);
     const key = ctx.match[2] as AdminPermission;
     if (!ADMIN_PERMISSIONS.some((item) => item.key === key)) return void (await ctx.answerCallbackQuery());
     const [admin] = await getDb().select().from(admins).where(eq(admins.userId, targetId));
     if (!admin) return void (await ctx.answerCallbackQuery({ text: "ادمین پیدا نشد." }));
+
     const permissions: AdminPermission[] = admin.permissions.filter(
       (permission): permission is AdminPermission =>
         ADMIN_PERMISSIONS.some((item) => item.key === permission)
@@ -687,29 +1776,56 @@ export function registerAdminPanel(bot: Bot) {
     const updatedPermissions = permissions.includes(key)
       ? permissions.filter((permission) => permission !== key)
       : [...permissions, key];
+
     await updateAdmin(targetId, { permissions: updatedPermissions });
-    await recordAdminAction(ctx.from.id, "admin.permission.update", targetId, { permission: key, enabled: updatedPermissions.includes(key) });
-    await ctx.answerCallbackQuery({ text: "دسترسی‌ها ذخیره شد." });
+    await recordAdminAction(ctx.from.id, "admin.permission.update", targetId, {
+      permission: key,
+      enabled: updatedPermissions.includes(key),
+    });
+    await ctx.answerCallbackQuery({ text: "دسترسی ذخیره شد." });
     await showStaff(ctx, targetId);
   });
 
   bot.callbackQuery(/^admin:staff:title:(\d+)$/, async (ctx) => {
-    if (!isOwner(ctx.from.id)) return void (await ctx.answerCallbackQuery({ text: "⛔️ فقط ادمین اصلی.", show_alert: true }));
+    if (!isOwner(ctx.from.id)) {
+      return void (await ctx.answerCallbackQuery({ text: "⛔️ فقط ادمین اصلی.", show_alert: true }));
+    }
+    const targetId = Number(ctx.match[1]);
     await ctx.answerCallbackQuery();
-    await promptInput(ctx, "لقب جدید را بفرست (۲ تا ۳۲ نویسه).", {
-      kind: "title",
-      target: Number(ctx.match[1]),
-    });
+    await promptInput(
+      ctx,
+      "✏️ لقب جدید این ادمین را بفرست (۲ تا ۳۲ نویسه):",
+      { kind: "title", target: targetId },
+      `admin:staff:open:${targetId}`
+    );
+  });
+
+  bot.callbackQuery(/^admin:staff:rm_ask:(\d+)$/, async (ctx) => {
+    if (!isOwner(ctx.from.id)) {
+      return void (await ctx.answerCallbackQuery({ text: "⛔️ فقط ادمین اصلی.", show_alert: true }));
+    }
+    const id = Number(ctx.match[1]);
+    await ctx.answerCallbackQuery();
+    await render(
+      ctx,
+      `⚠️ <b>حذف دسترسی ادمین</b>\nآیا مطمئنی که می‌خواهی دسترسی ادمین کاربر <code>${id}</code> را حذف کنی؟`,
+      new InlineKeyboard()
+        .text("🗑 بله، حذف شود", `admin:staff:remove:${id}`)
+        .row()
+        .text("↩️ انصراف", `admin:staff:open:${id}`)
+    );
   });
 
   bot.callbackQuery(/^admin:staff:remove:(\d+)$/, async (ctx) => {
-    if (!isOwner(ctx.from.id)) return void (await ctx.answerCallbackQuery({ text: "⛔️ فقط ادمین اصلی.", show_alert: true }));
+    if (!isOwner(ctx.from.id)) {
+      return void (await ctx.answerCallbackQuery({ text: "⛔️ فقط ادمین اصلی.", show_alert: true }));
+    }
     const id = Number(ctx.match[1]);
     await removeAdmin(id);
     await recordAdminAction(ctx.from.id, "admin.remove", id);
     await ctx.answerCallbackQuery({ text: "دسترسی ادمین حذف شد." });
-    await edit(ctx, "دسترسی ادمین حذف شد.", new InlineKeyboard().text("⬅️ فهرست", "admin:staff:list"));
-    await ctx.api.sendMessage(id, "دسترسی ادمین شما برداشته شد.").catch((e) => {
+    await showStaffList(ctx);
+    await ctx.api.sendMessage(id, "ℹ️ دسترسی مدیریتی شما در ربات برداشته شد.").catch((e) => {
       console.error("admin removal notification error:", e);
     });
   });
@@ -718,18 +1834,22 @@ export function registerAdminPanel(bot: Bot) {
     const actor = ctx.from?.id;
     if (!actor || !isOwner(actor)) return;
     const forwarded = ctx.message?.reply_to_message?.forward_origin;
-    const forwardedId = forwarded?.type === "user" ? forwarded.sender_user.id : null;
-    const id = parseId(ctx.match) ?? forwardedId;
-    if (!id) {
+    if (forwarded?.type === "hidden_user") {
       return void (await ctx.reply(
-        "برای افزودن، از «تنظیمات ← کاربران» کاربر را جستجو و انتخاب کن؛ یا پیام او را برای بات فوروارد کن و با /addadmin به همان پیام پاسخ بده."
+        "⚠️ فوروارد این کاربر مخفی است؛ لطفاً آیدی عددی او را بنویس: <code>/addadmin 123456789</code>",
+        HTML
       ));
     }
-    if (id === ownerId()) return void (await ctx.reply("تو ادمین اصلی هستی 👑"));
-    await ctx.reply(
-      `${forwardedId ? "کاربر شناسایی‌شده" : "کاربر"}: ${id}\nقالب دسترسی را انتخاب کن:`,
-      { reply_markup: addAdminWizardKeyboard(id) }
-    );
+    const forwardedId = forwarded?.type === "user" ? forwarded.sender_user.id : null;
+    const id = parsePositiveInt(ctx.match) ?? forwardedId;
+    if (!id) {
+      return void (await ctx.reply(
+        "برای افزودن ادمین، از «⚙️ تنظیمات ← مدیریت ادمین‌ها ← افزودن ادمین» استفاده کن؛ یا با <code>/addadmin 123456789</code> آیدی عددی را بده.",
+        HTML
+      ));
+    }
+    if (id === ownerId()) return void (await ctx.reply("تو خودت ادمین اصلی هستی 👑"));
+    await beginAddAdmin(ctx, id);
   });
 
   bot.callbackQuery(/^admin:staff:add:(\d+)$/, async (ctx) => {
@@ -740,66 +1860,88 @@ export function registerAdminPanel(bot: Bot) {
     await beginAddAdmin(ctx, Number(ctx.match[1]));
   });
 
-  bot.callbackQuery(/^admin:staff:setup:(\d+):(support|moderator|operator|custom)$/, async (ctx) => {
+  bot.callbackQuery(/^admin:staff:setup:(\d+):(support|moderator|operator|full|custom)$/, async (ctx) => {
     if (!isOwner(ctx.from.id)) {
       await ctx.answerCallbackQuery({ text: "⛔️ فقط ادمین اصلی.", show_alert: true });
       return;
     }
     const userId = Number(ctx.match[1]);
-    const preset = ADMIN_PRESETS[ctx.match[2]];
+    const presetKey = ctx.match[2];
+    const preset = ADMIN_PRESETS[presetKey];
     const added = await addAdmin(userId, ctx.from.id);
-    await updateAdmin(userId, { title: preset.title, permissions: preset.permissions });
+    await updateAdmin(
+      userId,
+      added
+        ? { title: preset.title, permissions: preset.permissions }
+        : presetKey === "custom"
+          ? { permissions: [] }
+          : presetKey === "full"
+            ? { permissions: [...ALL_PERMISSION_KEYS] }
+            : { title: preset.title, permissions: preset.permissions }
+    );
     await recordAdminAction(ctx.from.id, added ? "admin.add" : "admin.preset.update", userId, {
-      preset: ctx.match[2],
+      preset: presetKey,
       permissions: preset.permissions,
     });
-    await ctx.answerCallbackQuery({ text: `قالب «${preset.label}» اعمال شد.` });
+    await ctx.answerCallbackQuery({ text: `✅ قالب «${preset.title}» اعمال شد.` });
     await showStaff(ctx, userId);
-    await ctx.api
-      .sendMessage(userId, `🛠 شما به‌عنوان «${preset.title}» به ربات اضافه شدید. دسترسی‌ها را از ادمین اصلی دریافت کرده‌اید.`)
-      .catch((error) => {
-        console.error("admin addition notification error:", error);
-      });
+    if (added) {
+      await ctx.api
+        .sendMessage(
+          userId,
+          `🛠 شما به‌عنوان «${preset.title}» به تیم مدیریت ربات اضافه شدید. با دستور /admin یا دکمهٔ «⚙️ تنظیمات» وارد پنل شوید.`
+        )
+        .catch((error) => {
+          console.error("admin addition notification error:", error);
+        });
+    }
   });
 
   bot.command("removeadmin", async (ctx) => {
     const actor = ctx.from?.id;
     if (!actor || !isOwner(actor)) return;
-    const id = parseId(ctx.match);
+    const id = parsePositiveInt(ctx.match);
     if (!id) return void (await ctx.reply("استفاده: /removeadmin 123456789"));
     if (id === ownerId()) return void (await ctx.reply("ادمین اصلی قابل حذف نیست."));
     await removeAdmin(id);
     await recordAdminAction(actor, "admin.remove", id);
-    await ctx.api.sendMessage(id, "دسترسی ادمین شما برداشته شد.").catch((e) => {
+    await ctx.api.sendMessage(id, "ℹ️ دسترسی مدیریتی شما در ربات برداشته شد.").catch((e) => {
       console.error("admin removal notification error:", e);
     });
-    await ctx.reply(`🗑 ${id} از ادمین‌ها حذف شد.`);
+    await ctx.reply(`🗑 کاربر ${id} از فهرست ادمین‌ها حذف شد.`);
   });
 
   bot.command("admins", async (ctx) => {
     if (!ctx.from || !isOwner(ctx.from.id)) return;
     const list = await listAdmins();
+    const names = await getUserNamesMap(list.map((a) => a.userId));
     await ctx.reply(
       [
-        `👑 ادمین اصلی: ${ownerId()}`,
+        `👑 ادمین اصلی: <code>${ownerId()}</code>`,
         "",
         ...(list.length
-          ? list.map((admin) => `${admin.title ?? "ادمین"} · ${admin.userId} · ${admin.permissions.length} مجوز`)
+          ? list.map(
+              (admin) =>
+                `🛡 ${escapeHtml(admin.title ?? "ادمین")} · ${escapeHtml(names.get(admin.userId) ?? "")} (<code>${admin.userId}</code>) · ${admin.permissions.length} مجوز`
+            )
           : ["ادمین فرعی‌ای وجود ندارد."]),
-      ].join("\n")
+      ].join("\n"),
+      HTML
     );
   });
 
+  // ---------- گزارش اقدامات، سلامت و خطاها ----------
+
   bot.callbackQuery("admin:audit", async (ctx) => {
     if (!(await permitted(ctx, "audit_view"))) return;
-    const rows = await getDb().select().from(adminAuditLogs).orderBy(desc(adminAuditLogs.id)).limit(10);
-    const text = rows.length
-      ? rows.map((row) =>
-          `#${row.id} · ${row.createdAt.toLocaleString("fa-IR", { timeZone: "Asia/Tehran" })}\nادمین ${row.actorId} · ${escapeHtml(row.action)}${row.targetId ? ` · هدف ${row.targetId}` : ""}`
-        ).join("\n\n")
-      : "هنوز اقدامی ثبت نشده است.";
     await ctx.answerCallbackQuery();
-    await edit(ctx, `🧾 <b>آخرین اقدامات مدیریتی</b>\n\n${text}`, BACK);
+    await showAuditLogs(ctx, "all", 0);
+  });
+
+  bot.callbackQuery(/^admin:audit:(all|users|settings|staff):(\d+)$/, async (ctx) => {
+    if (!(await permitted(ctx, "audit_view"))) return;
+    await ctx.answerCallbackQuery();
+    await showAuditLogs(ctx, ctx.match[1] as AuditCategory, Number(ctx.match[2]));
   });
 
   bot.callbackQuery("admin:health", async (ctx) => {
@@ -809,45 +1951,31 @@ export function registerAdminPanel(bot: Bot) {
     const lines = report.checks.map(({ name, result }) => {
       const icon = result.status === "ok" ? "✅" : result.status === "warning" ? "⚠️" : "❌";
       const latency = result.latencyMs === undefined ? "" : ` · ${result.latencyMs}ms`;
-      return `${icon} ${name}: ${escapeHtml(result.detail)}${latency}`;
+      return `${icon} <b>${name}:</b> ${escapeHtml(result.detail)}${latency}`;
     });
     lines.push(
       "",
-      `⏱ زمان فعالیت نمونه: ${Math.floor(report.runtime.uptimeSeconds / 3600)} ساعت`,
+      `⏱ زمان فعالیت نمونه: ${Math.floor(report.runtime.uptimeSeconds / 3600)} ساعت و ${Math.floor((report.runtime.uptimeSeconds % 3600) / 60)} دقیقه`,
       `🕒 آخرین بررسی: ${report.runtime.checkedAt}`,
-      `نسخه: ${escapeHtml(report.runtime.version)}`
+      `📦 نسخه: <code>${escapeHtml(report.runtime.version)}</code>`
     );
-    await edit(
+    await render(
       ctx,
       `🩺 <b>سلامت سرویس‌ها</b>\n\n${lines.join("\n")}`,
-      new InlineKeyboard().text("🔄 بررسی دوباره", "admin:health").row().text("🔙 بازگشت", "menu:settings")
+      new InlineKeyboard().text("🔄 بررسی دوباره", "admin:health").row().text("🔙 بازگشت به پنل", "menu:settings")
     );
   });
 
   bot.callbackQuery("admin:errors", async (ctx) => {
     if (!(await permitted(ctx, "errors_view"))) return;
-    const rows = await getDb()
-      .select()
-      .from(operationalErrors)
-      .where(isNull(operationalErrors.resolvedAt))
-      .orderBy(desc(operationalErrors.lastSeenAt))
-      .limit(10);
-    const keyboard = new InlineKeyboard();
-    for (const row of rows) {
-      keyboard.text(
-        `🚨 ${row.source} · ${row.occurrences} بار`,
-        `admin:error:${row.id}`
-      ).row();
-    }
-    keyboard
-      .text("🧹 پاک‌سازی خطاهای قدیمی", "admin:errors:cleanup")
-      .row()
-      .text("🔙 بازگشت", "menu:settings");
-    const text = rows.length
-      ? "خطاهای ثبت‌شدهٔ حل‌نشده (حداکثر ۱۰ مورد):"
-      : "✅ خطای حل‌نشده‌ای ثبت نشده است.";
     await ctx.answerCallbackQuery();
-    await edit(ctx, `🚨 <b>خطاهای مهم</b>\n\n${text}`, keyboard);
+    await showErrors(ctx, "open", 0);
+  });
+
+  bot.callbackQuery(/^admin:err:list:(open|resolved):(\d+)$/, async (ctx) => {
+    if (!(await permitted(ctx, "errors_view"))) return;
+    await ctx.answerCallbackQuery();
+    await showErrors(ctx, ctx.match[1] as "open" | "resolved", Number(ctx.match[2]));
   });
 
   bot.callbackQuery(/^admin:error:(\d+)$/, async (ctx) => {
@@ -856,21 +1984,28 @@ export function registerAdminPanel(bot: Bot) {
       .select()
       .from(operationalErrors)
       .where(eq(operationalErrors.id, Number(ctx.match[1])));
-    if (!row) return void (await ctx.answerCallbackQuery({ text: "خطا پیدا نشد." }));
-    const keyboard = new InlineKeyboard()
-      .text("✅ علامت‌گذاری به‌عنوان حل‌شده", `admin:error:resolve:${row.id}`)
-      .row()
-      .text("⬅️ فهرست خطاها", "admin:errors");
+    if (!row) return void (await ctx.answerCallbackQuery({ text: "خطا پیدا نشد.", show_alert: true }));
+
+    const keyboard = new InlineKeyboard();
+    if (!row.resolvedAt) {
+      keyboard.text("✅ علامت‌گذاری به‌عنوان حل‌شده", `admin:error:resolve:${row.id}`).row();
+    }
+    keyboard
+      .text("⬅️ فهرست خطاها", row.resolvedAt ? "admin:err:list:resolved:0" : "admin:err:list:open:0")
+      .text("⚙️ پنل", "menu:settings");
+
     await ctx.answerCallbackQuery();
-    await edit(
+    await render(
       ctx,
       [
-        `🚨 <b>${escapeHtml(row.source)}</b> · ${escapeHtml(row.severity)}`,
-        `تکرار: ${row.occurrences}`,
-        `اولین رخداد: ${row.firstSeenAt.toLocaleString("fa-IR", { timeZone: "Asia/Tehran" })}`,
-        `آخرین رخداد: ${row.lastSeenAt.toLocaleString("fa-IR", { timeZone: "Asia/Tehran" })}`,
+        `🚨 <b>جزئیات خطا #${row.id}</b>`,
+        `▫️ منبع: <code>${escapeHtml(row.source)}</code> · سطح: <b>${escapeHtml(row.severity)}</b>`,
+        `▫️ وضعیت: ${row.resolvedAt ? `✅ حل‌شده (${formatFaDateTime(row.resolvedAt)})` : "🔴 باز"}`,
+        `▫️ تعداد تکرار: <b>${row.occurrences}</b> بار`,
+        `▫️ اولین رخداد: ${formatFaDateTime(row.firstSeenAt)}`,
+        `▫️ آخرین رخداد: ${formatFaDateTime(row.lastSeenAt)}`,
         "",
-        escapeHtml(row.message),
+        `<blockquote>${escapeHtml(row.message)}</blockquote>`,
       ].join("\n"),
       keyboard
     );
@@ -885,26 +2020,40 @@ export function registerAdminPanel(bot: Bot) {
       .where(and(eq(operationalErrors.id, id), isNull(operationalErrors.resolvedAt)))
       .returning({ id: operationalErrors.id });
     if (rows.length) await recordAdminAction(ctx.from.id, "operational_error.resolve", id);
-    await ctx.answerCallbackQuery({ text: rows.length ? "حل‌شده ثبت شد." : "این مورد قبلاً بسته شده." });
-    await edit(ctx, "✅ خطا به‌عنوان حل‌شده ثبت شد.", new InlineKeyboard().text("⬅️ خطاها", "admin:errors"));
+    await ctx.answerCallbackQuery({ text: rows.length ? "✅ حل‌شده ثبت شد." : "قبلاً بسته شده است." });
+    await showErrors(ctx, "open", 0);
+  });
+
+  bot.callbackQuery("admin:errors:resolve_all", async (ctx) => {
+    if (!(await permitted(ctx, "errors_view"))) return;
+    const rows = await getDb()
+      .update(operationalErrors)
+      .set({ resolvedAt: new Date() })
+      .where(isNull(operationalErrors.resolvedAt))
+      .returning({ id: operationalErrors.id });
+    if (rows.length > 0) {
+      await recordAdminAction(ctx.from.id, "operational_errors.resolve_all", null, {
+        resolved: rows.length,
+      });
+    }
+    await ctx.answerCallbackQuery({ text: `✅ ${rows.length} خطا بسته شد.` });
+    await showErrors(ctx, "open", 0);
   });
 
   bot.callbackQuery("admin:errors:cleanup", async (ctx) => {
     if (!(await permitted(ctx, "errors_view"))) return;
-    const result = await getDb().execute(sql`
-      delete from operational_errors
-      where last_seen_at < now() - interval '30 days'
-    `);
+    const deleted = await getDb()
+      .delete(operationalErrors)
+      .where(lt(operationalErrors.lastSeenAt, sql`now() - interval '30 days'`))
+      .returning({ id: operationalErrors.id });
     await recordAdminAction(ctx.from.id, "operational_errors.cleanup", null, {
-      deleted: result.count ?? 0,
+      deleted: deleted.length,
     });
-    await ctx.answerCallbackQuery({ text: "خطاهای قدیمی پاک‌سازی شدند." });
-    await edit(
-      ctx,
-      `🧹 پاک‌سازی کامل شد. موارد حذف‌شده: ${result.count ?? 0}`,
-      new InlineKeyboard().text("⬅️ خطاها", "admin:errors")
-    );
+    await ctx.answerCallbackQuery({ text: `🧹 ${deleted.length} خطای قدیمی پاک شد.` });
+    await showErrors(ctx, "open", 0);
   });
+
+  // ---------- خروجی و پشتیبان ----------
 
   bot.callbackQuery("admin:export", async (ctx) => {
     if (!(await permitted(ctx, "export_data"))) return;
@@ -912,15 +2061,15 @@ export function registerAdminPanel(bot: Bot) {
       .text("📄 کاربران CSV", "admin:export:users-csv")
       .text("🧾 کاربران JSON", "admin:export:users-json")
       .row()
-      .text("📊 آمار تجمیعی JSON", "admin:export:analytics")
+      .text("📊 آمار تجمیعی ۳۰ روزه JSON", "admin:export:analytics")
       .row()
       .text("🛡 راهنمای پشتیبان‌گیری", "admin:backup:guide")
       .row()
-      .text("🔙 بازگشت", "menu:settings");
+      .text("🔙 بازگشت به پنل", "menu:settings");
     await ctx.answerCallbackQuery();
-    await edit(
+    await render(
       ctx,
-      "📤 <b>خروجی و پشتیبان‌گیری</b>\n\nفایل کاربران شناسه و اطلاعات هویتی مستقیم ندارد؛ شناسهٔ هر کاربر با HMAC ناشناس‌سازی می‌شود. فایل‌ها به همین گفت‌وگوی خصوصی ارسال می‌شوند.",
+      "📤 <b>خروجی داده‌ها و پشتیبان‌گیری</b>\n\nفایل کاربران شناسه و اطلاعات هویتی مستقیم ندارد و شناسهٔ هر کاربر با HMAC ناشناس‌سازی می‌شود. فایل‌ها در همین گفت‌وگو برایت ارسال می‌شوند.",
       keyboard
     );
   });
@@ -931,7 +2080,7 @@ export function registerAdminPanel(bot: Bot) {
     const kind = ctx.match[1] as "users-csv" | "users-json" | "analytics";
     const output = await buildAdminExport(kind);
     if (Buffer.byteLength(output.content, "utf8") > 10 * 1024 * 1024) {
-      await ctx.reply("فایل از سقف ۱۰ مگابایت بیشتر شد؛ تعداد کاربران را محدود کنید یا خروجی را از Supabase بگیرید.");
+      await ctx.reply("📦 فایل از سقف ۱۰ مگابایت بیشتر شد؛ خروجی را مستقیم از Supabase دریافت کنید.");
       return;
     }
     await ctx.api.sendDocument(
@@ -945,44 +2094,60 @@ export function registerAdminPanel(bot: Bot) {
   bot.callbackQuery("admin:backup:guide", async (ctx) => {
     if (!(await permitted(ctx, "export_data"))) return;
     await ctx.answerCallbackQuery();
-    await edit(
+    await render(
       ctx,
       [
-        "🛡 <b>پشتیبان‌گیری و بازیابی امن</b>",
+        "🛡 <b>راهنمای پشتیبان‌گیری و بازیابی امن</b>",
         "",
-        "۱) در Supabase از بخش Database → Backups وضعیت و زمان‌بندی پشتیبان‌گیری پلن خود را بررسی کنید.",
-        "۲) برای خروجی دستی، از ابزار رسمی pg_dump با connection string محافظت‌شده استفاده کنید؛ فایل را در مخزن یا چت عمومی قرار ندهید.",
-        "۳) فایل پشتیبان را در فضای رمزگذاری‌شده و با دسترسی محدود نگه دارید.",
-        "۴) بازیابی را ابتدا روی یک پروژهٔ جداگانه آزمایش کنید؛ بازیابی پایگاه اصلی ممکن است داده‌های جدید را بازنویسی کند.",
-        "",
-        "این بات پشتیبان خام نمی‌سازد و بازیابی خودکار انجام نمی‌دهد؛ عملیات بازیابی فقط از داشبورد Supabase یا ابزار عملیاتی کنترل‌شده انجام شود.",
+        "۱) در داشبورد Supabase از بخش Database → Backups زمان‌بندی پشتیبان‌گیری خودکار را بررسی کنید.",
+        "۲) برای خروجی کامل دستی، از ابزار رسمی <code>pg_dump</code> با رشته اتصال امن استفاده کنید.",
+        "۳) فایل پشتیبان را در فضای رمزگذاری‌شده و خصوصی نگهداری کنید.",
+        "۴) پیش از بازیابی روی دیتابیس اصلی، آن را روی یک محیط آزمایشی تست کنید.",
       ].join("\n"),
-      BACK
+      new InlineKeyboard().text("⬅️ بازگشت به خروجی‌ها", "admin:export").text("⚙️ پنل", "menu:settings")
     );
   });
+
+  // ---------- استیکر پردازش ----------
 
   bot.callbackQuery("admin:sticker", async (ctx) => {
     if (!(await permitted(ctx, "sticker_manage"))) return;
     await ctx.answerCallbackQuery();
+    await showStickerManager(ctx);
+  });
+
+  bot.callbackQuery("admin:sticker:preview", async (ctx) => {
+    if (!(await permitted(ctx, "sticker_manage"))) return;
+    const current = await getThinkingSticker();
+    if (!current) {
+      await ctx.answerCallbackQuery({ text: "استیکری تنظیم نشده است." });
+      return;
+    }
+    await ctx.answerCallbackQuery();
+    const sent = await ctx.replyWithSticker(current).catch(() => null);
+    if (!sent) {
+      await ctx.reply("⚠️ فایل استیکر قبلی دیگر معتبر نیست؛ لطفاً استیکر جدیدی تنظیم کن یا آن را بازنشانی کن.");
+    }
+  });
+
+  bot.callbackQuery("admin:sticker:set", async (ctx) => {
+    if (!(await permitted(ctx, "sticker_manage"))) return;
     const uid = ctx.from.id;
     await clearMode(uid);
-    const current = await getThinkingSticker();
-    if (current) await ctx.replyWithSticker(current);
-    else await ctx.reply("استیکری تنظیم نشده؛ به‌جایش 🔎 نمایش داده می‌شود.");
     await setPendingSticker(uid);
-    await ctx.reply("استیکر جدید بفرست یا از دکمه‌ها استفاده کن.", {
-      reply_markup: new InlineKeyboard()
-        .text("🗑 بازنشانی به 🔎", "admin:sticker:reset")
-        .row()
-        .text("❌ انصراف", "admin:sticker:cancel"),
-    });
+    await ctx.answerCallbackQuery();
+    await render(
+      ctx,
+      "🎞 <b>تغییر استیکر پردازش</b>\nالان استیکر موردنظرت را در همین چت ارسال کن:",
+      new InlineKeyboard().text("❌ انصراف", "admin:sticker:cancel")
+    );
   });
 
   bot.callbackQuery("admin:sticker:cancel", async (ctx) => {
     if (!(await permitted(ctx, "sticker_manage"))) return;
     await takePendingSticker(ctx.from.id);
     await ctx.answerCallbackQuery({ text: "لغو شد" });
-    await showSettings(ctx);
+    await showStickerManager(ctx);
   });
 
   bot.callbackQuery("admin:sticker:reset", async (ctx) => {
@@ -990,48 +2155,56 @@ export function registerAdminPanel(bot: Bot) {
     await takePendingSticker(ctx.from.id);
     await clearThinkingSticker();
     await recordAdminAction(ctx.from.id, "sticker.reset");
-    await ctx.answerCallbackQuery({ text: "استیکر بازنشانی شد." });
-    await showSettings(ctx);
+    await ctx.answerCallbackQuery({ text: "✅ استیکر به 🔎 بازنشانی شد." });
+    await showStickerManager(ctx);
   });
 
   bot.on("message:sticker", async (ctx, next) => {
+    const mode = await getMode(ctx.from.id);
+    if (mode === "media_stickers" || mode === "media_video_note") {
+      await takePendingSticker(ctx.from.id).catch(() => {});
+      return next();
+    }
     if (!(await takePendingSticker(ctx.from.id))) return next();
     if (!(await hasAdminPermission(ctx.from.id, "sticker_manage"))) return;
     await setThinkingSticker(ctx.message.sticker.file_id);
     await recordAdminAction(ctx.from.id, "sticker.update");
-    await ctx.reply("✅ استیکر پردازش ذخیره شد.");
+    await ctx.reply("✅ استیکر پردازش جدید با موفقیت ذخیره شد.");
+    await showStickerManager(ctx);
   });
 
+  // ---------- حالت تعمیرات و قابلیت‌ها ----------
+
+  // بازکردن صفحهٔ تعمیرات بدون تغییر ناگهانی وضعیت!
   bot.callbackQuery("admin:maintenance", async (ctx) => {
     if (!(await permitted(ctx, "maintenance_manage"))) return;
-    const enabled = await getMaintenanceMode();
-    const next = !enabled;
-    await setMaintenanceMode(next);
-    await recordAdminAction(ctx.from.id, "maintenance.toggle", null, { enabled: next });
-    await ctx.answerCallbackQuery({ text: next ? "حالت تعمیرات فعال شد." : "حالت تعمیرات غیرفعال شد." });
-    await edit(
-      ctx,
-      `🛠 <b>حالت تعمیرات</b>\nوضعیت: ${next ? "فعال" : "غیرفعال"}\n\nدر حالت تعمیرات کاربران عادی پیام اطلاع‌رسانی می‌گیرند و ادمین‌ها همچنان می‌توانند از بات استفاده کنند.`,
-      new InlineKeyboard()
-        .text(next ? "✅ خاموش‌کردن" : "⏸ روشن‌کردن", "admin:maintenance")
-        .row()
-        .text("🔙 بازگشت", "menu:settings")
-    );
+    await ctx.answerCallbackQuery();
+    await showMaintenance(ctx);
+  });
+
+  bot.callbackQuery("admin:maintenance:toggle", async (ctx) => {
+    if (!(await permitted(ctx, "maintenance_manage"))) return;
+    const nextState = !(await getMaintenanceMode());
+    await setMaintenanceMode(nextState);
+    await recordAdminAction(ctx.from.id, "maintenance.toggle", null, { enabled: nextState });
+    await ctx.answerCallbackQuery({
+      text: nextState ? "🔴 حالت تعمیرات فعال شد." : "🟢 حالت تعمیرات غیرفعال شد.",
+    });
+    await showMaintenance(ctx);
   });
 
   bot.callbackQuery("admin:features", async (ctx) => {
     if (!(await permitted(ctx, "features_manage"))) return;
-    const keyboard = new InlineKeyboard();
-    const states = await Promise.all(MANAGED_FEATURES.map(async (feature) => ({
-      feature,
-      enabled: await isFeatureEnabled(feature.key),
-    })));
-    for (const { feature, enabled } of states) {
-      keyboard.text(`${enabled ? "✅" : "⏸"} ${feature.label}`, `admin:feature:${feature.key}`).row();
-    }
-    keyboard.text("🔙 بازگشت", "menu:settings");
     await ctx.answerCallbackQuery();
-    await edit(ctx, "🎛 <b>وضعیت قابلیت‌ها</b>\nبرای تغییر وضعیت روی هر مورد بزن.", keyboard);
+    await showFeatures(ctx);
+  });
+
+  bot.callbackQuery("admin:features:enable_all", async (ctx) => {
+    if (!(await permitted(ctx, "features_manage"))) return;
+    await enableAllFeatures();
+    await recordAdminAction(ctx.from.id, "feature.enable_all");
+    await ctx.answerCallbackQuery({ text: "✅ همهٔ قابلیت‌ها فعال شدند." });
+    await showFeatures(ctx);
   });
 
   bot.callbackQuery(/^admin:feature:([a-z]+)$/, async (ctx) => {
@@ -1040,48 +2213,82 @@ export function registerAdminPanel(bot: Bot) {
     if (!feature) return void (await ctx.answerCallbackQuery());
     const enabled = !(await isFeatureEnabled(feature.key));
     await setFeatureEnabled(feature.key, enabled);
-    await recordAdminAction(ctx.from.id, "feature.toggle", null, { feature: feature.key, enabled });
-    await ctx.answerCallbackQuery({ text: enabled ? "قابلیت فعال شد." : "قابلیت غیرفعال شد." });
-    const keyboard = new InlineKeyboard();
-    for (const item of MANAGED_FEATURES) {
-      const isEnabled = await isFeatureEnabled(item.key);
-      keyboard.text(`${isEnabled ? "✅" : "⏸"} ${item.label}`, `admin:feature:${item.key}`).row();
-    }
-    keyboard.text("🔙 بازگشت", "menu:settings");
-    await edit(ctx, "🎛 <b>وضعیت قابلیت‌ها</b>", keyboard);
+    await recordAdminAction(ctx.from.id, "feature.toggle", null, {
+      feature: feature.key,
+      enabled,
+    });
+    await ctx.answerCallbackQuery({
+      text: enabled ? `✅ «${feature.label}» فعال شد.` : `⏸ «${feature.label}» متوقف شد.`,
+    });
+    await showFeatures(ctx);
   });
+
+  // ---------- محدودیت نرخ ----------
 
   bot.callbackQuery("admin:rate", async (ctx) => {
     if (!(await permitted(ctx, "rate_limit_manage"))) return;
-    const settings = await getAdminRateLimit();
-    const redisConfigured = Boolean(
-      (process.env.UPSTASH_REDIS_REST_URL ?? process.env.KV_REST_API_URL) &&
-      (process.env.UPSTASH_REDIS_REST_TOKEN ?? process.env.KV_REST_API_TOKEN)
-    );
     await ctx.answerCallbackQuery();
-    await edit(
-      ctx,
-      `⏱ <b>محدودیت نرخ عمومی</b>\nوضعیت فعلی: ${settings.limit} پیام در ${settings.windowSeconds} ثانیه.\nUpstash Redis: ${redisConfigured ? "تنظیم شده" : "تنظیم نشده؛ محدودیت اعمال نمی‌شود"}.\n\nمقادیر جدید را به‌شکل «تعداد ثانیه» بفرست، مثل 10 5.`,
-      new InlineKeyboard().text("✏️ تغییر محدودیت", "admin:rate:set").row().text("🔙 بازگشت", "menu:settings")
-    );
+    await showRateLimit(ctx);
+  });
+
+  bot.callbackQuery(/^admin:rate:preset:(\d+):(\d+)$/, async (ctx) => {
+    if (!(await permitted(ctx, "rate_limit_manage"))) return;
+    const settings = { limit: Number(ctx.match[1]), windowSeconds: Number(ctx.match[2]) };
+    await setAdminRateLimit(settings);
+    await recordAdminAction(ctx.from.id, "rate_limit.update", null, settings);
+    await ctx.answerCallbackQuery({
+      text: `✅ محدودیت به ${settings.limit} در ${settings.windowSeconds} ثانیه تغییر کرد.`,
+    });
+    await showRateLimit(ctx);
   });
 
   bot.callbackQuery("admin:rate:set", async (ctx) => {
     if (!(await permitted(ctx, "rate_limit_manage"))) return;
     await ctx.answerCallbackQuery();
-    await promptInput(ctx, "تعداد پیام و بازه به ثانیه را بفرست؛ مثلا 10 5.", { kind: "rate" });
+    await promptInput(
+      ctx,
+      "⏱ تعداد مجاز پیام و طول بازه (به ثانیه) را بفرست؛ نمونه: <code>10 5</code>",
+      { kind: "rate" },
+      "admin:rate"
+    );
   });
+
+  // ---------- بازخوردها ----------
 
   bot.callbackQuery("admin:feedback", async (ctx) => {
     if (!(await permitted(ctx, "feedback_manage"))) return;
     await ctx.answerCallbackQuery();
-    await showFeedback(ctx);
+    await showFeedback(ctx, "pending", 0);
+  });
+
+  bot.callbackQuery(/^admin:fb:list:(pending|resolved):(\d+)$/, async (ctx) => {
+    if (!(await permitted(ctx, "feedback_manage"))) return;
+    await ctx.answerCallbackQuery();
+    await showFeedback(ctx, ctx.match[1] as "pending" | "resolved", Number(ctx.match[2]));
   });
 
   bot.callbackQuery(/^admin:feedback:item:(\d+)$/, async (ctx) => {
     if (!(await permitted(ctx, "feedback_manage"))) return;
     await ctx.answerCallbackQuery();
     await showFeedbackItem(ctx, Number(ctx.match[1]));
+  });
+
+  bot.callbackQuery(/^admin:fb:user:(\d+):(\d+)$/, async (ctx) => {
+    if (!(await permitted(ctx, "users_view"))) return;
+    await ctx.answerCallbackQuery();
+    await showUser(ctx, Number(ctx.match[1]), `admin:feedback:item:${ctx.match[2]}`);
+  });
+
+  bot.callbackQuery(/^admin:fb:reply:(\d+)$/, async (ctx) => {
+    if (!(await permitted(ctx, "feedback_manage"))) return;
+    const id = Number(ctx.match[1]);
+    await ctx.answerCallbackQuery();
+    await promptInput(
+      ctx,
+      `💬 پاسخ خود به بازخورد <code>#${id}</code> را بنویس (مستقیماً برای کاربر ارسال می‌شود و بازخورد بسته خواهد شد):`,
+      { kind: "feedback_reply", target: id },
+      `admin:feedback:item:${id}`
+    );
   });
 
   bot.callbackQuery(/^admin:feedback:close:(\d+)$/, async (ctx) => {
@@ -1093,7 +2300,20 @@ export function registerAdminPanel(bot: Bot) {
       .where(and(eq(feedback.id, id), eq(feedback.status, "pending")))
       .returning({ id: feedback.id });
     if (rows.length) await recordAdminAction(ctx.from.id, "feedback.resolve", id);
-    await ctx.answerCallbackQuery({ text: rows.length ? "بازخورد بسته شد." : "قبلاً بسته شده است." });
-    await showFeedback(ctx);
+    await ctx.answerCallbackQuery({ text: rows.length ? "✅ بازخورد بسته شد." : "قبلاً بسته شده است." });
+    await showFeedback(ctx, "pending", 0);
+  });
+
+  bot.callbackQuery(/^admin:fb:reopen:(\d+)$/, async (ctx) => {
+    if (!(await permitted(ctx, "feedback_manage"))) return;
+    const id = Number(ctx.match[1]);
+    const rows = await getDb()
+      .update(feedback)
+      .set({ status: "pending", handledBy: null, handledAt: null })
+      .where(and(eq(feedback.id, id), eq(feedback.status, "resolved")))
+      .returning({ id: feedback.id });
+    if (rows.length) await recordAdminAction(ctx.from.id, "feedback.reopen", id);
+    await ctx.answerCallbackQuery({ text: "↩️ بازخورد مجدداً باز شد." });
+    await showFeedbackItem(ctx, id);
   });
 }
