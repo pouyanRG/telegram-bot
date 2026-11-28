@@ -330,7 +330,7 @@ async function showSettings(ctx: Context) {
     lines.push("", quickItems.join(" · "));
   }
 
-  lines.push("", "💡 <i>دسترسی سریع از هرجا:</i> <code>/admin</code> · <i>کاربر فوری:</i> <code>/user</code>");
+  lines.push("", "💡 <i>برای جستجوی کاربر، بخش «👥 کاربران» را باز کن.</i>");
 
   const keyboard = settingsKeyboard(profile.permissions, profile.isOwner, {
     maintenance,
@@ -996,11 +996,18 @@ async function showHelpManager(ctx: Context) {
         : "وضعیت: <b>متن پیش‌فرض ربات فعال است</b>",
       "",
       custom
-        ? `<blockquote>${escapeHtml(custom).slice(0, 2000)}</blockquote>`
-        : "<i>با زدن «ویرایش متن راهنما» می‌توانی متن دلخواه خودت را جایگزین راهنمای پیش‌فرض کنی.</i>",
+        ? "▫️ متن شما بدون هیچ تغییر یا قالب‌بندی به کاربران نشان داده می‌شود."
+        : "▫️ با زدن «ویرایش متن راهنما» هر متنی بفرستی، دقیقاً همان‌طور (بدون هیچ تغییری) برای کاربران نمایش داده می‌شود.",
     ].join("\n"),
     kb
   );
+
+  // پیش‌نمایش، متن ذخیره‌شده را همان‌طور که هست (بدون HTML) نشان می‌دهد
+  if (custom) {
+    const preview =
+      [...custom].length > 3800 ? [...custom].slice(0, 3800).join("") + "…" : custom;
+    await ctx.reply(preview);
+  }
 }
 
 async function showStickerManager(ctx: Context) {
@@ -1183,58 +1190,7 @@ async function resolveSingleUserByQuery(rawQuery: string): Promise<number | null
 // ---------- ثبت هندلرهای تلگرام ----------
 
 export function registerAdminPanel(bot: Bot) {
-  // دستورات سریع پنل ادمین از هر کجای ربات
-  const openAdminCmd = async (ctx: Context) => {
-    if (!ctx.from) return;
-    if (!(await isAdminUser(ctx.from.id))) {
-      await ctx.reply("⛔️ این بخش مخصوص ادمین است.");
-      return;
-    }
-    await clearMode(ctx.from.id).catch(() => {});
-    await showSettings(ctx);
-  };
-
-  bot.command("admin", openAdminCmd);
-  bot.command("panel", openAdminCmd);
-
-  // دستور سریع /user برای پیدا کردن فوری کاربر با آیدی، @یوزرنیم یا ریپلای روی پیام فورواردشده
-  bot.command("user", async (ctx) => {
-    if (!ctx.from || !(await isAdminUser(ctx.from.id))) return;
-    if (!(await hasAdminPermission(ctx.from.id, "users_view"))) {
-      await ctx.reply("⛔️ دسترسی مشاهدهٔ کاربران برای شما فعال نیست.");
-      return;
-    }
-    await clearTransientAdminStates(ctx.from.id);
-
-    const forwarded = ctx.message?.reply_to_message?.forward_origin;
-    if (forwarded?.type === "user") {
-      await showUser(ctx, forwarded.sender_user.id);
-      return;
-    }
-    if (forwarded?.type === "hidden_user") {
-      await ctx.reply("⚠️ فوروارد این کاربر مخفی است؛ لطفاً آیدی عددی یا @نام_کاربری او را بنویس: <code>/user 123456</code>", HTML);
-      return;
-    }
-
-    const arg = String(ctx.match ?? "").trim();
-    if (!arg) {
-      await promptInput(
-        ctx,
-        "🔎 <b>جستجوی سریع کاربر</b>\nآیدی عددی، @نام_کاربری، نام کاربر را بفرست یا پیامی از او فوروارد کن:",
-        { kind: "search" },
-        "admin:users:back"
-      );
-      return;
-    }
-
-    const directId = await resolveSingleUserByQuery(arg);
-    if (directId !== null) {
-      await showUser(ctx, directId);
-      return;
-    }
-    await showUsers(ctx, { search: arg, filter: "all", page: 0 });
-  });
-
+  // ورود به پنل ادمین فقط با دکمهٔ «⚙️ تنظیمات» (هیچ دستوری برای پنل وجود ندارد)
   bot.hears(BTN.settings, async (ctx) => {
     const uid = fromId(ctx);
     if (!(await isAdminUser(uid))) {
@@ -1285,6 +1241,8 @@ export function registerAdminPanel(bot: Bot) {
   });
 
   // پردازش ورودی‌های متنی منتظر (بدون تداخل با دکمه‌های منو یا دستورات /)
+  // نکته: هیچ trimming یا تغییر دیگری روی متن انجام نمی‌شود تا متن راهنما
+  // دقیقاً همان‌طور که ادمین فرستاده ذخیره و نمایش داده شود.
   bot.on("message:text", async (ctx, next) => {
     const rawText = ctx.message.text;
     if (rawText.startsWith("/") || ALL_MENU_BUTTONS.has(rawText)) {
@@ -1294,7 +1252,7 @@ export function registerAdminPanel(bot: Bot) {
 
     const state = await takeAdminInput(ctx.from.id);
     if (!state) return next();
-    const text = rawText.trim();
+    const text = rawText;
     const origin = ctx.message.forward_origin;
 
     if (state.kind === "feedback") {
@@ -1438,13 +1396,15 @@ export function registerAdminPanel(bot: Bot) {
       if (!(await hasAdminPermission(ctx.from.id, "help_manage"))) {
         return void (await ctx.reply("⛔️ دسترسی ویرایش راهنما برای شما فعال نیست."));
       }
-      if ([...text].length < 1 || [...text].length > 3500 || /[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(text)) {
+      // متن دقیقاً همان‌طور که آمده ذخیره می‌شود: بدون trim، escape، قالب‌بندی یا تغییر.
+      const length = [...text].length;
+      if (length < 1 || length > 3500 || /[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(text)) {
         await promptInput(ctx, "⚠️ متن راهنما باید بین ۱ تا ۳۵۰۰ نویسه باشد؛ دوباره بفرست:", state, "admin:help");
         return;
       }
       await setCustomHelpText(text);
-      await recordAdminAction(ctx.from.id, "help.update", null, { length: [...text].length });
-      await ctx.reply("✅ متن راهنما ذخیره شد و برای کاربران نمایش داده می‌شود.");
+      await recordAdminAction(ctx.from.id, "help.update", null, { length });
+      await ctx.reply("✅ متن راهنما دقیقاً همان‌طور که فرستادی ذخیره شد و برای کاربران نمایش داده می‌شود.");
       await showHelpManager(ctx);
       return;
     }
@@ -1582,7 +1542,7 @@ export function registerAdminPanel(bot: Bot) {
     await ctx.answerCallbackQuery();
     await promptInput(
       ctx,
-      "✏️ متن جدید راهنما را در یک پیام بفرست (۱ تا ۳۵۰۰ نویسه):",
+      "✏️ متن راهنمای جدید را در یک پیام بفرست (۱ تا ۳۵۰۰ نویسه).\nمتن دقیقاً همان‌طور که می‌فرستی ذخیره و نمایش داده می‌شود؛ بدون هیچ تغییر یا قالب‌بندی.",
       { kind: "help" },
       "admin:help"
     );
@@ -1830,28 +1790,6 @@ export function registerAdminPanel(bot: Bot) {
     });
   });
 
-  bot.command("addadmin", async (ctx) => {
-    const actor = ctx.from?.id;
-    if (!actor || !isOwner(actor)) return;
-    const forwarded = ctx.message?.reply_to_message?.forward_origin;
-    if (forwarded?.type === "hidden_user") {
-      return void (await ctx.reply(
-        "⚠️ فوروارد این کاربر مخفی است؛ لطفاً آیدی عددی او را بنویس: <code>/addadmin 123456789</code>",
-        HTML
-      ));
-    }
-    const forwardedId = forwarded?.type === "user" ? forwarded.sender_user.id : null;
-    const id = parsePositiveInt(ctx.match) ?? forwardedId;
-    if (!id) {
-      return void (await ctx.reply(
-        "برای افزودن ادمین، از «⚙️ تنظیمات ← مدیریت ادمین‌ها ← افزودن ادمین» استفاده کن؛ یا با <code>/addadmin 123456789</code> آیدی عددی را بده.",
-        HTML
-      ));
-    }
-    if (id === ownerId()) return void (await ctx.reply("تو خودت ادمین اصلی هستی 👑"));
-    await beginAddAdmin(ctx, id);
-  });
-
   bot.callbackQuery(/^admin:staff:add:(\d+)$/, async (ctx) => {
     if (!isOwner(ctx.from.id)) {
       await ctx.answerCallbackQuery({ text: "⛔️ فقط ادمین اصلی.", show_alert: true });
@@ -1889,45 +1827,12 @@ export function registerAdminPanel(bot: Bot) {
       await ctx.api
         .sendMessage(
           userId,
-          `🛠 شما به‌عنوان «${preset.title}» به تیم مدیریت ربات اضافه شدید. با دستور /admin یا دکمهٔ «⚙️ تنظیمات» وارد پنل شوید.`
+          `🛠 شما به‌عنوان «${preset.title}» به تیم مدیریت ربات اضافه شدید. برای ورود به پنل، دکمهٔ «⚙️ تنظیمات» را بزنید.`
         )
         .catch((error) => {
           console.error("admin addition notification error:", error);
         });
     }
-  });
-
-  bot.command("removeadmin", async (ctx) => {
-    const actor = ctx.from?.id;
-    if (!actor || !isOwner(actor)) return;
-    const id = parsePositiveInt(ctx.match);
-    if (!id) return void (await ctx.reply("استفاده: /removeadmin 123456789"));
-    if (id === ownerId()) return void (await ctx.reply("ادمین اصلی قابل حذف نیست."));
-    await removeAdmin(id);
-    await recordAdminAction(actor, "admin.remove", id);
-    await ctx.api.sendMessage(id, "ℹ️ دسترسی مدیریتی شما در ربات برداشته شد.").catch((e) => {
-      console.error("admin removal notification error:", e);
-    });
-    await ctx.reply(`🗑 کاربر ${id} از فهرست ادمین‌ها حذف شد.`);
-  });
-
-  bot.command("admins", async (ctx) => {
-    if (!ctx.from || !isOwner(ctx.from.id)) return;
-    const list = await listAdmins();
-    const names = await getUserNamesMap(list.map((a) => a.userId));
-    await ctx.reply(
-      [
-        `👑 ادمین اصلی: <code>${ownerId()}</code>`,
-        "",
-        ...(list.length
-          ? list.map(
-              (admin) =>
-                `🛡 ${escapeHtml(admin.title ?? "ادمین")} · ${escapeHtml(names.get(admin.userId) ?? "")} (<code>${admin.userId}</code>) · ${admin.permissions.length} مجوز`
-            )
-          : ["ادمین فرعی‌ای وجود ندارد."]),
-      ].join("\n"),
-      HTML
-    );
   });
 
   // ---------- گزارش اقدامات، سلامت و خطاها ----------

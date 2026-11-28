@@ -37,14 +37,19 @@ export const BTN = {
   cryptoCalculator: "محاسبه قیمت یک ارز 🧮",
 } as const;
 
-export function mainMenu(isAdmin = false) {
+/**
+ * همهٔ کارهای ربات فقط با همین دکمه‌ها انجام می‌شود؛
+ * هیچ دستوری (/) به‌جز /start و /help وجود ندارد.
+ * «تنظیمات» برای همه نمایش داده می‌شود تا ادمین‌ها همیشه راه ورود به پنل را داشته باشند.
+ */
+export function mainMenu(_isAdmin = false) {
   const keyboard = [
     [BTN.voice],
-    [BTN.news,BTN.prices,],
+    [BTN.news, BTN.prices],
     [BTN.mediaVideoNote, BTN.mediaStickers],
     [BTN.feedback, BTN.help],
+    [BTN.settings],
   ];
-  if (isAdmin) keyboard.push([BTN.settings]);
 
   return {
     keyboard,

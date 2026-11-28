@@ -194,7 +194,7 @@ function updateFeature(ctx: Context): ManagedFeature | null {
     if (text === BTN.voice) return "voice";
     if (text === BTN.news) return "news";
     if (text === BTN.mediaStickers || text === BTN.mediaVideoNote) return "media";
-    if (CRYPTO_MENU_TEXTS.has(text) || /^\/prices(?:@\w+)?(?:\s|$)/.test(text)) {
+    if (CRYPTO_MENU_TEXTS.has(text)) {
       return "coin";
     }
   }
