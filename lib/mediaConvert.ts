@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { eq } from "drizzle-orm";
 import { Bot, GrammyError, InlineKeyboard, InputFile, type Context } from "grammy";
+import { isFeatureEnabled } from "./adminControls";
+import { clearAdminInput, isAdminUser, takePendingSticker } from "./admins";
 import { getDb } from "./db";
 import { logOperationalError } from "./operationalErrors";
 import { downloadTelegramFile } from "./telegramFile";
@@ -152,6 +154,10 @@ async function handleMediaInput(
     return;
   }
   await clearMode(user.id);
+  if (!(await isFeatureEnabled("media")) && !(await isAdminUser(user.id))) {
+    await ctx.reply("⏸ این قابلیت موقتاً غیرفعال است.");
+    return;
+  }
   await replyWithChoices(ctx, file, choices, replyToMessageId);
 }
 
@@ -332,7 +338,9 @@ export function registerMediaConvert(bot: Bot) {
     ctx: Context,
     mode: "media_stickers" | "media_video_note"
   ) => {
-    await setMediaMode(ctx.from!.id, mode);
+    const uid = ctx.from!.id;
+    await Promise.all([takePendingSticker(uid), clearAdminInput(uid)]).catch(() => {});
+    await setMediaMode(uid, mode);
     const selectedGuide = mediaGuide(mode);
     await ctx.reply(selectedGuide.text, {
       parse_mode: "HTML",

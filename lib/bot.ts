@@ -52,13 +52,18 @@ import { cryptoMenu, mainMenu, BTN } from "./menu";
 import { handleVoice, voiceGuide } from "./voice";
 import { clearMode, getMode, setCryptoCalculatorMode, setVoiceMode } from "./mode";
 import {
-  addAdmin,
+  clearAdminInput,
   isAdminUser,
   isOwner,
   takePendingSticker,
 } from "./admins";
 
 let _bot: Bot | null = null;
+
+/** فقط برای تست‌های خودکار */
+export function resetBotForTests() {
+  _bot = null;
+}
 
 // ---------- متن‌ها ----------
 
@@ -80,7 +85,8 @@ const HELP_USER = [
 const HELP_ADMIN = [
   "",
   "🛠 <b>بخش ادمین</b>",
-  "▫️ منو ← «⚙️ تنظیمات» — تنظیمات ادمین (مثل استیکر فکرکردن)",
+  "▫️ منو ← «⚙️ تنظیمات» یا /admin — پنل مدیریت ربات",
+  "▫️ /user <code>آیدی یا @یوزرنیم</code> — بازکردن سریع پروفایل کاربر",
 ].join("\n");
 
 const HELP_OWNER = [
@@ -328,6 +334,7 @@ async function resetState(ctx: Context) {
     clearMode(uid),
     takePendingSticker(uid),
     clearPendingPriceAlert(uid),
+    clearAdminInput(uid),
   ]).catch((e) => console.error("resetState error:", e));
 }
 
@@ -713,7 +720,7 @@ export function getBot() {
   bot.hears(BTN.voice, async (ctx) => {
     const id = ctx.from?.id;
     if (!id) return;
-    await takePendingSticker(id).catch(() => {});
+    await resetState(ctx);
     await setVoiceMode(id);
     await voiceGuide(ctx);
   });
@@ -845,7 +852,7 @@ export function getBot() {
   // فقط با زدن این دکمه فعال می‌شود؛ با «منوی اصلی» یا هر دکمه‌ی دیگر غیرفعال می‌شود
   bot.callbackQuery("menu:voice", async (ctx) => {
     await ctx.answerCallbackQuery();
-    await takePendingSticker(ctx.from.id).catch(() => {});
+    await resetState(ctx);
     await setVoiceMode(ctx.from.id);
     await voiceGuide(ctx);
   });
@@ -1123,6 +1130,10 @@ export function getBot() {
   bot.on("message:text", async (ctx) => {
     const userId = ctx.from.id;
     if ((await getMode(userId)) === "crypto_calculator") {
+      if (!(await isFeatureEnabled("coin")) && !(await isAdminUser(userId))) {
+        await clearMode(userId);
+        return void (await ctx.reply("⏸ قابلیت رمزارزها موقتاً غیرفعال است."));
+      }
       const match = /^\s*(\d+(?:[.,]\d+)?)\s*([a-zA-Z]{2,20})\s*$/.exec(ctx.message.text);
       if (!match) {
         return void (await ctx.reply("فرمت درست: <code>2.5 BTC</code> یا <code>100 usdt</code>. برای خروج «🏠 منوی اصلی» را بزن.", HTML));
@@ -1146,6 +1157,10 @@ export function getBot() {
     }
     const pendingAlert = await getPendingPriceAlert(userId);
     if (pendingAlert) {
+      if (!(await isFeatureEnabled("coin")) && !(await isAdminUser(userId))) {
+        await clearPendingPriceAlert(userId);
+        return void (await ctx.reply("⏸ قابلیت رمزارزها موقتاً غیرفعال است."));
+      }
       const price = parsePriceInput(ctx.message.text.trim());
       if (price === null) {
         return void (await ctx.reply("قیمت معتبر نیست. فقط یک عدد مثبت به دلار بفرست؛ نمونه: <code>65000</code>.", HTML));

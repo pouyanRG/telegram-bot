@@ -1,5 +1,6 @@
 import { createHmac } from "node:crypto";
 import { count, desc, gte, sql, sum } from "drizzle-orm";
+import { expireStaleBans } from "./admins";
 import { getDb } from "./db";
 import { geminiKeys } from "./geminiKeys";
 import { adminAuditLogs, operationalErrors, users } from "./schema";
@@ -158,6 +159,7 @@ async function analyticsData() {
 }
 
 export async function buildAdminExport(kind: "users-csv" | "users-json" | "analytics") {
+  await expireStaleBans();
   if (kind === "analytics") {
     return {
       filename: `bot-analytics-${Date.now()}.json`,

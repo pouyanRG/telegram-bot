@@ -2,7 +2,8 @@ import postgres from "postgres";
 import { drizzle } from "drizzle-orm/postgres-js";
 import * as schema from "./schema";
 
-let _db: ReturnType<typeof createDb> | null = null;
+type DbInstance = ReturnType<typeof createDb>;
+let _db: DbInstance | null = null;
 
 // با max=1 همه‌ی کوئری‌ها پشت هم صف می‌شدند؛ پیش‌فرض ۳ (با DB_POOL_MAX عوض می‌شود)
 function poolSize() {
@@ -25,6 +26,11 @@ function createDb() {
   return drizzle(client, { schema });
 }
 
-export function getDb() {
+export function getDb(): DbInstance {
   return (_db ??= createDb());
+}
+
+/** فقط برای تست‌های خودکار */
+export function setDbForTests(db: DbInstance | null) {
+  _db = db;
 }

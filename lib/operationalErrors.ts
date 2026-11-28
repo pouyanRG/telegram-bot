@@ -72,6 +72,9 @@ export async function logOperationalError(source: string, error: unknown, severi
       body: JSON.stringify({
         chat_id: owner,
         text: `🚨 خطای ${severity}\nمنبع: ${source.slice(0, 80)}\nتکرار: ${row.occurrences}\n${message}`,
+        reply_markup: {
+          inline_keyboard: [[{ text: "🚨 مشاهده و مدیریت خطا", callback_data: `admin:error:${row.id}` }]],
+        },
       }),
       signal: AbortSignal.timeout(5000),
     });
