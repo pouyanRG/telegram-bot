@@ -12,7 +12,7 @@ import { isVoiceMode } from "./mode";
 const PRO_REQUIRED = "💎 ویس‌های بین ۵ تا ۱۰ دقیقه فقط برای کاربران پرو فعال است.";
 const TOO_LONG = "⏱ حداکثر مدت ویس ۱۰ دقیقه است.";
 const NOT_ACTIVE =
-  "🎙 برای تبدیل ویس به متن، اول از /menu بخش «ویس به متن» را انتخاب کن و بعد ویس را بفرست.";
+  "🎙 برای تبدیل ویس به متن، اول دکمهٔ «ویس به متن» را بزن و بعد ویس را بفرست.";
 
 const chunk = (s: string, n = 4000) =>
   Array.from({ length: Math.ceil(s.length / n) }, (_, i) => s.slice(i * n, (i + 1) * n));

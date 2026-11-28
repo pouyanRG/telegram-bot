@@ -19,3 +19,6 @@ coverage
 my-bot/
 .vercel
 .env*
+
+# artifacts of scripts/test-bot-integration.mjs
+.arena-bot-e2e-bundle.mjs

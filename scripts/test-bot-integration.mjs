@@ -1,0 +1,759 @@
+/**
+ * تست یکپارچهٔ ربات با همان مسیر واقعی کد:
+ *  - lib/db.ts واقعی است و درایور postgres با یک پایگاه‌دادهٔ حافظه‌ای جابه‌جا می‌شود
+ *  - middleware واقعی (userGuard، featureGuard، throttle، dedupe) اجرا می‌شود
+ *  - درخواست‌های Bot API فقط به سرور محلی می‌روند (auto-fetch که همانند fetch عمل می‌کند)
+ * اجرا: npm run test:bot
+ */
+import { createServer } from "node:http";
+import assert from "node:assert/strict";
+import { mkdtempSync } from "node:fs";
+import { readFile, writeFile } from "node:fs/promises";
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { build } from "esbuild";
+
+const OWNER_ID = 424242;
+const USER_ID = 777001;
+const root = process.cwd();
+const cjsRequire = createRequire(join(root, "package.json"));
+
+process.env.BOT_TOKEN = "12345:TEST";
+process.env.DATABASE_URL = "postgres://fake/fake";
+process.env.OWNER_ID = String(OWNER_ID);
+
+// ---------- سرور جعلی Bot API ----------
+const calls = [];
+const server = createServer((req, res) => {
+  let raw = "";
+  req.on("data", (c) => (raw += c));
+  req.on("end", () => {
+    const method = (req.url || "").split("/").pop() || "";
+    let body = null;
+    try {
+      body = raw ? JSON.parse(raw) : null;
+    } catch {
+      body = raw;
+    }
+    calls.push({ method, body });
+    res.setHeader("content-type", "application/json");
+    if (method === "getMe") {
+      res.end(
+        JSON.stringify({
+          ok: true,
+          result: {
+            id: 999000111,
+            is_bot: true,
+            first_name: "TestBot",
+            username: "test_bot",
+            can_join_groups: true,
+            can_read_all_group_messages: false,
+            supports_inline_queries: false,
+          },
+        })
+      );
+      return;
+    }
+    if (method === "sendMessage" || method === "editMessageText" || method === "sendPhoto") {
+      res.end(
+        JSON.stringify({
+          ok: true,
+          result: {
+            message_id: calls.length,
+            date: 0,
+            chat: { id: body && body.chat_id, type: "private" },
+            text: body && body.text,
+          },
+        })
+      );
+      return;
+    }
+    // getChatAction / answerCallbackQuery / getFile و ...
+    res.end(JSON.stringify({ ok: true, result: true }));
+  });
+});
+await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+const port = server.address().port;
+const autoFetch = (input, init) => {
+  const url = String(input);
+  const m = url.match(/^https:\/\/api\.telegram\.org\/bot([^/]+)\/(\w+)/);
+  if (!m) return Promise.reject(new Error("unexpected outbound call: " + url));
+  const { agent, compress, ...rest } = init || {};
+  return cjsRequire("node-fetch")(`http://127.0.0.1:${port}/bot/${m[2]}`, rest);
+};
+
+// grammy روی Node از node-fetch استفاده می‌کند؛ قبل از بارگذاری grammy آن را هدایت می‌کنیم
+{
+  const nodeFetchPath = cjsRequire.resolve("node-fetch");
+  const nodeFetchModule = cjsRequire(nodeFetchPath);
+  nodeFetchModule.default = autoFetch;
+}
+
+// ---------- جایگزین درایور postgres و fetch ----------
+const handlers = ["insert", "select", "update", "delete", "execute", "transaction", "begin", "end", "unsafe"];
+
+/** شیء زنجیره‌ای که هر await روی آن یک نتیجهٔ خنثی می‌دهد */
+function emptyChain(name) {
+  const target = function () {};
+  const chain = new Proxy(target, {
+    get(_t, prop) {
+      if (prop === "then") return (resolve) => resolve([]);
+      if (prop === "__name") return name;
+      if (prop === Symbol.toPrimitive) return () => "";
+      if (prop === "toString") return () => "";
+      return (...args) => {
+        // ساخت برچسب SQL (برای sql``)
+        if (prop === "raw" || prop === "query") return "";
+        return emptyChain(name);
+      };
+    },
+    apply() {
+      return emptyChain(name);
+    },
+  });
+  return chain;
+}
+
+function fakeTableRow(row, name) {
+  // رفتار onConflictDoUpdate: مقدار موجود را به‌روز کن (برای cache همین کافی است)
+  if (name === "cache" && row && typeof row.key === "string" && typeof row.data === "object") {
+    const store = (globalThis.__memory ??= {});
+    store.cache ??= new Map();
+    const rec = store.cache.get(row.key);
+    if (rec) store.cache.set(row.key, { key: rec.key, data: { ...rec.data, ...row.data } });
+    else store.cache.set(row.key, { key: row.key, data: { ...row.data } });
+    return [{ key: row.key, data: store.cache.get(row.key).data }];
+  }
+  if (name === "users" && row && typeof row.telegramId === "number") {
+    const store = (globalThis.__memory ??= {});
+    store.users ??= new Map();
+    const rec = store.users.get(row.telegramId);
+    if (rec) {
+      const merged = { ...rec, ...row };
+      store.users.set(row.telegramId, merged);
+      return [merged];
+    }
+    const created = {
+      telegramId: row.telegramId,
+      username: row.username ?? null,
+      firstName: row.firstName ?? null,
+      language: row.language ?? null,
+      isBanned: false,
+      banUntil: null,
+      proUntil: null,
+      lastSeenAt: new Date(),
+      createdAt: new Date(),
+      ...row,
+    };
+    store.users.set(row.telegramId, created);
+    return [created];
+  }
+  if (name === "admins" && row && typeof row.userId === "number") {
+    const store = (globalThis.__memory ??= {});
+    store.admins ??= new Map();
+    store.admins.set(row.userId, { permissions: [], title: null, ...row });
+    return [store.admins.get(row.userId)];
+  }
+  return [row];
+}
+
+// ---------- ماژول‌های جانشین (فقط غیرقابل‌اجرا در محیط تست) ----------
+const patches = {
+  "lib/adminControls": `import { eq } from "drizzle-orm";
+import { getDb } from "./db";
+import { cache } from "./schema";
+export const MANAGED_FEATURES = [
+  { key: "voice", label: "ویس به متن", emoji: "🎙" },
+  { key: "coin", label: "رمزاrزها", emoji: "💰" },
+  { key: "news", label: "اخبار روز", emoji: "📰" },
+  { key: "media", label: "تبدیل رسانه", emoji: "🎨" },
+];
+const store = ((globalThis).__settings = (globalThis).__settings || new Map());
+export function clearAdminRuntimeCache() {}
+async function getSetting(key, fallback) {
+  return store.has(key) ? store.get(key) : fallback;
+}
+async function setSetting(key, value) { store.set(key, value); }
+export async function getCustomHelpText() { return getSetting("admin:help_text", null); }
+export async function setCustomHelpText(text) { await setSetting("admin:help_text", text); }
+export async function resetCustomHelpText() { store.delete("admin:help_text"); }
+export async function getMaintenanceMode() { return getSetting("admin:maintenance", false); }
+export async function setMaintenanceMode(v) { await setSetting("admin:maintenance", v); }
+export async function isFeatureEnabled(f) { return getSetting("admin:feature:" + f, true); }
+export async function setFeatureEnabled(f, v) { await setSetting("admin:feature:" + f, v); }
+export async function getAllFeatureStates() { return MANAGED_FEATURES.map((f) => ({ ...f, enabled: true })); }
+export async function enableAllFeatures() {}
+export const RATE_LIMIT_PRESETS = [];
+export async function getAdminRateLimit() { return { limit: 10, windowSeconds: 5 }; }
+export async function setAdminRateLimit() {}`,
+  "lib/rateLimit": `export async function checkRate(){ return true; }\nexport async function shouldWarn(){ return false; }`,
+  "lib/voice": `import { BTN } from "./menu";
+const m = () => (globalThis.__modes ??= new Map());
+export async function voiceGuide(ctx){ await ctx.reply("🎙 ویس بفرست تا متنش را بدهم."); }
+export async function handleVoice(ctx){ await ctx.reply("voice-handled"); }`,
+  "lib/news": `export const beginNewsCategoryDraft = async ()=>{};
+export const formatNewsItem = ()=> "";
+export const formatNewsTitle = (s)=> (s && s.title) || "";
+export const getNewsAlertsEnabled = async ()=> false;
+export const getNewsCategoryDraft = async ()=> null;
+export const getNewsFeed = async ()=> ({ stories: [] });
+export const getNewsSelection = async ()=> [];
+export const getNewsUserState = async ()=> null;
+export const markNewsRead = async ()=>{};
+export const refreshNewsFeed = async ()=>{};
+export const setNewsAlertsEnabled = async ()=>{};
+export const setNewsSelection = async ()=>{};
+export const toggleNewsFavorite = async ()=>{};
+export const toggleNewsCategoryDraft = async ()=>{};`,
+  "lib/prices": `export const getPrices = async ()=>({ data: { coins: [] }, updatedAt: new Date() });
+export const formatPrices = ()=> "PRICES";
+export const formatTopMovers = ()=> ({ range: "PRICES" });
+export const findCoin = async ()=> null;
+export const formatCoin = ()=> "COIN";
+export const formatCryptoQuickView = ()=> "QUICKVIEW";
+export const getCoinPrices = async ()=> ({});`,
+  "lib/crypto": `export const clearPendingPriceAlert = async ()=>false;
+export const createPriceAlert = async ()=>null;
+export const deletePriceAlert = async ()=>{};
+export const getPendingPriceAlert = async ()=>null;
+export const getPriceAlerts = async ()=>[];
+export const getWatchlist = async ()=>({ coins: [] });
+export const removeWatchlistCoin = async ()=>{};
+export const setPendingPriceAlert = async ()=>{};
+export const toggleWatchlist = async ()=>false;`,
+  "lib/mediaConvert": `export function registerMediaConvert(_bot){}`,
+  "lib/adminObservability": `export const buildAdminExport = async ()=>({ rows: [] });
+export const collectHealthChecks = async ()=>({ checks: [], runtime: { uptimeSeconds: 0, checkedAt: "now", version: "test" } });`,
+};
+
+const TABLE_NAMES = [
+  "users","admins","cache","processed_updates","bans","quotas","feedback","operational_errors",
+  "admin_audit_logs","voice_jobs","news_items","news_reads","news_favorites","news_user_settings",
+  "news_category_draft","news_selection","price_alerts","watchlist","processedUpdates",
+];
+
+const postgresStub = `
+function emptyChain(name) {
+  const fn = function () {};
+  return new Proxy(fn, {
+    get(_t, prop) {
+      if (prop === "then") return (resolve) => resolve([]);
+      if (prop === "catch") return () => emptyChain(name);
+      if (prop === "finally") return (f) => { f && f(); };
+      if (prop === Symbol.toPrimitive) return () => "";
+      if (prop === "toString") return () => "";
+      if (prop === "values") return () => emptyChain(name);
+      return (..._a) => emptyChain(name);
+    },
+    apply() { return emptyChain(name); },
+  });
+}
+function makeClient() {
+  const client = function () { return emptyChain("query"); };
+  for (const name of ${JSON.stringify(TABLE_NAMES)}) {
+    const builder = function () { return emptyChain(name); };
+    Object.assign(builder, {
+      insert: (row) => {
+        globalThis.__lastInsertTable = name;
+        return globalThis.__fakeTableRow ? globalThis.__fakeTableRow(row, name) : [row];
+      },
+      select: () => emptyChain(name),
+      update: () => emptyChain(name),
+      delete: () => emptyChain(name),
+      where: () => emptyChain(name),
+    });
+    client[name] = builder;
+  }
+  for (const h of ["insert","select","update","delete","execute","begin","end"]) client[h] = () => emptyChain(h);
+  client.options = { parsers: {}, serializers: {} };
+  client.unsafe = (query, params) => {
+    const rows = globalThis.__sql(query, params || []);
+    // postgres.js متدی به نام values() هم روی نتیجه دارد
+    return {
+      then: (resolve, reject) => rows.then(resolve, reject),
+      values: () => rows,
+      catch: (fn) => rows.catch(fn),
+    };
+  };
+  client.transaction = async (fn) => fn(client);
+  return client;
+}
+function postgres() { return makeClient(); }
+export default postgres;
+export { postgres };
+`;
+
+const dialectStub = `export * from ${JSON.stringify(join(root, "node_modules/drizzle-orm/pg-core/index.js"))};
+`;
+
+const sessionStub = `export * from ${JSON.stringify(join(root, "node_modules/drizzle-orm/postgres-js/session.js"))};
+export class PostgresJsSession extends real.PostgresJsSession {
+  prepareQuery(query, fields, name, isResponseInArrayMode, customResultMapper) {
+    return super.prepareQuery(query, fields, name, isResponseInArrayMode, customResultMapper);
+  }
+}
+`;
+
+const stubs = {};
+for (const [mod, override] of Object.entries(patches)) {
+  const abs = join(root, mod + ".ts");
+  stubs[abs] = override;
+}
+stubs["postgres"] = postgresStub;
+
+// ---------- ساخت باندل ----------
+const dir = mkdtempSync(join(tmpdir(), "bot-e2e-"));
+const entry = join(dir, "entry.ts");
+await writeFile(entry, `export { getBot } from ${JSON.stringify(join(root, "lib/bot.ts"))};\n`, "utf8");
+
+const result = await build({
+  entryPoints: [entry],
+  bundle: true,
+  write: false,
+  format: "esm",
+  platform: "node",
+  target: "node22",
+  absWorkingDir: root,
+  external: ["next", "next/*"],
+  plugins: [
+    {
+      name: "router",
+      setup(b) {
+        b.onResolve({ filter: /.*/ }, (args) => {
+          const imp = args.path;
+
+          if (imp.startsWith("node:")) return;
+          if (imp === "postgres") return { path: "postgres-stub", namespace: "tf" };
+          if (args.kind === "entry-point" || imp.startsWith("/")) {
+            if (imp.endsWith("/postgres-js/session.js")) return { path: "session-stub", namespace: "tf" };
+            return { path: imp, namespace: "tf" };
+          }
+          if (imp === "drizzle-orm/pg-core") return { path: "pg-core-stub", namespace: "tf" };
+          if (imp.replace(/\.js$/, "").endsWith("session") && args.resolveDir.endsWith("drizzle-orm/postgres-js"))
+            return { path: "session-stub", namespace: "tf" };
+          if (imp.endsWith("postgres-js/session.js")) return { path: "session-stub", namespace: "tf" };
+          if (args.importer.endsWith("postgres-js/session.js")) return { path: "session-stub", namespace: "tf" };
+          if (!imp.startsWith(".") && !imp.startsWith("@/")) return { path: imp, external: true };
+          const abs = (imp.startsWith("@/") ? join(root, imp.slice(2)) : join(args.resolveDir, imp)).replace(/\.ts$/, "");
+          if (abs.endsWith("/postgres-js/session.js")) return { path: "session-stub", namespace: "tf" };
+          if (!abs.includes("node_modules") && stubs[abs] !== undefined) {
+            return { path: abs, namespace: "tf" };
+          }
+          return { path: abs, namespace: "tf" };
+        });
+        b.onLoad({ filter: /.*/, namespace: "tf" }, async (args) => {
+          if (args.path === "postgres-stub")
+            return { contents: postgresStub, loader: "ts", resolveDir: root };
+          if (args.path === "pg-core-stub")
+            return { contents: dialectStub, loader: "ts", resolveDir: root };
+          if (args.path === "session-stub")
+            return { contents: sessionStub, loader: "ts", resolveDir: root };
+          for (const cand of [args.path, args.path + ".ts", args.path + "/index.ts"]) {
+            if (!args.path.includes("node_modules") && stubs[cand] !== undefined) {
+              return { contents: stubs[cand], loader: "ts", resolveDir: cand.slice(0, cand.lastIndexOf("/")) };
+            }
+            try {
+              const contents = await readFile(cand, "utf8");
+              return { contents, loader: "ts", resolveDir: cand.slice(0, cand.lastIndexOf("/")) };
+            } catch {}
+          }
+          return undefined;
+        });
+      },
+    },
+  ],
+});
+
+const out = join(root, ".arena-bot-e2e-bundle.mjs");
+await writeFile(out, result.outputFiles[0].text, "utf8");
+
+// fetch جهانی هم به سرور محلی اشاره کند (برای مسیرهایی که از globalThis.fetch استفاده می‌کنند)
+globalThis.__feedbackSeq = 100;
+globalThis.__memory = { cache: new Map(), users: new Map(), admins: new Map() };
+
+// ---------- شبیه‌ساز کوچک SQL ----------
+/** پارامترهای واقعی از دستور آماده (prepared) در آخرین پارامتر آمده‌اند */
+function realParams(params) {
+  const last = params[params.length - 1];
+  const list = Array.isArray(last) ? last : params;
+  // مقدارهای jsonb به شکل رشته ذخیره شده‌اند؛ مثل خود postgres آن‌ها را پارس می‌کنیم
+  return list.map((v) => {
+    if (typeof v !== "string") return v;
+    const t = v.trim();
+    if ((t.startsWith("{") && t.endsWith("}")) || (t.startsWith("[") && t.endsWith("]"))) {
+      try {
+        return JSON.parse(t);
+      } catch {
+        return v;
+      }
+    }
+    return v;
+  });
+}
+const mem = globalThis.__memory;
+
+/** ستون‌های select را از متن SQL می‌خواند و ردیف را به شکل آرایهٔ موقعیتی برمی‌گرداند */
+function selectColumns(sqlText) {
+  const m =
+    sqlText.match(/^select\s+([\s\S]*?)\s+from\s/i) ||
+    sqlText.match(/returning\s+([\s\S]*?)$/i);
+  if (!m) return [];
+  return m[1]
+    .split(",")
+    .map((part) => part.trim())
+    .map((part) => {
+      const alias = part.match(/\s+as\s+"?(\w+)"?\s*$/i);
+      const base = part
+        .replace(/\s+as\s+"?\w+"?\s*$/i, "")
+        .replace(/^.*\./, "")
+        .replace(/"/g, "")
+        .trim();
+      return alias ? (base.includes("(") ? base : base) : base;
+    });
+}
+function asRows(sqlText, objects) {
+  const cols = selectColumns(sqlText);
+  if (!cols.length || cols.some((c) => c === "*" || c.includes("("))) {
+    if (cols.length === 1 && /count\(\*\)/i.test(cols[0])) return [[objects.length]];
+    return objects;
+  }
+  return objects.map((obj) => cols.map((c) => (obj && c in obj ? obj[c] : null)));
+}
+globalThis.__sql = (query, params) => {
+  const sqlText = String(query).trim();
+
+
+
+  const p = realParams(params);
+  const cacheRows = [...mem.cache.values()];
+  const userRows = [...mem.users.values()];
+  const adminRows = [...mem.admins.values()];
+
+  if (/^select\b/i.test(sqlText)) {
+    if (/from\s+"?cache"?/i.test(sqlText)) {
+
+      const limit = Number((sqlText.match(/\blimit\s+(\d+)/i) || [])[1]) || null;
+      const m = sqlText.match(/"key"\s*=\s*\$(\d+)/);
+      const settings = globalThis.__settings;
+      const list = m
+        ? (settings && settings.has(p[Number(m[1]) - 1])
+            ? [{ key: p[Number(m[1]) - 1], data: { value: settings.get(p[Number(m[1]) - 1]) }, updated_at: new Date() }]
+            : cacheRows.filter((r) => r.key === p[Number(m[1]) - 1]))
+        : cacheRows;
+      const rowsOut = asRows(sqlText, limit ? list.slice(0, limit) : list);
+
+      return Promise.resolve(rowsOut);
+    }
+    if (/from\s+"?users"?/i.test(sqlText)) {
+      const limit = Number((sqlText.match(/\blimit\s+(\d+)/i) || [])[1]) || null;
+      const m = sqlText.match(/"telegram_id"\s*=\s*\$(\d+)/);
+      const list = m ? userRows.filter((r) => String(r.telegram_id) === String(p[Number(m[1]) - 1])) : userRows;
+      return Promise.resolve(asRows(sqlText, limit ? list.slice(0, limit) : list));
+    }
+    if (/from\s+"?admins"?/i.test(sqlText)) {
+      const m = sqlText.match(/"user_id"\s*=\s*\$(\d+)/);
+      if (m) return Promise.resolve(asRows(sqlText, adminRows.filter((r) => r.userId === p[Number(m[1]) - 1]).slice(0, 1)));
+      return Promise.resolve(asRows(sqlText, adminRows));
+    }
+    return Promise.resolve([]);
+  }
+
+  if (/^insert\s+into\s+"?cache"?/i.test(sqlText)) {
+    const m = sqlText.match(/\(([^)]*)\)\s*values\s*\(([^)]*)\)/i);
+    const cols = m[1].split(",").map((c) => c.trim().replace(/"/g, ""));
+    const slots = m[2].split(",").map((c) => c.trim());
+    const row = {};
+    slots.forEach((slot, i) => {
+      const mm = slot.match(/^\$(\d+)$/);
+      row[cols[i]] = mm ? p[Number(mm[1]) - 1] : undefined;
+    });
+    const existing = mem.cache.get(row.key);
+    if (existing) {
+      const upd = sqlText.match(/on conflict[\s\S]*set\s+"data"\s*=\s*\$(\d+)/i);
+      if (upd) existing.data = p[Number(upd[1]) - 1];
+      return Promise.resolve([existing]);
+    }
+    mem.cache.set(row.key, { key: row.key, data: row.data, updatedAt: new Date() });
+    return Promise.resolve([{ key: row.key, data: row.data }]);
+  }
+
+  if (/^insert\s+into\s+"?users"?/i.test(sqlText)) {
+    const m = sqlText.match(/\(([^)]*)\)\s*values\s*\(([^)]*)\)/i);
+    const cols = m[1].split(",").map((c) => c.trim().replace(/"/g, ""));
+    const slots = m[2].split(",").map((c) => c.trim());
+    const row = {};
+    slots.forEach((slot, i) => {
+      const mm = slot.match(/^\$(\d+)$/);
+      row[cols[i]] = mm ? p[Number(mm[1]) - 1] : undefined;
+    });
+    const existing = mem.users.get(row.telegram_id);
+    if (existing) {
+      const upd = sqlText.match(/on conflict[\s\S]*do update set\s+([\s\S]*?)(?:returning|$)/i);
+      if (upd) {
+        for (const part of upd[1].split(",")) {
+          const cm = part.trim().match(/^"?(\w+)"?\s*=\s*\$(\d+)/);
+          if (cm) existing[cm[1]] = p[Number(cm[2]) - 1];
+        }
+      }
+      return Promise.resolve([existing]);
+    }
+    const created = {
+      telegram_id: row.telegram_id,
+      username: row.username ?? null,
+      first_name: row.first_name ?? null,
+      language: row.language ?? null,
+      is_banned: false,
+      ban_until: null,
+      pro_until: null,
+      last_seen_at: new Date(),
+      created_at: new Date(),
+    };
+    const created2 = {
+      telegram_id: row.telegram_id,
+      username: row.username ?? null,
+      first_name: row.first_name ?? null,
+      language: row.language ?? null,
+      is_banned: false,
+      ban_until: null,
+      pro_until: null,
+      last_seen_at: new Date(),
+      created_at: new Date(),
+    };
+    mem.users.set(row.telegram_id, created2);
+    return Promise.resolve([created2]);
+  }
+
+  if (/^insert\s+into\s+"?feedback"?/i.test(sqlText)) {
+    return Promise.resolve(asRows(sqlText, [{ id: ++globalThis.__feedbackSeq }]));
+  }
+  if (/^insert\s+into\s+"?processed_updates"?/i.test(sqlText)) {
+    return Promise.resolve([{ update_id: p[0] }]);
+  }
+  if (/^delete\s+from/i.test(sqlText)) {
+    if (/from\s+"?cache"?/i.test(sqlText)) {
+      const m = sqlText.match(/"key"\s*=\s*\$(\d+)/);
+      if (m) {
+        const key = p[Number(m[1]) - 1];
+        const rec = mem.cache.get(key);
+        mem.cache.delete(key);
+        return Promise.resolve(asRows(sqlText, rec ? [{ key: rec.key, data: rec.data, updated_at: rec.updatedAt }] : []));
+      }
+      mem.cache.clear();
+      return Promise.resolve([]);
+    }
+    return Promise.resolve([]);
+  }
+  if (/^update\b/i.test(sqlText)) return Promise.resolve([]);
+  return Promise.resolve([]);
+};
+
+globalThis.fetch = autoFetch;
+
+const { getBot } = await import("file://" + out);
+
+// ---------- ابزار سناریو ----------
+let uid = 1000;
+function message(id, text, extra = {}) {
+  const m = {
+    message_id: uid++,
+    date: Math.floor(Date.now() / 1000),
+    chat: { id, type: "private", first_name: "u" + id, username: "u" + id },
+    from: { id, is_bot: false, first_name: "User" + id, username: "u" + id, language_code: "fa" },
+    ...extra,
+  };
+  if (text !== undefined) {
+    m.text = text;
+    // مثل تلگرام واقعی: دستورها با موجودیت bot_command می‌آیند
+    const cmd = text.match(/^\/[A-Za-z0-9_]+/);
+    if (cmd) m.entities = [{ type: "bot_command", offset: 0, length: cmd[0].length }];
+  }
+  return m;
+}
+const msg = (id, text, extra) => ({ update_id: uid++, message: message(id, text, extra) });
+const cb = (id, data) => ({
+  update_id: uid++,
+  callback_query: {
+    id: "cb" + uid,
+    from: { id, is_bot: false, first_name: "U" + id, username: "u" + id, language_code: "fa" },
+    chat_instance: "ci",
+    data,
+    message: message(id, "old"),
+  },
+});
+
+let inited = false;
+async function run(update) {
+  const bot = getBot();
+  if (!inited) {
+    await bot.init();
+    inited = true;
+  }
+  const before = calls.length;
+  await bot.handleUpdate(update);
+  return calls.slice(before);
+}
+const sent = (batch) => batch.filter((c) => c.method === "sendMessage" || c.method === "editMessageText");
+const q = (batch) => batch.map((c) => c.method + " :: " + JSON.stringify(c.body));
+const textOf = (c) => String((c.body && (c.body.text || c.body.caption)) || "");
+const kbOf = (c) => c.body && c.body.reply_markup;
+
+let failures = 0;
+async function test(name, fn) {
+  try {
+    await fn();
+    console.log("  ✅ " + name);
+  } catch (e) {
+    failures++;
+    console.log("  ❌ " + name + "\n     " + (e && e.message));
+  }
+}
+
+console.log("\n--- تست واقعی ربات (دیتابیس حافظه‌ای + Bot API محلی) ---\n");
+
+await test("/start منوی دکمه‌ای کامل می‌فرستد", async () => {
+  const s = sent(await run(msg(USER_ID, "/start")));
+  assert.equal(s.length, 1, q(await run(msg(USER_ID, "/start"))).join("\n"));
+  const kb = JSON.stringify(kbOf(s[0]));
+  for (const label of ["ویس به متن", "اخبار روز", "رمزارزها", "استیکر و گیف", "ویدیو مسیج", "انتقادات و پیشنهادات", "راهنما", "تنظیمات"]) {
+    assert.ok(kb.includes(label), "دکمهٔ " + label + " نیست");
+  }
+});
+
+// تلگرام متن پیام را با فاصله شروع نمی‌کند؛ بقیهٔ کاراکترها و فاصله‌های داخلی/پایانی باید حفظ شوند
+const CUSTOM = "<b>سلام</b> & «متن» *دقیقاً* 100% حفظ می‌شود\n\nخط دوم\tبا تب  \n<i>tail</i>  ";
+
+await test("ثبت متن راهنما دقیقاً همان‌طور که فرستاده شده (بدون تغییر)", async () => {
+  globalThis.__memory.admins.set(OWNER_ID, { userId: OWNER_ID, title: "مالک", permissions: [], createdAt: new Date() });
+  await run(msg(OWNER_ID, "⚙️ تنظیمات"));
+  await run(cb(OWNER_ID, "admin:help"));
+  await run(cb(OWNER_ID, "admin:help:edit"));
+  await run(msg(OWNER_ID, CUSTOM));
+  const rec = globalThis.__settings.get("admin:help_text") ? { data: { value: globalThis.__settings.get("admin:help_text") } } : undefined;
+  assert.ok(rec, "متن راهنما ذخیره نشد");
+  assert.equal(rec.data.value, CUSTOM, "متن ذخیره‌شده تغییر کرده: " + JSON.stringify(rec.data.value));
+});
+
+await test("/help متن سفارشی را عیناً و بدون parse_mode می‌فرستد", async () => {
+  const s = sent(await run(msg(USER_ID, "/help")));
+  assert.equal(s.length, 1);
+  assert.equal(textOf(s[0]), CUSTOM);
+  assert.equal(s[0].body.parse_mode, undefined);
+  assert.equal(s[0].body.reply_markup, undefined);
+});
+
+await test("دکمهٔ راهنما و /help@test_bot هم همان متن را می‌دهند", async () => {
+  assert.equal(textOf(sent(await run(msg(USER_ID, "❓ راهنما")))[0]), CUSTOM);
+  assert.equal(textOf(sent(await run(msg(USER_ID, "/help@test_bot")))[0]), CUSTOM);
+});
+
+await test("ادمین هم متن سفارشی را دست‌نخورده می‌گیرد", async () => {
+  const a = sent(await run(msg(OWNER_ID, "/help")));
+  assert.equal(a.length, 1, q(sent(await run(msg(OWNER_ID, "/help")))).join("\n"));
+  assert.equal(textOf(a[0]), CUSTOM);
+});
+
+await test("دستورهای حذف‌شده هیچ کاری نمی‌کنند (کاربر و ادمین)", async () => {
+  for (const who of [USER_ID, OWNER_ID]) {
+    for (const cmd of ["/menu", "/prices", "/admins", "/user", "/admin", "/panel", "/addadmin 1", "/removeadmin 1", "/ghavanin", "/startx"]) {
+      const batch = await run(msg(who, cmd));
+      const s = sent(batch);
+      assert.equal(s.length, 1, cmd + " برای " + who + " → " + q(batch).join(" | "));
+      assert.match(textOf(s[0]), /این دستور وجود ندارد/, cmd + " → " + textOf(s[0]));
+    }
+  }
+});
+
+await test("/start و /help تنها دستورهای مجاز هستند", async () => {
+  const a = sent(await run(msg(USER_ID, "/start")));
+  assert.equal(a.length, 1);
+  const h = sent(await run(msg(USER_ID, "/help")));
+  assert.equal(h.length, 1);
+});
+
+await test("دکمهٔ تنظیمات: ادمین وارد پنل، کاربر عادی رد", async () => {
+  const ok = sent(await run(msg(OWNER_ID, "⚙️ تنظیمات")));
+  assert.match(textOf(ok[0]), /پنل مدیریت/);
+  const no = sent(await run(msg(USER_ID + 5, "⚙️ تنظیمات")));
+  assert.match(textOf(no[0]), /فقط ادمین/);
+});
+
+await test("بازخورد فقط با دکمه کار می‌کند (بدون دستور)", async () => {
+  const batch = await run(msg(USER_ID, "📮 انتقادات و پیشنهادات"));
+  const s = sent(batch);
+  assert.equal(s.length, 1);
+  assert.match(textOf(s[0]), /پیشنهاد|انتقاد/);
+});
+
+await test("ورودی نامعتبر به دکمه‌های منو راهنمایی می‌کند (بدون /menu)", async () => {
+  const batch = await run(msg(USER_ID + 9, "سلام چطوری؟"));
+  const replies = batch.filter((c) => c.method === "sendMessage");
+  assert.equal(replies.length, 1, q(batch).join(" | "));
+  assert.ok(!textOf(replies[0]).includes("/menu"));
+});
+
+await test("بازگشت «🏠 منوی اصلی» منو را می‌فرستد", async () => {
+  const s = sent(await run(msg(USER_ID, "🏠 منوی اصلی")));
+  assert.ok(s.length >= 1);
+  assert.ok(JSON.stringify(kbOf(s[0])).includes("ویس به متن"));
+});
+
+await test("حالت تعمیرات: کاربر عادی مسدود، ادمین آزاد", async () => {
+  globalThis.__settings.set("admin:maintenance", true);
+  const userBatch = sent(await run(msg(USER_ID + 11, "/start")));
+  assert.equal(userBatch.length, 1);
+  assert.match(textOf(userBatch[0]), /در حال تعمیر/);
+  const adminBatch = sent(await run(msg(OWNER_ID, "/start")));
+  assert.equal(adminBatch.length, 1);
+  assert.match(textOf(adminBatch[0]), /منوی زیر انتخاب کن/);
+  globalThis.__settings.set("admin:maintenance", false);
+});
+
+await test("پیش‌فرض راهنما هم فقط به دکمه‌ها ارجاع می‌دهد", async () => {
+  const before = globalThis.__settings.get("admin:help_text");
+  globalThis.__settings.delete("admin:help_text");
+  const s = sent(await run(msg(USER_ID + 21, "/help")));
+  assert.equal(s.length, 1);
+  const text = textOf(s[0]);
+  assert.ok(!/\/(menu|prices|admin|user|admins)\b/.test(text), "راهنمای پیش‌فرض به دستور اشاره می‌کند: " + text);
+  assert.match(text, /دکمه/);
+  if (before !== undefined) globalThis.__settings.set("admin:help_text", before);
+});
+
+await test("setMyCommands فقط دو دستور را ثبت می‌کند", async () => {
+  const script = await readFile(join(root, "scripts/set-commands.mjs"), "utf8");
+  const cmds = [...script.matchAll(/command:\s*"([^"]+)"/g)].map((m) => m[1]);
+  assert.deepEqual(cmds.sort(), ["help", "start"]);
+});
+
+await test("در کد فقط /start و /help ثبت شده‌اند", async () => {
+  const files = ["lib/bot.ts", "lib/adminPanel.ts", "lib/mediaConvert.ts"];
+  const found = [];
+  for (const f of files) {
+    const src = await readFile(join(root, f), "utf8");
+    found.push(...[...src.matchAll(/bot\.command\(\s*"([^"]+)"/g)].map((m) => m[1]));
+  }
+  assert.deepEqual(found.sort(), ["help", "start"], "دستورهای ثبت‌شده: " + found.join(", "));
+});
+
+await test("هیچ متن کاربرپسندی به دستور حذف‌شده ارجاع نمی‌دهد", async () => {
+  const files = ["lib/bot.ts", "lib/adminPanel.ts", "lib/menu.ts", "lib/voice.ts", "lib/mediaConvert.ts", "lib/middleware.ts", "README.md"];
+  const bad = [];
+  for (const f of files) {
+    const src = await readFile(join(root, f), "utf8");
+    for (const m of src.matchAll(/(?<![\w"'`])\/(menu|prices|admin|panel|user|admins|addadmin|removeadmin|ghavanin)\b(?![\w"'`/-])/g)) {
+      // مسیرهای وب (/admin، /admin/login) و توضیح کد مجازند
+      if (m[1] === "admin" && /["'`]\/admin/.test(src.slice(Math.max(0, m.index - 3), m.index + 10))) continue;
+      const lineStart = src.lastIndexOf("\n", m.index) + 1;
+      const prefix = src.slice(lineStart, m.index);
+      if (/^\s*(\*|\/\/|\/\*)/.test(prefix)) continue;
+      const line = src.slice(0, m.index).split("\n").length;
+      bad.push(f + ":" + line + " → " + m[0]);
+    }
+  }
+  assert.deepEqual(bad, [], "ارجاع به دستور حذف‌شده: " + bad.join(", "));
+});
+
+server.close();
+console.log(failures === 0 ? "\nهمهٔ تست‌ها سبز شدند. ✅" : "\n" + failures + " تست ناموفق ❌");
+process.exit(failures === 0 ? 0 : 1);

@@ -54,7 +54,6 @@ import { clearMode, getMode, setCryptoCalculatorMode, setVoiceMode } from "./mod
 import {
   clearAdminInput,
   isAdminUser,
-  isOwner,
   takePendingSticker,
 } from "./admins";
 
@@ -73,11 +72,12 @@ const WELCOME =
 const HELP_USER = [
   "ℹ️ <b>راهنما</b>",
   "",
-  "▫️ /menu — منوی اصلی",
-  "▫️ /prices — وضعیت بازار ارزهای دیجیتال",
-  "▫️ نام یا نماد هر ارز (مثل <code>btc</code> یا <code>solana</code> یا <code>بیت‌کوین</code>) را بفرست تا رمزارز را ببینی",
-  "▫️ برای تبدیل ویس به متن، از منو «🎙 ویس به متن» را بزن و بعد ویس بفرست",
-  "▫️ از منوی اصلی «📰 اخبار روز» را بزن، دسته‌های دلخواهت را انتخاب کن و خبرها را بخوان",
+  "▫️ همهٔ بخش‌ها از دکمه‌های پایین صفحه باز می‌شوند.",
+  "▫️ 🎙 «ویس به متن» را بزن و بعد ویس بفرست تا متنش را بگیری",
+  "▫️ 💰 «رمزارزها» را بزن تا وضعیت بازار را ببینی؛ نام یا نماد هر ارز (مثل <code>btc</code> یا <code>solana</code> یا <code>بیت‌کوین</code>) را هم می‌توانی بفرستی",
+  "▫️ 📰 «اخبار روز» را بزن، دسته‌های دلخواهت را انتخاب کن و خبرها را بخوان",
+  "▫️ 🎨 «استیکر و گیف» و 📽️ «ویدیو مسیج» برای تبدیل رسانه است",
+  "▫️ 📮 «انتقادات و پیشنهادات» برای فرستادن پیام به مدیریت است",
   "",
   "<i>ربات در حال توسعه است و بخش‌ها به‌تدریج فعال می‌شوند.</i>",
 ].join("\n");
@@ -85,27 +85,17 @@ const HELP_USER = [
 const HELP_ADMIN = [
   "",
   "🛠 <b>بخش ادمین</b>",
-  "▫️ منو ← «⚙️ تنظیمات» یا /admin — پنل مدیریت ربات",
-  "▫️ /user <code>آیدی یا @یوزرنیم</code> — بازکردن سریع پروفایل کاربر",
+  "▫️ «⚙️ تنظیمات» — پنل مدیریت ربات",
 ].join("\n");
 
-const HELP_OWNER = [
-  "▫️ /addadmin <code>آیدی</code> — افزودن ادمین فرعی",
-  "▫️ /removeadmin <code>آیدی</code> — حذف ادمین فرعی",
-  "▫️ /admins — فهرست ادمین‌ها",
-].join("\n");
-
+/**
+ * متن راهنما دقیقاً همان‌طور که ادمین ذخیره کرده برگردانده می‌شود
+ * (بدون افزودن، حذف، escape یا تغییر قالب). افزودن بخش ادمین هم فقط
+ * وقتی انجام می‌شود که متن پیش‌فرض فعال باشد.
+ */
 async function userHelpText() {
-  const custom = await getCustomHelpText();
-  return custom ? escapeHtml(custom) : HELP_USER;
+  return (await getCustomHelpText()) ?? HELP_USER;
 }
-
-const RULES_TEXT = [
-  "📜 <b>قوانین ربات</b>",
-  "",
-  "▫️ رعایت احترام الزامی است.",
-  "▫️ ارسال محتوای نامناسب ممنوع است.",
-].join("\n");
 
 const HTML = { parse_mode: "HTML" as const };
 const NO_PREVIEW = { link_preview_options: { is_disabled: true } };
@@ -596,7 +586,7 @@ async function sendNewsCard(
 
 // ---------- شروع و منوی اصلی ----------
 
-/** /menu و دکمه‌ی پایین «منو»: نمایش کیبورد اصلی */
+/** دکمه‌ی پایین «منو»: نمایش کیبورد اصلی */
 async function showHome(ctx: Context) {
   await resetState(ctx);
   await ctx.reply(WELCOME, { ...HTML, reply_markup: await menuFor(ctx) });
@@ -618,46 +608,34 @@ export function getBot() {
   bot.use(featureGuard);
   bot.use(throttle);
 
-  // ================= دستورهای عمومی =================
+  // ================= دستورهای مجاز: فقط /start و /help =================
+  // بقیهٔ دستورها حذف شده‌اند؛ همهٔ کارها با دکمه‌های منو انجام می‌شود.
+
+  /** متن پیش‌فرض راهنما؛ بخش ادمین فقط برای ادمین‌ها و فقط روی متن پیش‌فرض */
+  const defaultHelpText = async (id?: number) => {
+    let text = await userHelpText();
+    if (id && (await isAdminUser(id))) text += "\n" + HELP_ADMIN;
+    return text;
+  };
+
+  const sendUserHelp = async (ctx: Context) => {
+    await resetState(ctx);
+    const custom = await getCustomHelpText();
+    // متن سفارشی ادمین بدون هیچ تغییر، escape یا قالبی و با همان قالب متنی خودش فرستاده می‌شود
+    await ctx.reply(custom ?? (await defaultHelpText(ctx.from?.id)), custom ? {} : { ...HTML, reply_markup: await menuFor(ctx) });
+  };
 
   bot.command("start", async (ctx) => {
     await resetState(ctx);
     await ctx.reply(WELCOME, { ...HTML, reply_markup: await menuFor(ctx) });
   });
 
-  bot.command("menu", showHome);
-
-  bot.command("help", async (ctx) => {
-    await resetState(ctx);
-    const id = ctx.from?.id;
-    let text = await userHelpText();
-    if (id && (await isAdminUser(id))) text += "\n" + HELP_ADMIN;
-    if (id && isOwner(id)) text += "\n" + HELP_OWNER;
-    await ctx.reply(text, { ...HTML, reply_markup: await menuFor(ctx) });
-  });
-
-  bot.command("prices", async (ctx) => {
-    await resetState(ctx);
-    await sendPrices(ctx);
-  });
-
-  // متن قوانین را خودت عوض کن
-  bot.command("ghavanin", async (ctx) => {
-    await resetState(ctx);
-    await ctx.reply(RULES_TEXT, HTML);
-  });
+  bot.command("help", sendUserHelp);
 
   // ================= کیبورد ثابت پایین =================
 
   bot.hears(BTN.menu, showHome);
-  bot.hears(BTN.help, async (ctx) => {
-    await resetState(ctx);
-    const id = ctx.from?.id;
-    let text = await userHelpText();
-    if (id && (await isAdminUser(id))) text += "\n" + HELP_ADMIN;
-    if (id && isOwner(id)) text += "\n" + HELP_OWNER;
-    await ctx.reply(text, { ...HTML, reply_markup: await menuFor(ctx) });
-  });
+  bot.hears(BTN.help, sendUserHelp);
 
   bot.hears(BTN.prices, async (ctx) => {
     await resetState(ctx);
@@ -738,11 +716,7 @@ export function getBot() {
 
   bot.callbackQuery("menu:help", async (ctx) => {
     await ctx.answerCallbackQuery();
-    await resetState(ctx);
-    let text = await userHelpText();
-    if (await isAdminUser(ctx.from.id)) text += "\n" + HELP_ADMIN;
-    if (isOwner(ctx.from.id)) text += "\n" + HELP_OWNER;
-    await ctx.reply(text, { ...HTML, reply_markup: await menuFor(ctx) });
+    await sendUserHelp(ctx);
   });
 
   // ================= قیمت‌ها =================
@@ -1106,6 +1080,18 @@ export function getBot() {
 
   // ================= جستجوی ارز =================
 
+  // دستورهای حذف‌شده (مثل /menu، /prices، /admin، /user، /admins و ...) نباید
+  // به اشتباه در جستجوی ارز پردازش شوند؛ ربات فقط /start و /help دارد.
+  bot.on("message:text", async (ctx, next) => {
+    const text = ctx.message.text.trim();
+    if (text.startsWith("/") && !/^\/(start|help)(?:@\w+)?(?:\s|$)/i.test(text)) {
+      return void (await ctx.reply("این دستور وجود ندارد. همهٔ بخش‌ها از دکمه‌های پایین صفحه باز می‌شوند.", {
+        reply_markup: await menuFor(ctx),
+      }));
+    }
+    return next();
+  });
+
   // دکمه‌ی بروزرسانی کارت ارز
   bot.callbackQuery(/^coin:(.+)$/, async (ctx) => {
     try {
@@ -1185,7 +1171,7 @@ export function getBot() {
 
     // فقط ورودی لاتین کوتاه (یا نام فارسی شناخته‌شده) را به‌عنوان ارز بررسی کن
     if (!SETTINGS.coinQueryPattern.test(query)) {
-      return void (await ctx.reply("برای دیدن بخش‌ها /menu را بزن.", {
+      return void (await ctx.reply("برای دیدن بخش‌ها از دکمه‌های پایین صفحه استفاده کن.", {
         reply_markup: await menuFor(ctx),
       }));
     }
