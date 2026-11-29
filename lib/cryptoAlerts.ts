@@ -37,12 +37,12 @@ export async function processCryptoPriceAlerts() {
       alert.direction === "above" ? currentPrice >= alert.price : currentPrice <= alert.price;
     if (!reached) continue;
 
-    const direction = alert.direction === "above" ? "به بالاتر از" : "به پایین‌تر از";
-    const text = `🔔 هشدار قیمت ${alert.coin.name} (${alert.coin.symbol})\nقیمت ${direction} ${formatPrice(alert.price)} رسید.\nقیمت فعلی: ${formatPrice(currentPrice)}`;
+    const direction = alert.direction === "above" ? "بالاتر" : "پایین‌تر";
+    const text = `🔔 ${alert.coin.name} (${alert.coin.symbol}) از ${formatPrice(alert.price)} ${direction} رفت.\nقیمت الان: ${formatPrice(currentPrice)}`;
     try {
       await bot.api.sendMessage(userId, text, {
         reply_markup: {
-          inline_keyboard: [[{ text: "💰 مشاهدهٔ بازار", callback_data: "menu:prices" }]],
+          inline_keyboard: [[{ text: "📊 وضعیت بازار", callback_data: "menu:prices" }]],
         },
       });
       await deletePriceAlert(userId, alert.id);

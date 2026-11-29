@@ -42,25 +42,25 @@ type ConversionState = {
 
 const actions = {
   video: [
-    { kind: "video-animation", label: "🎞 تبدیل به گیف", message: "گیف آماده شد." },
-    { kind: "video-sticker", label: "🎟 تبدیل به استیکر", message: "استیکر آماده شد." },
-    { kind: "video-sticker", label: "➕ افزودن به پک", message: "استیکر به پک اضافه شد.", pack: true },
+    { kind: "video-animation", label: "🎞 گیف بساز", message: "🎉 گیفت آماده‌ست!" },
+    { kind: "video-sticker", label: "🎟 استیکر بساز", message: "🎉 استیکرت آماده‌ست!" },
+    { kind: "video-sticker", label: "➕ اضافه کن به پک", message: "✅ به پکت اضافه شد.", pack: true },
   ],
   photo: [
-    { kind: "photo-sticker", label: "🎟 تبدیل به استیکر", message: "استیکر آماده شد." },
-    { kind: "photo-sticker", label: "➕ افزودن به پک", message: "استیکر به پک اضافه شد.", pack: true },
-    { kind: "photo-animation", label: "🎞 تبدیل به گیف", message: "گیف آماده شد." },
+    { kind: "photo-sticker", label: "🎟 استیکر بساز", message: "🎉 استیکرت آماده‌ست!" },
+    { kind: "photo-sticker", label: "➕ اضافه کن به پک", message: "✅ به پکت اضافه شد.", pack: true },
+    { kind: "photo-animation", label: "🎞 گیف بساز", message: "🎉 گیفت آماده‌ست!" },
   ],
   animation: [
-    { kind: "video-sticker", label: "🎟 تبدیل به استیکر", message: "استیکر آماده شد." },
-    { kind: "video-sticker", label: "➕ افزودن به پک", message: "استیکر به پک اضافه شد.", pack: true },
+    { kind: "video-sticker", label: "🎟 استیکر بساز", message: "🎉 استیکرت آماده‌ست!" },
+    { kind: "video-sticker", label: "➕ اضافه کن به پک", message: "✅ به پکت اضافه شد.", pack: true },
   ],
   staticSticker: [
-    { kind: "sticker-image", label: "🖼 تبدیل به تصویر", message: "تصویر آماده شد." },
-    { kind: "photo-animation", label: "🎞 تبدیل به گیف", message: "گیف آماده شد." },
+    { kind: "sticker-image", label: "🖼 عکسش رو بده", message: "🖼 عکس آماده‌ست!" },
+    { kind: "photo-animation", label: "🎞 گیف بساز", message: "🎉 گیفت آماده‌ست!" },
   ],
   videoSticker: [
-    { kind: "sticker-animation", label: "🎞 تبدیل به گیف", message: "گیف آماده شد." },
+    { kind: "sticker-animation", label: "🎞 گیف بساز", message: "🎉 گیفت آماده‌ست!" },
   ],
 } satisfies Record<string, ConversionAction[]>;
 
@@ -117,7 +117,7 @@ async function replyWithChoices(
   replyToMessageId: number
 ) {
   if (file.size !== undefined && file.size > MAX_INPUT_BYTES) {
-    await ctx.reply("📦 فایل از سقف دانلود ۲۰ مگابایت تلگرام بیشتر است.", {
+    await ctx.reply("📦 این فایل از ۲۰ مگابایت بیشتره؛ نمی‌تونم دانلودش کنم.", {
       reply_parameters: { message_id: replyToMessageId },
     });
     return;
@@ -130,7 +130,7 @@ async function replyWithChoices(
     const token = await createConversion(user.id, file.fileId, choice.kind, choice.pack);
     keyboard.text(choice.label, `c:${token}`).row();
   }
-  await ctx.reply("رسانه دریافت شد؛ نوع تبدیل را انتخاب کن:", {
+  await ctx.reply("📥 دریافت شد! بگو چی‌ش کنم:", {
     reply_parameters: { message_id: replyToMessageId },
     reply_markup: keyboard,
   });
@@ -155,7 +155,7 @@ async function handleMediaInput(
   }
   await clearMode(user.id);
   if (!(await isFeatureEnabled("media")) && !(await isAdminUser(user.id))) {
-    await ctx.reply("⏸ این قابلیت موقتاً غیرفعال است.");
+    await ctx.reply("⏸ این قابلیت فعلاً غیرفعاله.");
     return;
   }
   await replyWithChoices(ctx, file, choices, replyToMessageId);
@@ -163,15 +163,15 @@ async function handleMediaInput(
 
 function mediaGuide(mode: "media_stickers" | "media_video_note") {
   const keyboard = new InlineKeyboard()
-    .text("لغو", "media:cancel")
+    .text("✖️ لغو", "media:cancel")
     .text("🏠 منوی اصلی", "menu:home");
   return mode === "media_stickers"
     ? {
-        text: "🎨 <b>استیکر و گیف</b>\nرسانه‌ات را بفرست تا گزینه‌های تبدیل را ببینی. فقط همین رسانه پردازش می‌شود؛ برای رسانهٔ بعدی دوباره وارد این بخش شو.",
+        text: "🎨 <b>استیکر و گیف بساز</b>\n\nاول 🖼 عکس یا 🎬 ویدیوی کوتاه (۳ تا ۶۰ ثانیه) رو بفرست، بعد انتخاب کن چی‌ش کنم.\n\n<i>هر بار فقط همون فایل پردازش می‌شه؛ برای فایل بعدی دوباره بیا تو این بخش.</i>",
         keyboard,
       }
     : {
-        text: "<b>🎬کافیه ویدیوت رو ارسال کنی برام</b>\n\nتا تبدیلش کنم به:\n<blockquote>🔹ویدئو مسیج\n🔹ویس\n🔹گیف</blockquote>\n\n<b>⚡ سریع و بدون دردسر!</b>",
+        text: "🎬 <b>ویدیو مسیج بساز</b>\n\nکافیه ویدیوتو بفرستی تا تبدیلش کنم به:\n\n<blockquote>🔹 ویدئو مسیج\n🔹 ویس\n🔹 گیف</blockquote>\n\n<b>⚡ سریع و بدون دردسر!</b>",
         keyboard,
       };
 }
@@ -244,7 +244,7 @@ async function addToStickerPack(ctx: Context, path: string, kind: ConversionKind
 
   const previous = await getStickerPacks(ctx, format);
   const selected = selectedName ? previous.find((pack) => pack.name === selectedName) : undefined;
-  if (selectedName && !selected) throw new UserError("پک انتخاب‌شده پیدا نشد؛ دوباره تلاش کن.");
+  if (selectedName && !selected) throw new UserError("📦 این پک رو پیدا نکردم؛ دوباره انتخاب کن.");
   const userHash = createHash("sha256").update(String(ctx.from!.id)).digest("hex").slice(0, 8);
   const suffix = randomBytes(3).toString("hex");
   const name = selected?.name ?? `user_${userHash}_${format}_${suffix}_by_${me.username}`;
@@ -273,15 +273,15 @@ async function addToStickerPack(ctx: Context, path: string, kind: ConversionKind
 async function showPackPicker(ctx: Context, token: string, state: ConversionState) {
   const format: "static" | "video" = state.kind === "photo-sticker" ? "static" : "video";
   const packs = await getStickerPacks(ctx, format);
-  const keyboard = new InlineKeyboard().text("➕ ساخت پک جدید", `p:${token}:new`).row();
+  const keyboard = new InlineKeyboard().text("➕ پک جدید بساز", `p:${token}:new`).row();
   packs.forEach((pack, index) => {
     keyboard.text(`📦 ${pack.title}`.slice(0, 58), `p:${token}:${index}`).row();
   });
-  keyboard.text("❌ لغو", "media:cancel");
+  keyboard.text("✖️ لغو", "media:cancel");
   await ctx.reply(
     packs.length
-      ? "📦 استیکر را به کدام پک اضافه کنم؟ می‌توانی یک پک قبلی را انتخاب کنی یا پک جدید بسازی."
-      : "📦 هنوز پکی نداری؛ اولین پک را برای خودت می‌سازم.",
+      ? "📦 کدوم پک؟ یکی از پک‌های خودت رو انتخاب کن یا پک جدید بساز."
+      : "📦 هنوز پکی نداری؛ اولین پکت رو می‌سازم.",
     { reply_markup: keyboard }
   );
 }
@@ -299,15 +299,15 @@ async function processConversion(ctx: Context, state: ConversionState) {
     await writeFile(inputPath, input, { flag: "wx" });
     const size = await convertMedia(inputPath, outputPath, state.kind);
     if ((state.kind === "video-sticker" || state.kind === "photo-sticker") && size > MAX_STICKER_BYTES) {
-      throw new UserError("استیکر خروجی باید کمتر از ۲۵۶ کیلوبایت باشد؛ این رسانه قابل فشرده‌سازی کافی نبود.");
+      throw new UserError("📦 استیکر باید زیر ۲۵۶ کیلوبایت باشه؛ این فایل انقدر فشرده نشد.\n🎞 یه فایل سبک‌تر بفرست.");
     }
-    if (size > MAX_OUTPUT_BYTES) throw new UserError("فایل خروجی بیش از سقف ۱۰ مگابایت است.");
+    if (size > MAX_OUTPUT_BYTES) throw new UserError("📦 خروجی بیشتر از ۱۰ مگابایت شد؛\nیه فایل کوتاه‌تر بفرست.");
     if (state.pack) {
       const stickerSetUrl = await addToStickerPack(ctx, outputPath, state.kind, state.packName);
-      await ctx.reply(`${action?.message ?? "استیکر به پک اضافه شد."}\n${stickerSetUrl}`);
+      await ctx.reply(`${action?.message ?? "✅ به پکت اضافه شد."}\n${stickerSetUrl}`);
     } else {
       await deliver(ctx, outputPath, state.kind);
-      await ctx.reply(action?.message ?? "✅ تبدیل کامل شد.");
+      await ctx.reply(action?.message ?? "✅ آماده شد!");
     }
   } catch (error) {
     if (!(error instanceof UserError)) {
@@ -327,10 +327,10 @@ async function processConversion(ctx: Context, state: ConversionState) {
 function userFacingError(error: unknown) {
   if (error instanceof UserError) return error.message;
   if (error instanceof GrammyError) {
-    if (error.error_code === 413) return "📦 فایل برای ارسال از حد مجاز تلگرام بزرگ‌تر است.";
-    if (error.error_code === 400) return "این قالب یا مشخصات فایل را تلگرام نپذیرفت؛ فایل دیگری را امتحان کن.";
+    if (error.error_code === 413) return "📦 خروجی از حد مجاز تلگرام بزرگ‌تر شد.";
+    if (error.error_code === 400) return "🚫 تلگرام این فایل رو نپذیرفت؛ یه فایل دیگه رو امتحان کن.";
   }
-  return "⚠️ تبدیل رسانه انجام نشد. فایل را بررسی کن و دوباره تلاش کن.";
+  return "😕 تبدیل انجام نشد. یه بار دیگه با فایل دیگری امتحان کن.";
 }
 
 export function registerMediaConvert(bot: Bot) {
@@ -374,9 +374,9 @@ export function registerMediaConvert(bot: Bot) {
         "media_video_note",
         { fileId: video.file_id, size: video.file_size },
         [
-          { kind: "video-note", label: "🔹 ویدئو مسیج", message: "ویدئو مسیج آماده شد." },
-          { kind: "video-voice", label: "🔹 ویس", message: "ویس آماده شد." },
-          { kind: "video-animation", label: "🔹 گیف", message: "گیف آماده شد." },
+          { kind: "video-note", label: "🔹 ویدئو مسیج", message: "📽️ ویدیو مسیجت آماده‌ست!" },
+          { kind: "video-voice", label: "🔹 ویس", message: "🎙 ویست آماده‌ست!" },
+          { kind: "video-animation", label: "🔹 گیف", message: "🎉 گیفت آماده‌ست!" },
         ],
         "",
         ctx.message.message_id
@@ -396,7 +396,7 @@ export function registerMediaConvert(bot: Bot) {
   bot.on("message:video_note", async (ctx) => {
     const mode = await getMode(ctx.from.id);
     if (mode === "media_stickers" || mode === "media_video_note") {
-      await ctx.reply("برای تبدیل، یک ویدیو معمولی بفرست؛ پیام ویدیویی ورودی پشتیبانی نمی‌شود.");
+      await ctx.reply("❗️ این فرمت برای تبدیل مناسب نیست؛\n🎬 خود ویدیو رو بفرست، نه پیام ویدیویی.");
     }
   });
 
@@ -407,7 +407,7 @@ export function registerMediaConvert(bot: Bot) {
       "media_stickers",
       { fileId: animation.file_id, size: animation.file_size },
       actions.animation,
-      "برای تبدیل GIF، از منوی «استیکر و گیف» وارد شو.",
+      `🎨 برای گیف کردن، اول ${BTN.mediaStickers} رو بزن`,
       ctx.message.message_id
     );
   });
@@ -420,7 +420,7 @@ export function registerMediaConvert(bot: Bot) {
       "media_stickers",
       { fileId: photo.file_id, size: photo.file_size },
       actions.photo,
-      "برای تبدیل عکس، از منوی «استیکر و گیف» وارد شو.",
+      `🖼 برای استیکر کردن عکس، اول ${BTN.mediaStickers} رو بزن`,
       ctx.message.message_id
     );
   });
@@ -430,12 +430,12 @@ export function registerMediaConvert(bot: Bot) {
     const mode = await getMode(ctx.from.id);
     if (mode !== "media_stickers") {
       if (mode === "media_video_note") {
-        await ctx.reply("برای این تبدیل، از منوی «استیکر و گیف» وارد شو.");
+        await ctx.reply(`🎨 این تبدیل تو ${BTN.mediaStickers} انجام می‌شه؛\nاول اون رو بزن.`);
       }
       return;
     }
     if (sticker.is_animated && !sticker.is_video) {
-      await ctx.reply("استیکرهای TGS فعلاً پشتیبانی نمی‌شوند.", {
+      await ctx.reply("🎞 استیکرهای متحرک TGS رو فعلاً نمی‌تونم تبدیل کنم.", {
         reply_parameters: { message_id: ctx.message.message_id },
       });
       return;
@@ -455,7 +455,7 @@ export function registerMediaConvert(bot: Bot) {
     const token = ctx.match[1];
     const preview = await getConversion(token, ctx.from.id);
     if (!preview) {
-      await ctx.answerCallbackQuery({ text: "این گزینه منقضی یا قبلاً استفاده شده است.", show_alert: true });
+      await ctx.answerCallbackQuery({ text: "⌛️ این گزینه مهلتش تموم شده.", show_alert: true });
       return;
     }
     if (preview.pack && !preview.packName) {
@@ -465,10 +465,10 @@ export function registerMediaConvert(bot: Bot) {
     }
     const state = await takeConversion(token, ctx.from.id);
     if (!state) {
-      await ctx.answerCallbackQuery({ text: "این گزینه منقضی یا قبلاً استفاده شده است.", show_alert: true });
+      await ctx.answerCallbackQuery({ text: "⌛️ این گزینه مهلتش تموم شده.", show_alert: true });
       return;
     }
-    await ctx.answerCallbackQuery({ text: "در حال تبدیل رسانه…" });
+    await ctx.answerCallbackQuery({ text: "🎬 در حال تبدیل…" });
     await processConversion(ctx, state);
   });
 
@@ -476,7 +476,7 @@ export function registerMediaConvert(bot: Bot) {
     const token = ctx.match[1];
     const preview = await getConversion(token, ctx.from.id);
     if (!preview?.pack) {
-      await ctx.answerCallbackQuery({ text: "این انتخاب منقضی شده است.", show_alert: true });
+      await ctx.answerCallbackQuery({ text: "⌛️ این انتخاب منقضی شده.", show_alert: true });
       return;
     }
     const format: "static" | "video" = preview.kind === "photo-sticker" ? "static" : "video";
@@ -484,20 +484,20 @@ export function registerMediaConvert(bot: Bot) {
     const choice = ctx.match[2];
     const selected = choice === "new" ? undefined : packs[Number(choice)];
     if (choice !== "new" && !selected) {
-      await ctx.answerCallbackQuery({ text: "پک انتخاب‌شده دیگر موجود نیست.", show_alert: true });
+      await ctx.answerCallbackQuery({ text: "📦 این پک دیگه نیست.", show_alert: true });
       return;
     }
     const state = await takeConversion(token, ctx.from.id);
     if (!state) {
-      await ctx.answerCallbackQuery({ text: "این انتخاب منقضی شده است.", show_alert: true });
+      await ctx.answerCallbackQuery({ text: "⌛️ این انتخاب منقضی شده.", show_alert: true });
       return;
     }
     state.packName = selected?.name;
-    await ctx.answerCallbackQuery({ text: "در حال تبدیل رسانه…" });
+    await ctx.answerCallbackQuery({ text: "🎬 در حال تبدیل…" });
     await processConversion(ctx, state);
   });
 
   bot.callbackQuery(/^c:/, async (ctx) => {
-    await ctx.answerCallbackQuery({ text: "گزینهٔ تبدیل نامعتبر است.", show_alert: true });
+    await ctx.answerCallbackQuery({ text: "❓ این گزینه دیگه کار نمی‌کنه.", show_alert: true });
   });
 }

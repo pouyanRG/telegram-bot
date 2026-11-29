@@ -9,10 +9,12 @@ import { withThinking } from "./admins";
 import { proofreadText, transcribeAudio } from "./gemini";
 import { isVoiceMode } from "./mode";
 
-const PRO_REQUIRED = "💎 ویس‌های بین ۵ تا ۱۰ دقیقه فقط برای کاربران پرو فعال است.";
-const TOO_LONG = "⏱ حداکثر مدت ویس ۱۰ دقیقه است.";
+const HTML = { parse_mode: "HTML" as const };
+
+const PRO_REQUIRED = "💎 ویس ۵ تا ۱۰ دقیقه‌ای فقط برای اعضای پرو.";
+const TOO_LONG = "⏱ ویس نباید بیشتر از ۱۰ دقیقه باشه.";
 const NOT_ACTIVE =
-  "🎙 برای تبدیل ویس به متن، اول دکمهٔ «ویس به متن» را بزن و بعد ویس را بفرست.";
+  "🎙 اول دکمهٔ ویس → متن رو بزن،\nبعد ویستو بفرست تا متنش کنم.";
 
 const chunk = (s: string, n = 4000) =>
   Array.from({ length: Math.ceil(s.length / n) }, (_, i) => s.slice(i * n, (i + 1) * n));
@@ -25,18 +27,21 @@ export async function voiceGuide(ctx: Context) {
     if (u) {
       const limit = dailyLimit(u.isPro);
       const left = Math.max(limit - (await getUsedToday(userId)), 0);
-      extra = `\n\n🎟 توکن باقی‌مانده امروز: ${left} از ${limit}${u.isPro ? " 💎" : ""}`;
+      extra = `\n\n🎟 امروز ${left} تا از ${limit} توکن داری${u.isPro ? " 💎" : ""}`;
     }
   }
   await ctx.reply(
     [
-      "🎙 یک ویس برایم بفرست تا متنش کنم و غلط‌های نگارشی‌اش را هم اصلاح کنم.",
+      "🎙 <b>ویستو بفرست تا متنش کنم</b> 😎",
+      "غلط‌های نگارشی رو هم درست می‌کنم.",
       "",
-      "▫️ کمتر از ۱ دقیقه: ۲ توکن",
-      "▫️ ۱ تا ۵ دقیقه: ۵ توکن",
-      "▫️ ۵ تا ۱۰ دقیقه: فقط اشتراک پرو 💎",
+      "⏱ کمتر از ۱ دقیقه → ۲ توکن",
+      "⏱ ۱ تا ۵ دقیقه → ۵ توکن",
+      "💎 ۵ تا ۱۰ دقیقه → فقط پرو",
+      "",
+      "👇 ویس رو همین‌جا بفرست",
     ].join("\n") + extra,
-    { reply_markup: new InlineKeyboard().text("🏠 منوی اصلی", "menu:home") }
+    { ...HTML, reply_markup: new InlineKeyboard().text("🏠 منوی اصلی", "menu:home") }
   );
 }
 
@@ -55,10 +60,10 @@ export async function handleVoice(ctx: Context) {
   // ۱) فیلترهای ارزان، قبل از هر کار پرهزینه
   if (voice.duration > VOICE.maxSeconds) return void (await reply(TOO_LONG));
   if (!voice.file_size || voice.file_size > VOICE.maxBytes) {
-    return void (await reply("📦 حجم این ویس بیش از حد مجاز است."));
+    return void (await reply("📦 حجم این ویس از حد مجاز بیشتره."));
   }
   if (voice.mime_type && voice.mime_type !== "audio/ogg") {
-    return void (await reply("فرمت این ویس پشتیبانی نمی‌شود."));
+    return void (await reply("🎙 فعلاً فقط ویس تلگرام رو می‌تونم متن کنم."));
   }
 
   // ۲) وضعیت کاربر
@@ -81,7 +86,7 @@ export async function handleVoice(ctx: Context) {
   });
   if (job.status === "duplicate") return; // تلگرام دوباره ارسال کرده
   if (job.status === "busy") {
-    return void (await reply("⏳ ویس قبلی‌ات هنوز در حال پردازش است. کمی صبر کن."));
+    return void (await reply("⏳ ویس قبلیت هنوز داره پردازش می‌شه.\nچند لحظه صبر کن."));
   }
 
   try {
@@ -90,7 +95,7 @@ export async function handleVoice(ctx: Context) {
     // ۴) دانلود و تأیید مدت واقعی
     const audio = await downloadTelegramFile(ctx.api, voice.file_id, VOICE.maxBytes);
     const realSec = oggOpusDurationSec(audio);
-    if (realSec === null) throw new UserError("این فایل یک ویس معتبر نیست.");
+    if (realSec === null) throw new UserError("🤔 این فایل یه ویس معتبر نیست.");
 
     const billedSec = Math.ceil(Math.max(voice.duration, realSec));
     const tier = pickVoiceTier(billedSec);
@@ -103,8 +108,9 @@ export async function handleVoice(ctx: Context) {
       const left = Math.max(limit - (await getUsedToday(userId)), 0);
       throw new UserError(
         [
-          `⏳ توکن کافی نداری. این ویس ${tier.cost} توکن لازم دارد و ${left} توکن باقی مانده است.`,
-          `ریست توکن‌ها: ${formatResetIn()} دیگر`,
+          `⏳ توکن این ویس ${tier.cost} تاست و تو ${left} تا داری.`,
+          "",
+          `🎟 ریست توکن‌ها: ${formatResetIn()} دیگه`,
         ].join("\n")
       );
     }
@@ -118,7 +124,7 @@ export async function handleVoice(ctx: Context) {
       if (!r.text) return r;
       return { ...r, text: await proofreadText(r.text) };
     });
-    if (!text) throw new UserError("🔇 صدای قابل‌فهمی پیدا نشد. توکن برگردانده شد.");
+    if (!text) throw new UserError("🔇 صدایی که بشه فهمید پیدا نشد.\nتوکن برگشت، دوباره بفرست.");
 
     // نشانه‌ی دوم: Gemini حدود ۳۲ توکن در ثانیه برای صدا حساب می‌کند
     if (promptTokens && promptTokens / 32 > Math.max(billedSec * 1.5, billedSec + 15)) {
@@ -127,7 +133,7 @@ export async function handleVoice(ctx: Context) {
 
     // ۷) تثبیت job؛ اگر وسط کار reap شده باشد، نتیجه تحویل داده نمی‌شود
     if (!(await finishJob(job.id, billedSec))) {
-      throw new UserError("⚠️ پردازش طولانی شد و لغو شد. توکن برگردانده شد؛ دوباره بفرست.");
+      throw new UserError("⚠️ پردازش طولانی شد و لغو شد.\nتوکن برگشت؛ دوباره بفرست.");
     }
 
     // ۸) ارسال نتیجه. از اینجا به بعد job در وضعیت done است و failJob اثری ندارد،
@@ -141,11 +147,11 @@ export async function handleVoice(ctx: Context) {
         });
       }
       await ctx.reply(
-        `🎙 ${billedSec} ثانیه • ${tier.cost} توکن • باقی‌مانده امروز: ${Math.max(limit - charge.used, 0)}`
+        `🎙 ${billedSec} ثانیه • ${tier.cost} توکن • امروز ${Math.max(limit - charge.used, 0)} توکن دیگه داری`
       );
     } catch (sendErr) {
       console.error("voice send error:", sendErr instanceof Error ? sendErr.message : "unknown");
-      await reply("⚠️ متن آماده شد ولی ارسالش ناموفق بود. توکن این ویس کسر شده است.").catch(() => {});
+      await reply("⚠️ متن آماده شد ولی ارسالش گیر کرد.\nتوکن این ویس کسر شده.").catch(() => {});
     }
   } catch (e) {
     await failJob(job.id).catch((err) => console.error("failJob error:", err));
@@ -153,7 +159,7 @@ export async function handleVoice(ctx: Context) {
       await reply(e.message);
     } else {
       console.error("voice error:", e instanceof Error ? e.message : "unknown");
-      await reply("⚠️ مشکلی پیش آمد. اگر توکنی کسر شده بود برگردانده شد. کمی بعد دوباره امتحان کن.");
+      await reply("😕 یه مشکلی پیش اومد؛ اگه توکنی کسر شده بود برگشت.\nچند لحظه دیگه دوباره امتحان کن.");
     }
   }
 }

@@ -73,20 +73,21 @@ function musicGuideText() {
   return [
     "🎵 <b>موتور هوشمند موزیک و شزم</b>",
     "",
-    "هر کدوم از این ورودی‌ها رو بفرست تا فایل صوتی اصلی رو با کیفیت بالا برات پیدا و ارسال کنم:",
-    "▫️ <b>نام آهنگ یا خواننده</b> (فارسی، خارجی، بی‌کلام)",
-    "▫️ <b>بخشی از متن شعر (Lyrics)</b> که یادته",
-    "▫️ <b>لینک آهنگ</b> (YouTube، YouTube Music، Spotify یا SoundCloud)",
-    "▫️ <b>ویس (Voice)</b> ضبط شده از محیط یا صدای خودت",
-    "▫️ <b>ویدیو</b> (مثلاً کلیپ اینستاگرام، حداکثر ۲۰ مگابایت)",
+    "هر کدوم از اینا رو بفرست، فایل MP3 اصلی رو با کیفیت بالا برات میارم:",
     "",
-    "<i>برای خروج از این بخش «🏠 منوی اصلی» را بزن.</i>",
+    "🎤 <b>نام آهنگ یا خواننده</b> (فارسی، خارجی، بی‌کلام)",
+    "📝 <b>تیکه‌ای از شعر</b> که یادته",
+    "🔗 <b>لینک آهنگ</b> (یوتیوب، یوتیوب موزیک، اسپاتیفای، ساوندکلاود)",
+    "🎙 <b>ویس</b> از محیط یا صدای خودت",
+    "🎬 <b>ویدیو</b> (کلیپ اینستا، حداکثر ۲۰ مگابایت)",
+    "",
+    "<i>خروج از این بخش: 🏠 منوی اصلی</i>",
   ].join("\n");
 }
 
 function musicGuideKeyboard() {
   return new InlineKeyboard()
-    .text("❌ انصراف", "music:cancel")
+    .text("✖️ بی‌خیال", "music:cancel")
     .text("🏠 منوی اصلی", "menu:home");
 }
 
@@ -380,7 +381,7 @@ async function assembleHlsMp3Buffer(
     for (const buf of buffers) {
       totalBytes += buf.length;
       if (totalBytes > MAX_TELEGRAM_AUDIO_URL_BYTES) {
-        throw new UserError("📦 حجم فایل صوتی بیشتر از سقف ۵۰ مگابایت تلگرام است.");
+        throw new UserError("📦 حجم فایل صوتی از ۵۰ مگابایت تلگرام بیشتره.");
       }
       chunks.push(buf);
     }
@@ -870,7 +871,7 @@ export async function* createId3RewrittenMp3Stream(
 
     total += chunk.byteLength;
     if (total > MAX_TELEGRAM_AUDIO_URL_BYTES) {
-      throw new UserError("📦 حجم فایل صوتی بیشتر از سقف ۵۰ مگابایت تلگرام است.");
+      throw new UserError("📦 حجم فایل صوتی از ۵۰ مگابایت تلگرام بیشتره.");
     }
     yield Buffer.from(chunk);
   }
@@ -883,7 +884,7 @@ export async function* createId3RewrittenMp3Stream(
     if (rest.byteLength > 0) {
       total += rest.byteLength;
       if (total > MAX_TELEGRAM_AUDIO_URL_BYTES) {
-        throw new UserError("📦 حجم فایل صوتی بیشتر از سقف ۵۰ مگابایت تلگرام است.");
+        throw new UserError("📦 حجم فایل صوتی از ۵۰ مگابایت تلگرام بیشتره.");
       }
       yield Buffer.from(rest);
     }
@@ -958,7 +959,7 @@ async function prepareAudioUpload(
 
   const contentLength = Number(response.headers.get("content-length") ?? 0);
   if (contentLength > MAX_TELEGRAM_AUDIO_URL_BYTES) {
-    throw new UserError("📦 حجم فایل صوتی بیشتر از سقف ۵۰ مگابایت تلگرام است.");
+    throw new UserError("📦 حجم فایل صوتی از ۵۰ مگابایت تلگرام بیشتره.");
   }
 
   const webStream = response.body as unknown as WebReadableStream<Uint8Array>;
@@ -986,7 +987,7 @@ async function prepareAudioUpload(
     }
   }
 
-  // وب‌ام/اوگ برای پخش بومی تلگرام بافر و ترن스코د می‌شود
+  // وب‌ام/اوگ برای پخش بومی تلگرام بافر و ترنسکد می‌شود
   if (detectedExt === "webm" || detectedExt === "ogg") {
     const chunks: Buffer[] = [];
     let totalBytes = 0;
@@ -994,7 +995,7 @@ async function prepareAudioUpload(
       for await (const part of restOfStream()) {
         totalBytes += part.length;
         if (totalBytes > MAX_TELEGRAM_AUDIO_URL_BYTES) {
-          throw new UserError("📦 حجم فایل صوتی بیشتر از سقف ۵۰ مگابایت تلگرام است.");
+          throw new UserError("📦 حجم فایل صوتی از ۵۰ مگابایت تلگرام بیشتره.");
         }
         chunks.push(part);
       }
@@ -1047,7 +1048,7 @@ function formatMp3NotFoundOutcome(track: {
       : escapeHtml(track.title);
   return {
     ok: false,
-    errorText: `⚠️ آهنگ «<b>${label}</b>» شناسایی شد، اما در حال حاضر لینک مستقیم MP3 از منبع دریافت نشد.`,
+    errorText: `🎵 <b>${label}</b> رو پیدا کردم، ولی لینک MP3‌ش باز نشد.\n👇 از این لینک گوش بده`,
     youtubeUrl: track.youtubeUrl,
   };
 }
@@ -1063,7 +1064,7 @@ async function deliverMusicResolution(
       return {
         ok: false,
         errorText:
-          "🎧 متأسفانه نتوانستم آهنگ را از روی این صدا تشخیص دهم. لطفاً بخش واضح‌تری از آهنگ (حداقل ۵ تا ۱۰ ثانیه) بفرست یا نام/بخشی از متن شعر را بنویس.",
+          "🎧 از روی این صدا نتونستم آهنگ رو بشناسم.\nبخش واضح‌تر و بلندتری (۵ تا ۱۰ ثانیه) بفرست، یا اسم آهنگ و خواننده رو بنویس.",
       };
     }
     if (resolution.reason === "mp3_not_found" && resolution.track) {
@@ -1072,7 +1073,7 @@ async function deliverMusicResolution(
     return {
       ok: false,
       errorText:
-        "🔎 آهنگی با این مشخصات پیدا نشد. لطفاً نام آهنگ، نام خواننده یا بخش دقیق‌تری از متن شعر را بفرست.",
+        "🔎 این آهنگ رو پیدا نکردم.\nاسم آهنگ، اسم خواننده یا یه تیکه از شعر رو دقیق‌تر بنویس.",
     };
   }
 
@@ -1262,7 +1263,7 @@ async function runWithSearchStatus(
   work: () => Promise<{ ok: boolean; errorText?: string; youtubeUrl?: string }>
 ) {
   const statusMsg = await ctx
-    .reply("در حال جستجو... 🎧", {
+    .reply("🎧 دارم می‌گردم…", {
       reply_parameters: { message_id: replyToId },
     })
     .catch(() => null);
@@ -1279,9 +1280,9 @@ async function runWithSearchStatus(
     }
 
     const kb = outcome.youtubeUrl
-      ? new InlineKeyboard().url("🎬 مشاهده در یوتیوب", outcome.youtubeUrl)
+      ? new InlineKeyboard().url("🎬 گوش دادن در یوتیوب", outcome.youtubeUrl)
       : undefined;
-    const text = outcome.errorText ?? "🔎 نتیجه‌ای پیدا نشد.";
+    const text = outcome.errorText ?? "🤔 چیزی پیدا نشد.";
 
     if (statusMsg && ctx.chat) {
       await ctx.api
@@ -1299,7 +1300,7 @@ async function runWithSearchStatus(
     const userMessage =
       err instanceof UserError
         ? err.message
-        : "⚠️ خطایی در پردازش موزیک رخ داد. لطفاً کمی بعد دوباره امتحان کن.";
+        : "😕 یه خطایی توی پردازش افتاد.\nچند لحظه دیگه دوباره امتحان کن.";
 
     if (!(err instanceof UserError)) {
       console.error("music handler error:", err instanceof Error ? err.message : "unknown");
@@ -1322,7 +1323,7 @@ async function ensureMusicEnabled(ctx: Context): Promise<boolean> {
   const uid = ctx.from?.id;
   if (!uid) return false;
   if ((await isFeatureEnabled("music")) || (await isAdminUser(uid))) return true;
-  await ctx.reply("⏸ قابلیت موزیک و شزم موقتاً غیرفعال است.");
+  await ctx.reply("⏸ بخش موزیک فعلاً غیرفعاله.");
   return false;
 }
 
@@ -1338,14 +1339,14 @@ export async function handleMusicText(ctx: Context): Promise<void> {
 
   const query = msg.text.trim();
   if (query.length < 2 || query.length > 600) {
-    await ctx.reply("🎵 لطفاً نام آهنگ، لینک، نام خواننده یا بخش کوتاه‌تری از متن شعر (۲ تا ۶۰۰ نویسه) بفرست.", {
+    await ctx.reply("🎵 اسم آهنگ، اسم خواننده، لینک یا یه تیکه از شعر رو بفرست (۲ تا ۶۰۰ نویسه).", {
       reply_parameters: { message_id: msg.message_id },
     });
     return;
   }
 
   if (!(await acquireMusicLock(userId))) {
-    await ctx.reply("⏳ درخواست قبلی‌ات هنوز در حال جستجو است. چند لحظه صبر کن.", {
+    await ctx.reply("⏳ جستجوی قبلیت هنوز تموم نشده؛\nچند لحظه صبر کن.", {
       reply_parameters: { message_id: msg.message_id },
     });
     return;
@@ -1377,14 +1378,14 @@ async function handleMusicMedia(
   }
 
   if (file.fileSize !== undefined && file.fileSize > MAX_MUSIC_INPUT_BYTES) {
-    await ctx.reply("📦 حجم فایل ویدیو یا صدا نباید بیشتر از ۲۰ مگابایت باشد.", {
+    await ctx.reply("📦 فایل صدا یا ویدیو نباید بیشتر از ۲۰ مگابایت باشه.", {
       reply_parameters: { message_id: msg.message_id },
     });
     return;
   }
 
   if (!(await acquireMusicLock(userId))) {
-    await ctx.reply("⏳ درخواست قبلی‌ات هنوز در حال جستجو است. چند لحظه صبر کن.", {
+    await ctx.reply("⏳ جستجوی قبلیت هنوز تموم نشده؛\nچند لحظه صبر کن.", {
       reply_parameters: { message_id: msg.message_id },
     });
     return;
@@ -1439,10 +1440,10 @@ export function registerMusic(
   });
 
   bot.callbackQuery("music:cancel", async (ctx) => {
-    await ctx.answerCallbackQuery({ text: "لغو شد" });
+    await ctx.answerCallbackQuery({ text: "✖️ لغو شد" });
     await clearMode(ctx.from.id).catch(() => {});
     await ctx.deleteMessage().catch(async () => {
-      await ctx.reply("🏠 بازگشت به منوی اصلی.", {
+      await ctx.reply("🏠 برگشتی به منوی اصلی.", {
         reply_markup: mainMenu(await isAdminUser(ctx.from.id)),
       });
     });

@@ -874,7 +874,7 @@ await test("/start منوی دکمه‌ای کامل می‌فرستد", async (
   const s = sent(await run(msg(USER_ID, "/start")));
   assert.equal(s.length, 1, q(await run(msg(USER_ID, "/start"))).join("\n"));
   const kb = JSON.stringify(kbOf(s[0]));
-  for (const label of ["ویس به متن", "موزیک و شزم", "اخبار روز", "رمزارزها", "استیکر و گیف", "ویدیو مسیج", "انتقادات و پیشنهادات", "راهنما", "تنظیمات"]) {
+  for (const label of ["ویس → متن", "این چه آهنگیه؟", "خبرهای امروز", "قیمت ارزها", "استیکر و گیف بساز", "ویدیو مسیج بساز", "نظرت چیه؟", "راهنما", "تنظیمات"]) {
     assert.ok(kb.includes(label), "دکمهٔ " + label + " نیست");
   }
 });
@@ -938,7 +938,7 @@ await test("دکمهٔ تنظیمات: ادمین وارد پنل، کاربر �
 });
 
 await test("بازخورد فقط با دکمه کار می‌کند (بدون دستور)", async () => {
-  const batch = await run(msg(USER_ID, "📮 انتقادات و پیشنهادات"));
+  const batch = await run(msg(USER_ID, "📮 نظرت چیه؟"));
   const s = sent(batch);
   assert.equal(s.length, 1);
   assert.match(textOf(s[0]), /پیشنهاد|انتقاد/);
@@ -954,7 +954,7 @@ await test("ورودی نامعتبر به دکمه‌های منو راهنما
 await test("بازگشت «🏠 منوی اصلی» منو را می‌فرستد", async () => {
   const s = sent(await run(msg(USER_ID, "🏠 منوی اصلی")));
   assert.ok(s.length >= 1);
-  assert.ok(JSON.stringify(kbOf(s[0])).includes("ویس به متن"));
+  assert.ok(JSON.stringify(kbOf(s[0])).includes("ویس → متن"));
 });
 
 await test("حالت تعمیرات: کاربر عادی مسدود، ادمین آزاد", async () => {
@@ -1036,12 +1036,12 @@ await test("موتور موزیک: دو پیام متوالی (کاور با ک�
   }));
 
   const musicUser = USER_ID + 55;
-  const enterBatch = await run(msg(musicUser, "🎵 موزیک و شزم"));
+  const enterBatch = await run(msg(musicUser, "🎵 این چه آهنگیه؟"));
   assert.match(textOf(sent(enterBatch)[0]), /موتور هوشمند موزیک و شزم/);
 
   // ── ۱) جستجوی متنی: پیام اول کاور با کپشن بولد، پیام دوم صوت بدون کپشن ──
   const searchBatch = await run(msg(musicUser, "Coldplay Viva La Vida"));
-  assert.ok(searchBatch.some((c) => c.method === "sendMessage" && textOf(c).includes("در حال جستجو")));
+  assert.ok(searchBatch.some((c) => c.method === "sendMessage" && textOf(c).includes("دارم می‌گردم")));
 
   const photoIdx = searchBatch.findIndex((c) => c.method === "sendPhoto");
   const audioIdx = searchBatch.findIndex((c) => c.method === "sendAudio");
@@ -1208,7 +1208,7 @@ await test("موتور موزیک: دو پیام متوالی (کاور با ک�
   // ── ۷) غیرفعال‌کردن قابلیت music و خروج به منوی اصلی ──
   globalThis.__settings.set("admin:feature:music", false);
   const blockedBatch = await run(msg(musicUser, "Another Song"));
-  assert.match(textOf(sent(blockedBatch)[0]), /غیرفعال است/);
+  assert.match(textOf(sent(blockedBatch)[0]), /غیرفعال/);
   globalThis.__settings.set("admin:feature:music", true);
 
   await run(msg(musicUser, "🏠 منوی اصلی"));
@@ -1228,7 +1228,7 @@ await test("موتور موزیک: منبع خراب، استریم webm و کش
   setShazamFactoryForTests(null);
   setPersianFetchForTests(null);
   setProviderFetchForTests(null);
-  await run(msg(musicUser, "🎵 موزیک و شزم"));
+  await run(msg(musicUser, "🎵 این چه آهنگیه؟"));
 
   // ۱) منبع SoundCloud (HLS): اسمبل سگمنت‌ها سمت سرور + تاریخ انتشار در کپشن
   setYoutubeSearchForTests(async () => [

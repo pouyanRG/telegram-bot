@@ -1207,7 +1207,7 @@ export function registerAdminPanel(bot: Bot) {
     await takePendingSticker(userId);
     await promptInput(
       ctx,
-      "📮 پیام، انتقاد یا پیشنهادت را در یک پیام بفرست (۱۰ تا ۲۰۰۰ نویسه):",
+      "📮 <b>نظرت چیه؟</b>\nانتقاد یا پیشنهادت رو همین‌جا بنویس (۱۰ تا ۲۰۰۰ نویسه):",
       { kind: "feedback" },
       "menu:home"
     );
@@ -1257,14 +1257,14 @@ export function registerAdminPanel(bot: Bot) {
 
     if (state.kind === "feedback") {
       if ([...text].length < 10 || [...text].length > 2000) {
-        await promptInput(ctx, "⚠️ متن باید بین ۱۰ تا ۲۰۰۰ نویسه باشد؛ دوباره بفرست:", state, state.back);
+        await promptInput(ctx, "⚠️ متن باید ۱۰ تا ۲۰۰۰ نویسه باشه؛\nدوباره بفرست:", state, state.back);
         return;
       }
       const [created] = await getDb()
         .insert(feedback)
         .values({ userId: ctx.from.id, message: text })
         .returning({ id: feedback.id });
-      await ctx.reply("✅ بازخوردت ثبت شد. ممنون از همراهی‌ات!", {
+      await ctx.reply("✅ بازخوردت ثبت شد. مرسی از وقتت! 🙏", {
         reply_markup: mainMenu(await isAdminUser(ctx.from.id)),
       });
       const recipients = await getAdminsWithPermission("feedback_manage");
