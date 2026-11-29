@@ -74,10 +74,10 @@ const HELP_USER = [
   "",
   "👇 همه‌چیز با دکمه‌های پایین صفحه باز می‌شه.",
   "",
-  "🎙 <b>ویس → متن</b>",
+  "🎙 <b></b>",
   "ویس بفرست، متنش رو با اصلاح نگارشی تحویل بگیر.",
   "",
-  "🎵 <b>این چه آهنگیه؟</b>",
+  "🎵 <b>موزیک یاب</b>",
   "اسم آهنگ، بخشی از شعر، ویس یا لینک بفرست تا فایل MP3 اصلی رو بگیری.",
   "",
   "💰 <b>قیمت ارزها</b>",
@@ -710,7 +710,7 @@ export function getBot() {
     if (userId === undefined) return;
     await resetState(ctx);
     await setCryptoCalculatorMode(userId);
-    await ctx.reply("🧮 <b>چندتا چنده؟</b>\nمقدار و نماد رو بفرست:\n<code>2.5 BTC</code> · <code>100 usdt</code>", HTML);
+    await ctx.reply("🧮 <b>🧮مقایسه دو ارز</b>\nمقدار و نماد رو بفرست:\n<code>2.5 BTC</code> · <code>100 usdt</code>", HTML);
   });
 
   bot.hears(BTN.news, async (ctx) => {
@@ -1161,7 +1161,7 @@ export function getBot() {
       const total = amount * coin.usd;
       return void (await ctx.reply(
         [
-          "🧮 <b>چندتا چنده؟</b>",
+          "🧮 <b>🧮مقایسه دو ارز</b>",
           "",
           `${amount.toLocaleString("en-US", { maximumFractionDigits: 8 })} ${escapeHtml(coin.symbol)} × $${coin.usd.toLocaleString("en-US", { maximumFractionDigits: 8 })}`,
           `= <b>$${total.toLocaleString("en-US", { maximumFractionDigits: 8 })}</b>`,

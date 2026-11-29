@@ -2,8 +2,8 @@ const DEFS = {
   help: { emoji: "❓", text: "راهنما" },
   feedback: { emoji: "📮", text: "نظرت چیه؟" },
   prices: { emoji: "💰", text: "قیمت ارزها" },
-  voice: { emoji: "🎙", text: "ویس → متن" },
-  music: { emoji: "🎵", text: "این چه آهنگیه؟" },
+  voice: { emoji: "🎙", text: "🎙ویس ⟵ متن" },
+  music: { emoji: "🎵", text: "موزیک یاب" },
   news: { emoji: "📰", text: "خبرهای امروز" },
   mediaStickers: { emoji: "🎨", text: "استیکر و گیف بساز" },
   mediaVideoNote: { emoji: "📽️", text: "ویدیو مسیج بساز" },
@@ -36,7 +36,7 @@ export const BTN = {
   cryptoTrending: "🔥 ترندها",
   cryptoPopular: "👀 محبوب‌ترین‌ها",
   cryptoUsdt: "💵 قیمت تتر",
-  cryptoCalculator: "🧮 چندتا چنده؟",
+  cryptoCalculator: "🧮مقایسه دو ارز",
 } as const;
 
 /**

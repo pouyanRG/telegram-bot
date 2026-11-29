@@ -3,7 +3,7 @@
 export const FEATURES = {
   assistant: { label: "دستیار شخصی", emoji: "🧠", limit: 10 },
   persona: { label: "شخصیت‌ها", emoji: "🎭", limit: 10 },
-  voice: { label: "ویس → متن", emoji: "🎙", limit: 5 },
+  voice: { label: "🎙ویس ⟵ متن", emoji: "🎙", limit: 5 },
   coin: { label: "قیمت ارزها", emoji: "🪙", limit: 30 },
 } as const;
 

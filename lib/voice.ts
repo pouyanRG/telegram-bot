@@ -14,7 +14,7 @@ const HTML = { parse_mode: "HTML" as const };
 const PRO_REQUIRED = "💎 ویس ۵ تا ۱۰ دقیقه‌ای فقط برای اعضای پرو.";
 const TOO_LONG = "⏱ ویس نباید بیشتر از ۱۰ دقیقه باشه.";
 const NOT_ACTIVE =
-  "🎙 اول دکمهٔ ویس → متن رو بزن،\nبعد ویستو بفرست تا متنش کنم.";
+  "🎙 اول دکمهٔ 🎙ویس ⟵ متن رو بزن،\nبعد ویستو بفرست تا متنش کنم.";
 
 const chunk = (s: string, n = 4000) =>
   Array.from({ length: Math.ceil(s.length / n) }, (_, i) => s.slice(i * n, (i + 1) * n));

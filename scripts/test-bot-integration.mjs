@@ -874,7 +874,7 @@ await test("/start منوی دکمه‌ای کامل می‌فرستد", async (
   const s = sent(await run(msg(USER_ID, "/start")));
   assert.equal(s.length, 1, q(await run(msg(USER_ID, "/start"))).join("\n"));
   const kb = JSON.stringify(kbOf(s[0]));
-  for (const label of ["ویس → متن", "این چه آهنگیه؟", "خبرهای امروز", "قیمت ارزها", "استیکر و گیف بساز", "ویدیو مسیج بساز", "نظرت چیه؟", "راهنما", "تنظیمات"]) {
+  for (const label of ["🎙ویس ⟵ متن", "موزیک یاب", "خبرهای امروز", "قیمت ارزها", "استیکر و گیف بساز", "ویدیو مسیج بساز", "نظرت چیه؟", "راهنما", "تنظیمات"]) {
     assert.ok(kb.includes(label), "دکمهٔ " + label + " نیست");
   }
 });
@@ -954,7 +954,7 @@ await test("ورودی نامعتبر به دکمه‌های منو راهنما
 await test("بازگشت «🏠 منوی اصلی» منو را می‌فرستد", async () => {
   const s = sent(await run(msg(USER_ID, "🏠 منوی اصلی")));
   assert.ok(s.length >= 1);
-  assert.ok(JSON.stringify(kbOf(s[0])).includes("ویس → متن"));
+  assert.ok(JSON.stringify(kbOf(s[0])).includes("🎙ویس ⟵ متن"));
 });
 
 await test("حالت تعمیرات: کاربر عادی مسدود، ادمین آزاد", async () => {
@@ -1036,7 +1036,7 @@ await test("موتور موزیک: دو پیام متوالی (کاور با ک�
   }));
 
   const musicUser = USER_ID + 55;
-  const enterBatch = await run(msg(musicUser, "🎵 این چه آهنگیه؟"));
+  const enterBatch = await run(msg(musicUser, "موزیک یاب"));
   assert.match(textOf(sent(enterBatch)[0]), /موتور هوشمند موزیک و شزم/);
 
   // ── ۱) جستجوی متنی: پیام اول کاور با کپشن بولد، پیام دوم صوت بدون کپشن ──
@@ -1228,7 +1228,7 @@ await test("موتور موزیک: منبع خراب، استریم webm و کش
   setShazamFactoryForTests(null);
   setPersianFetchForTests(null);
   setProviderFetchForTests(null);
-  await run(msg(musicUser, "🎵 این چه آهنگیه؟"));
+  await run(msg(musicUser, "موزیک یاب"));
 
   // ۱) منبع SoundCloud (HLS): اسمبل سگمنت‌ها سمت سرور + تاریخ انتشار در کپشن
   setYoutubeSearchForTests(async () => [
