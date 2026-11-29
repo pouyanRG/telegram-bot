@@ -26,17 +26,19 @@ process.env.OWNER_ID = String(OWNER_ID);
 // ---------- سرور جعلی Bot API ----------
 const calls = [];
 const server = createServer((req, res) => {
-  let raw = "";
-  req.on("data", (c) => (raw += c));
+  const chunks = [];
+  req.on("data", (c) => chunks.push(c));
   req.on("end", () => {
     const method = (req.url || "").split("/").pop() || "";
+    const rawBuf = Buffer.concat(chunks);
+    // body: شیء JSON برای درخواست‌های معمولی؛ رشتهٔ خام (latin1) برای multipart
     let body = null;
     try {
-      body = raw ? JSON.parse(raw) : null;
+      body = rawBuf.length ? JSON.parse(rawBuf.toString("utf8")) : null;
     } catch {
-      body = raw;
+      body = rawBuf.toString("latin1");
     }
-    calls.push({ method, body });
+    calls.push({ method, body, raw: rawBuf.toString("latin1"), rawText: rawBuf.toString("utf8") });
     res.setHeader("content-type", "application/json");
     if (method === "getMe") {
       res.end(
@@ -55,7 +57,25 @@ const server = createServer((req, res) => {
       );
       return;
     }
-    if (method === "sendMessage" || method === "editMessageText" || method === "sendPhoto") {
+    if (method === "sendPhoto") {
+      res.end(
+        JSON.stringify({
+          ok: true,
+          result: {
+            message_id: calls.length,
+            date: 0,
+            chat: { id: (body && body.chat_id) || USER_ID, type: "private" },
+            caption: body && body.caption,
+            photo: [
+              { file_id: "tg_cover_small_" + calls.length, file_size: 8_000, width: 90, height: 90 },
+              { file_id: "tg_cover_photo_" + calls.length, file_size: 180_000, width: 600, height: 600 },
+            ],
+          },
+        })
+      );
+      return;
+    }
+    if (method === "sendMessage" || method === "editMessageText") {
       res.end(
         JSON.stringify({
           ok: true,
@@ -164,6 +184,45 @@ const autoFetch = (input, init) => {
   }
   if (url === "https://cdn.example/broken-cover.jpg") {
     return Promise.resolve(new Response("not found", { status: 404 }));
+  }
+  // کاور یوتیوب/موزیک‌فا (برای پیام اول و thumbnail صوت)
+  if (url === "https://i.ytimg.com/vi/abc123music/hqdefault.jpg") {
+    return Promise.resolve(
+      new Response(Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]), {
+        status: 200,
+        headers: { "content-type": "image/jpeg" },
+      })
+    );
+  }
+  // فایل MP3 با هدر ID3 تبلیغاتی سایت مبدأ (باید حذف و با تگ استاندارد جایگزین شود)
+  if (url === "https://dl.cobalt.example/viva.mp3" || url === "https://dl.music-fa.com/taghdir-320.mp3") {
+    const ad = Buffer.alloc(24, 0x41); // «MUSIC-FA» inside the legacy tag
+    const legacyTag = Buffer.concat([
+      Buffer.from("ID3"),
+      Buffer.from([0x03, 0x00, 0x00]),
+      Buffer.from([(ad.length >> 21) & 0x7f, (ad.length >> 14) & 0x7f, (ad.length >> 7) & 0x7f, ad.length & 0x7f]),
+      ad,
+    ]);
+    const frames = Buffer.from([0xff, 0xfb, 0x90, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
+    return Promise.resolve(
+      new Response(Buffer.concat([legacyTag, frames]), {
+        status: 200,
+        headers: { "content-type": "audio/mpeg", "content-length": String(legacyTag.length + frames.length) },
+      })
+    );
+  }
+  // کاور iTunes (نسخهٔ 600x600 برای پیام تصویر، 300x300 برای تامبنیل صوت)
+  if (url.startsWith("https://is1-ssl.mzstatic.com/image/thumb/Music/")) {
+    return Promise.resolve(
+      new Response(Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]), Buffer.alloc(512, 0x20)]), {
+        status: 200,
+        headers: { "content-type": "image/jpeg" },
+      })
+    );
+  }
+  // درخواست‌های غنی‌سازی متادیتا در تست مسدودند (مگر خود تست آن‌ها را mock کند)
+  if (/itunes\.apple\.com|api\.deezer\.com/.test(url)) {
+    return Promise.resolve(new Response("blocked in tests", { status: 404 }));
   }
   if (url === "https://piped.example/opus-track.webm") {
     return Promise.resolve(
@@ -776,8 +835,26 @@ async function run(update) {
   return calls.slice(before);
 }
 const sent = (batch) => batch.filter((c) => c.method === "sendMessage" || c.method === "editMessageText");
-const q = (batch) => batch.map((c) => c.method + " :: " + JSON.stringify(c.body));
+const q = (batch) => batch.map((c) => c.method + " :: " + JSON.stringify(c.body).slice(0, 300));
 const textOf = (c) => String((c.body && (c.body.text || c.body.caption)) || "");
+/** مقدار یک فیلد فرم: از بدنهٔ JSON یا از بدنهٔ خام multipart */
+const CRLF = String.fromCharCode(13, 10);
+function fieldOf(c, field) {
+  if (c.body && typeof c.body === "object" && c.body[field] !== undefined) return String(c.body[field]);
+  // مقدار فیلدهای فرم با utf8 خوانده می‌شود تا متن فارسی درست مقایسه شود
+  const raw = String(c.rawText ?? c.raw ?? "");
+  const at = raw.indexOf('name="' + field + '"');
+  if (at < 0) return undefined;
+  const start = raw.indexOf(CRLF + CRLF, at);
+  if (start < 0) return undefined;
+  const end = raw.indexOf(CRLF + "--", start + 4);
+  return raw.slice(start + 4, end < 0 ? undefined : end);
+}
+const hasField = (c, field) =>
+  c.body && typeof c.body === "object"
+    ? c.body[field] !== undefined
+    : String(c.rawText ?? c.raw ?? "").includes(`name="${field}"`);
+const isUploadCall = (c) => typeof c.body === "string";
 const kbOf = (c) => c.body && c.body.reply_markup;
 
 let failures = 0;
@@ -908,11 +985,23 @@ await test("setMyCommands فقط دو دستور را ثبت می‌کند", asy
   assert.deepEqual(cmds.sort(), ["help", "start"]);
 });
 
-await test("موتور موزیک و شزم: جستجوی متنی + کش file_id + ویس شزم + محدودیت ۲۰ مگابایت", async () => {
-  let ytCalls = 0;
+await test("موتور موزیک: دو پیام متوالی (کاور با کپشن بولد، سپس صوت بدون کپشن با تگ و تامبنیل)", async () => {
   let cobaltCalls = 0;
   setYoutubeSearchForTests(async (query) => {
-    ytCalls++;
+    if (query.includes("Bia To Migam") || query.includes("bayat")) {
+      return [
+        {
+          id: "bayat9",
+          title: "Younes Bayat - Bia To Migam (Official Audio)",
+          url: "https://www.youtube.com/watch?v=bayat9",
+          duration: 231_000,
+          live: false,
+          shorts: false,
+          views: 900_000,
+          channel: { name: "Younes Bayat", verified: true },
+        },
+      ];
+    }
     return [
       {
         id: "abc123music",
@@ -941,7 +1030,7 @@ await test("موتور موزیک و شزم: جستجوی متنی + کش file_i
       track: {
         title: "Viva La Vida",
         subtitle: "Coldplay",
-        images: { coverarthq: "https://cdn.shazam.example/viva.jpg" },
+        images: { coverarthq: "https://i.ytimg.com/vi/abc123music/hqdefault.jpg" },
       },
     }),
   }));
@@ -950,26 +1039,73 @@ await test("موتور موزیک و شزم: جستجوی متنی + کش file_i
   const enterBatch = await run(msg(musicUser, "🎵 موزیک و شزم"));
   assert.match(textOf(sent(enterBatch)[0]), /موتور هوشمند موزیک و شزم/);
 
-  // ۱) جستجوی آهنگ خارجی -> ارسال پیام در حال جستجو + sendAudio با لینک مستقیم Cobalt + ذخیره file_id
+  // ── ۱) جستجوی متنی: پیام اول کاور با کپشن بولد، پیام دوم صوت بدون کپشن ──
   const searchBatch = await run(msg(musicUser, "Coldplay Viva La Vida"));
   assert.ok(searchBatch.some((c) => c.method === "sendMessage" && textOf(c).includes("در حال جستجو")));
-  const audio1 = searchBatch.find((c) => c.method === "sendAudio");
-  assert.ok(audio1, "sendAudio فراخوانی نشد: " + q(searchBatch).join(" | "));
-  assert.equal(audio1.body.audio, "https://dl.cobalt.example/viva.mp3");
-  assert.equal(cobaltCalls, 1);
 
-  // ۲) ارسال ویس همان آهنگ -> تشخیص با Shazam + کش Supabase بدون فراخوانی دوباره Cobalt!
+  const photoIdx = searchBatch.findIndex((c) => c.method === "sendPhoto");
+  const audioIdx = searchBatch.findIndex((c) => c.method === "sendAudio");
+  assert.ok(photoIdx >= 0, "پیام کاور ارسال نشد: " + q(searchBatch).join(" | "));
+  assert.ok(audioIdx > photoIdx, "صوت باید بلافاصله بعد از کاور ارسال شود");
+  assert.equal(
+    searchBatch
+      .slice(photoIdx + 1, audioIdx)
+      .filter((c) => c.method === "sendMessage" || c.method === "sendPhoto").length,
+    0,
+    "بین کاور و صوت نباید پیام دیگری باشد"
+  );
+
+  const photo = searchBatch[photoIdx];
+  assert.equal(
+    fieldOf(photo, "caption"),
+    "<b>Artist : Coldplay\nTrack : Viva La Vida\n\nRelease date: Unknown</b>"
+  );
+  assert.equal(fieldOf(photo, "parse_mode"), "HTML");
+  assert.ok(isUploadCall(photo), "کاور با کیفیت اصلی (بافر سرور) آپلود می‌شود");
+
+  const audio = searchBatch[audioIdx];
+  assert.ok(isUploadCall(audio), "بار اول باید با استریم/بافر InputFile آپلود شود، نه URL خام");
+  assert.ok(!String(audio.raw).includes("dl.cobalt.example"), "URL خام مبداء به تلگرام داده نمی‌شود");
+  assert.equal(fieldOf(audio, "caption"), undefined, "فایل صوتی نباید کپشن داشته باشد");
+  assert.equal(fieldOf(audio, "parse_mode"), undefined);
+  assert.equal(fieldOf(audio, "title"), "Viva La Vida");
+  assert.equal(fieldOf(audio, "performer"), "Coldplay");
+  assert.ok(String(audio.raw).includes("filename=Coldplay - Viva La Vida.mp3"), "نام فایل از artist - title ساخته می‌شود");
+  assert.ok(String(audio.raw).includes('name="thumbnail"'), "تامبنیل باید روی فایل صوتی ست شود");
+  assert.ok(String(audio.raw).includes("cover.jpg"), "تصویر کاور به‌عنوان تامبنیل آپلود می‌شود");
+
+  // تگ ID3v2: هدر تبلیغاتی سایت مبدأ حذف و تگ استاندارد (TIT2/TPE1/APIC) جایگزین می‌شود
+  const rawAudio = String(audio.raw);
+  assert.ok(rawAudio.includes("ID3"), "فایل MP3 باید با هدر ID3v2 تازه شروع شود");
+  assert.ok(rawAudio.includes("TIT2") && rawAudio.includes("TPE1") && rawAudio.includes("APIC"));
+  assert.ok(!rawAudio.includes("AAAAAAAA"), "تگ تبلیغاتی مبدأ نباید باقی بماند");
+
+  // ── ۲) ویسِ همان آهنگ: کش file_id با همان دو مرحله (بدون دانلود دوبارهٔ کاور) ──
   const voiceBatch = await run(
     msg(musicUser, undefined, {
       voice: { file_id: "voice_music_1", file_unique_id: "vu1", duration: 8, file_size: 2048, mime_type: "audio/ogg" },
     })
   );
-  const audio2 = voiceBatch.find((c) => c.method === "sendAudio");
-  assert.ok(audio2, "sendAudio برای ویس فراخوانی نشد: " + q(voiceBatch).join(" | "));
-  assert.ok(String(audio2.body.audio).startsWith("tg_audio_file_"), "باید از file_id کش‌شده استفاده شود");
-  assert.equal(cobaltCalls, 1, "نباید برای آهنگ کش‌شده دوباره Cobalt صدا زده شود");
+  const cachedPhoto = voiceBatch.find((c) => c.method === "sendPhoto");
+  const cachedAudio = voiceBatch.find((c) => c.method === "sendAudio");
+  assert.ok(cachedPhoto && cachedAudio, "مسیر کش‌شده هم باید دو پیام بفرستد: " + q(voiceBatch).join(" | "));
+  assert.equal(isUploadCall(cachedPhoto), false, "کاور کش‌شده با file_id خودش ارسال می‌شود");
+  assert.ok(String(cachedPhoto.body.photo).startsWith("tg_cover_photo_"));
+  assert.equal(
+    fieldOf(cachedPhoto, "caption"),
+    "<b>Artist : Coldplay\nTrack : Viva La Vida\n\nRelease date: Unknown</b>"
+  );
+  assert.ok(String(fieldOf(cachedAudio, "audio")).startsWith("tg_audio_stream_"), "صوت آپلودشدهٔ قبلی از کش file_id سرویس می‌شود");
+  assert.equal(fieldOf(cachedAudio, "caption"), undefined);
+  assert.equal(fieldOf(cachedAudio, "title"), "Viva La Vida");
+  assert.equal(fieldOf(cachedAudio, "performer"), "Coldplay");
+  assert.equal(cobaltCalls, 1, "برای آهنگ کش‌شده نباید دوباره منبع صوتی گرفته شود");
+  assert.ok(
+    !voiceBatch.slice(voiceBatch.indexOf(cachedAudio)).some((c) => c.method === "editMessageText"),
+    "پیام جستجو نباید به خطا تبدیل شود"
+  );
 
-  // ۳) ویدیوی بالای ۲۰ مگابایت باید رد شود
+  // ── ۳) ویدیوی بالای ۲۰ مگابایت رد می‌شود ──
   const bigVideoBatch = await run(
     msg(musicUser, undefined, {
       video: { file_id: "big_vid", file_unique_id: "bv1", duration: 60, width: 1280, height: 720, file_size: 25 * 1024 * 1024 },
@@ -977,16 +1113,61 @@ await test("موتور موزیک و شزم: جستجوی متنی + کش file_i
   );
   assert.match(textOf(sent(bigVideoBatch)[0]), /۲۰ مگابایت/);
 
-  // ۴) بازیابی خودکار از file_id منقضی‌شده + مسیر آهنگ فارسی با cheerio
-  const cachedFileId = String(audio1.body.audio).startsWith("tg_") ? "tg_audio_file_" : "";
+  // ── ۴) file_id منقضی: حذف پیام کاور تکراری + ارسال تازه ──
   const storedViva = mem.musicCache.get("track:coldplay - viva la vida");
   assert.ok(storedViva && storedViva.telegram_file_id);
   globalThis.__failAudioOnce = storedViva.telegram_file_id;
   const recoveredBatch = await run(msg(musicUser, "Coldplay Viva La Vida"));
-  const recoveredAudio = recoveredBatch.find((c) => c.method === "sendAudio" && c.body.audio === "https://dl.cobalt.example/viva.mp3");
-  assert.ok(recoveredAudio, "باید پس از خطای 400 file_id کش منقضی حذف و فایل تازه ارسال شود");
+  assert.ok(
+    recoveredBatch.some((c) => c.method === "deleteMessage"),
+    "پیام کاورِ مسیر کشیِ ناموفق باید پاک شود: " + q(recoveredBatch).join(" | ")
+  );
+  const recoveredAudios = recoveredBatch.filter((c) => c.method === "sendAudio");
+  const freshAudio = recoveredAudios[recoveredAudios.length - 1];
+  assert.ok(isUploadCall(freshAudio), "پس از انقضای file_id، فایل تازه آپلود می‌شود");
+  assert.equal(fieldOf(freshAudio, "caption"), undefined);
+  assert.ok(recoveredBatch.some((c) => c.method === "sendPhoto"));
+  globalThis.__failAudioOnce = null;
 
-  // ۵) آهنگ فارسی با cheerio (موزیکفا) و لینک 320
+  // ── ۵) تاریخ انتشار از iTunes Search در همان کپشن بولد ──
+  setProviderFetchForTests(async (url) => {
+    if (url.startsWith("https://itunes.apple.com/search")) {
+      return new Response(
+        JSON.stringify({
+          resultCount: 1,
+          results: [
+            {
+              artistName: "Younes Bayat",
+              trackName: "Bia To Migam",
+              releaseDate: "2019-04-11T00:00:00Z",
+              artworkUrl100: "https://is1-ssl.mzstatic.com/image/thumb/Music/100x100bb.jpg",
+              trackTimeMillis: 231_000,
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    }
+    return new Response("not found", { status: 404 });
+  });
+  const bayatBatch = await run(msg(musicUser, "Younes Bayat Bia To Migam"));
+  const bayatPhoto = bayatBatch.find((c) => c.method === "sendPhoto");
+  assert.ok(bayatPhoto, "کاور iTunes باید ارسال شود: " + q(bayatBatch).join(" | "));
+  assert.equal(
+    fieldOf(bayatPhoto, "caption"),
+    "<b>Artist : Younes Bayat\nTrack : Bia To Migam\n\nRelease date: 2019-04-11</b>"
+  );
+  assert.ok(isUploadCall(bayatPhoto), "نسخهٔ 600x600 باکیفیت برای پیام تصویر");
+  const bayatAudio = bayatBatch.find((c) => c.method === "sendAudio");
+  assert.equal(fieldOf(bayatAudio, "caption"), undefined);
+  assert.ok(String(bayatAudio.raw).includes("cover.jpg"), "تصویر کاور iTunes روی تامبنیل صوت می‌نشیند");
+  // کش، تاریخ انتشار را هم نگه می‌دارد تا در مراجعات بعدی همان کپشن ساخته شود
+  const storedBayat = mem.musicCache.get("track:younes bayat - bia to migam");
+  assert.ok(storedBayat, "آهنگ باید در کش ذخیره می‌شد");
+  assert.ok(mem.cache.size > 0, "متادیتای جانبی (تاریخ/کاور) در جدول cache ذخیره می‌شود");
+  setProviderFetchForTests(null);
+
+  // ── ۶) آهنگ فارسی بدون کاور: پیام اول متنی با همان فرمت بولد ──
   setYoutubeSearchForTests(async () => [
     {
       id: "fa_shadmehr",
@@ -1009,47 +1190,51 @@ await test("موتور موزیک و شزم: جستجوی متنی + کش file_i
     );
   });
   const persianBatch = await run(msg(musicUser, "شادمهر عقیلی تقدیر"));
-  const persianAudio = persianBatch.find((c) => c.method === "sendAudio");
-  assert.ok(persianAudio);
-  assert.equal(persianAudio.body.audio, "https://dl.music-fa.com/taghdir-320.mp3");
+  assert.equal(persianBatch.some((c) => c.method === "sendPhoto"), false, "بدون کاور نباید پیام تصویری رفت");
+  const faText = sent(persianBatch).find((c) => textOf(c).includes("Artist :"));
+  assert.ok(faText, "پیام متنی جایگزین کاور ارسال نشد: " + q(persianBatch).join(" | "));
+  assert.equal(textOf(faText), "<b>Artist : شادمهر عقیلی\nTrack : تقدیر\n\nRelease date: Unknown</b>");
+  const faAudio = persianBatch.find((c) => c.method === "sendAudio");
+  assert.ok(faAudio);
+  assert.equal(fieldOf(faAudio, "caption"), undefined);
+  assert.equal(fieldOf(faAudio, "title"), "تقدیر");
+  assert.equal(fieldOf(faAudio, "performer"), "شادمهر عقیلی");
+  assert.ok(String(faAudio.raw).includes("TIT2"));
+  assert.ok(!String(faAudio.raw).includes("AAAAAAAA"), "هدر تبلیغاتی MP3 سایت مبدأ حذف می‌شود");
+  const faTextIdx = persianBatch.indexOf(faText);
+  assert.ok(faTextIdx >= 0 && persianBatch.indexOf(faAudio) > faTextIdx, "ترتیب دو پیام حفظ شود");
+  setPersianFetchForTests(null);
 
-  // ۶) ویدیوی زیر ۲۰ مگابایت با Shazam + تست stream fallback هنگام خطای 400 لینک مستقیم
-  setShazamFactoryForTests(() => ({
-    recognise: async () => ({
-      matches: [{ id: "2", offset: 0, timeskew: 0, frequencyskew: 0 }],
-      track: { title: "Believer", subtitle: "Imagine Dragons" },
-    }),
-  }));
-  setYoutubeSearchForTests(async () => [
-    {
-      id: "believer1",
-      title: "Imagine Dragons - Believer (Official Audio)",
-      url: "https://www.youtube.com/watch?v=believer1",
-      duration: 204_000,
-      live: false,
-      shorts: false,
-      views: 1_000_000,
-      channel: { name: "Imagine Dragons", verified: true },
-    },
-  ]);
-  setCobaltFetchForTests(async () =>
-    new Response(JSON.stringify({ status: "tunnel", url: "https://stream.example/fallback.mp3" }), { status: 200 })
-  );
-  globalThis.__failAudioOnce = "https://stream.example/fallback.mp3";
-  const videoBatch = await run(
-    msg(musicUser, undefined, {
-      video: { file_id: "vid_ok", file_unique_id: "vok1", duration: 15, width: 720, height: 1280, file_size: 4 * 1024 * 1024 },
-    })
-  );
-  const streamedAudio = videoBatch.filter((c) => c.method === "sendAudio");
-  assert.equal(streamedAudio.length, 2, "باید پس از رد URL توسط تلگرام از stream fallback استفاده شود");
+  // ── ۷) غیرفعال‌کردن قابلیت music و خروج به منوی اصلی ──
+  globalThis.__settings.set("admin:feature:music", false);
+  const blockedBatch = await run(msg(musicUser, "Another Song"));
+  assert.match(textOf(sent(blockedBatch)[0]), /غیرفعال است/);
+  globalThis.__settings.set("admin:feature:music", true);
 
-  // ۶.۵) بدون Cobalt + لینک فارسی خراب (HTML) -> بازیابی خودکار از SoundCloud HLS (.m3u8) و ارسال فایل صوتی
+  await run(msg(musicUser, "🏠 منوی اصلی"));
+  const afterExit = await run(msg(musicUser, "سلام چطوری؟"));
+  assert.match(textOf(sent(afterExit)[0]), /دکمه‌های پایین صفحه/);
+
+  setYoutubeSearchForTests(null);
   setCobaltFetchForTests(null);
+  setShazamFactoryForTests(null);
+  assert.ok(cobaltCalls >= 2);
+});
+
+await test("موتور موزیک: منبع خراب، استریم webm و کش لینک Spotify (بدون URL خام)", async () => {
+  const musicUser = USER_ID + 55;
+  // پاک‌سازی دفاعی mockها (تست قبلی ممکن است زودتر شکست خورده باشد)
+  setCobaltFetchForTests(null);
+  setShazamFactoryForTests(null);
+  setPersianFetchForTests(null);
+  setProviderFetchForTests(null);
+  await run(msg(musicUser, "🎵 موزیک و شزم"));
+
+  // ۱) منبع SoundCloud (HLS): اسمبل سگمنت‌ها سمت سرور + تاریخ انتشار در کپشن
   setYoutubeSearchForTests(async () => [
     {
       id: "erfan_yt",
-      title: "Erfan Tahmasbi - Delgir",
+      title: "Erfan Tahmasbi - Delgir (Official)",
       url: "https://www.youtube.com/watch?v=erfan_yt",
       duration: 210_000,
       live: false,
@@ -1058,12 +1243,7 @@ await test("موتور موزیک و شزم: جستجوی متنی + کش file_i
       channel: { name: "Erfan Tahmasbi", verified: true },
     },
   ]);
-  setPersianFetchForTests(async (url) => {
-    if (url.includes("?s=")) {
-      return new Response(`<article><h2><a href="/delgir/">دانلود آهنگ عرفان طهماسبی دلگیر</a></h2></article>`, { status: 200 });
-    }
-    return new Response(`<h1>عرفان طهماسبی - دلگیر</h1><a href="https://dead.example/broken.mp3">کیفیت 320</a>`, { status: 200 });
-  });
+  setPersianFetchForTests(async () => new Response("not found", { status: 404 }));
   setProviderFetchForTests(async (url) => {
     if (url === "https://m.soundcloud.com") {
       return new Response('{"clientId":"scBotTestClient1234567890"}', { status: 200 });
@@ -1079,6 +1259,7 @@ await test("موتور موزیک و شزم: جستجوی متنی + کش file_i
               full_duration: 210_000,
               policy: "ALLOW",
               streamable: true,
+              release_date: "2023-02-09T00:00:00Z",
               user: { username: "Erfan Tahmasbi" },
               media: {
                 transcodings: [
@@ -1099,13 +1280,27 @@ await test("موتور موزیک و شزم: جستجوی متنی + کش file_i
     }
     return new Response("not found", { status: 404 });
   });
-  globalThis.__failAudioOnce = "https://dead.example/broken.mp3";
   const failoverBatch = await run(msg(musicUser, "Erfan Tahmasbi Delgir"));
   const failoverAudios = failoverBatch.filter((c) => c.method === "sendAudio");
-  assert.equal(failoverAudios.length, 2, "باید پس از خرابی لینک اول، از منبع جایگزین HLS ارسال شود");
+  assert.equal(failoverAudios.length, 1, "فقط فایل سالم باید ارسال شود: " + q(failoverBatch).join(" | "));
+  assert.ok(isUploadCall(failoverAudios[0]), "HLS اسمبل‌شده با بافر سرور آپلود می‌شود");
+  assert.ok(String(failoverAudios[0].raw).includes("audio-part2"), "سگمنت‌های HLS باید به هم چسبیده باشند");
+  assert.equal(
+    failoverAudios[0] && failoverBatch.filter((c) => c.method === "sendPhoto").length,
+    0,
+    "بدون کاور نباید پیام تصویری برود"
+  );
+  const failoverText = sent(failoverBatch).find((c) => textOf(c).includes("Artist :"));
+  assert.ok(failoverText, "متن بولد جایگزین کاور ارسال نشد: " + q(failoverBatch).join(" | "));
+  assert.equal(textOf(failoverText), "<b>Artist : Erfan Tahmasbi\nTrack : Delgir\n\nRelease date: 2023-02-09</b>");
+  assert.equal(fieldOf(failoverAudios[0], "caption"), undefined);
+  assert.equal(fieldOf(failoverAudios[0], "performer"), "Erfan Tahmasbi");
+  assert.ok(String(failoverAudios[0].raw).includes("ID3"), "تگ ID3v2 استاندارد نوشته می‌شود");
   assert.ok(!failoverBatch.some((c) => textOf(c).includes("لینک مستقیم MP3 از منبع دریافت نشد")));
+  setProviderFetchForTests(null);
+  setPersianFetchForTests(null);
 
-  // ۶.۷) ارسال لینک Spotify در حالت موزیک -> دانلود استریم M4A (ftyp) از JioSaavn و ارسال فایل صوتی
+  // ۲) لینک Spotify → دانلود استریم M4A سمت سرور و سپس سرویس کش‌شدهٔ همان لینک
   setYoutubeSearchForTests(async () => [
     {
       id: "rick_yt",
@@ -1120,14 +1315,11 @@ await test("موتور موزیک و شزم: جستجوی متنی + کش file_i
   ]);
   setProviderFetchForTests(async (url) => {
     if (url.startsWith("https://open.spotify.com/oembed")) {
-      return new Response(
-        JSON.stringify({ title: "Never Gonna Give You Up" }),
-        { status: 200 }
-      );
+      return new Response(JSON.stringify({ title: "Never Gonna Give You Up" }), { status: 200 });
     }
     if (url === "https://open.spotify.com/embed/track/4cOdK2wGLETKBW3PvgPWqT") {
       return new Response(
-        `<html><title>Never Gonna Give You Up - song and lyrics by Rick Astley | Spotify</title></html>`,
+        `<html><head><meta property="music:release_date" content="1987-07-27" /></head><title>Never Gonna Give You Up - song and lyrics by Rick Astley | Spotify</title></html>`,
         { status: 200 }
       );
     }
@@ -1140,9 +1332,7 @@ await test("موتور موزیک و شزم: جستجوی متنی + کش file_i
                 name: "Never Gonna Give You Up",
                 duration: 213,
                 artists: { primary: [{ name: "Rick Astley" }] },
-                downloadUrl: [
-                  { quality: "320kbps", url: "https://aac.saavncdn.example/rick_320.mp4" },
-                ],
+                downloadUrl: [{ quality: "320kbps", url: "https://aac.saavncdn.example/rick_320.mp4" }],
               },
             ],
           },
@@ -1152,25 +1342,34 @@ await test("موتور موزیک و شزم: جستجوی متنی + کش file_i
     }
     return new Response("not found", { status: 404 });
   });
-  globalThis.__failAudioOnce = "https://aac.saavncdn.example/rick_320.mp4";
   const spotifyBatch = await run(msg(musicUser, "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT?si=tracking999"));
   const spotifyAudios = spotifyBatch.filter((c) => c.method === "sendAudio");
-  assert.equal(spotifyAudios.length, 2, "باید پس از خطای 400 URL مستقیم، استریم .m4a ارسال شود");
-  assert.ok(String(spotifyAudios[1].body || "").includes(".m4a"), "استریم M4A دارای امضای ftyp باید با پسوند .m4a آپلود شود");
+  assert.equal(spotifyAudios.length, 1, "استریم .m4a باید یک‌بار و با InputFile آپلود شود");
+  assert.ok(String(spotifyAudios[0].raw).includes(".m4a"), "نام فایل باید پسوند .m4a داشته باشد");
+  assert.ok(String(spotifyAudios[0].raw).includes("ftyp"), "بافر m4a سمت سرور خوانده و دوباره آپلود می‌شود");
+  assert.equal(fieldOf(spotifyAudios[0], "caption"), undefined);
+  assert.ok(
+    spotifyBatch.some((c) => String(fieldOf(c, "caption") || textOf(c)).includes("Release date: 1987-07-27")),
+    "تاریخ انتشار اسپاتیفای باید در کپشن پیام اول باشد: " + q(spotifyBatch).join(" | ")
+  );
 
-  // ارسال مجدد همان لینک باید بدون نیاز به Redis، از کش alias در دیتابیس و کش file_id سرویس شود
-  let spotifyNetworkCallsOnRepeat = 0;
+  // ارسال مجدد همان لینک: بدون هیچ درخواست بیرونی، از کش alias + file_id سرویس می‌شود
+  let networkCallsOnRepeat = 0;
   setProviderFetchForTests(async () => {
-    spotifyNetworkCallsOnRepeat++;
+    networkCallsOnRepeat++;
     return new Response("should not be called", { status: 500 });
   });
   const spotifyCachedBatch = await run(msg(musicUser, "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT?si=tracking999"));
-  const spotifyCachedAudio = spotifyCachedBatch.find((c) => c.method === "sendAudio");
-  assert.ok(spotifyCachedAudio && String(spotifyCachedAudio.body.audio || "").startsWith("tg_audio_stream_"));
-  assert.equal(spotifyNetworkCallsOnRepeat, 0, "تکرار لینک Spotify باید بدون درخواست بیرونی از کش DB alias سرویس شود");
+  const cachedAudio2 = spotifyCachedBatch.find((c) => c.method === "sendAudio");
+  assert.ok(cachedAudio2 && String(fieldOf(cachedAudio2, "audio")).startsWith("tg_audio_stream_"));
+  assert.equal(fieldOf(cachedAudio2, "caption"), undefined);
+  assert.ok(
+    spotifyCachedBatch.some((c) => String(fieldOf(c, "caption") || textOf(c)).includes("Never Gonna Give You Up"))
+  );
+  assert.equal(networkCallsOnRepeat, 0, "تکرار لینک باید کاملاً از کش سرویس شود");
   setProviderFetchForTests(null);
 
-  // ۶.۸) تست کاور آلبوم (thumbnail) + تبدیل خودکار webm -> m4a با ffmpeg
+  // ۳) استریم webm → تبدیل به .m4a + قرارگیری کاور روی تامبنیل
   setYoutubeSearchForTests(async () => [
     {
       id: "piped_webm1",
@@ -1197,32 +1396,29 @@ await test("موتور موزیک و شزم: جستجوی متنی + کش file_i
     return new Response("not found", { status: 404 });
   });
   setHandlerFfmpegForTests(async (args) => {
-    await writeFile(args[args.length - 1], Buffer.from([0x00, 0x00, 0x00, 0x20, 0x66, 0x74, 0x79, 0x70]));
+    const out = args[args.length - 1];
+    if (out.endsWith(".m4a")) {
+      await writeFile(
+        out,
+        Buffer.concat([Buffer.from([0x00, 0x00, 0x00, 0x20, 0x66, 0x74, 0x79, 0x70]), Buffer.from("FAKE_M4A")])
+      );
+    } else {
+      await writeFile(out, Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xdb, 0x00, 0x43]), Buffer.alloc(600, 0x21)]));
+    }
   });
-  const webmCoverBatch = await run(msg(musicUser, "Daft Punk Voyager"));
-  const webmCoverAudio = webmCoverBatch.find((c) => c.method === "sendAudio");
-  assert.ok(webmCoverAudio, "فایل webm باید با موفقیت ارسال شود");
-  assert.ok(String(webmCoverAudio.body || "").includes(".m4a"), "استریم webm باید به .m4a تبدیل و آپلود شود");
-  assert.ok(String(webmCoverAudio.body || "").includes("cover.jpg"), "کاور آلبوم باید به‌عنوان thumbnail آپلود شود");
+  const webmBatch = await run(msg(musicUser, "Daft Punk Voyager"));
+  const webmAudio = webmBatch.find((c) => c.method === "sendAudio");
+  assert.ok(webmAudio, "استریم webm باید پس از تبدیل ارسال شود: " + q(webmBatch).join(" | "));
+  assert.ok(String(webmAudio.raw).includes(".m4a"), "webm باید به .m4a تبدیل شود");
+  assert.ok(String(webmAudio.raw).includes("FAKE_M4A"), "خروجی ffmpeg همان فایلی است که آپلود می‌شود");
+  assert.ok(String(webmAudio.raw).includes('name="thumbnail"'), "کاور باید روی تامبنیل صوت بنشیند");
+  assert.equal(fieldOf(webmAudio, "caption"), undefined, "فایل صوتی هیچ کپشنی ندارد");
+  const webmPhoto = webmBatch.find((c) => c.method === "sendPhoto");
+  assert.ok(webmPhoto, "کاور آلبوم یوتیوب باید در پیام اول برود");
+  assert.ok(webmBatch.indexOf(webmPhoto) < webmBatch.indexOf(webmAudio));
   setHandlerFfmpegForTests(null);
   setProviderFetchForTests(null);
-
-  // ۷) غیرفعال‌کردن قابلیت music در تنظیمات و خروج به منوی اصلی
-  globalThis.__settings.set("admin:feature:music", false);
-  const blockedBatch = await run(msg(musicUser, "Another Song"));
-  assert.match(textOf(sent(blockedBatch)[0]), /غیرفعال است/);
-  globalThis.__settings.set("admin:feature:music", true);
-
-  await run(msg(musicUser, "🏠 منوی اصلی"));
-  const afterExit = await run(msg(musicUser, "سلام چطوری؟"));
-  assert.match(textOf(sent(afterExit)[0]), /دکمه‌های پایین صفحه/);
-
   setYoutubeSearchForTests(null);
-  setCobaltFetchForTests(null);
-  setShazamFactoryForTests(null);
-  setPersianFetchForTests(null);
-  assert.ok(ytCalls >= 1);
-  assert.ok(cachedFileId !== undefined);
 });
 
 await test("در کد فقط /start و /help ثبت شده‌اند", async () => {

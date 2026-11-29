@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { eq, or, sql } from "drizzle-orm";
 import { getDb } from "../db";
 import { getRedis } from "../rateLimit";
@@ -12,6 +13,37 @@ const trackRedisKey = (cacheKey: string) => `music:track:${cacheKey}`;
 const ytRedisKey = (youtubeId: string) => `music:yt:${youtubeId}`;
 const queryRedisKey = (rawQuery: string) => `music:q:${buildQueryHashKey(rawQuery)}`;
 const queryDbAliasKey = (rawQuery: string) => `music_q:${buildQueryHashKey(rawQuery)}`;
+/**
+ * جدول music_cache ستون جداگانه‌ای برای تاریخ انتشار و file_id کاور ندارد؛
+ * این داده‌های جانبی سازگار با اسکیمای فعلی در جدول jsonb موجودِ `cache` ذخیره می‌شوند.
+ */
+const trackMetaDbKey = (cacheKey: string) =>
+  `music_meta:${createHash("sha256").update(cacheKey).digest("hex").slice(0, 32)}`;
+
+type MusicTrackMeta = {
+  releaseDate?: string | null;
+  coverFileId?: string | null;
+  coverThumbUrl?: string | null;
+};
+
+function coerceDateString(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 40) return null;
+  return trimmed;
+}
+
+function coerceMetaObject(value: unknown): MusicTrackMeta | null {
+  if (!value || typeof value !== "object") return null;
+  const raw = value as Record<string, unknown>;
+  const meta: MusicTrackMeta = {
+    releaseDate: coerceDateString(raw.releaseDate),
+    coverFileId: coerceDateString(raw.coverFileId),
+    coverThumbUrl: coerceDateString(raw.coverThumbUrl),
+  };
+  if (!meta.releaseDate && !meta.coverFileId && !meta.coverThumbUrl) return null;
+  return meta;
+}
 
 function parseCachedPayload(raw: unknown): CachedMusicEntry | null {
   if (!raw) return null;
@@ -43,7 +75,40 @@ function parseCachedPayload(raw: unknown): CachedMusicEntry | null {
     telegramFileId: candidate.telegramFileId,
     durationSec: typeof candidate.durationSec === "number" ? candidate.durationSec : null,
     coverUrl: candidate.coverUrl ?? null,
+    coverThumbUrl: typeof candidate.coverThumbUrl === "string" ? candidate.coverThumbUrl : null,
+    coverFileId: typeof candidate.coverFileId === "string" ? candidate.coverFileId : null,
+    releaseDate: coerceDateString(candidate.releaseDate),
   };
+}
+
+async function loadTrackMeta(cacheKey: string): Promise<MusicTrackMeta | null> {
+  try {
+    const [row] = await getDb()
+      .select()
+      .from(cache)
+      .where(eq(cache.key, trackMetaDbKey(cacheKey)))
+      .limit(1);
+    return coerceMetaObject(row?.data);
+  } catch (err) {
+    console.warn("music meta lookup error:", err instanceof Error ? err.message : "unknown");
+    return null;
+  }
+}
+
+async function saveTrackMeta(cacheKey: string, meta: MusicTrackMeta): Promise<void> {
+  const payload = coerceMetaObject(meta);
+  if (!payload) return;
+  try {
+    await getDb()
+      .insert(cache)
+      .values({ key: trackMetaDbKey(cacheKey), data: payload })
+      .onConflictDoUpdate({
+        target: cache.key,
+        set: { data: payload, updatedAt: new Date() },
+      });
+  } catch (err) {
+    console.warn("music meta save error:", err instanceof Error ? err.message : "unknown");
+  }
 }
 
 async function warmRedis(entry: CachedMusicEntry, rawQuery?: string) {
@@ -146,6 +211,7 @@ export async function lookupMusicCache(params: {
     const [row] = await db.select().from(musicCache).where(condition).limit(1);
     if (!row || !row.telegramFileId) return null;
 
+    const meta = await loadTrackMeta(row.cacheKey);
     const entry: CachedMusicEntry = {
       cacheKey: row.cacheKey,
       title: row.title,
@@ -157,6 +223,9 @@ export async function lookupMusicCache(params: {
       telegramFileId: row.telegramFileId,
       durationSec: row.durationSec,
       coverUrl: row.coverUrl,
+      coverThumbUrl: meta?.coverThumbUrl ?? null,
+      coverFileId: meta?.coverFileId ?? null,
+      releaseDate: meta?.releaseDate ?? null,
     };
 
     // Warm Upstash Redis for sub-second future hits
@@ -223,6 +292,12 @@ export async function saveMusicCache(
     console.error("music db save error:", err instanceof Error ? err.message : "unknown");
   }
 
+  await saveTrackMeta(entry.cacheKey, {
+    releaseDate: entry.releaseDate ?? null,
+    coverFileId: entry.coverFileId ?? null,
+    coverThumbUrl: entry.coverThumbUrl ?? null,
+  });
+
   if (rawQuery?.trim()) {
     try {
       const aliasKey = queryDbAliasKey(rawQuery);
@@ -249,6 +324,7 @@ export async function invalidateMusicCache(
 ) {
   try {
     await getDb().delete(musicCache).where(eq(musicCache.cacheKey, cacheKey));
+    await getDb().delete(cache).where(eq(cache.key, trackMetaDbKey(cacheKey)));
     if (rawQuery?.trim()) {
       await getDb().delete(cache).where(eq(cache.key, queryDbAliasKey(rawQuery)));
     }

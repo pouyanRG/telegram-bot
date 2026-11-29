@@ -5,8 +5,10 @@ import {
   isPersianText,
   isSafeHttpUrl,
   normalizeMusicText,
+  normalizeReleaseDate,
   parseArtistAndTitle,
   resolvePersianArtistAlias,
+  toSmallCoverUrl,
   type SourcedMp3,
 } from "./types";
 
@@ -331,6 +333,23 @@ export function parseMusicFaPostHtml(html: string, postUrl: string): SourcedMp3 
     }
   }
 
+  // تاریخ انتشار: تگ استاندارد وردپرس و در صورت نبود، متن «تاریخ انتشار» صفحه
+  const rawPublished =
+    $('meta[property="article:published_time"]').attr("content")?.trim() ||
+    $('meta[property="article:modified_time"]').attr("content")?.trim() ||
+    $('time[datetime]').attr("datetime")?.trim() ||
+    "";
+  const metaReleaseDate =
+    normalizeReleaseDate(rawPublished) ||
+    normalizeReleaseDate(
+      html
+        .match(
+          /(?:تاریخ\s*(?:انتشار|ارسال)|publication\s*date)[^0-9]{0,24}(\d{4})[\/-](\d{1,2})[\/-](\d{1,2})/i
+        )
+        ?.slice(1, 4)
+        .join("-") ?? ""
+    );
+
   return {
     mp3Url: best.url,
     source: "persian",
@@ -340,11 +359,15 @@ export function parseMusicFaPostHtml(html: string, postUrl: string): SourcedMp3 
     artist:
       parsedMeta?.artist && parsedMeta.artist !== "Unknown Artist" ? parsedMeta.artist : undefined,
     coverUrl,
+    coverThumbUrl: toSmallCoverUrl(coverUrl),
+    releaseDate: metaReleaseDate,
   };
 }
 
 type WpRestPost = {
   link?: string;
+  date?: string;
+  modified?: string;
   title?: { rendered?: string };
   content?: { rendered?: string };
 };
@@ -353,7 +376,7 @@ export async function searchSingleSiteWpRest(
   baseUrl: string,
   query: string
 ): Promise<SourcedMp3 | null> {
-  const apiUrl = `${baseUrl}/wp-json/wp/v2/posts?search=${encodeURIComponent(query)}&per_page=5&_fields=link,title,content`;
+  const apiUrl = `${baseUrl}/wp-json/wp/v2/posts?search=${encodeURIComponent(query)}&per_page=5&_fields=link,date,modified,title,content`;
   if (!isSafeHttpUrl(apiUrl)) return null;
 
   const doFetch: FetchLike = _fetchOverride ?? ((u, init) => fetch(u, init));
@@ -385,17 +408,31 @@ export async function searchSingleSiteWpRest(
       .filter((x): x is NonNullable<typeof x> => Boolean(x))
       .sort((a, b) => b.score - a.score);
 
+    // فیلد date در WP REST API تاریخ انتشار را به فرمت ISO برمی‌گرداند
     for (const item of scored.slice(0, 2)) {
+      const itemReleaseDate =
+        normalizeReleaseDate(item.post.date) ?? normalizeReleaseDate(item.post.modified);
+      const wpReleaseDate = itemReleaseDate;
       const renderedContent = item.post.content?.rendered ?? "";
       if (renderedContent.includes(".mp3") || renderedContent.includes(".m4a")) {
         const syntheticHtml = `<html><body><h1>${item.rawTitle}</h1><article>${renderedContent}</article></body></html>`;
         const directHit = parseMusicFaPostHtml(syntheticHtml, item.link);
-        if (directHit) return directHit;
+        if (directHit) {
+          return {
+            ...directHit,
+            releaseDate: directHit.releaseDate ?? itemReleaseDate ?? wpReleaseDate,
+          };
+        }
       }
       const postPage = await fetchHtml(item.link);
       if (postPage) {
         const parsed = parseMusicFaPostHtml(postPage.html, postPage.finalUrl);
-        if (parsed) return parsed;
+        if (parsed) {
+          return {
+            ...parsed,
+            releaseDate: parsed.releaseDate ?? itemReleaseDate ?? wpReleaseDate,
+          };
+        }
       }
     }
   } catch {
