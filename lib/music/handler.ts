@@ -19,15 +19,21 @@ import {
   resolveMusicFromText,
   type MusicResolution,
 } from "./pipeline";
+import { resolveMultiProviderAudio } from "./providers";
 import {
   isSafeHttpUrl,
   MAX_MUSIC_INPUT_BYTES,
   MAX_TELEGRAM_AUDIO_URL_BYTES,
+  type SourcedMp3,
 } from "./types";
 
 const HTML = { parse_mode: "HTML" as const };
 const STREAM_FALLBACK_TIMEOUT_MS = 25_000;
 const LOCK_TTL_SEC = 45;
+const MAX_HLS_SEGMENTS = 120;
+
+const DEFAULT_AUDIO_FETCH_UA =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
 
 const localLocks = new Set<number>();
 
@@ -93,39 +99,216 @@ function buildAudioCaption(artist: string, title: string, quality?: string) {
   return `🎵 <b>${displayArtist}${escapeHtml(title)}</b>${badge}`;
 }
 
-function safeAudioFilename(artist: string, title: string) {
+function safeAudioFilename(artist: string, title: string, ext: "mp3" | "m4a" = "mp3") {
   const raw = artist && artist !== "Unknown Artist" ? `${artist} - ${title}` : title;
   const cleaned = raw
     .replace(/[<>:"/\\|?*\u0000-\u001f]+/g, " ")
     .replace(/\s+/g, " ")
     .trim()
     .slice(0, 80);
-  return `${cleaned || "track"}.mp3`;
+  return `${cleaned || "track"}.${ext}`;
+}
+
+function isHlsPlaylistUrl(url: string): boolean {
+  try {
+    return /\.m3u8$/i.test(new URL(url).pathname);
+  } catch {
+    return /\.m3u8(?:$|\?)/i.test(url);
+  }
+}
+
+function isBogusUpstreamPayload(firstChunk: Uint8Array, contentType: string): boolean {
+  if (firstChunk.length === 0) return true;
+  if (
+    contentType.includes("text/html") ||
+    contentType.includes("application/xhtml") ||
+    contentType.includes("application/json")
+  ) {
+    return true;
+  }
+
+  const headAscii = Buffer.from(firstChunk.subarray(0, Math.min(firstChunk.length, 256)))
+    .toString("utf8")
+    .trimStart()
+    .toLowerCase();
+
+  if (
+    headAscii.startsWith("<!doctype") ||
+    headAscii.startsWith("<html") ||
+    headAscii.startsWith("<head") ||
+    headAscii.startsWith("<body") ||
+    headAscii.startsWith('{"error"') ||
+    headAscii.startsWith('{"status":"error"') ||
+    headAscii.startsWith('{"success":false')
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+function detectAudioContainerExt(
+  firstChunk: Uint8Array,
+  contentType: string,
+  fallback?: "mp3" | "m4a"
+): "mp3" | "m4a" {
+  if (
+    firstChunk.length >= 8 &&
+    firstChunk[4] === 0x66 && // f
+    firstChunk[5] === 0x74 && // t
+    firstChunk[6] === 0x79 && // y
+    firstChunk[7] === 0x70 // p
+  ) {
+    return "m4a";
+  }
+  if (
+    firstChunk.length >= 3 &&
+    firstChunk[0] === 0x49 && // I
+    firstChunk[1] === 0x44 && // D
+    firstChunk[2] === 0x33 // 3
+  ) {
+    return "mp3";
+  }
+  if (firstChunk.length >= 2 && firstChunk[0] === 0xff && (firstChunk[1] & 0xe0) === 0xe0) {
+    return "mp3";
+  }
+  if (contentType.includes("audio/mp4") || contentType.includes("audio/x-m4a")) {
+    return "m4a";
+  }
+  if (contentType.includes("audio/mpeg") || contentType.includes("audio/mp3")) {
+    return "mp3";
+  }
+  return fallback ?? "mp3";
+}
+
+async function assembleHlsMp3Buffer(
+  playlistUrl: string,
+  customHeaders?: Record<string, string>
+): Promise<Buffer> {
+  if (!isSafeHttpUrl(playlistUrl)) {
+    throw new Error("Unsafe HLS playlist URL");
+  }
+
+  const headers: Record<string, string> = {
+    "User-Agent": DEFAULT_AUDIO_FETCH_UA,
+    ...(customHeaders ?? {}),
+  };
+
+  const playlistRes = await fetch(playlistUrl, {
+    redirect: "follow",
+    headers,
+    signal: AbortSignal.timeout(8_000),
+  });
+  if (!playlistRes.ok) {
+    throw new Error(`HLS playlist fetch failed (${playlistRes.status})`);
+  }
+
+  const playlistText = await playlistRes.text();
+  const segmentUrls: string[] = [];
+
+  for (const rawLine of playlistText.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (line.startsWith("#EXT-X-MAP:")) {
+      const uriMatch = line.match(/URI="([^"]+)"/i);
+      if (uriMatch?.[1]) {
+        const mapUrl = new URL(uriMatch[1], playlistUrl).toString();
+        if (!isSafeHttpUrl(mapUrl)) throw new Error("Unsafe HLS map segment URL");
+        segmentUrls.push(mapUrl);
+      }
+      continue;
+    }
+    if (line.startsWith("#")) continue;
+
+    const resolvedSeg = new URL(line, playlistUrl).toString();
+    if (!isSafeHttpUrl(resolvedSeg)) {
+      throw new Error("Unsafe HLS segment URL");
+    }
+    segmentUrls.push(resolvedSeg);
+    if (segmentUrls.length >= MAX_HLS_SEGMENTS) break;
+  }
+
+  if (segmentUrls.length === 0) {
+    throw new Error("HLS playlist contained no audio segments");
+  }
+
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+  const batchSize = 6;
+
+  for (let i = 0; i < segmentUrls.length; i += batchSize) {
+    const slice = segmentUrls.slice(i, i + batchSize);
+    const buffers = await Promise.all(
+      slice.map(async (segUrl) => {
+        const r = await fetch(segUrl, {
+          redirect: "follow",
+          headers,
+          signal: AbortSignal.timeout(8_000),
+        });
+        if (!r.ok) throw new Error(`HLS segment HTTP ${r.status}`);
+        return Buffer.from(await r.arrayBuffer());
+      })
+    );
+
+    for (const buf of buffers) {
+      totalBytes += buf.length;
+      if (totalBytes > MAX_TELEGRAM_AUDIO_URL_BYTES) {
+        throw new UserError("📦 حجم فایل صوتی بیشتر از سقف ۵۰ مگابایت تلگرام است.");
+      }
+      chunks.push(buf);
+    }
+  }
+
+  const combined = Buffer.concat(chunks, totalBytes);
+  if (combined.length === 0) {
+    throw new Error("Empty HLS audio stream");
+  }
+  return combined;
 }
 
 async function streamUrlToTelegramAudio(
   ctx: Context,
-  mp3Url: string,
+  candidate: SourcedMp3,
   meta: { title: string; artist: string; durationSec?: number; caption: string; replyToId: number }
 ) {
+  const mp3Url = candidate.mp3Url;
   if (!isSafeHttpUrl(mp3Url)) {
     throw new Error("Unsafe MP3 URL");
   }
+
+  if (isHlsPlaylistUrl(mp3Url)) {
+    const hlsBuffer = await assembleHlsMp3Buffer(mp3Url, candidate.requestHeaders);
+    const hlsFile = new InputFile(
+      hlsBuffer,
+      safeAudioFilename(meta.artist, meta.title, "mp3")
+    );
+    return await ctx.replyWithAudio(hlsFile, {
+      title: meta.title.slice(0, 64),
+      performer: meta.artist !== "Unknown Artist" ? meta.artist.slice(0, 64) : undefined,
+      duration: meta.durationSec,
+      caption: meta.caption,
+      parse_mode: "HTML",
+      reply_parameters: { message_id: meta.replyToId },
+    });
+  }
+
+  const headers: Record<string, string> = {
+    "User-Agent": DEFAULT_AUDIO_FETCH_UA,
+    ...(candidate.requestHeaders ?? {}),
+  };
+
   const response = await fetch(mp3Url, {
     redirect: "follow",
     signal: AbortSignal.timeout(STREAM_FALLBACK_TIMEOUT_MS),
-    headers: {
-      "User-Agent":
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-    },
+    headers,
   });
   if (!response.ok || !response.body) {
     throw new Error(`Stream fetch failed (${response.status})`);
   }
 
   const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
-  if (contentType.includes("text/html")) {
-    throw new Error("Upstream returned HTML instead of audio");
+  if (contentType.includes("text/html") || contentType.includes("application/json")) {
+    throw new Error(`Upstream returned non-audio (${contentType})`);
   }
 
   const contentLength = Number(response.headers.get("content-length") ?? 0);
@@ -133,9 +316,41 @@ async function streamUrlToTelegramAudio(
     throw new UserError("📦 حجم فایل صوتی بیشتر از سقف ۵۰ مگابایت تلگرام است.");
   }
 
+  const webStream = response.body as unknown as WebReadableStream<Uint8Array>;
+  const reader = webStream.getReader();
+  const firstRead = await reader.read();
+
+  if (firstRead.done || !firstRead.value || isBogusUpstreamPayload(firstRead.value, contentType)) {
+    await reader.cancel().catch(() => {});
+    throw new Error("Upstream returned empty or HTML/error payload instead of audio");
+  }
+
+  const firstChunk = firstRead.value;
+  const detectedExt = detectAudioContainerExt(firstChunk, contentType, candidate.fileExtension);
+
+  async function* audioChunkGenerator() {
+    let transferred = firstChunk.byteLength;
+    yield Buffer.from(firstChunk);
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          transferred += value.byteLength;
+          if (transferred > MAX_TELEGRAM_AUDIO_URL_BYTES) {
+            throw new UserError("📦 حجم فایل صوتی بیشتر از سقف ۵۰ مگابایت تلگرام است.");
+          }
+          yield Buffer.from(value);
+        }
+      }
+    } finally {
+      reader.releaseLock();
+    }
+  }
+
   const streamFile = new InputFile(
-    Readable.fromWeb(response.body as unknown as WebReadableStream<Uint8Array>),
-    safeAudioFilename(meta.artist, meta.title)
+    Readable.from(audioChunkGenerator()),
+    safeAudioFilename(meta.artist, meta.title, detectedExt)
   );
 
   return await ctx.replyWithAudio(streamFile, {
@@ -146,6 +361,59 @@ async function streamUrlToTelegramAudio(
     parse_mode: "HTML",
     reply_parameters: { message_id: meta.replyToId },
   });
+}
+
+async function sendSingleAudioCandidate(
+  ctx: Context,
+  candidate: SourcedMp3,
+  meta: { title: string; artist: string; durationSec?: number; replyToId: number }
+) {
+  const caption = buildAudioCaption(meta.artist, meta.title, candidate.qualityLabel);
+  const directAllowed = !candidate.preferStreamUpload && !isHlsPlaylistUrl(candidate.mp3Url);
+
+  if (directAllowed) {
+    try {
+      return await ctx.replyWithAudio(candidate.mp3Url, {
+        title: meta.title.slice(0, 64),
+        performer: meta.artist !== "Unknown Artist" ? meta.artist.slice(0, 64) : undefined,
+        duration: meta.durationSec,
+        caption,
+        parse_mode: "HTML",
+        reply_parameters: { message_id: meta.replyToId },
+      });
+    } catch (err) {
+      if (
+        !(err instanceof GrammyError) ||
+        err.error_code === 401 ||
+        err.error_code === 403 ||
+        err.error_code === 429
+      ) {
+        throw err;
+      }
+      // Fall through to server-side stream upload (handles Referer/IP-bound CDNs & >20MB direct URL limit)
+    }
+  }
+
+  return await streamUrlToTelegramAudio(ctx, candidate, {
+    ...meta,
+    caption,
+  });
+}
+
+function formatMp3NotFoundOutcome(track: {
+  artist: string;
+  title: string;
+  youtubeUrl?: string;
+}): { ok: false; errorText: string; youtubeUrl?: string } {
+  const label =
+    track.artist !== "Unknown Artist"
+      ? `${escapeHtml(track.artist)} - ${escapeHtml(track.title)}`
+      : escapeHtml(track.title);
+  return {
+    ok: false,
+    errorText: `⚠️ آهنگ «<b>${label}</b>» شناسایی شد، اما در حال حاضر لینک مستقیم MP3 از منبع دریافت نشد.`,
+    youtubeUrl: track.youtubeUrl,
+  };
 }
 
 async function deliverMusicResolution(
@@ -163,15 +431,7 @@ async function deliverMusicResolution(
       };
     }
     if (resolution.reason === "mp3_not_found" && resolution.track) {
-      const label =
-        resolution.track.artist !== "Unknown Artist"
-          ? `${escapeHtml(resolution.track.artist)} - ${escapeHtml(resolution.track.title)}`
-          : escapeHtml(resolution.track.title);
-      return {
-        ok: false,
-        errorText: `⚠️ آهنگ «<b>${label}</b>» شناسایی شد، اما در حال حاضر لینک مستقیم MP3 از منبع دریافت نشد.`,
-        youtubeUrl: resolution.track.youtubeUrl,
-      };
+      return formatMp3NotFoundOutcome(resolution.track);
     }
     return {
       ok: false,
@@ -206,33 +466,55 @@ async function deliverMusicResolution(
   }
 
   // resolution.kind === "sourced"
-  const { track, mp3, rawQuery } = resolution;
-  const caption = buildAudioCaption(track.artist, track.title, mp3.qualityLabel);
+  const { track, mp3, fallbacks, rawQuery } = resolution;
+  const candidateQueue: SourcedMp3[] = [mp3, ...(fallbacks ?? [])];
+  let lazyFallbacksLoaded = Boolean(fallbacks && fallbacks.length > 0);
 
-  let sent;
-  try {
-    // Pass direct MP3 URL to grammY so Telegram downloads directly (zero Vercel disk/RAM)
-    sent = await ctx.replyWithAudio(mp3.mp3Url, {
-      title: track.title.slice(0, 64),
-      performer: track.artist !== "Unknown Artist" ? track.artist.slice(0, 64) : undefined,
-      duration: track.durationSec,
-      caption,
-      parse_mode: "HTML",
-      reply_parameters: { message_id: replyToId },
-    });
-  } catch (err) {
-    if (err instanceof GrammyError && err.error_code === 400) {
-      // Fallback: stream directly through HTTP without buffering or saving to disk
-      sent = await streamUrlToTelegramAudio(ctx, mp3.mp3Url, {
+  let sent = null;
+  let deliveredSource: SourcedMp3 = mp3;
+  let idx = 0;
+
+  while (idx < candidateQueue.length) {
+    const current = candidateQueue[idx++];
+    try {
+      sent = await sendSingleAudioCandidate(ctx, current, {
         title: track.title,
         artist: track.artist,
-        durationSec: track.durationSec,
-        caption,
+        durationSec: track.durationSec ?? current.durationSec,
         replyToId,
       });
-    } else {
-      throw err;
+      deliveredSource = current;
+      break;
+    } catch (err) {
+      if (err instanceof UserError) throw err;
+      if (
+        err instanceof GrammyError &&
+        (err.error_code === 401 || err.error_code === 403 || err.error_code === 429)
+      ) {
+        throw err;
+      }
+      console.warn(
+        `music candidate delivery failed (${current.source}):`,
+        err instanceof Error ? err.message : "unknown"
+      );
+
+      // If primary persian/cobalt link was dead (404/403), lazily load multi-provider fallbacks
+      if (!lazyFallbacksLoaded && idx >= candidateQueue.length) {
+        lazyFallbacksLoaded = true;
+        const extra = await resolveMultiProviderAudio(track, { rawQuery }).catch(() => null);
+        if (extra) {
+          for (const item of [extra.primary, ...extra.fallbacks]) {
+            if (!candidateQueue.some((c) => c.mp3Url === item.mp3Url)) {
+              candidateQueue.push(item);
+            }
+          }
+        }
+      }
     }
+  }
+
+  if (!sent) {
+    return formatMp3NotFoundOutcome(track);
   }
 
   const telegramFileId = sent.audio?.file_id;
@@ -242,13 +524,13 @@ async function deliverMusicResolution(
         cacheKey: track.cacheKey,
         title: track.title,
         artist: track.artist,
-        source: mp3.source,
+        source: deliveredSource.source,
         youtubeId: track.youtubeId ?? null,
         youtubeUrl: track.youtubeUrl ?? null,
-        mp3Url: mp3.mp3Url,
+        mp3Url: deliveredSource.mp3Url,
         telegramFileId,
-        durationSec: sent.audio?.duration ?? track.durationSec ?? null,
-        coverUrl: track.coverUrl ?? null,
+        durationSec: sent.audio?.duration ?? track.durationSec ?? deliveredSource.durationSec ?? null,
+        coverUrl: track.coverUrl ?? deliveredSource.coverUrl ?? null,
       },
       rawQuery
     );

@@ -10,6 +10,7 @@
  * اجرا: npm run test:music
  */
 import assert from "node:assert/strict";
+import { createCipheriv, randomBytes } from "node:crypto";
 import { mkdtempSync, existsSync, rmSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -26,6 +27,7 @@ await writeFile(
     `export * from ${JSON.stringify(join(root, "lib/music/types"))};`,
     `export * from ${JSON.stringify(join(root, "lib/music/persian"))};`,
     `export * from ${JSON.stringify(join(root, "lib/music/cobalt"))};`,
+    `export * from ${JSON.stringify(join(root, "lib/music/providers"))};`,
     `export * from ${JSON.stringify(join(root, "lib/music/youtube"))};`,
     `export * from ${JSON.stringify(join(root, "lib/music/shazam"))};`,
     `export * from ${JSON.stringify(join(root, "lib/music/cache"))};`,
@@ -476,6 +478,224 @@ await test("cache & pipeline: کش دولایه Redis + Supabase، مسیر فا
   m.setYoutubeSearchForTests(null);
   m.setPersianFetchForTests(null);
   m.setCobaltFetchForTests(null);
+  m.setRedisForTests(undefined);
+  m.setDbForTests(null);
+});
+
+await test("persian redirect & finglish: رفع باگ ریدایرکت www و تشخیص خوانندگان ایرانی لاتین در شزم", async () => {
+  // Links with www.music-fa.com when baseUrl was https://music-fa.com must NOT be dropped
+  const redirectedSearchHtml = `
+    <html><body>
+      <article><h2><a href="https://www.music-fa.com/download-song/mohsen-yeganeh-behet-ghol-midam/">دانلود آهنگ محسن یگانه بهت قول میدم</a></h2></article>
+    </body></html>
+  `;
+  const redirectedCandidates = m.parseMusicFaSearchHtml(
+    redirectedSearchHtml,
+    "https://music-fa.com",
+    "محسن یگانه Behet Ghol Midam"
+  );
+  assert.equal(redirectedCandidates.length, 1);
+  assert.equal(
+    redirectedCandidates[0].url,
+    "https://www.music-fa.com/download-song/mohsen-yeganeh-behet-ghol-midam/"
+  );
+
+  // Finglish / Shazam Latin artist recognition & Persian query builder
+  assert.equal(m.resolvePersianArtistAlias("Mohsen Yeganeh"), "محسن یگانه");
+  assert.equal(m.resolvePersianArtistAlias("Erfan Tahmasbi"), "عرفان طهماسبی");
+  assert.equal(m.isLikelyPersianTrack("Mohsen Yeganeh", "Behet Ghol Midam"), true);
+  assert.equal(m.isLikelyPersianTrack("Coldplay", "Yellow"), false);
+
+  const builtQueries = m.buildPersianSearchQueries({
+    artist: "Mohsen Yeganeh",
+    title: "Behet Ghol Midam",
+  });
+  assert.ok(builtQueries.some((q) => q.includes("محسن یگانه")));
+});
+
+await test("zero-config multi-provider: استخراج مستقیم MP3 از SaveTube، SoundCloud و JioSaavn بدون Cobalt", async () => {
+  const redis = createMockRedis();
+  const db = createMockDb();
+  m.setRedisForTests(redis);
+  m.setDbForTests(db);
+  m.setCobaltFetchForTests(null); // Simulate zero-config Vercel where COBALT_API_URL is unset!
+
+  // Helper to encrypt SaveTube AES-128-CBC payload
+  const encryptSaveTube = (obj) => {
+    const iv = randomBytes(16);
+    const key = Buffer.from("C5D58EF67A7584E4A29F6C35BBC4EB12", "hex");
+    const cipher = createCipheriv("aes-128-cbc", key, iv);
+    const enc = Buffer.concat([cipher.update(JSON.stringify(obj), "utf8"), cipher.final()]);
+    return Buffer.concat([iv, enc]).toString("base64");
+  };
+
+  // 1) Foreign song via SaveTube 320kbps MP3 + SoundCloud fallback
+  m.setYoutubeSearchForTests(async () => [
+    {
+      id: "dQw4w9WgXcQ",
+      title: "Daft Punk - Instant Crush (Official Audio)",
+      url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+      duration: 337_000,
+      live: false,
+      shorts: false,
+      views: 10_000_000,
+      channel: { name: "Daft Punk", verified: true },
+      music: [{ title: "Instant Crush", artist: "Daft Punk" }],
+    },
+  ]);
+
+  m.setProviderFetchForTests(async (url, init) => {
+    if (url === "https://media.savetube.vip/api/random-cdn") {
+      return new Response(JSON.stringify({ cdn: "cdn51.savetube.su" }), { status: 200 });
+    }
+    if (url === "https://cdn51.savetube.su/v2/info") {
+      return new Response(
+        JSON.stringify({
+          data: encryptSaveTube({ key: "st_key_daft", title: "Instant Crush", duration: 337 }),
+        }),
+        { status: 200 }
+      );
+    }
+    if (url === "https://cdn51.savetube.su/download") {
+      const body = JSON.parse(String(init?.body || "{}"));
+      if (body.quality === "320") {
+        return new Response(
+          JSON.stringify({ data: { downloadUrl: "https://cdn51.savetube.su/dl/instant-crush-320.mp3" } }),
+          { status: 200 }
+        );
+      }
+    }
+    if (url === "https://m.soundcloud.com") {
+      return new Response('<html><script>window.__sc={"clientId":"scClient1234567890abcdef"}</script></html>', {
+        status: 200,
+      });
+    }
+    if (url.startsWith("https://api-v2.soundcloud.com/search/tracks")) {
+      return new Response(
+        JSON.stringify({
+          collection: [
+            // 30-second SNIP preview must be ignored!
+            {
+              id: 1,
+              title: "Daft Punk - Instant Crush",
+              duration: 30_000,
+              full_duration: 337_000,
+              policy: "SNIP",
+              streamable: true,
+              media: {
+                transcodings: [
+                  {
+                    url: "https://api-v2.soundcloud.com/media/snip",
+                    snipped: true,
+                    format: { protocol: "progressive", mime_type: "audio/mpeg" },
+                  },
+                ],
+              },
+            },
+            // Full progressive MP3 track
+            {
+              id: 2,
+              title: "Daft Punk - Instant Crush",
+              duration: 337_000,
+              full_duration: 337_000,
+              policy: "ALLOW",
+              streamable: true,
+              track_authorization: "tok_sc_1",
+              user: { username: "Daft Punk" },
+              media: {
+                transcodings: [
+                  {
+                    url: "https://api-v2.soundcloud.com/media/prog1",
+                    quality: "hq",
+                    format: { protocol: "progressive", mime_type: "audio/mpeg" },
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    }
+    if (url.startsWith("https://api-v2.soundcloud.com/media/prog1")) {
+      return new Response(
+        JSON.stringify({ url: "https://cf-media.sndcdn.com/instant-crush-full.128.mp3" }),
+        { status: 200 }
+      );
+    }
+    return new Response("not found", { status: 404 });
+  });
+
+  const foreignRes = await m.resolveMusicFromText("Daft Punk Instant Crush", { bypassCache: true });
+  assert.equal(foreignRes.kind, "sourced");
+  assert.equal(foreignRes.mp3.source, "savetube");
+  assert.equal(foreignRes.mp3.mp3Url, "https://cdn51.savetube.su/dl/instant-crush-320.mp3");
+  assert.equal(foreignRes.mp3.qualityLabel, "320kbps");
+  assert.ok(Array.isArray(foreignRes.fallbacks) && foreignRes.fallbacks.length >= 1);
+  assert.equal(foreignRes.fallbacks[0].source, "soundcloud");
+  assert.equal(foreignRes.fallbacks[0].mp3Url, "https://cf-media.sndcdn.com/instant-crush-full.128.mp3");
+
+  // 2) Persian rap/diaspora track missing on Persian WordPress sites -> resolves via SoundCloud!
+  m.setPersianFetchForTests(async () => new Response("<html><body>یافت نشد</body></html>", { status: 200 }));
+  m.setYoutubeSearchForTests(async () => [
+    {
+      id: "shayea_yt",
+      title: "شایع - تلو",
+      url: "https://www.youtube.com/watch?v=shayea_yt",
+      duration: 215_000,
+      live: false,
+      shorts: false,
+      views: 400_000,
+      channel: { name: "Shayea", verified: true },
+    },
+  ]);
+  m.setProviderFetchForTests(async (url) => {
+    if (url === "https://m.soundcloud.com") {
+      return new Response('{"clientId":"scClient1234567890abcdef"}', { status: 200 });
+    }
+    if (url.startsWith("https://api-v2.soundcloud.com/search/tracks")) {
+      return new Response(
+        JSON.stringify({
+          collection: [
+            {
+              id: 77,
+              title: "شایع - تلو (Shayea - Telo)",
+              duration: 215_000,
+              full_duration: 215_000,
+              policy: "ALLOW",
+              streamable: true,
+              user: { username: "Shayea" },
+              media: {
+                transcodings: [
+                  {
+                    url: "https://api-v2.soundcloud.com/media/shayea_prog",
+                    format: { protocol: "progressive", mime_type: "audio/mpeg" },
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    }
+    if (url.startsWith("https://api-v2.soundcloud.com/media/shayea_prog")) {
+      return new Response(
+        JSON.stringify({ url: "https://cf-media.sndcdn.com/shayea-telo.mp3" }),
+        { status: 200 }
+      );
+    }
+    return new Response("not found", { status: 404 });
+  });
+
+  const shayeaRes = await m.resolveMusicFromText("شایع تلو", { bypassCache: true });
+  assert.equal(shayeaRes.kind, "sourced");
+  assert.equal(shayeaRes.mp3.source, "soundcloud");
+  assert.equal(shayeaRes.mp3.mp3Url, "https://cf-media.sndcdn.com/shayea-telo.mp3");
+
+  m.setYoutubeSearchForTests(null);
+  m.setPersianFetchForTests(null);
+  m.setProviderFetchForTests(null);
   m.setRedisForTests(undefined);
   m.setDbForTests(null);
 });

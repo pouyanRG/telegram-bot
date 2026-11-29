@@ -8,6 +8,7 @@ import { Shazam, s16LEToSamplesArray, type ShazamRoot } from "node-shazam";
 import {
   buildTrackCacheKey,
   cleanMediaTitle,
+  isLikelyPersianTrack,
   isPersianText,
   isSafeHttpUrl,
   normalizeMusicText,
@@ -106,7 +107,8 @@ export function mapShazamResult(root: ShazamRoot | null | undefined): Identified
     title,
     artist,
     cacheKey: buildTrackCacheKey(artist, title),
-    isPersian: isPersianText(title) || isPersianText(artist),
+    isPersian:
+      isPersianText(title) || isPersianText(artist) || isLikelyPersianTrack(artist, title),
     youtubeUrl,
     coverUrl,
     identifiedBy: "shazam",
