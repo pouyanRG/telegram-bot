@@ -7,6 +7,15 @@ export const MUSIC_FETCH_TIMEOUT_MS = 12_000;
 
 export type MusicInputKind = "text" | "voice" | "video" | "audio";
 
+export type MusicAudioSource =
+  | "persian"
+  | "cobalt"
+  | "savetube"
+  | "soundcloud"
+  | "jiosaavn"
+  | "youtube-converter"
+  | "youtube-direct";
+
 export interface IdentifiedTrack {
   title: string;
   artist: string;
@@ -21,12 +30,15 @@ export interface IdentifiedTrack {
 
 export interface SourcedMp3 {
   mp3Url: string;
-  source: "persian" | "cobalt";
+  source: MusicAudioSource;
   qualityLabel?: string;
   title?: string;
   artist?: string;
   coverUrl?: string;
   durationSec?: number;
+  requestHeaders?: Record<string, string>;
+  fileExtension?: "mp3" | "m4a";
+  preferStreamUpload?: boolean;
 }
 
 export interface CachedMusicEntry {
@@ -55,6 +67,159 @@ export function normalizeMusicText(input: string): string {
 
 export function isPersianText(text: string): boolean {
   return /[\u0600-\u06FF]/.test(text);
+}
+
+/**
+ * نگاشت نام لاتین/فینگلیش خوانندگان مطرح ایرانی به معادل فارسی
+ * برای زمانی که Shazam یا YouTube متادیتای آهنگ ایرانی را به انگلیسی برمی‌گرداند.
+ */
+const PERSIAN_ARTIST_LATIN_MAP: ReadonlyArray<readonly [string, string]> = [
+  ["shadmehr aghili", "شادمهر عقیلی"],
+  ["shadmehr", "شادمهر عقیلی"],
+  ["mohsen yeganeh", "محسن یگانه"],
+  ["mohsen chavoshi", "محسن چاوشی"],
+  ["erfan tahmasbi", "عرفان طهماسبی"],
+  ["shervin hajipour", "شروین حاجی پور"],
+  ["reza bahram", "رضا بهرام"],
+  ["majid razavi", "مجید رضوی"],
+  ["haamim", "حامیم"],
+  ["hamim", "حامیم"],
+  ["behnam bani", "بهنام بانی"],
+  ["aron afshar", "آرون افشار"],
+  ["sirvan khosravi", "سیروان خسروی"],
+  ["xaniar khosravi", "زانیار خسروی"],
+  ["xaniar", "زانیار خسروی"],
+  ["masih", "مسیح"],
+  ["arash ap", "آرش ای پی"],
+  ["ali yasini", "علی یاسینی"],
+  ["farzad farzin", "فرزاد فرزین"],
+  ["babak jahanbakhsh", "بابک جهانبخش"],
+  ["mehdi ahmadvand", "مهدی احمدوند"],
+  ["mohsen ebrahimzadeh", "محسن ابراهیم زاده"],
+  ["ashvan", "اشوان"],
+  ["mehraad jam", "مهراد جم"],
+  ["mehrad jam", "مهراد جم"],
+  ["homayoun shajarian", "همایون شجریان"],
+  ["mohammadreza shajarian", "محمدرضا شجریان"],
+  ["alireza ghorbani", "علیرضا قربانی"],
+  ["ali zand vakili", "علی زند وکیلی"],
+  ["parvaz homay", "پرواز همای"],
+  ["garsha rezaei", "گرشا رضایی"],
+  ["ragheb", "راغب"],
+  ["naser zeynali", "ناصر زینالی"],
+  ["hamid hiraad", "حمید هیراد"],
+  ["hamid hirad", "حمید هیراد"],
+  ["meysam ebrahimi", "میثم ابراهیمی"],
+  ["sina shabankhani", "سینا شعبانخانی"],
+  ["amirabbas golab", "امیرعباس گلاب"],
+  ["macan band", "ماکان بند"],
+  ["hoorosh band", "هوروش بند"],
+  ["evan band", "ایوان بند"],
+  ["puzzle band", "پازل بند"],
+  ["chaartaar", "چارتار"],
+  ["chartar", "چارتار"],
+  ["kaveh yaghmaei", "کاوه یغمایی"],
+  ["kourosh yaghmaei", "کوروش یغمایی"],
+  ["farhad mehrad", "فرهاد مهراد"],
+  ["fereydoon foroughi", "فریدون فروغی"],
+  ["ebi", "ابی"],
+  ["dariush eghbali", "داریوش"],
+  ["dariush", "داریوش"],
+  ["googoosh", "گوگوش"],
+  ["hayedeh", "هایده"],
+  ["haydeh", "هایده"],
+  ["mahasti", "مهستی"],
+  ["moein", "معین"],
+  ["siavash ghomayshi", "سیاوش قمیشی"],
+  ["mansour", "منصور"],
+  ["habib mohebian", "حبیب"],
+  ["bijan mortazavi", "بیژن مرتضوی"],
+  ["leila forouhar", "لیلا فروهر"],
+  ["shahram shabpareh", "شهرام شب پره"],
+  ["sattar", "ستار"],
+  ["omid", "امید"],
+  ["kamran & hooman", "کامران و هومن"],
+  ["shayea", "شایع"],
+  ["yas", "یاس"],
+  ["hichkas", "هیچکس"],
+  ["reza pishro", "رضا پیشرو"],
+  ["bahram nouraei", "بهرام"],
+  ["ho3ein", "حصین"],
+  ["sadegh", "صادق"],
+  ["sogand", "سوگند"],
+  ["koorosh", "کوروش"],
+  ["behzad leito", "بهزاد لیتو"],
+  ["mehrad hidden", "مهراد هیدن"],
+  ["zedbazi", "زدبازی"],
+  ["amir tataloo", "امیر تتلو"],
+  ["tataloo", "امیر تتلو"],
+  ["sepehr khalse", "سپهر خلسه"],
+  ["alireza jj", "علیرضا جی جی"],
+  ["sijal", "سیجل"],
+  ["wantons", "وانتونز"],
+  ["the wantons", "وانتونز"],
+  ["arta", "آرتا"],
+  ["chvrsi", "چرسی"],
+  ["poori", "پوری"],
+  ["hiphopologist", "هیپ هاپولوژیست"],
+  ["arman garshasbi", "آرمان گرشاسبی"],
+  ["bamdad", "بامداد"],
+  ["sami beigi", "سامی بیگی"],
+  ["tohi", "تهی"],
+  ["hossein tohi", "حسین تهی"],
+  ["morteza pashaei", "مرتضی پاشایی"],
+  ["maziar fallahi", "مازیار فلاحی"],
+  ["ehsan khaje amiri", "احسان خواجه امیری"],
+  ["ehsan khajeh amiri", "احسان خواجه امیری"],
+  ["reza sadeghi", "رضا صادقی"],
+  ["mohammad alizadeh", "محمد علیزاده"],
+  ["farzad farokh", "فرزاد فرخ"],
+  ["masoud sadeghloo", "مسعود صادقلو"],
+  ["mehdi jahani", "مهدی جهانی"],
+  ["alireza talischi", "علیرضا طلیسچی"],
+  ["ali lohrasbi", "علی لهراسبی"],
+  ["sina sarlak", "سینا سرلک"],
+  ["hojat ashrafzadeh", "حجت اشرف زاده"],
+  ["salars aghili", "سالار عقیلی"],
+  ["salar aghili", "سالار عقیلی"],
+];
+
+function cleanLatinLookup(value: string): string {
+  return normalizeMusicText(value)
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}&]+/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function resolvePersianArtistAlias(text: string): string | null {
+  const cleaned = cleanLatinLookup(text);
+  if (!cleaned) return null;
+  for (const [latin, persian] of PERSIAN_ARTIST_LATIN_MAP) {
+    if (
+      cleaned === latin ||
+      cleaned.startsWith(`${latin} `) ||
+      cleaned.endsWith(` ${latin}`) ||
+      cleaned.includes(` ${latin} `)
+    ) {
+      return persian;
+    }
+  }
+  return null;
+}
+
+export function isLikelyPersianTrack(
+  artist?: string | null,
+  title?: string | null,
+  rawQuery?: string | null
+): boolean {
+  const combined = [artist, title, rawQuery].filter(Boolean).join(" ");
+  if (!combined) return false;
+  if (isPersianText(combined)) return true;
+  if (artist && resolvePersianArtistAlias(artist)) return true;
+  if (rawQuery && resolvePersianArtistAlias(rawQuery)) return true;
+  if (title && resolvePersianArtistAlias(title)) return true;
+  return false;
 }
 
 const INSTRUMENTAL_RE =

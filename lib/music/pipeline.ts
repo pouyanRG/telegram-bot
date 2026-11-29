@@ -2,13 +2,17 @@ import {
   lookupMusicByQueryAlias,
   lookupMusicCache,
 } from "./cache";
-import { fetchCobaltMp3 } from "./cobalt";
-import { searchPersianMp3 } from "./persian";
+import { fetchCobaltMp3, isCobaltConfiguredOrMocked } from "./cobalt";
+import { buildPersianSearchQueries, searchPersianMp3 } from "./persian";
+import {
+  resolveMultiProviderAudio,
+  searchDirectCatalogFallback,
+} from "./providers";
 import { identifyWithShazam } from "./shazam";
 import {
   buildTrackCacheKey,
   isLikelyInstrumental,
-  isLikelyLyrics,
+  isLikelyPersianTrack,
   isPersianText,
   normalizeMusicText,
   type CachedMusicEntry,
@@ -19,39 +23,54 @@ import { searchYoutubeTrack } from "./youtube";
 
 export type MusicResolution =
   | { kind: "cache-hit"; entry: CachedMusicEntry; rawQuery?: string }
-  | { kind: "sourced"; track: IdentifiedTrack; mp3: SourcedMp3; rawQuery?: string }
-  | { kind: "not-found"; reason: "shazam_no_match" | "track_not_found" | "mp3_not_found"; track?: IdentifiedTrack };
+  | {
+      kind: "sourced";
+      track: IdentifiedTrack;
+      mp3: SourcedMp3;
+      fallbacks?: SourcedMp3[];
+      rawQuery?: string;
+    }
+  | {
+      kind: "not-found";
+      reason: "shazam_no_match" | "track_not_found" | "mp3_not_found";
+      track?: IdentifiedTrack;
+    };
 
 async function sourceMp3ForTrack(
   track: IdentifiedTrack,
   options: { rawQuery?: string; preferPersian?: boolean; instrumental?: boolean }
-): Promise<{ mp3: SourcedMp3; track: IdentifiedTrack } | null> {
-  const { rawQuery, preferPersian = track.isPersian, instrumental = false } = options;
+): Promise<{ mp3: SourcedMp3; fallbacks?: SourcedMp3[]; track: IdentifiedTrack } | null> {
+  const { rawQuery, instrumental = false } = options;
+  const preferPersian =
+    options.preferPersian ??
+    (track.isPersian || isLikelyPersianTrack(track.artist, track.title, rawQuery));
 
-  // Path 1: Persian songs -> cheerio scraper (MusicFA) for 320kbps MP3
+  // Path 1: Persian songs (including Finglish / Shazam Latin Iranian artists) -> Multi-site Persian 320kbps MP3
   if (preferPersian && !instrumental) {
-    const persianQuery =
-      track.artist !== "Unknown Artist" && isPersianText(`${track.artist} ${track.title}`)
-        ? `${track.artist} ${track.title}`
-        : rawQuery && isPersianText(rawQuery) && !isLikelyLyrics(rawQuery)
-          ? rawQuery
-          : `${track.artist !== "Unknown Artist" ? track.artist : ""} ${track.title}`.trim();
+    const persianQueries = buildPersianSearchQueries({
+      artist: track.artist,
+      title: track.title,
+      rawQuery,
+    });
 
-    const persianHit = await searchPersianMp3(persianQuery);
-    if (persianHit) {
-      return {
-        mp3: persianHit,
-        track: {
-          ...track,
-          title: persianHit.title || track.title,
-          artist: persianHit.artist || track.artist,
-          coverUrl: track.coverUrl || persianHit.coverUrl,
-        },
-      };
+    if (persianQueries.length > 0) {
+      const persianHit = await searchPersianMp3(persianQueries);
+      if (persianHit) {
+        return {
+          mp3: persianHit,
+          track: {
+            ...track,
+            isPersian: true,
+            title: persianHit.title || track.title,
+            artist: persianHit.artist || track.artist,
+            coverUrl: track.coverUrl || persianHit.coverUrl,
+          },
+        };
+      }
     }
   }
 
-  // Path 2: Foreign / Instrumental / fallback -> YouTube URL + Cobalt API
+  // Ensure YouTube URL & metadata are resolved before YouTube-based extractors
   let resolvedTrack = track;
   if (!resolvedTrack.youtubeUrl) {
     const ytQuery = `${track.artist !== "Unknown Artist" ? track.artist : ""} ${track.title}`.trim();
@@ -67,12 +86,32 @@ async function sourceMp3ForTrack(
     }
   }
 
-  if (!resolvedTrack.youtubeUrl) return null;
+  // Path 2: Custom/Configured Cobalt instance (when COBALT_API_URL / COBALT_API_KEY is set or mocked)
+  if (resolvedTrack.youtubeUrl && isCobaltConfiguredOrMocked()) {
+    const cobaltHit = await fetchCobaltMp3(resolvedTrack.youtubeUrl);
+    if (cobaltHit) {
+      return { mp3: cobaltHit, track: resolvedTrack };
+    }
+  }
 
-  const cobaltHit = await fetchCobaltMp3(resolvedTrack.youtubeUrl);
-  if (!cobaltHit) return null;
+  // Path 3: Zero-key Multi-Provider Audio Engine (SaveTube + SoundCloud + JioSaavn + Secondary YT Converters)
+  const multiHit = await resolveMultiProviderAudio(resolvedTrack, {
+    rawQuery,
+    instrumental,
+  });
+  if (multiHit) {
+    return {
+      mp3: multiHit.primary,
+      fallbacks: multiHit.fallbacks,
+      track: {
+        ...resolvedTrack,
+        durationSec: resolvedTrack.durationSec ?? multiHit.primary.durationSec,
+        coverUrl: resolvedTrack.coverUrl ?? multiHit.primary.coverUrl,
+      },
+    };
+  }
 
-  return { mp3: cobaltHit, track: resolvedTrack };
+  return null;
 }
 
 export async function resolveMusicFromText(
@@ -83,11 +122,11 @@ export async function resolveMusicFromText(
   if (!query) return { kind: "not-found", reason: "track_not_found" };
 
   const bypassCache = Boolean(options?.bypassCache);
-  const persianQuery = isPersianText(query);
+  const persianQuery = isPersianText(query) || isLikelyPersianTrack(undefined, undefined, query);
   const instrumental = isLikelyInstrumental(query);
-  const lyrics = isLikelyLyrics(query);
+  const lyrics = query.includes("\n") || query.split(/\s+/).length >= 6;
 
-  // Step 2 (Fast pre-check): Query alias & exact track key in Redis/Supabase
+  // Fast pre-check: Query alias & exact track key in Redis/Supabase
   if (!bypassCache) {
     const aliasHit = await lookupMusicByQueryAlias(query);
     if (aliasHit) return { kind: "cache-hit", entry: aliasHit, rawQuery: query };
@@ -100,34 +139,51 @@ export async function resolveMusicFromText(
   }
 
   // Step 1: Identify canonical track via youtube-sr
-  let track = await searchYoutubeTrack(query);
+  const track = await searchYoutubeTrack(query);
 
-  // If YouTube search found nothing for a non-lyric Persian query, still try Persian music site directly
-  if (!track && persianQuery && !instrumental && !lyrics) {
-    const directPersian = await searchPersianMp3(query);
-    if (!directPersian) {
-      return { kind: "not-found", reason: "track_not_found" };
-    }
-    const artist = directPersian.artist || "Unknown Artist";
-    const title = directPersian.title || query;
-    const directTrack: IdentifiedTrack = {
-      title,
-      artist,
-      cacheKey: buildTrackCacheKey(artist, title),
-      isPersian: true,
-      coverUrl: directPersian.coverUrl,
-      identifiedBy: "query",
-    };
-
-    if (!bypassCache) {
-      const cached = await lookupMusicCache({ cacheKey: directTrack.cacheKey, rawQuery: query });
-      if (cached) return { kind: "cache-hit", entry: cached, rawQuery: query };
-    }
-
-    return { kind: "sourced", track: directTrack, mp3: directPersian, rawQuery: query };
-  }
-
+  // Fallback when youtube-sr returns nothing (e.g. niche track or YouTube rate-limit)
   if (!track) {
+    if (persianQuery && !instrumental && !lyrics) {
+      const directPersian = await searchPersianMp3(query);
+      if (directPersian) {
+        const artist = directPersian.artist || "Unknown Artist";
+        const title = directPersian.title || query;
+        const directTrack: IdentifiedTrack = {
+          title,
+          artist,
+          cacheKey: buildTrackCacheKey(artist, title),
+          isPersian: true,
+          coverUrl: directPersian.coverUrl,
+          identifiedBy: "query",
+        };
+
+        if (!bypassCache) {
+          const cached = await lookupMusicCache({ cacheKey: directTrack.cacheKey, rawQuery: query });
+          if (cached) return { kind: "cache-hit", entry: cached, rawQuery: query };
+        }
+
+        return { kind: "sourced", track: directTrack, mp3: directPersian, rawQuery: query };
+      }
+    }
+
+    const catalogHit = await searchDirectCatalogFallback(query);
+    if (catalogHit) {
+      if (!bypassCache) {
+        const cached = await lookupMusicCache({
+          cacheKey: catalogHit.track.cacheKey,
+          rawQuery: query,
+        });
+        if (cached) return { kind: "cache-hit", entry: cached, rawQuery: query };
+      }
+      return {
+        kind: "sourced",
+        track: catalogHit.track,
+        mp3: catalogHit.mp3,
+        fallbacks: catalogHit.fallbacks,
+        rawQuery: query,
+      };
+    }
+
     return { kind: "not-found", reason: "track_not_found" };
   }
 
@@ -141,7 +197,7 @@ export async function resolveMusicFromText(
     if (cached) return { kind: "cache-hit", entry: cached, rawQuery: query };
   }
 
-  // Step 3: Source direct MP3 URL
+  // Step 3: Source direct MP3/M4A URL across Persian + Cobalt + Multi-Provider Engine
   const sourced = await sourceMp3ForTrack(track, {
     rawQuery: query,
     preferPersian: persianQuery || track.isPersian,
@@ -166,7 +222,13 @@ export async function resolveMusicFromText(
     }
   }
 
-  return { kind: "sourced", track: sourced.track, mp3: sourced.mp3, rawQuery: query };
+  return {
+    kind: "sourced",
+    track: sourced.track,
+    mp3: sourced.mp3,
+    fallbacks: sourced.fallbacks,
+    rawQuery: query,
+  };
 }
 
 export async function resolveMusicFromMedia(
@@ -187,16 +249,16 @@ export async function resolveMusicFromMedia(
     if (cached) return { kind: "cache-hit", entry: cached };
   }
 
-  // Resolve YouTube metadata/URL early if not Persian so we can also hit YouTube ID cache
+  // Enrich with YouTube metadata/URL so YouTube ID cache & YouTube extractors work seamlessly
   let enrichedTrack = track;
-  if (!track.isPersian || !track.youtubeUrl) {
+  if (!track.youtubeUrl || !track.durationSec) {
     const ytMatch = await searchYoutubeTrack(`${track.artist} ${track.title}`).catch(() => null);
     if (ytMatch) {
       enrichedTrack = {
         ...track,
         youtubeId: ytMatch.youtubeId,
         youtubeUrl: track.youtubeUrl ?? ytMatch.youtubeUrl,
-        durationSec: ytMatch.durationSec,
+        durationSec: track.durationSec ?? ytMatch.durationSec,
         coverUrl: track.coverUrl ?? ytMatch.coverUrl,
       };
 
@@ -210,9 +272,10 @@ export async function resolveMusicFromMedia(
     }
   }
 
-  // Step 3: Source direct MP3 URL
+  // Step 3: Source direct MP3/M4A URL
   const sourced = await sourceMp3ForTrack(enrichedTrack, {
-    preferPersian: enrichedTrack.isPersian,
+    preferPersian:
+      enrichedTrack.isPersian || isLikelyPersianTrack(enrichedTrack.artist, enrichedTrack.title),
     instrumental: false,
   });
 
@@ -220,5 +283,10 @@ export async function resolveMusicFromMedia(
     return { kind: "not-found", reason: "mp3_not_found", track: enrichedTrack };
   }
 
-  return { kind: "sourced", track: sourced.track, mp3: sourced.mp3 };
+  return {
+    kind: "sourced",
+    track: sourced.track,
+    mp3: sourced.mp3,
+    fallbacks: sourced.fallbacks,
+  };
 }

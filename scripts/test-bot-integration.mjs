@@ -141,6 +141,28 @@ const autoFetch = (input, init) => {
       })
     );
   }
+  if (url === "https://dead.example/broken.mp3") {
+    return Promise.resolve(
+      new Response("<html><body>404 Not Found</body></html>", {
+        status: 200,
+        headers: { "content-type": "text/html" },
+      })
+    );
+  }
+  if (url === "https://cf-media.sndcdn.example/playlist.m3u8") {
+    return Promise.resolve(
+      new Response(
+        "#EXTM3U\n#EXTINF:5.0,\nhttps://cf-media.sndcdn.example/seg1.mp3\n#EXTINF:5.0,\nhttps://cf-media.sndcdn.example/seg2.mp3\n#EXT-X-ENDLIST\n",
+        { status: 200, headers: { "content-type": "application/vnd.apple.mpegurl" } }
+      )
+    );
+  }
+  if (url === "https://cf-media.sndcdn.example/seg1.mp3") {
+    return Promise.resolve(new Response(Buffer.from("ID3-part1-"), { status: 200, headers: { "content-type": "audio/mpeg" } }));
+  }
+  if (url === "https://cf-media.sndcdn.example/seg2.mp3") {
+    return Promise.resolve(new Response(Buffer.from("audio-part2"), { status: 200, headers: { "content-type": "audio/mpeg" } }));
+  }
   return Promise.reject(new Error("unexpected outbound call: " + url));
 };
 
@@ -374,6 +396,7 @@ await writeFile(
     `export { setYoutubeSearchForTests } from ${JSON.stringify(join(root, "lib/music/youtube"))};`,
     `export { setPersianFetchForTests } from ${JSON.stringify(join(root, "lib/music/persian"))};`,
     `export { setCobaltFetchForTests } from ${JSON.stringify(join(root, "lib/music/cobalt"))};`,
+    `export { setProviderFetchForTests } from ${JSON.stringify(join(root, "lib/music/providers"))};`,
     `export { setShazamFactoryForTests } from ${JSON.stringify(join(root, "lib/music/shazam"))};`,
   ].join("\n") + "\n",
   "utf8"
@@ -673,6 +696,7 @@ const {
   setYoutubeSearchForTests,
   setPersianFetchForTests,
   setCobaltFetchForTests,
+  setProviderFetchForTests,
   setShazamFactoryForTests,
 } = await import("file://" + out);
 
@@ -985,6 +1009,68 @@ await test("موتور موزیک و شزم: جستجوی متنی + کش file_i
   );
   const streamedAudio = videoBatch.filter((c) => c.method === "sendAudio");
   assert.equal(streamedAudio.length, 2, "باید پس از رد URL توسط تلگرام از stream fallback استفاده شود");
+
+  // ۶.۵) بدون Cobalt + لینک فارسی خراب (HTML) -> بازیابی خودکار از SoundCloud HLS (.m3u8) و ارسال فایل صوتی
+  setCobaltFetchForTests(null);
+  setYoutubeSearchForTests(async () => [
+    {
+      id: "erfan_yt",
+      title: "Erfan Tahmasbi - Delgir",
+      url: "https://www.youtube.com/watch?v=erfan_yt",
+      duration: 210_000,
+      live: false,
+      shorts: false,
+      views: 900_000,
+      channel: { name: "Erfan Tahmasbi", verified: true },
+    },
+  ]);
+  setPersianFetchForTests(async (url) => {
+    if (url.includes("?s=")) {
+      return new Response(`<article><h2><a href="/delgir/">دانلود آهنگ عرفان طهماسبی دلگیر</a></h2></article>`, { status: 200 });
+    }
+    return new Response(`<h1>عرفان طهماسبی - دلگیر</h1><a href="https://dead.example/broken.mp3">کیفیت 320</a>`, { status: 200 });
+  });
+  setProviderFetchForTests(async (url) => {
+    if (url === "https://m.soundcloud.com") {
+      return new Response('{"clientId":"scBotTestClient1234567890"}', { status: 200 });
+    }
+    if (url.startsWith("https://api-v2.soundcloud.com/search/tracks")) {
+      return new Response(
+        JSON.stringify({
+          collection: [
+            {
+              id: 88,
+              title: "Erfan Tahmasbi - Delgir",
+              duration: 210_000,
+              full_duration: 210_000,
+              policy: "ALLOW",
+              streamable: true,
+              user: { username: "Erfan Tahmasbi" },
+              media: {
+                transcodings: [
+                  {
+                    url: "https://api-v2.soundcloud.com/media/hls_erfan",
+                    format: { protocol: "hls", mime_type: "audio/mpeg" },
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    }
+    if (url.startsWith("https://api-v2.soundcloud.com/media/hls_erfan")) {
+      return new Response(JSON.stringify({ url: "https://cf-media.sndcdn.example/playlist.m3u8" }), { status: 200 });
+    }
+    return new Response("not found", { status: 404 });
+  });
+  globalThis.__failAudioOnce = "https://dead.example/broken.mp3";
+  const failoverBatch = await run(msg(musicUser, "Erfan Tahmasbi Delgir"));
+  const failoverAudios = failoverBatch.filter((c) => c.method === "sendAudio");
+  assert.equal(failoverAudios.length, 2, "باید پس از خرابی لینک اول، از منبع جایگزین HLS ارسال شود");
+  assert.ok(!failoverBatch.some((c) => textOf(c).includes("لینک مستقیم MP3 از منبع دریافت نشد")));
+  setProviderFetchForTests(null);
 
   // ۷) غیرفعال‌کردن قابلیت music در تنظیمات و خروج به منوی اصلی
   globalThis.__settings.set("admin:feature:music", false);

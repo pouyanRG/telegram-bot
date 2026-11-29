@@ -3,6 +3,7 @@ import {
   buildTrackCacheKey,
   cleanMediaTitle,
   isLikelyLyrics,
+  isLikelyPersianTrack,
   isPersianText,
   isSafeHttpUrl,
   normalizeMusicText,
@@ -179,7 +180,11 @@ export async function searchYoutubeTrack(rawQuery: string): Promise<IdentifiedTr
 
   const rawCover = musicMeta?.cover || bestVideo.thumbnail?.url || null;
   const coverUrl = isSafeHttpUrl(rawCover) ? rawCover : undefined;
-  const isPersian = isPersianText(cleaned) || isPersianText(title) || isPersianText(artist);
+  const isPersian =
+    isPersianText(cleaned) ||
+    isPersianText(title) ||
+    isPersianText(artist) ||
+    isLikelyPersianTrack(artist, title, cleaned);
 
   return {
     title,
