@@ -42,7 +42,9 @@ import {
 import {
   enableAllFeatures,
   getAdminRateLimit,
+  getAllButtonIntros,
   getAllFeatureStates,
+  getButtonIntro,
   getCustomHelpText,
   getMaintenanceMode,
   isFeatureEnabled,
@@ -50,7 +52,10 @@ import {
   RATE_LIMIT_PRESETS,
   resetCustomHelpText,
   setAdminRateLimit,
+  setButtonIntro,
   setCustomHelpText,
+  sendButtonIntro,
+  BUTTON_INTRO_BUTTONS,
   setFeatureEnabled,
   setMaintenanceMode,
 } from "./adminControls";
@@ -249,6 +254,7 @@ function settingsKeyboard(
 
   if (allowed.has("help_manage")) kb.text("📝 متن راهنما", "admin:help");
   if (allowed.has("sticker_manage")) kb.text("🎞 استیکر پردازش", "admin:sticker");
+  if (allowed.has("help_manage")) kb.text("🔤 متن دکمه‌های کاربران", "admin:intro").row();
   if (allowed.has("help_manage") || allowed.has("sticker_manage")) kb.row();
 
   if (allowed.has("rate_limit_manage")) kb.text("⏱ محدودیت نرخ", "admin:rate");
@@ -1010,6 +1016,40 @@ async function showHelpManager(ctx: Context) {
   }
 }
 
+// ---------- متن ورودی دکمه‌های منو ----------
+
+async function showIntroManager(ctx: Context) {
+  const intros = await getAllButtonIntros();
+  const customCount = [...intros.values()].filter(Boolean).length;
+
+  const kb = new InlineKeyboard();
+  const lines = [
+    "🔤 <b>متن پیام دکمه‌های منو</b>",
+    customCount > 0 ? `وضعیت: <b>${customCount} دکمه متن اختصاصی دارد</b>` : "وضعیت: همه روی متن خود ربات",
+    "",
+    "برای هر دکمه یک متن بفرست؛ همان متن (بدون هیچ تغییری) به‌جای پاسخ ربات فرستاده می‌شود.",
+    "با «🔁 برگشت به متن خود ربات» هر دکمه جدا برمی‌گردد؛ بقیه دست‌نخورده می‌مانند.",
+    "",
+    ...BUTTON_INTRO_BUTTONS.map((entry) => {
+      const text = intros.get(entry.key);
+      return text
+        ? `▫️ ${BTN[entry.btn]} — <b>متن شما ✅</b> (${[...text].length} نویسه)`
+        : `▫️ ${BTN[entry.btn]} — متن خود ربات`;
+    }),
+  ];
+
+  BUTTON_INTRO_BUTTONS.forEach((entry) => {
+    const hasCustom = Boolean(intros.get(entry.key));
+    kb.text(`${hasCustom ? "✅" : "▫️"} ${BTN[entry.btn]}`, `admin:intro:edit:${entry.key}`).row();
+    if (hasCustom) {
+      kb.text("🔁 برگشت به متن خود ربات", `admin:intro:reset:${entry.key}`).row();
+    }
+  });
+  kb.text("🔙 بازگشت به پنل", "menu:settings");
+
+  await render(ctx, lines.join("\n"), kb);
+}
+
 async function showStickerManager(ctx: Context) {
   const current = await getThinkingSticker();
   const kb = new InlineKeyboard().text("📤 ارسال استیکر جدید", "admin:sticker:set");
@@ -1203,6 +1243,7 @@ export function registerAdminPanel(bot: Bot) {
 
   bot.hears(BTN.feedback, async (ctx) => {
     const userId = fromId(ctx);
+    if (await sendButtonIntro(ctx, "feedback")) return;
     await clearMode(userId);
     await takePendingSticker(userId);
     await promptInput(
@@ -1409,6 +1450,34 @@ export function registerAdminPanel(bot: Bot) {
       return;
     }
 
+    if (state.kind === "intro") {
+      if (!(await hasAdminPermission(ctx.from.id, "help_manage"))) {
+        return void (await ctx.reply("⛔️ دسترسی ویرایش متن دکمه‌ها برای شما فعال نیست."));
+      }
+      const key = state.buttonIntroKey;
+      const entry = BUTTON_INTRO_BUTTONS.find((item) => item.key === key);
+      if (!key || !entry) {
+        await clearAdminInput(ctx.from.id).catch(() => {});
+        return void (await ctx.reply("⚠️ دکمه نامشخص است؛ از پنل دوباره شروع کن."));
+      }
+      // متن دقیقاً همان‌طور که آمده ذخیره می‌شود: بدون trim، escape، قالب‌بندی یا تغییر.
+      const length = [...text].length;
+      if (length < 1 || length > 3500 || /[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(text)) {
+        await promptInput(
+          ctx,
+          "⚠️ متن باید بین ۱ تا ۳۵۰۰ نویسه باشد؛ دوباره بفرست:",
+          state,
+          `admin:intro:edit:${key}`
+        );
+        return;
+      }
+      await setButtonIntro(key, text);
+      await recordAdminAction(ctx.from.id, "button_intro.update", null, { button: key, length });
+      await ctx.reply(`✅ متن دکمهٔ «${BTN[entry.btn]}» ذخیره شد و از این پس همان متن برای کاربران می‌رود.`);
+      await showIntroManager(ctx);
+      return;
+    }
+
     if (state.kind === "feedback_reply" && state.target) {
       if (!(await hasAdminPermission(ctx.from.id, "feedback_manage"))) {
         return void (await ctx.reply("⛔️ دسترسی مدیریت بازخورد برای شما فعال نیست."));
@@ -1490,6 +1559,10 @@ export function registerAdminPanel(bot: Bot) {
         await showUsers(ctx);
       } else if (back === "admin:help") {
         await showHelpManager(ctx);
+      } else if (back === "admin:intro") {
+        await showIntroManager(ctx);
+      } else if (back.startsWith("admin:intro:edit:")) {
+        await showIntroManager(ctx);
       } else if (back === "admin:rate") {
         await showRateLimit(ctx);
       } else if (back === "admin:staff:list") {
@@ -1554,6 +1627,51 @@ export function registerAdminPanel(bot: Bot) {
     await recordAdminAction(ctx.from.id, "help.reset");
     await ctx.answerCallbackQuery({ text: "✅ راهنمای پیش‌فرض فعال شد." });
     await showHelpManager(ctx);
+  });
+
+  // ---------- متن پیام دکمه‌های منو ----------
+
+  bot.callbackQuery("admin:intro", async (ctx) => {
+    if (!(await permitted(ctx, "help_manage"))) return;
+    await ctx.answerCallbackQuery();
+    await showIntroManager(ctx);
+  });
+
+  bot.callbackQuery(/^admin:intro:edit:(.+)$/, async (ctx) => {
+    if (!(await permitted(ctx, "help_manage"))) return;
+    const key = ctx.match[1];
+    const entry = BUTTON_INTRO_BUTTONS.find((item) => item.key === key);
+    if (!entry) {
+      await ctx.answerCallbackQuery({ text: "⚠️ دکمه نامشخص است.", show_alert: true });
+      return;
+    }
+    await ctx.answerCallbackQuery();
+    const current = await getButtonIntro(key);
+    await promptInput(
+      ctx,
+      [
+        `✏️ متن «${BTN[entry.btn]}» را در یک پیام بفرست (۱ تا ۳۵۰۰ نویسه).`,
+        "متن دقیقاً همان‌طور که می‌فرستی ذخیره و برای کاربران فرستاده می‌شود؛ بدون هیچ تغییری.",
+        current
+          ? "▫️ الان متن سفارشی فعال است؛ متن جدید جای آن را می‌گیرد."
+          : "▫️ تا متن جدید نفرستی، همان پاسخ خود ربات می‌رود.",
+      ].join("\n"),
+      { kind: "intro", buttonIntroKey: entry.key },
+      "admin:intro"
+    );
+  });
+
+  bot.callbackQuery(/^admin:intro:reset:(.+)$/, async (ctx) => {
+    if (!(await permitted(ctx, "help_manage"))) return;
+    const key = ctx.match[1];
+    if (!BUTTON_INTRO_BUTTONS.some((entry) => entry.key === key)) {
+      await ctx.answerCallbackQuery({ text: "⚠️ دکمه نامشخص است.", show_alert: true });
+      return;
+    }
+    await setButtonIntro(key, null);
+    await recordAdminAction(ctx.from.id, "button_intro.reset", null, { button: key });
+    await ctx.answerCallbackQuery({ text: "✅ متن پیش‌فرض ربات فعال شد." });
+    await showIntroManager(ctx);
   });
 
   // ---------- کاربران ----------

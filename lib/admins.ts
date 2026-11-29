@@ -528,8 +528,19 @@ export async function takePendingSticker(userId: number) {
 // ---------- وضعیت ورودی متنی پنل ادمین / بازخورد ----------
 
 export type PendingAdminInput = {
-  kind: "feedback" | "search" | "title" | "rate" | "help" | "feedback_reply" | "user_message" | "staff_add";
+  kind:
+    | "feedback"
+    | "search"
+    | "title"
+    | "rate"
+    | "help"
+    | "feedback_reply"
+    | "user_message"
+    | "staff_add"
+    | "intro";
   target?: number;
+  /** فقط برای kind="intro": کلید دکمهٔ منو */
+  buttonIntroKey?: string;
   back?: string;
 };
 

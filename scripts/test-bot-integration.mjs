@@ -353,6 +353,29 @@ async function setSetting(key, value) { store.set(key, value); }
 export async function getCustomHelpText() { return getSetting("admin:help_text", null); }
 export async function setCustomHelpText(text) { await setSetting("admin:help_text", text); }
 export async function resetCustomHelpText() { store.delete("admin:help_text"); }
+export const BUTTON_INTRO_BUTTONS = [
+  { key: "voice", btn: "voice" },
+  { key: "music", btn: "music" },
+  { key: "news", btn: "news" },
+  { key: "prices", btn: "prices" },
+  { key: "media_video_note", btn: "mediaVideoNote" },
+  { key: "media_stickers", btn: "mediaStickers" },
+  { key: "feedback", btn: "feedback" },
+  { key: "help", btn: "help" },
+];
+export function isButtonIntroKey(v) { return BUTTON_INTRO_BUTTONS.some((e) => e.key === v); }
+export async function getButtonIntro(key) { return getSetting("admin:button_intro:" + key, null); }
+export async function setButtonIntro(key, text) { if (text === null) store.delete("admin:button_intro:" + key); else await setSetting("admin:button_intro:" + key, text); }
+export async function getAllButtonIntros() {
+  const entries = await Promise.all(BUTTON_INTRO_BUTTONS.map(async (e) => [e.key, await getButtonIntro(e.key)]));
+  return new Map(entries);
+}
+export async function sendButtonIntro(ctx, key) {
+  const t = await getButtonIntro(key);
+  if (!t) return false;
+  await ctx.reply(t);
+  return true;
+}
 export async function getMaintenanceMode() { return getSetting("admin:maintenance", false); }
 export async function setMaintenanceMode(v) { await setSetting("admin:maintenance", v); }
 export async function isFeatureEnabled(f) { return getSetting("admin:feature:" + f, true); }
@@ -912,6 +935,68 @@ await test("ادمین هم متن سفارشی را دست‌نخورده می�
   assert.equal(textOf(a[0]), CUSTOM);
 });
 
+// ---------- متن پیام بعد از دکمه‌های منو (تنظیمیِ ادمین) ----------
+const INTRO_VOICE = "سلام! 🎙 ویست رو بفرست؛ چند لحظه بعد متنش رو می‌گیری.";
+const INTRO_MUSIC = "🎵 اسم آهنگ یا یک تیکه از شعرش رو بفرست 🎧";
+
+await test("پنل: دکمهٔ «🔤 متن دکمه‌های کاربران» و فهرست ۸ دکمه", async () => {
+  const panelKb = JSON.stringify(kbOf(sent(await run(msg(OWNER_ID, "⚙️ تنظیمات")))[0]));
+  assert.ok(panelKb.includes("🔤 متن دکمه‌های کاربران"), "دکمهٔ پنل نیست: " + panelKb);
+  const mgr = textOf(sent(await run(cb(OWNER_ID, "admin:intro")))[0]);
+  for (const label of ["ویس ⟵ متن", "موزیک یاب", "خبرهای امروز", "قیمت ارزها", "ویدیو مسیج بساز", "استیکر و گیف بساز", "نظرت چیه؟", "راهنما"]) {
+    assert.ok(mgr.includes(label), "ردیف " + label + " نیست");
+  }
+  assert.ok(mgr.includes("همه روی متن خود ربات"), "وضعیت اولیه اشتباه است: " + mgr);
+});
+
+await test("ذخیرهٔ متن دکمه عیناً (بدون تغییر) و فقط برای همان دکمه", async () => {
+  await run(cb(OWNER_ID, "admin:intro:edit:voice"));
+  await run(msg(OWNER_ID, INTRO_VOICE));
+  assert.equal(globalThis.__settings.get("admin:button_intro:voice"), INTRO_VOICE, "متن عوض شده یا ذخیره نشده");
+  const s = sent(await run(msg(USER_ID + 71, "🎙 ویس ⟵ متن")));
+  assert.equal(s.length, 1, q(await run(msg(USER_ID + 71, "🎙 ویس ⟵ متن"))).join(" | "));
+  assert.equal(textOf(s[0]), INTRO_VOICE);
+  assert.equal(s[0].body.parse_mode, undefined, "متن سفارشی نباید با قالب بفرستد");
+  assert.equal(s[0].body.reply_markup, undefined, "متن سفارشی نباید دکمه داشته باشد");
+  const other = sent(await run(msg(USER_ID + 71, "🎵 موزیک یاب")));
+  assert.ok(other.length >= 1, "دکمهٔ دیگر باید پاسخ بدهد");
+  assert.ok(!other.some((c) => textOf(c) === INTRO_VOICE), "متن این دکمه نباید به دکمهٔ دیگر برسد");
+});
+
+await test("دکمهٔ بدون متن سفارشی، پاسخ همیشگی‌اش را می‌فرستد", async () => {
+  const s = sent(await run(msg(USER_ID + 72, "📰 خبرهای امروز")));
+  assert.ok(s.length >= 1, "دکمهٔ خبر باید پاسخ بدهد");
+  assert.ok(!s.some((c) => textOf(c) === INTRO_VOICE), "متن دکمهٔ دیگر به این دکمه راه پیدا کرده");
+});
+
+await test("🔁 برگشت به متن خود ربات: فقط همان دکمه آزاد می‌شود", async () => {
+  await run(cb(OWNER_ID, "admin:intro"));
+  await run(cb(OWNER_ID, "admin:intro:reset:voice"));
+  assert.equal(globalThis.__settings.get("admin:button_intro:voice"), undefined, "حذف نشد");
+  const s = sent(await run(msg(USER_ID + 73, "🎙 ویس ⟵ متن")));
+  assert.ok(s.length >= 1);
+  assert.ok(!s.some((c) => textOf(c) === INTRO_VOICE), "هنوز متن سفارشی می‌رود");
+});
+
+await test("جایگزینی متن دکمهٔ موزیک، راهنمای ورودی بخش را می‌پوشاند", async () => {
+  await run(cb(OWNER_ID, "admin:intro:edit:music"));
+  await run(msg(OWNER_ID, INTRO_MUSIC));
+  const s = sent(await run(msg(USER_ID + 74, "🎵 موزیک یاب")));
+  assert.equal(s.length, 1, q(await run(msg(USER_ID + 74, "🎵 موزیک یاب"))).join(" | "));
+  assert.equal(textOf(s[0]), INTRO_MUSIC);
+  await run(cb(OWNER_ID, "admin:intro:reset:music"));
+  assert.equal(globalThis.__settings.get("admin:button_intro:music"), undefined);
+});
+
+await test("متن دکمهٔ راهنما بر «متن راهنمای سفارشی» اولویت دارد و پس از لغو برمی‌گردد", async () => {
+  await run(cb(OWNER_ID, "admin:intro:edit:help"));
+  await run(msg(OWNER_ID, "راهنما بعداً 🙏"));
+  assert.equal(textOf(sent(await run(msg(USER_ID + 75, "❓ راهنما")))[0]), "راهنما بعداً 🙏");
+  await run(cb(OWNER_ID, "admin:intro:reset:help"));
+  assert.equal(textOf(sent(await run(msg(USER_ID + 75, "❓ راهنما")))[0]), CUSTOM, "باید به متن راهنمای سفارشی برگردد");
+});
+
+
 await test("دستورهای حذف‌شده هیچ کاری نمی‌کنند (کاربر و ادمین)", async () => {
   for (const who of [USER_ID, OWNER_ID]) {
     for (const cmd of ["/menu", "/prices", "/admins", "/user", "/admin", "/panel", "/addadmin 1", "/removeadmin 1", "/ghavanin", "/startx"]) {
@@ -954,7 +1039,7 @@ await test("ورودی نامعتبر به دکمه‌های منو راهنما
 await test("بازگشت «🏠 منوی اصلی» منو را می‌فرستد", async () => {
   const s = sent(await run(msg(USER_ID, "🏠 منوی اصلی")));
   assert.ok(s.length >= 1);
-  assert.ok(JSON.stringify(kbOf(s[0])).includes("🎙ویس ⟵ متن"));
+  assert.ok(JSON.stringify(kbOf(s[0])).includes("🎙 ویس ⟵ متن"));
 });
 
 await test("حالت تعمیرات: کاربر عادی مسدود، ادمین آزاد", async () => {
@@ -1036,7 +1121,7 @@ await test("موتور موزیک: دو پیام متوالی (کاور با ک�
   }));
 
   const musicUser = USER_ID + 55;
-  const enterBatch = await run(msg(musicUser, "موزیک یاب"));
+  const enterBatch = await run(msg(musicUser, "🎵 موزیک یاب"));
   assert.match(textOf(sent(enterBatch)[0]), /موتور هوشمند موزیک و شزم/);
 
   // ── ۱) جستجوی متنی: پیام اول کاور با کپشن بولد، پیام دوم صوت بدون کپشن ──
@@ -1228,7 +1313,7 @@ await test("موتور موزیک: منبع خراب، استریم webm و کش
   setShazamFactoryForTests(null);
   setPersianFetchForTests(null);
   setProviderFetchForTests(null);
-  await run(msg(musicUser, "موزیک یاب"));
+  await run(msg(musicUser, "🎵 موزیک یاب"));
 
   // ۱) منبع SoundCloud (HLS): اسمبل سگمنت‌ها سمت سرور + تاریخ انتشار در کپشن
   setYoutubeSearchForTests(async () => [

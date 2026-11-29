@@ -46,7 +46,7 @@ import {
   type PriceAlert,
 } from "./crypto";
 import { dedupeUpdates, featureGuard, userGuard, throttle } from "./middleware";
-import { getCustomHelpText, isFeatureEnabled } from "./adminControls";
+import { getCustomHelpText, isFeatureEnabled, sendButtonIntro } from "./adminControls";
 import { logOperationalError } from "./operationalErrors";
 import { BTN, cryptoMenu, mainMenu } from "./menu";
 import { handleVoice, voiceGuide } from "./voice";
@@ -641,6 +641,9 @@ export function getBot() {
     return text;
   };
 
+  /** متن سفارشی دکمهٔ راهنما (اگر تنظیم شده باشد) جای پاسخ راهنما را می‌گیرد. */
+  const sendUserIntro = (ctx: Context) => sendButtonIntro(ctx, "help");
+
   const sendUserHelp = async (ctx: Context) => {
     await resetState(ctx);
     const custom = await getCustomHelpText();
@@ -658,9 +661,13 @@ export function getBot() {
   // ================= کیبورد ثابت پایین =================
 
   bot.hears(BTN.menu, showHome);
-  bot.hears(BTN.help, sendUserHelp);
+  bot.hears(BTN.help, async (ctx) => {
+    if (await sendUserIntro(ctx)) return;
+    await sendUserHelp(ctx);
+  });
 
   bot.hears(BTN.prices, async (ctx) => {
+    if (await sendButtonIntro(ctx, "prices")) return;
     await resetState(ctx);
     await sendPrices(ctx);
   });
@@ -721,6 +728,7 @@ export function getBot() {
   bot.hears(BTN.voice, async (ctx) => {
     const id = ctx.from?.id;
     if (!id) return;
+    if (await sendButtonIntro(ctx, "voice")) return;
     await resetState(ctx);
     await setVoiceMode(id);
     await voiceGuide(ctx);
