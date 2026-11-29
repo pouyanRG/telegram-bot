@@ -38,7 +38,7 @@ export async function transcribeAudio(audio: Buffer, mimeType: string, maxOutput
   );
 
   if (res.status === 429) {
-    throw new UserError("⏳ سرویس الان شلوغ است. چند دقیقه بعد دوباره امتحان کن. (توکنی کسر نشد)");
+    throw new UserError("⏳ سرویس صوتی شلوغه؛\nچند دقیقه دیگه دوباره بفرست. (توکنی کم نشد)");
   }
   if (!res.ok) throw new Error(`gemini http ${res.status}`);
 

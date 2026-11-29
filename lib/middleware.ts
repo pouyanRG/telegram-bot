@@ -152,21 +152,21 @@ export async function userGuard(ctx: Context, next: NextFunction) {
 
     if (isBanned) {
       if (ctx.callbackQuery) await ctx.answerCallbackQuery();
-      await ctx.reply("⛔️ دسترسی شما به ربات مسدود شده است.");
+      await ctx.reply("⛔️ دسترسی این حساب بسته شده.");
       return;
     }
 
     if (await getMaintenanceMode()) {
       if (!(await isAdminUser(from.id))) {
         if (ctx.callbackQuery) await ctx.answerCallbackQuery();
-        await ctx.reply("🛠 ربات موقتاً در حال تعمیر است. لطفاً کمی بعد دوباره تلاش کن.");
+        await ctx.reply("🛠 ربات فعلاً در حال تعمیراته.\nچند دقیقه دیگه دوباره سر بزن.");
         return;
       }
     }
   } catch (e) {
     console.error("userGuard DB error:", e);
     if (ctx.callbackQuery) await ctx.answerCallbackQuery().catch(() => {});
-    await ctx.reply("⚠️ مشکل موقت. کمی بعد دوباره امتحان کن.").catch(() => {});
+    await ctx.reply("😕 یه مشکل موقت پیش اومد.\nچند لحظه دیگه دوباره امتحان کن.").catch(() => {});
     return;
   }
 
@@ -230,7 +230,7 @@ export async function featureGuard(ctx: Context, next: NextFunction) {
 
   if (await isFeatureEnabled(feature)) return next();
   if (ctx.callbackQuery) await ctx.answerCallbackQuery().catch(() => {});
-  await ctx.reply("⏸ این قابلیت موقتاً غیرفعال است.").catch((e) => {
+  await ctx.reply("⏸ این قابلیت فعلاً غیرفعاله.").catch((e) => {
     console.error("feature notice error:", e);
   });
 }
@@ -243,7 +243,7 @@ export async function throttle(ctx: Context, next: NextFunction) {
 
   if (ctx.callbackQuery) await ctx.answerCallbackQuery().catch(() => {});
   if (await shouldWarn(id)) {
-    await ctx.reply("⏳ خیلی سریع پیام می‌فرستی. چند ثانیه صبر کن.").catch(() => {});
+    await ctx.reply("🐢 آروم‌تر! چند ثانیه صبر کن، بعد ادامه بده.").catch(() => {});
   }
   // next() صدا زده نمی‌شود: هیچ کوئری دیتابیسی اجرا نمی‌شود
 }

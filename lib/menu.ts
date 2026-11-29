@@ -1,12 +1,12 @@
 const DEFS = {
   help: { emoji: "❓", text: "راهنما" },
-  feedback: { emoji: "📮", text: "انتقادات و پیشنهادات" },
-  prices: { emoji: "💰", text: "رمزارزها" },
-  voice: { emoji: "🎙", text: "ویس به متن" },
-  music: { emoji: "🎵", text: "موزیک و شزم" },
-  news: { emoji: "📰", text: "اخبار روز" },
-  mediaStickers: { emoji: "🎨", text: "استیکر و گیف" },
-  mediaVideoNote: { emoji: "📽️", text: "ویدیو مسیج" },
+  feedback: { emoji: "📮", text: "نظرت چیه؟" },
+  prices: { emoji: "💰", text: "قیمت ارزها" },
+  voice: { emoji: "🎙", text: "ویس → متن" },
+  music: { emoji: "🎵", text: "این چه آهنگیه؟" },
+  news: { emoji: "📰", text: "خبرهای امروز" },
+  mediaStickers: { emoji: "🎨", text: "استیکر و گیف بساز" },
+  mediaVideoNote: { emoji: "📽️", text: "ویدیو مسیج بساز" },
   settings: { emoji: "⚙️", text: "تنظیمات" },
   menu: { emoji: "🏠", text: "منوی اصلی" },
 } as const;
@@ -26,17 +26,17 @@ export const BTN = {
   mediaVideoNote: label("mediaVideoNote"),
   settings: label("settings"),
   menu: label("menu"),
-  cryptoMarket: "وضعیت بازار 📈",
-  cryptoFearGreed: "شاخص ترس و طمع 😨",
-  cryptoMarketCap: "حجم کل مارکت 💰",
-  cryptoDominance: "دامیننس بیت‌کوین 👑",
-  cryptoGainers: "بیشترین رشد (24H) 📈",
-  cryptoLosers: "بیشترین ریزش (24H) 📉",
-  cryptoTop: "ارزهای برتر 🏆",
-  cryptoTrending: "ارزهای ترند 🔥",
-  cryptoPopular: "محبوب‌ترین‌ها 👀",
-  cryptoUsdt: "قیمت تتر امروز 💲",
-  cryptoCalculator: "محاسبه قیمت یک ارز 🧮",
+  cryptoMarket: "📈 وضعیت بازار",
+  cryptoFearGreed: "😨 ترس یا طمع؟",
+  cryptoMarketCap: "💰 حجم بازار",
+  cryptoDominance: "👑 سهم بازار بیت‌کوین",
+  cryptoGainers: "🚀 چی بیشتر رشد کرد؟",
+  cryptoLosers: "📉 چی بیشتر افت کرد؟",
+  cryptoTop: "🏆 ارزهای برتر",
+  cryptoTrending: "🔥 ترندها",
+  cryptoPopular: "👀 محبوب‌ترین‌ها",
+  cryptoUsdt: "💵 قیمت تتر",
+  cryptoCalculator: "🧮 چندتا چنده؟",
 } as const;
 
 /**
@@ -56,7 +56,7 @@ export function mainMenu(_isAdmin = false) {
   return {
     keyboard,
     resize_keyboard: true,
-    input_field_placeholder: "menu",
+    input_field_placeholder: "یکی از دکمه‌ها رو بزن ✨",
   };
 }
 
@@ -72,6 +72,6 @@ export function cryptoMenu() {
       [BTN.menu],
     ],
     resize_keyboard: true,
-    input_field_placeholder: "نام یا نماد رمزارز را بنویس",
+    input_field_placeholder: "مثلاً btc یا سولانا رو بنویس 🔍",
   };
 }

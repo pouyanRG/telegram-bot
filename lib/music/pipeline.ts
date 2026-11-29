@@ -5,11 +5,13 @@ import {
 import { fetchCobaltMp3, isCobaltConfiguredOrMocked } from "./cobalt";
 import { buildPersianSearchQueries, searchPersianMp3 } from "./persian";
 import {
+  enrichTrackMetadata,
   fetchYoutubeOembed,
   resolveMultiProviderAudio,
   resolveSoundCloudLinkTrack,
   resolveSpotifyLinkMeta,
   searchDirectCatalogFallback,
+  type MusicMetaEnrichment,
 } from "./providers";
 import { identifyWithShazam } from "./shazam";
 import {
@@ -42,6 +44,62 @@ export type MusicResolution =
       track?: IdentifiedTrack;
     };
 
+/**
+ * تلفیق نتایج غنی‌سازی (iTunes/Deezer) با آهنگ شناسایی‌شده:
+ * تاریخ انتشار، کاور مربع باکیفیت و (در صورت تطابق مطمئن) نام استاندارد خواننده/آهنگ.
+ */
+export function applyMetadataEnrichment(
+  track: IdentifiedTrack,
+  enrichment: MusicMetaEnrichment | null | undefined
+): IdentifiedTrack {
+  if (!enrichment) return track;
+  const out: IdentifiedTrack = { ...track };
+
+  if (enrichment.releaseDate && (enrichment.matched || !out.releaseDate)) {
+    out.releaseDate = enrichment.releaseDate;
+  }
+  if (enrichment.coverUrl && (!out.coverUrl || enrichment.matched)) {
+    out.coverUrl = enrichment.coverUrl;
+  }
+  if (enrichment.coverThumbUrl && (!out.coverThumbUrl || enrichment.matched)) {
+    out.coverThumbUrl = enrichment.coverThumbUrl;
+  }
+
+  if (enrichment.matched) {
+    const nextArtist =
+      enrichment.artist && enrichment.artist !== "Unknown Artist" ? enrichment.artist : undefined;
+    const nextTitle =
+      enrichment.title && enrichment.title !== "Unknown Track" ? enrichment.title : undefined;
+    if (nextArtist) out.artist = nextArtist;
+    if (nextTitle) out.title = nextTitle;
+    if (nextArtist || nextTitle) {
+      out.cacheKey = buildTrackCacheKey(out.artist, out.title, out.youtubeId);
+      out.isPersian = out.isPersian || isLikelyPersianTrack(out.artist, out.title, undefined);
+    }
+  }
+
+  return out;
+}
+
+/** اجرای غنی‌سازی همزمان با منبع‌یابی MP3 (بدون بلوکه کردن مسیر) */
+function startMetadataEnrichment(
+  track: IdentifiedTrack,
+  rawQuery?: string
+): Promise<MusicMetaEnrichment | null> {
+  return enrichTrackMetadata({
+    artist: track.artist,
+    title: track.title,
+    durationSec: track.durationSec,
+    rawQuery,
+  }).catch((err) => {
+    console.warn(
+      "music metadata enrichment skipped:",
+      err instanceof Error ? err.message : "unknown"
+    );
+    return null;
+  });
+}
+
 async function sourceMp3ForTrack(
   track: IdentifiedTrack,
   options: { rawQuery?: string; preferPersian?: boolean; instrumental?: boolean }
@@ -70,6 +128,8 @@ async function sourceMp3ForTrack(
             title: persianHit.title || track.title,
             artist: persianHit.artist || track.artist,
             coverUrl: track.coverUrl || persianHit.coverUrl,
+            coverThumbUrl: track.coverThumbUrl ?? persianHit.coverThumbUrl,
+            releaseDate: track.releaseDate ?? persianHit.releaseDate,
           },
         };
       }
@@ -98,7 +158,16 @@ async function sourceMp3ForTrack(
   if (resolvedTrack.youtubeUrl && isCobaltConfiguredOrMocked()) {
     const cobaltHit = await fetchCobaltMp3(resolvedTrack.youtubeUrl);
     if (cobaltHit) {
-      return { mp3: cobaltHit, track: resolvedTrack };
+      return {
+        mp3: cobaltHit,
+        track: {
+          ...resolvedTrack,
+          durationSec: resolvedTrack.durationSec ?? cobaltHit.durationSec,
+          coverUrl: resolvedTrack.coverUrl ?? cobaltHit.coverUrl,
+          coverThumbUrl: resolvedTrack.coverThumbUrl ?? cobaltHit.coverThumbUrl,
+          releaseDate: resolvedTrack.releaseDate ?? cobaltHit.releaseDate,
+        },
+      };
     }
   }
 
@@ -115,6 +184,8 @@ async function sourceMp3ForTrack(
         ...resolvedTrack,
         durationSec: resolvedTrack.durationSec ?? multiHit.primary.durationSec,
         coverUrl: resolvedTrack.coverUrl ?? multiHit.primary.coverUrl,
+        coverThumbUrl: resolvedTrack.coverThumbUrl ?? multiHit.primary.coverThumbUrl,
+        releaseDate: resolvedTrack.releaseDate ?? multiHit.primary.releaseDate,
       },
     };
   }
@@ -179,6 +250,7 @@ async function resolveMusicFromLink(
     }
 
     const cleanHint = cleanTrackQuery(track.artist, track.title);
+    const enrichPromise = startMetadataEnrichment(track, cleanHint || undefined);
     const sourced = await sourceMp3ForTrack(track, {
       rawQuery: cleanHint || undefined,
       preferPersian: track.isPersian,
@@ -186,12 +258,16 @@ async function resolveMusicFromLink(
     });
 
     if (!sourced) {
-      return { kind: "not-found", reason: "mp3_not_found", track };
+      return {
+        kind: "not-found",
+        reason: "mp3_not_found",
+        track: applyMetadataEnrichment(track, await enrichPromise),
+      };
     }
 
     return {
       kind: "sourced",
-      track: sourced.track,
+      track: applyMetadataEnrichment(sourced.track, await enrichPromise),
       mp3: sourced.mp3,
       fallbacks: sourced.fallbacks,
       rawQuery: link.url,
@@ -236,6 +312,12 @@ async function resolveMusicFromLink(
       }
     }
 
+    // اسپاتیفای معمولاً تاریخ انتشار را در متادیتای خودش دارد؛ غنی‌سازی فقط در صورت نیاز اجرا می‌شود
+    const enrichPromise =
+      enrichedTrack.releaseDate && (enrichedTrack.coverUrl || enrichedTrack.coverThumbUrl)
+        ? Promise.resolve(null)
+        : startMetadataEnrichment(enrichedTrack, searchHint || undefined);
+
     const sourced = await sourceMp3ForTrack(enrichedTrack, {
       rawQuery: searchHint || undefined,
       preferPersian: enrichedTrack.isPersian,
@@ -243,12 +325,16 @@ async function resolveMusicFromLink(
     });
 
     if (!sourced) {
-      return { kind: "not-found", reason: "mp3_not_found", track: enrichedTrack };
+      return {
+        kind: "not-found",
+        reason: "mp3_not_found",
+        track: applyMetadataEnrichment(enrichedTrack, await enrichPromise),
+      };
     }
 
     return {
       kind: "sourced",
-      track: sourced.track,
+      track: applyMetadataEnrichment(sourced.track, await enrichPromise),
       mp3: sourced.mp3,
       fallbacks: sourced.fallbacks,
       rawQuery: link.url,
@@ -271,10 +357,21 @@ async function resolveMusicFromLink(
   }
 
   const searchHint = cleanTrackQuery(scResolved.track.artist, scResolved.track.title);
+  const scEnrichPromise =
+    scResolved.track.releaseDate && (scResolved.track.coverUrl || scResolved.track.coverThumbUrl)
+      ? Promise.resolve<MusicMetaEnrichment | null>(null)
+      : startMetadataEnrichment(scResolved.track, searchHint || undefined);
+
   if (scResolved.mp3) {
+    const mergedTrack: IdentifiedTrack = {
+      ...scResolved.track,
+      releaseDate: scResolved.track.releaseDate ?? scResolved.mp3.releaseDate,
+      coverUrl: scResolved.track.coverUrl ?? scResolved.mp3.coverUrl,
+      coverThumbUrl: scResolved.track.coverThumbUrl ?? scResolved.mp3.coverThumbUrl,
+    };
     return {
       kind: "sourced",
-      track: scResolved.track,
+      track: applyMetadataEnrichment(mergedTrack, await scEnrichPromise),
       mp3: scResolved.mp3,
       rawQuery: cacheAlias,
     };
@@ -287,12 +384,16 @@ async function resolveMusicFromLink(
   });
 
   if (!sourced) {
-    return { kind: "not-found", reason: "mp3_not_found", track: scResolved.track };
+    return {
+      kind: "not-found",
+      reason: "mp3_not_found",
+      track: applyMetadataEnrichment(scResolved.track, await scEnrichPromise),
+    };
   }
 
   return {
     kind: "sourced",
-    track: sourced.track,
+    track: applyMetadataEnrichment(sourced.track, await scEnrichPromise),
     mp3: sourced.mp3,
     fallbacks: sourced.fallbacks,
     rawQuery: cacheAlias,
@@ -354,7 +455,13 @@ export async function resolveMusicFromText(
           if (cached) return { kind: "cache-hit", entry: cached, rawQuery: query };
         }
 
-        return { kind: "sourced", track: directTrack, mp3: directPersian, rawQuery: query };
+        const directEnrichment = await startMetadataEnrichment(directTrack, query);
+        return {
+          kind: "sourced",
+          track: applyMetadataEnrichment(directTrack, directEnrichment),
+          mp3: directPersian,
+          rawQuery: query,
+        };
       }
     }
 
@@ -367,9 +474,10 @@ export async function resolveMusicFromText(
         });
         if (cached) return { kind: "cache-hit", entry: cached, rawQuery: query };
       }
+      const catalogEnrichment = await startMetadataEnrichment(catalogHit.track, query);
       return {
         kind: "sourced",
-        track: catalogHit.track,
+        track: applyMetadataEnrichment(catalogHit.track, catalogEnrichment),
         mp3: catalogHit.mp3,
         fallbacks: catalogHit.fallbacks,
         rawQuery: query,
@@ -389,7 +497,9 @@ export async function resolveMusicFromText(
     if (cached) return { kind: "cache-hit", entry: cached, rawQuery: query };
   }
 
-  // Step 3: Source direct MP3/M4A URL across Persian + Cobalt + Multi-Provider Engine
+  // Step 3: غنی‌سازی متادیتا (iTunes/Deezer) همزمان با منبع‌یابی MP3 اجرا می‌شود
+  const enrichPromise = startMetadataEnrichment(track, query);
+
   const sourced = await sourceMp3ForTrack(track, {
     rawQuery: query,
     preferPersian: persianQuery || track.isPersian,
@@ -397,8 +507,14 @@ export async function resolveMusicFromText(
   });
 
   if (!sourced) {
-    return { kind: "not-found", reason: "mp3_not_found", track };
+    return {
+      kind: "not-found",
+      reason: "mp3_not_found",
+      track: applyMetadataEnrichment(track, await enrichPromise),
+    };
   }
+
+  sourced.track = applyMetadataEnrichment(sourced.track, await enrichPromise);
 
   // Re-check cache if Persian title/artist refinement produced a cleaner key
   if (sourced.track.title !== track.title || sourced.track.artist !== track.artist) {
@@ -464,7 +580,12 @@ export async function resolveMusicFromMedia(
     }
   }
 
-  // Step 3: Source direct MP3/M4A URL
+  // Step 3: غنی‌سازی (تاریخ انتشار + کاور باکیفیت) موازی با منبع‌یابی MP3
+  const enrichPromise = startMetadataEnrichment(
+    enrichedTrack,
+    `${enrichedTrack.artist} ${enrichedTrack.title}`.trim()
+  );
+
   const sourced = await sourceMp3ForTrack(enrichedTrack, {
     preferPersian:
       enrichedTrack.isPersian || isLikelyPersianTrack(enrichedTrack.artist, enrichedTrack.title),
@@ -472,12 +593,16 @@ export async function resolveMusicFromMedia(
   });
 
   if (!sourced) {
-    return { kind: "not-found", reason: "mp3_not_found", track: enrichedTrack };
+    return {
+      kind: "not-found",
+      reason: "mp3_not_found",
+      track: applyMetadataEnrichment(enrichedTrack, await enrichPromise),
+    };
   }
 
   return {
     kind: "sourced",
-    track: sourced.track,
+    track: applyMetadataEnrichment(sourced.track, await enrichPromise),
     mp3: sourced.mp3,
     fallbacks: sourced.fallbacks,
   };

@@ -30,6 +30,7 @@ import {
   resolveMultiProviderAudio,
 } from "./providers";
 import {
+  formatReleaseDateLabel,
   isSafeHttpUrl,
   MAX_MUSIC_INPUT_BYTES,
   MAX_TELEGRAM_AUDIO_URL_BYTES,
@@ -42,9 +43,15 @@ const HTML = { parse_mode: "HTML" as const };
 const STREAM_FALLBACK_TIMEOUT_MS = 25_000;
 const LOCK_TTL_SEC = 45;
 const MAX_HLS_SEGMENTS = 240;
-const MAX_COVER_BYTES = 200 * 1024;
+/** سقف دانلود کاور برای پیام تصویر (کپشن بولد) */
+const MAX_COVER_BYTES = 2 * 1024 * 1024;
+/** محدودیت رسمی تلگرام برای thumbnail فایل صوتی: JPEG کمتر از 200KB و حداکثر 320x320 */
+const MAX_THUMB_BYTES = 195 * 1024;
+const THUMB_TARGET_BYTES = 150 * 1024;
+const THUMB_MAX_PX = 300;
 const COVER_FETCH_TIMEOUT_MS = 3_500;
 const WEBM_TRANSCODE_TIMEOUT_MS = 20_000;
+const ID3_MAX_TAG_BYTES = 12 * 1024 * 1024;
 
 type TranscodeFfmpegRunner = (args: string[]) => Promise<void>;
 let _transcodeFfmpegOverride: TranscodeFfmpegRunner | null = null;
@@ -66,20 +73,21 @@ function musicGuideText() {
   return [
     "🎵 <b>موتور هوشمند موزیک و شزم</b>",
     "",
-    "هر کدوم از این ورودی‌ها رو بفرست تا فایل صوتی اصلی رو با کیفیت بالا برات پیدا و ارسال کنم:",
-    "▫️ <b>نام آهنگ یا خواننده</b> (فارسی، خارجی، بی‌کلام)",
-    "▫️ <b>بخشی از متن شعر (Lyrics)</b> که یادته",
-    "▫️ <b>لینک آهنگ</b> (YouTube، YouTube Music، Spotify یا SoundCloud)",
-    "▫️ <b>ویس (Voice)</b> ضبط شده از محیط یا صدای خودت",
-    "▫️ <b>ویدیو</b> (مثلاً کلیپ اینستاگرام، حداکثر ۲۰ مگابایت)",
+    "هر کدوم از اینا رو بفرست، فایل MP3 اصلی رو با کیفیت بالا برات میارم:",
     "",
-    "<i>برای خروج از این بخش «🏠 منوی اصلی» را بزن.</i>",
+    "🎤 <b>نام آهنگ یا خواننده</b> (فارسی، خارجی، بی‌کلام)",
+    "📝 <b>تیکه‌ای از شعر</b> که یادته",
+    "🔗 <b>لینک آهنگ</b> (یوتیوب، یوتیوب موزیک، اسپاتیفای، ساوندکلاود)",
+    "🎙 <b>ویس</b> از محیط یا صدای خودت",
+    "🎬 <b>ویدیو</b> (کلیپ اینستا، حداکثر ۲۰ مگابایت)",
+    "",
+    "<i>خروج از این بخش: 🏠 منوی اصلی</i>",
   ].join("\n");
 }
 
 function musicGuideKeyboard() {
   return new InlineKeyboard()
-    .text("❌ انصراف", "music:cancel")
+    .text("✖️ بی‌خیال", "music:cancel")
     .text("🏠 منوی اصلی", "menu:home");
 }
 
@@ -116,10 +124,22 @@ async function releaseMusicLock(userId: number) {
   }
 }
 
-function buildAudioCaption(artist: string, title: string, quality?: string) {
-  const displayArtist = artist && artist !== "Unknown Artist" ? `${escapeHtml(artist)} — ` : "";
-  const badge = quality ? `\n🎧 کیفیت: <code>${escapeHtml(quality)}</code>` : "";
-  return `🎵 <b>${displayArtist}${escapeHtml(title)}</b>${badge}`;
+/**
+ * کپشن پیام اول (تصویر کاور) — کاملاً بولد و مطابق قالب:
+ *   Artist : …
+ *   Track : …
+ *
+ *   Release date: YYYY-MM-DD
+ */
+export function buildMusicCaptionHtml(meta: {
+  artist: string;
+  title: string;
+  releaseDate?: string | null;
+}): string {
+  const artist = escapeHtml(meta.artist && meta.artist !== "Unknown Artist" ? meta.artist : "Unknown Artist");
+  const title = escapeHtml(meta.title && meta.title !== "Unknown Track" ? meta.title : "Unknown Track");
+  const release = escapeHtml(formatReleaseDateLabel(meta.releaseDate));
+  return `<b>Artist : ${artist}\nTrack : ${title}\n\nRelease date: ${release}</b>`;
 }
 
 function safeAudioFilename(artist: string, title: string, ext: MusicAudioExtension = "mp3") {
@@ -361,7 +381,7 @@ async function assembleHlsMp3Buffer(
     for (const buf of buffers) {
       totalBytes += buf.length;
       if (totalBytes > MAX_TELEGRAM_AUDIO_URL_BYTES) {
-        throw new UserError("📦 حجم فایل صوتی بیشتر از سقف ۵۰ مگابایت تلگرام است.");
+        throw new UserError("📦 حجم فایل صوتی از ۵۰ مگابایت تلگرام بیشتره.");
       }
       chunks.push(buf);
     }
@@ -397,7 +417,10 @@ function isValidImageChunk(chunk: Uint8Array, contentType: string): boolean {
   return contentType.startsWith("image/");
 }
 
-export async function fetchCoverBuffer(coverUrl?: string): Promise<Buffer | undefined> {
+export async function fetchCoverBuffer(
+  coverUrl?: string,
+  maxBytes: number = MAX_COVER_BYTES
+): Promise<Buffer | undefined> {
   if (!isSafeHttpUrl(coverUrl)) return undefined;
   try {
     const res = await fetch(coverUrl, {
@@ -418,7 +441,7 @@ export async function fetchCoverBuffer(coverUrl?: string): Promise<Buffer | unde
     }
 
     const declared = Number(res.headers.get("content-length") ?? 0);
-    if (declared > MAX_COVER_BYTES) {
+    if (declared > maxBytes) {
       await res.body.cancel().catch(() => {});
       return undefined;
     }
@@ -434,7 +457,7 @@ export async function fetchCoverBuffer(coverUrl?: string): Promise<Buffer | unde
         if (done) break;
         if (!value || value.byteLength === 0) continue;
         total += value.byteLength;
-        if (total > MAX_COVER_BYTES) {
+        if (total > maxBytes) {
           await reader.cancel().catch(() => {});
           return undefined;
         }
@@ -451,6 +474,174 @@ export async function fetchCoverBuffer(coverUrl?: string): Promise<Buffer | unde
   } catch {
     return undefined;
   }
+}
+
+// ---------------------------------------------------------------------------
+//  ID3v2.3: حذف تگ تبلیغاتی سایت‌های موزیک و نوشتن تگ استاندارد (TIT2/TPE1/APIC)
+// ---------------------------------------------------------------------------
+
+function isJpegBuffer(buf: Uint8Array): boolean {
+  return buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+}
+
+function synchsafe(value: number): Buffer {
+  const out = Buffer.alloc(4);
+  out[0] = (value >>> 21) & 0x7f;
+  out[1] = (value >>> 14) & 0x7f;
+  out[2] = (value >>> 7) & 0x7f;
+  out[3] = value & 0x7f;
+  return out;
+}
+
+/** اندازهٔ بدنهٔ هدر ID3v2 موجود در ابتدای فایل (0 یعنی تگی وجود ندارد یا قابل اطمینان نیست) */
+export function detectId3v2TagSize(buf: Uint8Array): number {
+  if (buf.length < 10) return 0;
+  if (!(buf[0] === 0x49 && buf[1] === 0x44 && buf[2] === 0x33)) return 0; // "ID3"
+  const major = buf[3] ?? 0;
+  // فقط نسخه‌های شناخته‌شده؛ وگرنه احتمالاً دادهٔ تصادفی است (مثلاً «ID3-part1-»)
+  if (major !== 2 && major !== 3 && major !== 4) return 0;
+  const flags = buf[5] ?? 0;
+  if (flags & 0x40) return 0; // تگ همگام‌نشده: برای امانت‌داری دست نمی‌زنیم
+  const body =
+    ((buf[6] & 0x7f) << 21) | ((buf[7] & 0x7f) << 14) | ((buf[8] & 0x7f) << 7) | (buf[9] & 0x7f);
+  if (body <= 0 || body > ID3_MAX_TAG_BYTES) return 0;
+  return body;
+}
+
+/** حذف هدر ID3v2 قبلی از ابتدای بافر کامل */
+export function stripId3v2Tag(buf: Buffer): Buffer {
+  const bodySize = detectId3v2TagSize(buf);
+  if (bodySize === 0) return buf;
+  const total = 10 + bodySize;
+  if (buf.length <= total) return Buffer.alloc(0);
+  return Buffer.from(buf.subarray(total));
+}
+
+function encodeId3Text(text: string): Buffer {
+  // 0x00 = latin1 برای متن ASCII و 0x01 = UTF-16LE با BOM (پشتیبانی سراسری برای فارسی)
+  if (!/[^\x20-\x7e]/.test(text)) {
+    return Buffer.concat([Buffer.from([0x00]), Buffer.from(text, "latin1")]);
+  }
+  const bom = Buffer.from([0xff, 0xfe]);
+  return Buffer.concat([Buffer.from([0x01]), bom, Buffer.from(text, "utf16le")]);
+}
+
+function id3Frame(id: string, payload: Buffer): Buffer {
+  const header = Buffer.alloc(10);
+  header.write(id, 0, "ascii");
+  header.writeUInt32BE(payload.length, 4); // v2.3: اندازهٔ ساده (نه synchsafe)
+  return Buffer.concat([header, payload]);
+}
+
+/**
+ * تگ استاندارد ID3v2.3 با فریم‌های TIT2 (عنوان)، TPE1 (خواننده) و APIC (کاور JPEG).
+ * null برمی‌گرداند اگر چیزی برای نوشتن نباشد.
+ */
+export function buildId3v2Tag(meta: {
+  title?: string;
+  artist?: string;
+  coverJpeg?: Buffer | null;
+}): Buffer | null {
+  const frames: Buffer[] = [];
+  const title = (meta.title ?? "").trim();
+  const artist = (meta.artist ?? "").trim();
+
+  if (title && title !== "Unknown Track") {
+    frames.push(id3Frame("TIT2", encodeId3Text(title.slice(0, 180))));
+  }
+  if (artist && artist !== "Unknown Artist") {
+    frames.push(id3Frame("TPE1", encodeId3Text(artist.slice(0, 180))));
+  }
+  const cover = meta.coverJpeg;
+  if (cover && cover.length > 0 && cover.length <= MAX_THUMB_BYTES && isJpegBuffer(cover)) {
+    const payload = Buffer.concat([
+      Buffer.from([0x00]), // text encoding (latin1) برای شرح
+      Buffer.from("image/jpeg", "latin1"),
+      Buffer.from([0x00]), // mime terminator
+      Buffer.from([0x03]), // picture type: front cover
+      Buffer.from([0x00]), // شرح خالی + terminator
+      cover,
+    ]);
+    frames.push(id3Frame("APIC", payload));
+  }
+
+  if (frames.length === 0) return null;
+  const body = Buffer.concat(frames);
+  const header = Buffer.alloc(10);
+  header.write("ID3", 0, "ascii");
+  header[3] = 0x03; // ID3v2.3
+  header[4] = 0x00;
+  header[5] = 0x00; // بدون فلگ
+  synchsafe(body.length).copy(header, 6);
+  return Buffer.concat([header, body]);
+}
+
+/** تبدیل/کوچک‌سازی کاور به JPEG با ابعاد حداکثر maxPx (خروجی موقت در /tmp) */
+export async function scaleCoverToJpeg(
+  input: Buffer,
+  maxPx = THUMB_MAX_PX,
+  quality = 3
+): Promise<Buffer | null> {
+  if (!input.length) return null;
+  const binary = resolveHandlerFfmpegBinary();
+  if (!binary) return null;
+
+  let tempDir: string | null = null;
+  try {
+    tempDir = await mkdtemp(join(tmpdir(), "music-cover-"));
+    const inputPath = join(tempDir, "cover-in");
+    const outputPath = join(tempDir, "cover.jpg");
+    await writeFile(inputPath, input, { flag: "wx" });
+
+    await runHandlerFfmpeg(binary, [
+      "-i",
+      inputPath,
+      "-frames:v",
+      "1",
+      "-vf",
+      `scale=${maxPx}:${maxPx}:force_original_aspect_ratio=decrease:flags=lanczos`,
+      "-q:v",
+      String(Math.max(2, Math.min(31, quality))),
+      "-f",
+      "image2",
+      outputPath,
+    ]);
+
+    if (!existsSync(outputPath)) return null;
+    const out = await readFile(outputPath);
+    if (out.length === 0 || out.length > MAX_COVER_BYTES) return null;
+    return out;
+  } catch (err) {
+    console.warn("cover thumbnail fallback:", err instanceof Error ? err.message : "unknown");
+    return null;
+  } finally {
+    if (tempDir) {
+      await rm(tempDir, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+}
+
+/**
+ * ساخت تامبنیل مطابق الزامات تلگرام: JPEG، حداکثر 320x320 (هدف 300x300) و کمتر از 200KB.
+ * اگر ffmpeg موجود نباشد، فقط نسخهٔ کوچکِ آمادهٔ کاور (JPEG) پذیرفته می‌شود.
+ */
+export async function prepareAudioThumbnail(
+  coverBuffer?: Buffer | null,
+  coverThumbUrl?: string | null
+): Promise<Buffer | undefined> {
+  let source = coverBuffer && isJpegBuffer(coverBuffer) ? coverBuffer : undefined;
+
+  if (coverThumbUrl && isSafeHttpUrl(coverThumbUrl)) {
+    const small = await fetchCoverBuffer(coverThumbUrl, MAX_THUMB_BYTES);
+    if (small && isJpegBuffer(small)) source = small;
+  }
+  if (!source) return undefined;
+
+  const scaled = await scaleCoverToJpeg(source, THUMB_MAX_PX, 3);
+  if (scaled && scaled.length <= MAX_THUMB_BYTES) return scaled;
+  if (source.length <= MAX_THUMB_BYTES) return source;
+  if (scaled) return scaled.length < source.length ? scaled : undefined;
+  return undefined;
 }
 
 function resolveHandlerFfmpegBinary(): string | null {
@@ -529,51 +720,212 @@ export async function transcodeWebmToM4a(webmBuffer: Buffer): Promise<Buffer | n
   }
 }
 
-async function streamUrlToTelegramAudio(
+type MusicReplyMeta = {
+  title: string;
+  artist: string;
+  releaseDate?: string | null;
+  durationSec?: number;
+  coverUrl?: string | null;
+  coverThumbUrl?: string | null;
+};
+
+type CoverAssets = {
+  /** کاور باکیفیت برای پیام اول (تا سقف 2MB) */
+  full?: Buffer;
+  /** JPEG حداکثر 320x320 و کمتر از 200KB برای thumbnail فایل صوتی */
+  thumb?: Buffer;
+  /** file_id تلگرام کاور (برای ارسال فوری در مراجعات کش‌شده) */
+  fileId?: string;
+};
+
+/**
+ * پیام اول: تصویر کاور با کپشن بولد.
+ * اگر کاوری پیدا نشود (یا تلگرام بپذیرد نشود) همان کپشن به‌صورت پیام متنی ارسال می‌شود.
+ */
+async function sendMusicCoverMessage(
   ctx: Context,
-  candidate: SourcedMp3,
-  meta: {
-    title: string;
-    artist: string;
-    durationSec?: number;
-    caption: string;
-    replyToId: number;
-    coverBuffer?: Buffer;
+  meta: MusicReplyMeta,
+  replyToId: number,
+  cover: CoverAssets
+): Promise<{ messageId: number; coverFileId?: string }> {
+  const caption = buildMusicCaptionHtml(meta);
+  const photo: string | InputFile | undefined = cover.fileId
+    ? cover.fileId
+    : cover.full && cover.full.length > 0
+      ? new InputFile(cover.full, "cover.jpg")
+      : isSafeHttpUrl(meta.coverUrl)
+        ? meta.coverUrl
+        : undefined;
+
+  if (photo) {
+    try {
+      const msg = await ctx.replyWithPhoto(photo, {
+        caption,
+        parse_mode: "HTML",
+        reply_parameters: { message_id: replyToId },
+      });
+      const sizes = msg.photo?.length ? msg.photo : undefined;
+      const fileId = sizes?.[sizes.length - 1]?.file_id;
+      return { messageId: msg.message_id, coverFileId: typeof fileId === "string" ? fileId : undefined };
+    } catch (err) {
+      if (err instanceof UserError) throw err;
+      if (
+        err instanceof GrammyError &&
+        (err.error_code === 401 || err.error_code === 403 || err.error_code === 429)
+      ) {
+        throw err;
+      }
+      // کاور خراب/بیش‌ازحد بزرگ: پیام اول به‌صورت متن ارسال می‌شود
+      console.warn(
+        "music cover photo failed, falling back to text:",
+        err instanceof Error ? err.message : "unknown"
+      );
+    }
   }
+
+  const textMsg = await ctx.reply(caption, {
+    ...HTML,
+    reply_parameters: { message_id: replyToId },
+  });
+  return { messageId: textMsg.message_id };
+}
+
+/** پیام دوم: فایل صوتی بدون هیچ کپشنی (title/performer/thumbnail روی خود فایل) */
+async function sendMusicAudioMessage(
+  ctx: Context,
+  audio: string | InputFile,
+  meta: MusicReplyMeta,
+  thumb?: Buffer,
+  replyToMessageId?: number
 ) {
+  return await ctx.replyWithAudio(audio, {
+    title: meta.title.slice(0, 64),
+    performer: meta.artist !== "Unknown Artist" ? meta.artist.slice(0, 64) : undefined,
+    duration: meta.durationSec,
+    thumbnail: thumb && thumb.length > 0 ? new InputFile(thumb, "cover.jpg") : undefined,
+    reply_parameters: replyToMessageId ? { message_id: replyToMessageId } : undefined,
+  });
+}
+
+async function resolveCoverAssets(
+  meta: MusicReplyMeta,
+  extraCoverUrl?: string | null
+): Promise<CoverAssets> {
+  const coverUrl = meta.coverUrl ?? extraCoverUrl ?? null;
+  const full = await fetchCoverBuffer(coverUrl ?? undefined, MAX_COVER_BYTES);
+  const thumb = await prepareAudioThumbnail(full, meta.coverThumbUrl);
+  return { full, thumb };
+}
+
+function applyId3v2ToMp3Buffer(buf: Buffer, meta: MusicReplyMeta, thumb?: Buffer): Buffer {
+  const tag = buildId3v2Tag({ title: meta.title, artist: meta.artist, coverJpeg: thumb ?? null });
+  const stripped = stripId3v2Tag(buf);
+  if (!tag) return stripped === buf ? buf : stripped;
+  return Buffer.concat([tag, stripped]);
+}
+
+/**
+ * استریم فایل صوتی با بازنویسی هدر ID3v2 (حذف تگ تبلیغاتی + افزودن TIT2/TPE1/APIC استاندارد).
+ */
+export async function* createId3RewrittenMp3Stream(
+  source: AsyncIterable<Uint8Array>,
+  meta: MusicReplyMeta,
+  thumb?: Buffer
+): AsyncGenerator<Buffer> {
+  const tag = buildId3v2Tag({ title: meta.title, artist: meta.artist, coverJpeg: thumb ?? null });
+  let pending: Uint8Array | null = null;
+  let headerChecked = false;
+  let bytesToSkip = 0;
+  let total = 0;
+
+  for await (const raw of source) {
+    if (!raw || raw.byteLength === 0) continue;
+    let chunk = raw;
+
+    if (!headerChecked) {
+      pending = pending ? Buffer.concat([pending, chunk]) : chunk;
+      if (pending.length < 10) {
+        continue; // هنوز هدر کامل نشده
+      }
+      headerChecked = true;
+      const bodySize = tag ? detectId3v2TagSize(pending) : 0;
+      chunk = pending;
+      pending = null;
+      if (tag) {
+        // تگ استاندارد تازه همیشه در ابتدای استریم می‌نشیند و هدر تبلیغاتی رد می‌شود
+        yield tag;
+      }
+      if (bodySize > 0) {
+        bytesToSkip = 10 + bodySize;
+      }
+    }
+
+    if (bytesToSkip > 0) {
+      if (chunk.byteLength <= bytesToSkip) {
+        bytesToSkip -= chunk.byteLength;
+        continue;
+      }
+      chunk = chunk.subarray(bytesToSkip);
+      bytesToSkip = 0;
+    }
+
+    total += chunk.byteLength;
+    if (total > MAX_TELEGRAM_AUDIO_URL_BYTES) {
+      throw new UserError("📦 حجم فایل صوتی از ۵۰ مگابایت تلگرام بیشتره.");
+    }
+    yield Buffer.from(chunk);
+  }
+
+  if (!headerChecked && pending && pending.byteLength > 0) {
+    const bodySize = tag ? detectId3v2TagSize(pending) : 0;
+    const start = bodySize > 0 ? Math.min(pending.length, 10 + bodySize) : 0;
+    if (tag) yield tag;
+    const rest = pending.subarray(start);
+    if (rest.byteLength > 0) {
+      total += rest.byteLength;
+      if (total > MAX_TELEGRAM_AUDIO_URL_BYTES) {
+        throw new UserError("📦 حجم فایل صوتی از ۵۰ مگابایت تلگرام بیشتره.");
+      }
+      yield Buffer.from(rest);
+    }
+  }
+}
+
+/**
+ * آماده‌سازی فایل صوتی برای آپلود سمت سرور (InputFile).
+ * طبق مستندات تلگرام، ارسال با URL خام «thumbnail» را نادیده می‌گیرد و تگ‌های
+ * تبلیغاتی MP3 مبدأ باقی می‌ماند؛ بنابراین بار اول همیشه بافر/استریم سرور آپلود می‌شود.
+ */
+async function prepareAudioUpload(
+  candidate: SourcedMp3,
+  meta: MusicReplyMeta,
+  cover: CoverAssets
+): Promise<InputFile> {
   const mp3Url = candidate.mp3Url;
   if (!isSafeHttpUrl(mp3Url)) {
     throw new Error("Unsafe MP3 URL");
   }
 
-  const thumbInput = meta.coverBuffer ? new InputFile(meta.coverBuffer, "cover.jpg") : undefined;
-
-  const sendBufferedAudio = async (buf: Buffer, ext: MusicAudioExtension) => {
+  const bufferedToFile = async (buf: Buffer, ext: MusicAudioExtension): Promise<InputFile> => {
     let finalBuf = buf;
     let finalExt = ext;
-    if (ext === "webm") {
+    if (finalExt === "webm") {
       const m4a = await transcodeWebmToM4a(buf);
       if (m4a) {
         finalBuf = m4a;
         finalExt = "m4a";
       }
     }
-    const file = new InputFile(finalBuf, safeAudioFilename(meta.artist, meta.title, finalExt));
-    return await ctx.replyWithAudio(file, {
-      title: meta.title.slice(0, 64),
-      performer: meta.artist !== "Unknown Artist" ? meta.artist.slice(0, 64) : undefined,
-      duration: meta.durationSec,
-      caption: meta.caption,
-      parse_mode: "HTML",
-      thumbnail: thumbInput,
-      reply_parameters: { message_id: meta.replyToId },
-    });
+    if (finalExt === "mp3") {
+      finalBuf = applyId3v2ToMp3Buffer(finalBuf, meta, cover.thumb);
+    }
+    return new InputFile(finalBuf, safeAudioFilename(meta.artist, meta.title, finalExt));
   };
 
   if (isHlsPlaylistUrl(mp3Url)) {
     const hlsBuffer = await assembleHlsMp3Buffer(mp3Url, candidate.requestHeaders);
     const hlsExt = detectAudioContainerExt(hlsBuffer, "audio/mpeg", candidate.fileExtension);
-    return await sendBufferedAudio(hlsBuffer, hlsExt);
+    return await bufferedToFile(hlsBuffer, hlsExt);
   }
 
   const headers: Record<string, string> = {
@@ -599,7 +951,7 @@ async function streamUrlToTelegramAudio(
     await response.body.cancel().catch(() => {});
     const hlsBuffer = await assembleHlsMp3Buffer(finalPlaylistUrl, candidate.requestHeaders);
     const hlsExt = detectAudioContainerExt(hlsBuffer, "audio/mpeg", candidate.fileExtension);
-    return await sendBufferedAudio(hlsBuffer, hlsExt);
+    return await bufferedToFile(hlsBuffer, hlsExt);
   }
   if (contentType.includes("text/html") || contentType.includes("application/json")) {
     throw new Error(`Upstream returned non-audio (${contentType})`);
@@ -607,7 +959,7 @@ async function streamUrlToTelegramAudio(
 
   const contentLength = Number(response.headers.get("content-length") ?? 0);
   if (contentLength > MAX_TELEGRAM_AUDIO_URL_BYTES) {
-    throw new UserError("📦 حجم فایل صوتی بیشتر از سقف ۵۰ مگابایت تلگرام است.");
+    throw new UserError("📦 حجم فایل صوتی از ۵۰ مگابایت تلگرام بیشتره.");
   }
 
   const webStream = response.body as unknown as WebReadableStream<Uint8Array>;
@@ -622,111 +974,67 @@ async function streamUrlToTelegramAudio(
   const firstChunk = firstRead.value;
   const detectedExt = detectAudioContainerExt(firstChunk, contentType, candidate.fileExtension);
 
-  // If container is .webm, buffer & transcode to .m4a (if ffmpeg-static exists) for native Telegram playback
-  if (detectedExt === "webm") {
-    const webmChunks: Buffer[] = [Buffer.from(firstChunk)];
-    let totalBytes = firstChunk.byteLength;
+  async function* restOfStream(): AsyncGenerator<Buffer> {
     try {
+      yield Buffer.from(firstChunk);
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
-        if (value && value.byteLength > 0) {
-          totalBytes += value.byteLength;
-          if (totalBytes > MAX_TELEGRAM_AUDIO_URL_BYTES) {
-            await reader.cancel().catch(() => {});
-            throw new UserError("📦 حجم فایل صوتی بیشتر از سقف ۵۰ مگابایت تلگرام است.");
-          }
-          webmChunks.push(Buffer.from(value));
-        }
-      }
-    } finally {
-      reader.releaseLock();
-    }
-    return await sendBufferedAudio(Buffer.concat(webmChunks, totalBytes), "webm");
-  }
-
-  async function* audioChunkGenerator() {
-    let transferred = firstChunk.byteLength;
-    yield Buffer.from(firstChunk);
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (value && value.byteLength > 0) {
-          transferred += value.byteLength;
-          if (transferred > MAX_TELEGRAM_AUDIO_URL_BYTES) {
-            throw new UserError("📦 حجم فایل صوتی بیشتر از سقف ۵۰ مگابایت تلگرام است.");
-          }
-          yield Buffer.from(value);
-        }
+        if (value && value.byteLength > 0) yield Buffer.from(value);
       }
     } finally {
       reader.releaseLock();
     }
   }
 
-  const streamFile = new InputFile(
-    Readable.from(audioChunkGenerator()),
+  // وب‌ام/اوگ برای پخش بومی تلگرام بافر و ترنسکد می‌شود
+  if (detectedExt === "webm" || detectedExt === "ogg") {
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    try {
+      for await (const part of restOfStream()) {
+        totalBytes += part.length;
+        if (totalBytes > MAX_TELEGRAM_AUDIO_URL_BYTES) {
+          throw new UserError("📦 حجم فایل صوتی از ۵۰ مگابایت تلگرام بیشتره.");
+        }
+        chunks.push(part);
+      }
+    } finally {
+      await reader.cancel().catch(() => {});
+    }
+    return await bufferedToFile(Buffer.concat(chunks, totalBytes), detectedExt);
+  }
+
+  if (detectedExt === "mp3") {
+    const file = new InputFile(
+      Readable.from(createId3RewrittenMp3Stream(restOfStream(), meta, cover.thumb)),
+      safeAudioFilename(meta.artist, meta.title, "mp3")
+    );
+    return file;
+  }
+
+  const plainFile = new InputFile(
+    Readable.from(restOfStream()),
     safeAudioFilename(meta.artist, meta.title, detectedExt)
   );
-
-  return await ctx.replyWithAudio(streamFile, {
-    title: meta.title.slice(0, 64),
-    performer: meta.artist !== "Unknown Artist" ? meta.artist.slice(0, 64) : undefined,
-    duration: meta.durationSec,
-    caption: meta.caption,
-    parse_mode: "HTML",
-    thumbnail: thumbInput,
-    reply_parameters: { message_id: meta.replyToId },
-  });
+  return plainFile;
 }
 
 async function sendSingleAudioCandidate(
   ctx: Context,
   candidate: SourcedMp3,
-  meta: {
-    title: string;
-    artist: string;
-    durationSec?: number;
-    coverUrl?: string;
-    coverBuffer?: Buffer;
-    replyToId: number;
-  }
+  meta: MusicReplyMeta,
+  cover: CoverAssets,
+  replyToMessageId?: number
 ) {
-  const caption = buildAudioCaption(meta.artist, meta.title, candidate.qualityLabel);
-  const coverBuffer =
-    meta.coverBuffer ?? (await fetchCoverBuffer(meta.coverUrl ?? candidate.coverUrl));
-  const directAllowed = !candidate.preferStreamUpload && !isHlsPlaylistUrl(candidate.mp3Url);
-
-  if (directAllowed) {
-    try {
-      return await ctx.replyWithAudio(candidate.mp3Url, {
-        title: meta.title.slice(0, 64),
-        performer: meta.artist !== "Unknown Artist" ? meta.artist.slice(0, 64) : undefined,
-        duration: meta.durationSec,
-        caption,
-        parse_mode: "HTML",
-        thumbnail: coverBuffer ? new InputFile(coverBuffer, "cover.jpg") : undefined,
-        reply_parameters: { message_id: meta.replyToId },
-      });
-    } catch (err) {
-      if (
-        !(err instanceof GrammyError) ||
-        err.error_code === 401 ||
-        err.error_code === 403 ||
-        err.error_code === 429
-      ) {
-        throw err;
-      }
-      // Fall through to server-side stream upload (handles Referer/IP-bound CDNs & >20MB direct URL limit)
-    }
-  }
-
-  return await streamUrlToTelegramAudio(ctx, candidate, {
-    ...meta,
-    coverBuffer,
-    caption,
-  });
+  const upload = await prepareAudioUpload(candidate, meta, cover);
+  return await sendMusicAudioMessage(
+    ctx,
+    upload,
+    { ...meta, durationSec: meta.durationSec ?? candidate.durationSec },
+    cover.thumb,
+    replyToMessageId
+  );
 }
 
 function formatMp3NotFoundOutcome(track: {
@@ -740,7 +1048,7 @@ function formatMp3NotFoundOutcome(track: {
       : escapeHtml(track.title);
   return {
     ok: false,
-    errorText: `⚠️ آهنگ «<b>${label}</b>» شناسایی شد، اما در حال حاضر لینک مستقیم MP3 از منبع دریافت نشد.`,
+    errorText: `🎵 <b>${label}</b> رو پیدا کردم، ولی لینک MP3‌ش باز نشد.\n👇 از این لینک گوش بده`,
     youtubeUrl: track.youtubeUrl,
   };
 }
@@ -756,7 +1064,7 @@ async function deliverMusicResolution(
       return {
         ok: false,
         errorText:
-          "🎧 متأسفانه نتوانستم آهنگ را از روی این صدا تشخیص دهم. لطفاً بخش واضح‌تری از آهنگ (حداقل ۵ تا ۱۰ ثانیه) بفرست یا نام/بخشی از متن شعر را بنویس.",
+          "🎧 از روی این صدا نتونستم آهنگ رو بشناسم.\nبخش واضح‌تر و بلندتری (۵ تا ۱۰ ثانیه) بفرست، یا اسم آهنگ و خواننده رو بنویس.",
       };
     }
     if (resolution.reason === "mp3_not_found" && resolution.track) {
@@ -765,27 +1073,49 @@ async function deliverMusicResolution(
     return {
       ok: false,
       errorText:
-        "🔎 آهنگی با این مشخصات پیدا نشد. لطفاً نام آهنگ، نام خواننده یا بخش دقیق‌تری از متن شعر را بفرست.",
+        "🔎 این آهنگ رو پیدا نکردم.\nاسم آهنگ، اسم خواننده یا یه تیکه از شعر رو دقیق‌تر بنویس.",
     };
   }
 
   if (resolution.kind === "cache-hit") {
     const { entry } = resolution;
-    const caption = buildAudioCaption(entry.artist, entry.title);
+    const meta: MusicReplyMeta = {
+      title: entry.title,
+      artist: entry.artist,
+      releaseDate: entry.releaseDate ?? null,
+      durationSec: entry.durationSec ?? undefined,
+      coverUrl: entry.coverUrl ?? null,
+      coverThumbUrl: entry.coverThumbUrl ?? null,
+    };
+
+    // تامبنیل صوت از کش‌فایلید خوانده نمی‌شود (سایز تلگرام برای thumbnail محدود است)
+    const cachedThumbSource = meta.coverThumbUrl
+      ? undefined
+      : await fetchCoverBuffer(entry.coverUrl ?? undefined, MAX_THUMB_BYTES).catch(() => undefined);
+    const cover: CoverAssets = {
+      fileId: entry.coverFileId ?? undefined,
+      thumb: await prepareAudioThumbnail(cachedThumbSource, meta.coverThumbUrl),
+    };
+
+    let coverMessage: { messageId: number; coverFileId?: string } | null = null;
     try {
-      await ctx.replyWithAudio(entry.telegramFileId, {
-        title: entry.title.slice(0, 64),
-        performer: entry.artist !== "Unknown Artist" ? entry.artist.slice(0, 64) : undefined,
-        duration: entry.durationSec ?? undefined,
-        caption,
-        parse_mode: "HTML",
-        reply_parameters: { message_id: replyToId },
-      });
+      // ۱) پیام اول: کاور + کپشن بولد  ۲) پیام دوم: فایل صوتی کش‌شده بدون کپشن
+      coverMessage = await sendMusicCoverMessage(ctx, meta, replyToId, cover);
+      await sendMusicAudioMessage(
+        ctx,
+        entry.telegramFileId,
+        meta,
+        cover.thumb,
+        coverMessage.messageId
+      );
       await recordMusicCacheHit(entry.cacheKey);
       return { ok: true };
     } catch (err) {
       if (err instanceof GrammyError && err.error_code === 400 && retryFresh) {
         console.warn("stale cached file_id invalidated:", entry.cacheKey);
+        if (coverMessage && ctx.chat) {
+          await ctx.api.deleteMessage(ctx.chat.id, coverMessage.messageId).catch(() => {});
+        }
         await invalidateMusicCache(entry.cacheKey, entry.youtubeId, resolution.rawQuery);
         const fresh = await retryFresh();
         return await deliverMusicResolution(ctx, fresh, replyToId);
@@ -801,10 +1131,20 @@ async function deliverMusicResolution(
   let lazyFallbacksLoaded = Boolean(fallbacks && fallbacks.length > 0);
   let secondaryYoutubeLoaded = false;
 
-  const initialCoverUrl = track.coverUrl ?? mp3.coverUrl;
-  let sharedCoverBuffer = initialCoverUrl
-    ? await fetchCoverBuffer(initialCoverUrl)
-    : undefined;
+  let replyMeta: MusicReplyMeta = {
+    title: track.title,
+    artist: track.artist,
+    releaseDate: track.releaseDate ?? null,
+    durationSec: track.durationSec,
+    coverUrl: track.coverUrl ?? mp3.coverUrl ?? null,
+    coverThumbUrl: track.coverThumbUrl ?? mp3.coverThumbUrl ?? null,
+  };
+
+  // کاور و تامبنیل یک‌بار ساخته و بین همهٔ نامزدها به اشتراک گذاشته می‌شوند
+  const sharedCover: CoverAssets = await resolveCoverAssets(replyMeta, mp3.coverUrl);
+
+  // پیام اول (کاور + کپشن بولد) پیش از آپلود صوت ارسال می‌شود
+  let coverMessage = await sendMusicCoverMessage(ctx, replyMeta, replyToId, sharedCover);
 
   let sent = null;
   let deliveredSource: SourcedMp3 = mp3;
@@ -813,17 +1153,21 @@ async function deliverMusicResolution(
   while (idx < candidateQueue.length) {
     const current = candidateQueue[idx++];
     try {
-      if (!sharedCoverBuffer && current.coverUrl && current.coverUrl !== initialCoverUrl) {
-        sharedCoverBuffer = await fetchCoverBuffer(current.coverUrl);
+      if (!sharedCover.full && !sharedCover.thumb && current.coverUrl && current.coverUrl !== replyMeta.coverUrl) {
+        const extra = await resolveCoverAssets(
+          { ...replyMeta, coverUrl: current.coverUrl, coverThumbUrl: current.coverThumbUrl },
+          current.coverUrl
+        );
+        sharedCover.full = extra.full;
+        sharedCover.thumb = extra.thumb;
       }
-      sent = await sendSingleAudioCandidate(ctx, current, {
-        title: track.title,
-        artist: track.artist,
-        durationSec: track.durationSec ?? current.durationSec,
-        coverUrl: track.coverUrl ?? current.coverUrl,
-        coverBuffer: sharedCoverBuffer,
-        replyToId,
-      });
+      sent = await sendSingleAudioCandidate(
+        ctx,
+        current,
+        { ...replyMeta, durationSec: track.durationSec ?? current.durationSec },
+        sharedCover,
+        coverMessage.messageId
+      );
       deliveredSource = current;
       break;
     } catch (err) {
@@ -881,6 +1225,10 @@ async function deliverMusicResolution(
   }
 
   if (!sent) {
+    // هیچ منبعی فایل صوتی نداد؛ پیام کاور تنها می‌ماند، پس با پیام خطای کامل جایگزین می‌شود
+    if (ctx.chat && coverMessage && !coverMessage.coverFileId) {
+      await ctx.api.deleteMessage(ctx.chat.id, coverMessage.messageId).catch(() => {});
+    }
     return formatMp3NotFoundOutcome(track);
   }
 
@@ -898,6 +1246,9 @@ async function deliverMusicResolution(
         telegramFileId,
         durationSec: sent.audio?.duration ?? track.durationSec ?? deliveredSource.durationSec ?? null,
         coverUrl: track.coverUrl ?? deliveredSource.coverUrl ?? null,
+        coverThumbUrl: track.coverThumbUrl ?? deliveredSource.coverThumbUrl ?? null,
+        coverFileId: coverMessage.coverFileId ?? null,
+        releaseDate: replyMeta.releaseDate ?? deliveredSource.releaseDate ?? null,
       },
       rawQuery
     );
@@ -912,7 +1263,7 @@ async function runWithSearchStatus(
   work: () => Promise<{ ok: boolean; errorText?: string; youtubeUrl?: string }>
 ) {
   const statusMsg = await ctx
-    .reply("در حال جستجو... 🎧", {
+    .reply("🎧 دارم می‌گردم…", {
       reply_parameters: { message_id: replyToId },
     })
     .catch(() => null);
@@ -929,9 +1280,9 @@ async function runWithSearchStatus(
     }
 
     const kb = outcome.youtubeUrl
-      ? new InlineKeyboard().url("🎬 مشاهده در یوتیوب", outcome.youtubeUrl)
+      ? new InlineKeyboard().url("🎬 گوش دادن در یوتیوب", outcome.youtubeUrl)
       : undefined;
-    const text = outcome.errorText ?? "🔎 نتیجه‌ای پیدا نشد.";
+    const text = outcome.errorText ?? "🤔 چیزی پیدا نشد.";
 
     if (statusMsg && ctx.chat) {
       await ctx.api
@@ -949,7 +1300,7 @@ async function runWithSearchStatus(
     const userMessage =
       err instanceof UserError
         ? err.message
-        : "⚠️ خطایی در پردازش موزیک رخ داد. لطفاً کمی بعد دوباره امتحان کن.";
+        : "😕 یه خطایی توی پردازش افتاد.\nچند لحظه دیگه دوباره امتحان کن.";
 
     if (!(err instanceof UserError)) {
       console.error("music handler error:", err instanceof Error ? err.message : "unknown");
@@ -972,7 +1323,7 @@ async function ensureMusicEnabled(ctx: Context): Promise<boolean> {
   const uid = ctx.from?.id;
   if (!uid) return false;
   if ((await isFeatureEnabled("music")) || (await isAdminUser(uid))) return true;
-  await ctx.reply("⏸ قابلیت موزیک و شزم موقتاً غیرفعال است.");
+  await ctx.reply("⏸ بخش موزیک فعلاً غیرفعاله.");
   return false;
 }
 
@@ -988,14 +1339,14 @@ export async function handleMusicText(ctx: Context): Promise<void> {
 
   const query = msg.text.trim();
   if (query.length < 2 || query.length > 600) {
-    await ctx.reply("🎵 لطفاً نام آهنگ، لینک، نام خواننده یا بخش کوتاه‌تری از متن شعر (۲ تا ۶۰۰ نویسه) بفرست.", {
+    await ctx.reply("🎵 اسم آهنگ، اسم خواننده، لینک یا یه تیکه از شعر رو بفرست (۲ تا ۶۰۰ نویسه).", {
       reply_parameters: { message_id: msg.message_id },
     });
     return;
   }
 
   if (!(await acquireMusicLock(userId))) {
-    await ctx.reply("⏳ درخواست قبلی‌ات هنوز در حال جستجو است. چند لحظه صبر کن.", {
+    await ctx.reply("⏳ جستجوی قبلیت هنوز تموم نشده؛\nچند لحظه صبر کن.", {
       reply_parameters: { message_id: msg.message_id },
     });
     return;
@@ -1027,14 +1378,14 @@ async function handleMusicMedia(
   }
 
   if (file.fileSize !== undefined && file.fileSize > MAX_MUSIC_INPUT_BYTES) {
-    await ctx.reply("📦 حجم فایل ویدیو یا صدا نباید بیشتر از ۲۰ مگابایت باشد.", {
+    await ctx.reply("📦 فایل صدا یا ویدیو نباید بیشتر از ۲۰ مگابایت باشه.", {
       reply_parameters: { message_id: msg.message_id },
     });
     return;
   }
 
   if (!(await acquireMusicLock(userId))) {
-    await ctx.reply("⏳ درخواست قبلی‌ات هنوز در حال جستجو است. چند لحظه صبر کن.", {
+    await ctx.reply("⏳ جستجوی قبلیت هنوز تموم نشده؛\nچند لحظه صبر کن.", {
       reply_parameters: { message_id: msg.message_id },
     });
     return;
@@ -1089,10 +1440,10 @@ export function registerMusic(
   });
 
   bot.callbackQuery("music:cancel", async (ctx) => {
-    await ctx.answerCallbackQuery({ text: "لغو شد" });
+    await ctx.answerCallbackQuery({ text: "✖️ لغو شد" });
     await clearMode(ctx.from.id).catch(() => {});
     await ctx.deleteMessage().catch(async () => {
-      await ctx.reply("🏠 بازگشت به منوی اصلی.", {
+      await ctx.reply("🏠 برگشتی به منوی اصلی.", {
         reply_markup: mainMenu(await isAdminUser(ctx.from.id)),
       });
     });

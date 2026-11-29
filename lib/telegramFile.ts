@@ -10,7 +10,7 @@ export async function downloadTelegramFile(
   const file = await api.getFile(fileId);
   if (!file.file_path) throw new Error("telegram: no file_path");
   if ((file.file_size ?? Infinity) > maxBytes) {
-    throw new UserError("📦 حجم این فایل بیش از حد مجاز است.");
+    throw new UserError("📦 این فایل از حد مجاز بزرگ‌تره.");
   }
 
   // این URL شامل توکن ربات است: هرگز لاگ نشود
@@ -21,7 +21,7 @@ export async function downloadTelegramFile(
   if (!res.ok || !res.body) throw new Error(`telegram download failed (${res.status})`);
 
   const declared = Number(res.headers.get("content-length") ?? 0);
-  if (declared > maxBytes) throw new UserError("📦 حجم این فایل بیش از حد مجاز است.");
+  if (declared > maxBytes) throw new UserError("📦 این فایل از حد مجاز بزرگ‌تره.");
 
   // خواندن stream با سقف حجم (به content-length اعتماد نمی‌کنیم)
   const reader = res.body.getReader();
@@ -33,7 +33,7 @@ export async function downloadTelegramFile(
     total += value.length;
     if (total > maxBytes) {
       await reader.cancel();
-      throw new UserError("📦 حجم این فایل بیش از حد مجاز است.");
+      throw new UserError("📦 این فایل از حد مجاز بزرگ‌تره.");
     }
     chunks.push(value);
   }

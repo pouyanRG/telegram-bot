@@ -12,6 +12,9 @@ import {
   isPersianText,
   isSafeHttpUrl,
   normalizeMusicText,
+  normalizeReleaseDate,
+  toLargeCoverUrl,
+  toSmallCoverUrl,
   type IdentifiedTrack,
 } from "./types";
 
@@ -102,6 +105,23 @@ function extractYoutubeUrlFromShazam(root: ShazamRoot): string | undefined {
   return undefined;
 }
 
+function extractShazamReleaseDate(root: ShazamRoot | null | undefined): string | undefined {
+  const sections = root?.track?.sections;
+  if (!Array.isArray(sections)) return undefined;
+  for (const section of sections) {
+    const metadata = section?.metadata;
+    if (!Array.isArray(metadata)) continue;
+    for (const entry of metadata) {
+      const label = String(entry?.title ?? "").trim().toLowerCase();
+      if (label === "released" || label === "release date" || label === "released on") {
+        const parsed = normalizeReleaseDate(entry?.text);
+        if (parsed) return parsed;
+      }
+    }
+  }
+  return undefined;
+}
+
 export function mapShazamResult(root: ShazamRoot | null | undefined): IdentifiedTrack | null {
   const track = root?.track;
   if (!track || !track.title || !track.subtitle) return null;
@@ -111,7 +131,8 @@ export function mapShazamResult(root: ShazamRoot | null | undefined): Identified
   if (!title || !artist) return null;
 
   const rawCover = track.images?.coverarthq || track.images?.coverart;
-  const coverUrl = isSafeHttpUrl(rawCover) ? rawCover : undefined;
+  const coverUrl = isSafeHttpUrl(rawCover) ? toLargeCoverUrl(rawCover) ?? rawCover : undefined;
+  const coverThumbUrl = toSmallCoverUrl(rawCover);
   const youtubeUrl = extractYoutubeUrlFromShazam(root);
 
   return {
@@ -122,6 +143,8 @@ export function mapShazamResult(root: ShazamRoot | null | undefined): Identified
       isPersianText(title) || isPersianText(artist) || isLikelyPersianTrack(artist, title),
     youtubeUrl,
     coverUrl,
+    coverThumbUrl,
+    releaseDate: extractShazamReleaseDate(root),
     identifiedBy: "shazam",
   };
 }

@@ -3,8 +3,8 @@
 export const FEATURES = {
   assistant: { label: "دستیار شخصی", emoji: "🧠", limit: 10 },
   persona: { label: "شخصیت‌ها", emoji: "🎭", limit: 10 },
-  voice: { label: "ویس به متن", emoji: "🎙", limit: 5 },
-  coin: { label: "جستجوی ارز", emoji: "🪙", limit: 30 },
+  voice: { label: "ویس → متن", emoji: "🎙", limit: 5 },
+  coin: { label: "قیمت ارزها", emoji: "🪙", limit: 30 },
 } as const;
 
 export type Feature = keyof typeof FEATURES;
@@ -64,9 +64,10 @@ export function formatResetIn(now = new Date()) {
 
 export function quotaExceededMessage(feature: Feature) {
   return [
-    `⏳ سهمیه‌ی امروز <b>${featureLabel(feature)}</b> تمام شد.`,
-    `سقف روزانه: ${LIMITS[feature]} بار`,
-    `ریست سهمیه: ${formatResetIn()} دیگر`,
+    `🎟 سهمیهٔ امروزِ <b>${featureLabel(feature)}</b> تموم شد.`,
+    "",
+    `سقف روزانه: <b>${LIMITS[feature]} بار</b>`,
+    `ریست دوباره: <b>${formatResetIn()}</b> دیگه`,
   ].join("\n");
 }
 

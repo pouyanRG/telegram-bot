@@ -67,27 +67,38 @@ export function resetBotForTests() {
 
 // ---------- متن‌ها ----------
 
-const WELCOME =
-  "👋 <b>سلام!</b>\nاز منوی زیر انتخاب کن از کدام بخش می‌خواهی استفاده کنی:";
+const WELCOME = "👋 <b>سلام!</b>\nاز منوی زیر انتخاب کن 👇";
 
 const HELP_USER = [
-  "ℹ️ <b>راهنما</b>",
+  "🧭 <b>راهنما</b>",
   "",
-  "▫️ همهٔ بخش‌ها از دکمه‌های پایین صفحه باز می‌شوند.",
-  "▫️ 🎙 «ویس به متن» را بزن و بعد ویس بفرست تا متنش را بگیری",
-  "▫️ 🎵 «موزیک و شزم» را بزن؛ اسم آهنگ، متن شعر، ویس یا ویدیو بفرست تا فایل MP3 اصلی را بگیری",
-  "▫️ 💰 «رمزارزها» را بزن تا وضعیت بازار را ببینی؛ نام یا نماد هر ارز (مثل <code>btc</code> یا <code>solana</code> یا <code>بیت‌کوین</code>) را هم می‌توانی بفرستی",
-  "▫️ 📰 «اخبار روز» را بزن، دسته‌های دلخواهت را انتخاب کن و خبرها را بخوان",
-  "▫️ 🎨 «استیکر و گیف» و 📽️ «ویدیو مسیج» برای تبدیل رسانه است",
-  "▫️ 📮 «انتقادات و پیشنهادات» برای فرستادن پیام به مدیریت است",
+  "👇 همه‌چیز با دکمه‌های پایین صفحه باز می‌شه.",
   "",
-  "<i>ربات در حال توسعه است و بخش‌ها به‌تدریج فعال می‌شوند.</i>",
+  "🎙 <b>ویس → متن</b>",
+  "ویس بفرست، متنش رو با اصلاح نگارشی تحویل بگیر.",
+  "",
+  "🎵 <b>این چه آهنگیه؟</b>",
+  "اسم آهنگ، بخشی از شعر، ویس یا لینک بفرست تا فایل MP3 اصلی رو بگیری.",
+  "",
+  "💰 <b>قیمت ارزها</b>",
+  "وضعیت بازار رو ببین؛ اسم یا نماد هر ارز (<code>btc</code>، <code>solana</code>، <code>بیت‌کوین</code>) رو هم می‌تونی بفرستی.",
+  "",
+  "📰 <b>خبرهای امروز</b>",
+  "دسته‌های دلخواهت رو انتخاب کن و خبرها رو بخون.",
+  "",
+  "🎨 <b>استیکر و گیف بساز</b> · 📽️ <b>ویدیو مسیج بساز</b>",
+  "رسانه‌ات رو بفرست تا تبدیلش کنم.",
+  "",
+  "📮 <b>نظرت چیه؟</b>",
+  "انتقاد یا پیشنهادت رو همین‌جا بنویس، به مدیریت می‌رسه.",
+  "",
+  "<i>داریم بهتر می‌شیم؛ بخش‌های جدید تو راهه.</i>",
 ].join("\n");
 
 const HELP_ADMIN = [
   "",
   "🛠 <b>بخش ادمین</b>",
-  "▫️ «⚙️ تنظیمات» — پنل مدیریت ربات",
+  "⚙️ <b>تنظیمات</b> = پنل مدیریت ربات",
 ].join("\n");
 
 /**
@@ -140,10 +151,10 @@ const homeKb = new InlineKeyboard().text("🏠 منوی اصلی", "menu:home");
 type NewsListKind = "all" | "unread" | "favorites" | "history";
 
 const pricesKb = new InlineKeyboard()
-  .text("🔄 بروزرسانی", "prices:refresh")
+  .text("🔄 تازه‌سازی", "prices:refresh")
   .row()
-  .text("⭐ واچ‌لیست", "prices:watchlist")
-  .text("🔔 هشدارها", "prices:alerts")
+  .text("⭐ لیست من", "prices:watchlist")
+  .text("🔔 هشدارهای من", "prices:alerts")
   .row()
   .text("🚀 رشدها", "prices:top:gainers")
   .text("📉 افت‌ها", "prices:top:losers")
@@ -153,22 +164,25 @@ const pricesKb = new InlineKeyboard()
 function newsHomeKb() {
   const kb = new InlineKeyboard();
   return kb
-    .text("📰 همه خبرها", "news:list:all:0")
-    .text("🆕 خبرهای جدید", "news:list:unread:0")
+    .text("🗞 همهٔ خبرها", "news:list:all:0")
+    .text("🆕 تازه‌ها", "news:list:unread:0")
     .row()
     .text("⭐ ذخیره‌ها", "news:list:favorites:0")
-    .text("📚 خوانده‌شده‌ها", "news:list:history:0")
+    .text("📚 خونده‌شده‌ها", "news:list:history:0")
     .row()
-    .text("🔄 تازه‌سازی و نمایش", "news:refresh")
+    .text("🔄 بیار دوباره", "news:refresh")
     .row()
-    .text("⚙️ تنظیمات خبرها", "news:settings");
+    .text("⚙️ تنظیمات", "news:settings");
 }
 
 function newsSettingsKb(alertsEnabled: boolean) {
   return new InlineKeyboard()
-    .text("🏷 دسته‌بندی‌ها", "news:categories")
+    .text("🏷 دسته‌ها", "news:categories")
     .row()
-    .text(`${alertsEnabled ? "🔔" : "🔕"} ارسال خودکار: ${alertsEnabled ? "فعال" : "غیرفعال"}`, "news:alerts")
+    .text(
+      `${alertsEnabled ? "🔔" : "🔕"} ارسال خودکار: ${alertsEnabled ? "روشن" : "خاموش"}`,
+      "news:alerts"
+    )
     .row()
     .text("⬅️ بازگشت", "menu:news");
 }
@@ -182,33 +196,35 @@ function newsCategoriesKb(categories: NewsCategory[], selected: string[]) {
     kb.text(`${mark} ${label} (${category.count.toLocaleString("fa-IR-u-nu-latn")})`, `news:toggle:${category.id}`).row();
   }
   return kb
-    .text("💾 ثبت تغییرات", "news:categories:save")
-    .text("↩️ لغو", "news:categories:cancel")
+    .text("💾 ذخیره", "news:categories:save")
+    .text("✖️ لغو", "news:categories:cancel")
     .row();
 }
 
 function newsHomeText() {
   return [
-    "📰 <b>اخبار روز</b>",
+    "📰 <b>خبرهای امروز</b>",
     "",
-    "خبرها را بر اساس وضعیت دلخواهت ببین؛ برای مطالعهٔ خبر روی عنوانش بزن.",
-    "خبرهای جدید بر اساس دسته‌هایی هستند که در تنظیمات انتخاب کرده‌ای.",
+    "روی عنوان هر خبر بزن تا کاملش رو بخونی.",
+    "تازه‌ها بر اساس دسته‌هایی میاد که انتخاب کرده‌ای.",
   ].join("\n");
 }
 
 function newsSettingsText(alertsEnabled: boolean) {
   return [
-    "⚙️ <b>تنظیمات اخبار</b>",
-    `ارسال خودکار خبرهای جدید: <b>${alertsEnabled ? "فعال" : "غیرفعال"}</b>`,
-    "دسته‌بندی‌ها را انتخاب کن یا وضعیت ارسال خودکار را تغییر بده.",
+    "⚙️ <b>تنظیمات خبر</b>",
+    "",
+    `🔔 ارسال خودکار: <b>${alertsEnabled ? "روشن" : "خاموش"}</b>`,
+    "از اینجا دسته‌ها و ارسال خودکار رو مدیریت کن.",
   ].join("\n");
 }
 
 function newsCategoriesText(selectedCount: number, total: number) {
   return [
-    "🏷 <b>دسته‌بندی خبرها</b>",
-    "دسته‌های موردنظرت را انتخاب کن و در پایان «ثبت تغییرات» را بزن.",
-    `انتخاب‌شده: ${selectedCount.toLocaleString("fa-IR-u-nu-latn")} از ${total.toLocaleString("fa-IR-u-nu-latn")}`,
+    "🏷 <b>دسته‌های خبر</b>",
+    "",
+    "هری رو که می‌خوای انتخاب کن، آخرش 💾 <b>ذخیره</b> رو بزن.",
+    `✅ ${selectedCount.toLocaleString("fa-IR-u-nu-latn")} از ${total.toLocaleString("fa-IR-u-nu-latn")} انتخاب شد`,
   ].join("\n");
 }
 
@@ -220,14 +236,14 @@ function newsCardKeyboard(
   listKind: NewsListKind
 ) {
   const kb = new InlineKeyboard();
-  if (index > 0) kb.text("⬅️ خبر قبلی", `news:open:${listKind}:${stories[index - 1].id}`);
+  if (index > 0) kb.text("⬅️ قبلی", `news:open:${listKind}:${stories[index - 1].id}`);
   if (index + 1 < stories.length) {
-    kb.text("خبر بعدی ➡️", `news:open:${listKind}:${stories[index + 1].id}`);
+    kb.text("بعدی ➡️", `news:open:${listKind}:${stories[index + 1].id}`);
   }
   if (index > 0 || index + 1 < stories.length) kb.row();
-  kb.text(isFavorite ? "⭐ ذخیره‌شده" : "☆ ذخیره خبر", `news:favorite:${storyId}`)
+  kb.text(isFavorite ? "⭐ ذخیره شد" : "☆ ذخیره‌ش کن", `news:favorite:${storyId}`)
     .row()
-    .text("⬅️ فهرست خبرها", `news:list:${listKind}:${Math.floor(index / NEWS_PAGE_SIZE)}`)
+    .text("🗞 فهرست خبرها", `news:list:${listKind}:${Math.floor(index / NEWS_PAGE_SIZE)}`)
     .text("⭐ ذخیره‌ها", "news:list:favorites:0")
     .row()
     .text("🏠 منو", "menu:home");
@@ -236,10 +252,10 @@ function newsCardKeyboard(
 
 function coinKb(coin: CryptoCoin, isWatched: boolean) {
   return new InlineKeyboard()
-    .text("🔄 بروزرسانی", `coin:${coin.id}`)
+    .text("🔄 تازه‌سازی", `coin:${coin.id}`)
     .url("🌐 CoinGecko", `https://www.coingecko.com/en/coins/${coin.id}`)
     .row()
-    .text(`${isWatched ? "⭐ حذف از واچ‌لیست" : "☆ افزودن به واچ‌لیست"}`, `crypto:watch:${coin.id}`)
+    .text(`${isWatched ? "⭐ از لیستم دربیاد" : "☆ بذار تو لیستم"}`, `crypto:watch:${coin.id}`)
     .text("🔔 هشدار قیمت", `crypto:alert:${coin.id}`)
     .row()
     .text("📊 بازار", "menu:prices")
@@ -275,8 +291,8 @@ function parsePriceInput(value: string) {
 function watchlistKeyboard(coins: CryptoCoin[]) {
   const keyboard = new InlineKeyboard();
   for (const coin of coins) {
-    keyboard.text(`${coin.symbol} · نمایش`, `coin:${coin.id}`)
-      .text("حذف", `crypto:watchlist:remove:${coin.id}`)
+    keyboard.text(`${coin.symbol} · ببین`, `coin:${coin.id}`)
+      .text("🗑 حذف", `crypto:watchlist:remove:${coin.id}`)
       .row();
   }
   return keyboard.text("⬅️ بازار", "menu:prices").text("🏠 منو", "menu:home");
@@ -285,14 +301,19 @@ function watchlistKeyboard(coins: CryptoCoin[]) {
 function alertsKeyboard(alerts: PriceAlert[]) {
   const keyboard = new InlineKeyboard();
   for (const alert of alerts) {
-    keyboard.text(`✖ ${alert.coin.symbol} $${alert.price.toLocaleString("en-US")}`, `crypto:alert:delete:${alert.id}`).row();
+    keyboard
+      .text(`🗑 ${alert.coin.symbol} · $${alert.price.toLocaleString("en-US")}`, `crypto:alert:delete:${alert.id}`)
+      .row();
   }
   return keyboard.text("⬅️ بازار", "menu:prices").text("🏠 منو", "menu:home");
 }
 
 function topMoversKeyboard(direction: "gainers" | "losers") {
   return new InlineKeyboard()
-    .text(direction === "gainers" ? "📉 نمایش افت‌ها" : "🚀 نمایش رشدها", `prices:top:${direction === "gainers" ? "losers" : "gainers"}`)
+    .text(
+      direction === "gainers" ? "📉 افت‌ها رو ببین" : "🚀 رشدها رو ببین",
+      `prices:top:${direction === "gainers" ? "losers" : "gainers"}`
+    )
     .row()
     .text("⬅️ بازار", "menu:prices")
     .text("🏠 منو", "menu:home");
@@ -331,13 +352,13 @@ async function resetState(ctx: Context) {
 }
 
 async function sendPrices(ctx: Context) {
-  await ctx.reply("📊 منوی رمزارزها فعال شد.", { reply_markup: cryptoMenu() });
+  await ctx.reply("💰 قیمت ارزها فعال شد؛ از این منو انتخاب کن 👇", { reply_markup: cryptoMenu() });
   await ctx.replyWithChatAction("typing");
   try {
     const { data, updatedAt } = await getPrices();
     await ctx.reply(formatPrices(data, updatedAt), { ...HTML, reply_markup: pricesKb });
   } catch {
-    await ctx.reply("⚠️ الان نمی‌توانم اطلاعات را بگیرم. کمی بعد دوباره امتحان کن.");
+    await ctx.reply("😕 الان اطلاعات رو نمی‌تونم بگیرم.\nچند لحظه دیگه دوباره امتحان کن.");
   }
 }
 
@@ -347,27 +368,27 @@ async function sendCryptoQuickView(ctx: Context, view: Parameters<typeof formatC
     const { data } = await getPrices();
     await ctx.reply(formatCryptoQuickView(data, view), { ...HTML, reply_markup: pricesKb });
   } catch {
-    await ctx.reply("⚠️ الان نمی‌توانم اطلاعات بازار را بگیرم. کمی بعد دوباره امتحان کن.");
+    await ctx.reply("😕 الان وضعیت بازار رو ندارم.\nچند لحظه دیگه دوباره بزن.");
   }
 }
 
 async function renderWatchlist(ctx: Context) {
   const coins = await getWatchlist(ctx.from!.id);
   if (!coins.length) {
-    await editOrReply(ctx, "⭐ واچ‌لیستت خالی است. از صفحهٔ هر رمزارز آن را اضافه کن.", watchlistKeyboard(coins));
+    await editOrReply(ctx, "⭐ لیستت خالیه.\nتو صفحهٔ هر ارز <b>☆ بذار تو لیستم</b> رو بزن.", watchlistKeyboard(coins));
     return;
   }
   try {
     const prices = await getCoinPrices(coins.map((coin) => coin.id));
     const rows = coins.map((coin) => {
       const price = prices[coin.id]?.usd;
-      const value = price === undefined ? "داده در دسترس نیست" : `$${price.toLocaleString("en-US", { maximumFractionDigits: 8 })}`;
+      const value = price === undefined ? "داده نیست" : `$${price.toLocaleString("en-US", { maximumFractionDigits: 8 })}`;
       return `▫️ <b>${cryptoCoinText(coin)}</b> · ${value}`;
     });
-    await editOrReply(ctx, [`⭐ <b>واچ‌لیست من</b>`, "", ...rows].join("\n"), watchlistKeyboard(coins));
+    await editOrReply(ctx, [`⭐ <b>لیست من</b>`, "", ...rows].join("\n"), watchlistKeyboard(coins));
   } catch (error) {
     console.error("crypto watchlist error:", error);
-    await editOrReply(ctx, "⚠️ الان نمی‌توانم قیمت‌های واچ‌لیست را بگیرم.", watchlistKeyboard(coins));
+    await editOrReply(ctx, "😕 قیمت لیستت الان نمی‌رسه.\nچند لحظه دیگه دوباره بزن.", watchlistKeyboard(coins));
   }
 }
 
@@ -375,7 +396,7 @@ async function renderPriceAlerts(ctx: Context) {
   const alerts = await getPriceAlerts(ctx.from!.id);
   const text = alerts.length
     ? [`🔔 <b>هشدارهای فعال</b>`, "", ...alerts.map((alert) => `▫️ ${formatAlert(alert)}`)].join("\n")
-    : "🔔 هشدار فعالی نداری. برای ساخت هشدار، یک رمزارز را باز کن و «هشدار قیمت» را بزن.";
+    : "🔔 هنوز هشدار نداری.\nیه ارز رو باز کن و <b>🔔 هشدار قیمت</b> رو بزن.";
   await editOrReply(ctx, text, alertsKeyboard(alerts));
 }
 
@@ -385,7 +406,7 @@ async function renderTopMovers(ctx: Context, direction: "gainers" | "losers") {
     await editOrReply(ctx, formatTopMovers(data, direction), topMoversKeyboard(direction));
   } catch (error) {
     console.error("crypto top movers error:", error);
-    await editOrReply(ctx, "⚠️ الان نمی‌توانم برترین‌های بازار را بگیرم.", topMoversKeyboard(direction));
+    await editOrReply(ctx, "😕 برترین‌های بازار الان نمی‌رسه.\nکمی دیگه صبر کن.", topMoversKeyboard(direction));
   }
 }
 
@@ -438,9 +459,9 @@ const NEWS_PAGE_SIZE = 5;
 function newsListTitle(kind: NewsListKind) {
   switch (kind) {
     case "all": return "📰 <b>همهٔ خبرها</b>";
-    case "unread": return "🆕 <b>خبرهای جدید و خوانده‌نشده</b>";
+    case "unread": return "🆕 <b>تازه‌ها</b>";
     case "favorites": return "⭐ <b>خبرهای ذخیره‌شده</b>";
-    case "history": return "📚 <b>خبرهای خوانده‌شده</b>";
+    case "history": return "📚 <b>خونده‌شده‌ها</b>";
   }
 }
 
@@ -457,10 +478,10 @@ async function showNewsList(ctx: Context, feed: NewsFeed, kind: NewsListKind, pa
   if (!stories.length) {
     await editOrReply(
       ctx,
-      `${newsListTitle(kind)}\n\nفعلاً خبری در این فهرست نیست.`,
+      `${newsListTitle(kind)}\n\n🤷 این‌جا فعلاً خبری نیست.`,
       new InlineKeyboard()
         .text(
-          kind === "unread" ? "🏷 انتخاب دسته‌ها" : "⚙️ تنظیمات خبرها",
+          kind === "unread" ? "🏷 انتخاب دسته‌ها" : "⚙️ تنظیمات",
           kind === "unread" ? "news:categories" : "news:settings"
         )
         .row()
@@ -491,7 +512,7 @@ async function showNewsList(ctx: Context, feed: NewsFeed, kind: NewsListKind, pa
   if (currentPage > 0 || currentPage + 1 < pageCount) keyboard.row();
   keyboard
     .text("⬅️ بازگشت", "menu:news")
-    .text("⚙️ تنظیمات خبرها", "news:settings");
+    .text("⚙️ تنظیمات", "news:settings");
 
   const position = `صفحهٔ ${(currentPage + 1).toLocaleString("fa-IR-u-nu-latn")} از ${pageCount.toLocaleString("fa-IR-u-nu-latn")} · ${stories.length.toLocaleString("fa-IR-u-nu-latn")} خبر`;
   const staleNotice = feed.stale ? "\n\n⚠️ فید تازه نشد؛ خبرهای ذخیره‌شده را می‌بینی." : "";
@@ -500,7 +521,7 @@ async function showNewsList(ctx: Context, feed: NewsFeed, kind: NewsListKind, pa
     position,
     "",
     headlines.join("\n\n"),
-    "برای خواندن متن کامل، شمارهٔ همان خبر را بزن.",
+    "شمارهٔ هر خبر رو بزن تا کاملش رو بخونی 👇",
     staleNotice,
   ].filter(Boolean).join("\n\n");
   await editOrReply(ctx, listText, keyboard);
@@ -512,7 +533,7 @@ async function reportNewsError(ctx: Context, error: unknown) {
     return;
   }
   console.error("news error:", error instanceof Error ? error.message : "unknown");
-  await ctx.reply("⚠️ الان نمی‌توانم فید خبر را دریافت کنم. کمی بعد دوباره امتحان کن.");
+  await ctx.reply("😕 خبرها الان نمی‌رسن.\nچند لحظه دیگه دوباره امتحان کن.");
 }
 
 async function showNewsCard(
@@ -526,7 +547,7 @@ async function showNewsCard(
   const story = stories[index];
   if (!story) return;
   const staleNotice = feed.stale
-    ? "\n\n⚠️ فید موقتاً به‌روز نشد؛ این خبر از نسخهٔ ذخیره‌شده است."
+    ? "\n\n⚠️ تازه نشد؛ این نسخهٔ ذخیره‌شده‌ست."
     : "";
   const captionLimit = story.imageUrl ? 1024 - (staleNotice ? 100 : 0) : 4096;
   const body = formatNewsItem(story, index, stories.length, captionLimit);
@@ -689,7 +710,7 @@ export function getBot() {
     if (userId === undefined) return;
     await resetState(ctx);
     await setCryptoCalculatorMode(userId);
-    await ctx.reply("🧮 مقدار و نماد ارز را بفرست؛ نمونه: <code>2.5 BTC</code> یا <code>100 usdt</code>.", HTML);
+    await ctx.reply("🧮 <b>چندتا چنده؟</b>\nمقدار و نماد رو بفرست:\n<code>2.5 BTC</code> · <code>100 usdt</code>", HTML);
   });
 
   bot.hears(BTN.news, async (ctx) => {
@@ -748,64 +769,64 @@ export function getBot() {
   bot.callbackQuery(/^crypto:watch:(.+)$/, async (ctx) => {
     try {
       const coin = await findCoin(ctx.match[1], { byId: true });
-      if (!coin) return void (await ctx.answerCallbackQuery({ text: "ارز پیدا نشد" }));
+      if (!coin) return void (await ctx.answerCallbackQuery({ text: "🤷 ارزی پیدا نشد" }));
       const isWatched = await toggleWatchlist(ctx.from.id, cryptoCoin(coin));
-      if (isWatched === null) return void (await ctx.answerCallbackQuery({ text: "واچ‌لیست حداکثر ۲۰ ارز دارد" }));
+      if (isWatched === null) return void (await ctx.answerCallbackQuery({ text: "لیستت پر شده (۲۰ تا)", show_alert: true }));
       await ctx.editMessageText(formatCoin(coin), {
         ...HTML,
         ...NO_PREVIEW,
         reply_markup: coinKb(cryptoCoin(coin), isWatched),
       });
-      await ctx.answerCallbackQuery({ text: isWatched ? "به واچ‌لیست اضافه شد ⭐" : "از واچ‌لیست حذف شد" });
+      await ctx.answerCallbackQuery({ text: isWatched ? "⭐ به لیست اضافه شد" : "از لیست در اومد" });
     } catch (error) {
       if (!isNotModified(error)) console.error("crypto watchlist toggle error:", error);
-      await ctx.answerCallbackQuery({ text: "⚠️ ذخیره‌سازی انجام نشد" });
+      await ctx.answerCallbackQuery({ text: "😕 ذخیره نشد، دوباره بزن", show_alert: true });
     }
   });
 
   bot.callbackQuery(/^crypto:watchlist:remove:(.+)$/, async (ctx) => {
     await removeWatchlistCoin(ctx.from.id, ctx.match[1]);
     await renderWatchlist(ctx);
-    await ctx.answerCallbackQuery({ text: "از واچ‌لیست حذف شد" });
+    await ctx.answerCallbackQuery({ text: "از لیست در اومد" });
   });
 
   bot.callbackQuery(/^crypto:alert:([^:]+)$/, async (ctx) => {
     try {
       const coin = await findCoin(ctx.match[1], { byId: true });
-      if (!coin) return void (await ctx.answerCallbackQuery({ text: "ارز پیدا نشد" }));
+      if (!coin) return void (await ctx.answerCallbackQuery({ text: "🤷 ارزی پیدا نشد" }));
       const keyboard = new InlineKeyboard()
-        .text("وقتی بالاتر رفت", `crypto:alertdir:above:${coin.id}`)
+        .text("📈 از این قیمت بالاتر رفت", `crypto:alertdir:above:${coin.id}`)
         .row()
-        .text("وقتی پایین‌تر رفت", `crypto:alertdir:below:${coin.id}`)
+        .text("📉 از این قیمت پایین‌تر رفت", `crypto:alertdir:below:${coin.id}`)
         .row()
-        .text("لغو", `coin:${coin.id}`);
-      await editOrReply(ctx, `🔔 <b>هشدار ${cryptoCoinText(cryptoCoin(coin))}</b>\n\nنوع هشدار را انتخاب کن:`, keyboard);
+        .text("✖️ لغو", `coin:${coin.id}`);
+      await editOrReply(ctx, `🔔 <b>هشدار ${cryptoCoinText(cryptoCoin(coin))}</b>\n\nکِی بهت خبر بدم؟`, keyboard);
       await ctx.answerCallbackQuery();
     } catch (error) {
       console.error("crypto alert setup error:", error);
-      await ctx.answerCallbackQuery({ text: "⚠️ الان نمی‌توانم هشدار بسازم" });
+      await ctx.answerCallbackQuery({ text: "😕 الان نمی‌تونم هشدار بسازم", show_alert: true });
     }
   });
 
   bot.callbackQuery(/^crypto:alertdir:(above|below):(.+)$/, async (ctx) => {
     try {
       const coin = await findCoin(ctx.match[2], { byId: true });
-      if (!coin) return void (await ctx.answerCallbackQuery({ text: "ارز پیدا نشد" }));
+      if (!coin) return void (await ctx.answerCallbackQuery({ text: "🤷 ارزی پیدا نشد" }));
       const direction = ctx.match[1] as "above" | "below";
       await setPendingPriceAlert(ctx.from.id, { coin: cryptoCoin(coin), direction });
       const relation = direction === "above" ? "بالاتر" : "پایین‌تر";
-      await ctx.reply(`قیمت هدف ${cryptoCoinText(cryptoCoin(coin))} را به دلار بفرست؛ هشدار وقتی فعال می‌شود که قیمت ${relation} آن برود.\nنمونه: <code>65000</code>`, HTML);
+      await ctx.reply(`💵 قیمت دلاری ${cryptoCoinText(cryptoCoin(coin))} رو بفرست\nهر وقت قیمت ${relation}ش رفت، بهت خبر می‌دم.\nنمونه: <code>65000</code>`, HTML);
       await ctx.answerCallbackQuery();
     } catch (error) {
       console.error("crypto alert direction error:", error);
-      await ctx.answerCallbackQuery({ text: "⚠️ ذخیره‌سازی انجام نشد" });
+      await ctx.answerCallbackQuery({ text: "😕 ذخیره نشد، دوباره بزن", show_alert: true });
     }
   });
 
   bot.callbackQuery(/^crypto:alert:delete:([a-z0-9]+)$/, async (ctx) => {
     await deletePriceAlert(ctx.from.id, ctx.match[1]);
     await renderPriceAlerts(ctx);
-    await ctx.answerCallbackQuery({ text: "هشدار حذف شد" });
+    await ctx.answerCallbackQuery({ text: "🗑 هشدار حذف شد" });
   });
 
   bot.callbackQuery("prices:refresh", async (ctx) => {
@@ -815,11 +836,11 @@ export function getBot() {
         ...HTML,
         reply_markup: pricesKb,
       });
-      await ctx.answerCallbackQuery({ text: "بروز شد ✅" });
+      await ctx.answerCallbackQuery({ text: "✅ تازه شد" });
     } catch (e) {
       if (!isNotModified(e)) console.error("prices:refresh error:", e);
       await ctx.answerCallbackQuery({
-        text: isNotModified(e) ? "آپدیت جدیدی نیست" : "⚠️ خطا در دریافت اطلاعات",
+        text: isNotModified(e) ? "تازه‌تر از این نیست" : "😕 اطلاعات نیومد",
       });
     }
   });
@@ -836,14 +857,14 @@ export function getBot() {
 
   bot.on("message:voice", handleVoice);
   bot.on("message:audio", (ctx) =>
-    ctx.reply("فعلاً فقط ویس تلگرام پشتیبانی می‌شود 🎙")
+    ctx.reply("🎙 فعلاً فقط ویسِ خود تلگرام رو می‌گیرم")
   );
 
   // ================= بخش‌های در دست ساخت =================
   // menu:news و menu:music عمداً مستثنی هستند (handler خودشان ثبت شده است)
   bot.callbackQuery(/^menu:(?!news$|music$)/, async (ctx) => {
     await resetState(ctx);
-    await ctx.answerCallbackQuery({ text: "این بخش به‌زودی فعال می‌شود 🚧" });
+    await ctx.answerCallbackQuery({ text: "🚧 این بخش تو راهه" });
   });
 
   // ================= خبر شخصی از RSS =================
@@ -875,7 +896,7 @@ export function getBot() {
   });
 
   bot.callbackQuery("news:refresh", async (ctx) => {
-    await ctx.answerCallbackQuery({ text: "خبرها در حال تازه‌سازی هستند…" });
+    await ctx.answerCallbackQuery({ text: "📰 در حال تازه‌سازی…" });
     try {
       const feed = await refreshNewsFeed();
       await showNewsList(ctx, feed, "all");
@@ -913,13 +934,13 @@ export function getBot() {
   });
 
   bot.callbackQuery(/^news:(?:all|show)$/, async (ctx) => {
-    await ctx.answerCallbackQuery({ text: "دریافت خبرها…" });
+    await ctx.answerCallbackQuery({ text: "📥 خبرها دارن میان…" });
     try {
       const feed = await getNewsFeed();
       if (!feed.stories.length) {
         await renderNewsScreen(
           ctx,
-          "فعلاً خبری در فید موجود نیست.",
+          "🤷 فعلاً خبری تو فید نیست.",
           new InlineKeyboard().text("⬅️ بازگشت", "menu:news")
         );
         return;
@@ -1021,7 +1042,7 @@ export function getBot() {
     try {
       const storyId = ctx.match[1];
       const favorited = await toggleNewsFavorite(ctx.from.id, storyId);
-      await ctx.answerCallbackQuery({ text: favorited ? "خبر ذخیره شد ⭐" : "از ذخیره‌ها حذف شد" });
+      await ctx.answerCallbackQuery({ text: favorited ? "⭐ ذخیره شد" : "از ذخیره‌ها در اومد" });
 
       const message = ctx.callbackQuery.message;
       const rows =
@@ -1031,7 +1052,7 @@ export function getBot() {
       const inline_keyboard = rows.map((row) =>
         row.map((button) =>
           "callback_data" in button && button.callback_data === target
-            ? { ...button, text: favorited ? "⭐ ذخیره‌شده" : "☆ ذخیره خبر" }
+            ? { ...button, text: favorited ? "⭐ ذخیره شد" : "☆ ذخیره‌ش کن" }
             : button
         )
       );
@@ -1050,13 +1071,13 @@ export function getBot() {
       const selected = await getNewsSelection(ctx.from.id, feed.categories);
       const enabled = await getNewsAlertsEnabled(ctx.from.id);
       if (!enabled && !selected.length) {
-        await ctx.answerCallbackQuery({ text: "اول یک یا چند دسته را انتخاب کن.", show_alert: true });
+        await ctx.answerCallbackQuery({ text: "اول یه دسته (یا چندتا) رو انتخاب کن.", show_alert: true });
         await renderNewsSettings(ctx);
         return;
       }
       await setNewsAlertsEnabled(ctx.from.id, !enabled);
       await ctx.answerCallbackQuery({
-        text: enabled ? "اعلان خودکار خاموش شد." : "اعلان برای دسته‌های انتخاب‌شده روشن شد.",
+        text: enabled ? "🔕 ارسال خودکار خاموش شد." : "🔔 ارسال خودکار روشن شد.",
       });
       await renderNewsSettings(ctx);
     } catch (error) {
@@ -1088,7 +1109,7 @@ export function getBot() {
   bot.on("message:text", async (ctx, next) => {
     const text = ctx.message.text.trim();
     if (text.startsWith("/") && !/^\/(start|help)(?:@\w+)?(?:\s|$)/i.test(text)) {
-      return void (await ctx.reply("این دستور وجود ندارد. همهٔ بخش‌ها از دکمه‌های پایین صفحه باز می‌شوند.", {
+      return void (await ctx.reply("⚠️ این دستور وجود ندارد.\nهمهٔ بخش‌ها از دکمه‌های پایین صفحه باز می‌شن.", {
         reply_markup: await menuFor(ctx),
       }));
     }
@@ -1099,18 +1120,18 @@ export function getBot() {
   bot.callbackQuery(/^coin:(.+)$/, async (ctx) => {
     try {
       const coin = await findCoin(ctx.match[1], { byId: true });
-      if (!coin) return void (await ctx.answerCallbackQuery({ text: "ارز پیدا نشد" }));
+      if (!coin) return void (await ctx.answerCallbackQuery({ text: "🤷 ارزی پیدا نشد" }));
       const watchlist = await getWatchlist(ctx.from.id);
       await ctx.editMessageText(formatCoin(coin), {
         ...HTML,
         ...NO_PREVIEW,
         reply_markup: coinKb(cryptoCoin(coin), watchlist.some((item) => item.id === coin.id)),
       });
-      await ctx.answerCallbackQuery({ text: "بروز شد ✅" });
+      await ctx.answerCallbackQuery({ text: "✅ تازه شد" });
     } catch (e) {
       if (!isNotModified(e)) console.error("coin refresh error:", e);
       await ctx.answerCallbackQuery({
-        text: isNotModified(e) ? "اپدیت جدیدی نیست" : "⚠️ خطا در دریافت اطلاعات",
+        text: isNotModified(e) ? "تازه‌تر از این نیست" : "😕 اطلاعات نیومد",
       });
     }
   });
@@ -1125,22 +1146,22 @@ export function getBot() {
     if (mode === "crypto_calculator") {
       if (!(await isFeatureEnabled("coin")) && !(await isAdminUser(userId))) {
         await clearMode(userId);
-        return void (await ctx.reply("⏸ قابلیت رمزارزها موقتاً غیرفعال است."));
+        return void (await ctx.reply("⏸ بخش ارزها فعلاً غیرفعاله."));
       }
       const match = /^\s*(\d+(?:[.,]\d+)?)\s*([a-zA-Z]{2,20})\s*$/.exec(ctx.message.text);
       if (!match) {
-        return void (await ctx.reply("فرمت درست: <code>2.5 BTC</code> یا <code>100 usdt</code>. برای خروج «🏠 منوی اصلی» را بزن.", HTML));
+        return void (await ctx.reply("⚠️ فرمت درست: <code>2.5 BTC</code> یا <code>100 usdt</code>\nبرای خروج: 🏠 <b>منوی اصلی</b>", HTML));
       }
       const amount = Number(match[1].replace(",", "."));
       const coin = await findCoin(match[2]);
       if (!coin || !Number.isFinite(amount) || amount <= 0) {
-        return void (await ctx.reply("مقدار یا نماد ارز معتبر نیست. یک نمونه: <code>2.5 BTC</code>", HTML));
+        return void (await ctx.reply("⚠️ مقدار یا نماد درست نیست.\nنمونه: <code>2.5 BTC</code>", HTML));
       }
       await clearMode(userId);
       const total = amount * coin.usd;
       return void (await ctx.reply(
         [
-          "🧮 <b>محاسبهٔ قیمت</b>",
+          "🧮 <b>چندتا چنده؟</b>",
           "",
           `${amount.toLocaleString("en-US", { maximumFractionDigits: 8 })} ${escapeHtml(coin.symbol)} × $${coin.usd.toLocaleString("en-US", { maximumFractionDigits: 8 })}`,
           `= <b>$${total.toLocaleString("en-US", { maximumFractionDigits: 8 })}</b>`,
@@ -1152,21 +1173,21 @@ export function getBot() {
     if (pendingAlert) {
       if (!(await isFeatureEnabled("coin")) && !(await isAdminUser(userId))) {
         await clearPendingPriceAlert(userId);
-        return void (await ctx.reply("⏸ قابلیت رمزارزها موقتاً غیرفعال است."));
+        return void (await ctx.reply("⏸ بخش ارزها فعلاً غیرفعاله."));
       }
       const price = parsePriceInput(ctx.message.text.trim());
       if (price === null) {
-        return void (await ctx.reply("قیمت معتبر نیست. فقط یک عدد مثبت به دلار بفرست؛ نمونه: <code>65000</code>.", HTML));
+        return void (await ctx.reply("⚠️ فقط یه عدد مثبت به دلار بفرست.\nنمونه: <code>65000</code>", HTML));
       }
       const alert = await createPriceAlert(userId, { ...pendingAlert, price });
       await clearPendingPriceAlert(userId);
       if (!alert) {
-        return void (await ctx.reply("حداکثر ۱۰ هشدار فعال می‌توانی داشته باشی. برای ادامه یکی را از بخش هشدارها حذف کن.", {
+        return void (await ctx.reply("🔔 سقف هشدارها ۱۰ تاست.\nاول یکی رو حذف کن، بعد ادامه بده.", {
           ...HTML,
           reply_markup: new InlineKeyboard().text("🔔 مدیریت هشدارها", "prices:alerts"),
         }));
       }
-      return void (await ctx.reply(`✅ هشدار ثبت شد: ${formatAlert(alert)}`, {
+      return void (await ctx.reply(`✅ هشدارت ثبت شد: ${formatAlert(alert)}`, {
         ...HTML,
         reply_markup: new InlineKeyboard().text("🔔 مدیریت هشدارها", "prices:alerts"),
       }));
@@ -1178,7 +1199,7 @@ export function getBot() {
 
     // فقط ورودی لاتین کوتاه (یا نام فارسی شناخته‌شده) را به‌عنوان ارز بررسی کن
     if (!SETTINGS.coinQueryPattern.test(query)) {
-      return void (await ctx.reply("برای دیدن بخش‌ها از دکمه‌های پایین صفحه استفاده کن.", {
+      return void (await ctx.reply("👇 برای دیدن بخش‌ها از دکمه‌های پایین صفحه استفاده کن.", {
         reply_markup: await menuFor(ctx),
       }));
     }
@@ -1186,7 +1207,7 @@ export function getBot() {
     // سهمیه‌ی روزانه‌ی جستجوی ارز (ادمین‌ها معاف)
     const uid = ctx.from.id;
     if (!(await isFeatureEnabled("coin")) && !(await isAdminUser(uid))) {
-      return void (await ctx.reply("⏸ قابلیت جستجوی ارز موقتاً غیرفعال است."));
+      return void (await ctx.reply("⏸ جستجوی ارز فعلاً غیرفعاله."));
     }
     let consumed = false;
     if (!(await isAdminUser(uid))) {
@@ -1207,7 +1228,7 @@ export function getBot() {
       const coin = await findCoin(query);
       if (!coin) {
         await refund();
-        return void (await ctx.reply("🔎 ارزی با این نام یا نماد پیدا نشد. یک بار دیگر امتحان کن.", {
+        return void (await ctx.reply("🔎 این ارز رو پیدا نکردم.\nاسم یا نماد رو دوباره بنویس.", {
           reply_markup: await menuFor(ctx),
         }));
       }
@@ -1219,7 +1240,7 @@ export function getBot() {
     } catch (e) {
       console.error("coin lookup error:", e);
       await refund();
-      await ctx.reply("⚠️ الان نمی‌توانم این ارز را بگیرم. کمی بعد دوباره امتحان کن.");
+      await ctx.reply("😕 این ارز الان نمی‌رسه.\nچند لحظه دیگه دوباره بزن.");
     }
   });
 

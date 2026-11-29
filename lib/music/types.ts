@@ -31,6 +31,11 @@ export interface IdentifiedTrack {
   youtubeUrl?: string;
   durationSec?: number;
   coverUrl?: string;
+  /** نسخهٔ کوچک کاور (معمولاً 300x300 JPEG) برای پارامتر thumbnail فایل صوتی */
+  coverThumbUrl?: string;
+  coverFileId?: string;
+  /** تاریخ انتشار به فرمت YYYY-MM-DD (یا فقط سال) — از iTunes/Deezer/Spotify/SoundCloud/JioSaavn/Shazam */
+  releaseDate?: string;
   identifiedBy: "shazam" | "youtube" | "query";
 }
 
@@ -41,6 +46,9 @@ export interface SourcedMp3 {
   title?: string;
   artist?: string;
   coverUrl?: string;
+  coverThumbUrl?: string;
+  coverFileId?: string;
+  releaseDate?: string;
   durationSec?: number;
   requestHeaders?: Record<string, string>;
   fileExtension?: MusicAudioExtension;
@@ -58,6 +66,127 @@ export interface CachedMusicEntry {
   telegramFileId: string;
   durationSec?: number | null;
   coverUrl?: string | null;
+  coverThumbUrl?: string | null;
+  coverFileId?: string | null;
+  releaseDate?: string | null;
+}
+
+/**
+ * نرمال‌سازی تاریخ انتشار به `YYYY-MM-DD` (و در بدترین حالت فقط `YYYY`).
+ * ورودی‌های پذیرفته‌شده: ISO، `YYYY-MM-DD`، `YYYY/MM/DD`، `DD/MM/YYYY`، `Mon DD, YYYY`، سال خالی.
+ */
+const MONTH_ABBR: Readonly<Record<string, number>> = {
+  jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6,
+  jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12,
+};
+
+function pad2(value: number): string {
+  return String(value).padStart(2, "0");
+}
+
+export function normalizeReleaseDate(raw?: string | number | null): string | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  const text = String(raw).trim();
+  if (!text) return undefined;
+
+  const iso = /^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})/.exec(text);
+  if (iso) {
+    const year = Number(iso[1]);
+    const month = Number(iso[2]);
+    const day = Number(iso[3]);
+    if (year >= 1800 && year <= 2100 && month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+      return `${year}-${pad2(month)}-${pad2(day)}`;
+    }
+  }
+
+  const dayFirst = /^(\d{1,2})\s+([A-Za-z]{3,9})\.?,?\s+(\d{4})$/.exec(text);
+  if (dayFirst) {
+    const month = MONTH_ABBR[dayFirst[2].slice(0, 3).toLowerCase()];
+    const day = Number(dayFirst[1]);
+    const year = Number(dayFirst[3]);
+    if (month && day >= 1 && day <= 31 && year >= 1800 && year <= 2100) {
+      return `${year}-${pad2(month)}-${pad2(day)}`;
+    }
+  }
+
+  const yearMonth = /^(\d{4})[-/.](\d{1,2})$/.exec(text);
+  if (yearMonth) {
+    const year = Number(yearMonth[1]);
+    const month = Number(yearMonth[2]);
+    if (year >= 1800 && year <= 2100 && month >= 1 && month <= 12) {
+      return `${year}-${pad2(month)}`;
+    }
+  }
+
+  const yearOnly = /^(\d{4})(?:\D|$)/.exec(text);
+  if (yearOnly) {
+    const year = Number(yearOnly[1]);
+    if (year >= 1800 && year <= 2100) return String(year);
+  }
+
+  const parsed = Date.parse(text);
+  if (!Number.isNaN(parsed)) {
+    const d = new Date(parsed);
+    return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())}`;
+  }
+
+  return undefined;
+}
+
+/** برچسب تاریخ انتشار در کپشن؛ در نبود تاریخ «Unknown» */
+export function formatReleaseDateLabel(value?: string | null): string {
+  return value && value.trim() ? value.trim() : "Unknown";
+}
+
+/** نگاشت لینک کاور به نسخهٔ باکیفیت مربع (برای پیام تصویر) */
+export function toLargeCoverUrl(url?: string | null): string | undefined {
+  if (!url || !isSafeHttpUrl(url)) return undefined;
+  let out = url;
+  if (/itunes\.apple\.com|mzstatic\.com/i.test(out)) {
+    out = out.replace(/\/\d+x\d+bb\./, "/600x600bb.");
+    if (!/\/\d+x\d+bb\./.test(out)) {
+      out = out.replace(/(\.jpg|\.jpeg)$/i, "") + "/600x600bb.jpg";
+    }
+    return out;
+  }
+  if (/deezer\.com/i.test(out)) {
+    return out.replace(/cover_(medium|small|square)\b/i, "cover_xl");
+  }
+  if (/sndcdn\.com|soundcloud\.com/i.test(out)) {
+    return out.replace(/-(large|crop\d+x\d+|t\d+x\d+)\b/i, "-t1000x1000");
+  }
+  if (/saavncdn\.com/i.test(out)) {
+    return out.replace(/\d+x\d+/, "500x500");
+  }
+  return out;
+}
+
+/** نگاشت لینک‌های رایج کاور به نسخهٔ کوچک JPEG (برای thumbnail تلگرام) */
+export function toSmallCoverUrl(url?: string | null): string | undefined {
+  if (!url || !isSafeHttpUrl(url)) return undefined;
+  let out = url;
+  // iTunes / Apple Music: artworkUrl100 -> 300x300bb
+  if (/itunes\.apple\.com|mzstatic\.com/i.test(out)) {
+    out = out.replace(/\/\d+x\d+bb\./, "/300x300bb.").replace(/\/\d+x\d+100bb\./, "/300x300bb.");
+    if (!/\/\d+x\d+bb\./.test(out)) {
+      out = out.replace(/(\.jpg|\.jpeg)$/i, "") + "/300x300bb.jpg";
+    }
+    return out;
+  }
+  // Deezer: cover_xl / cover_big -> cover_medium (250x250 JPEG)
+  if (/deezer\.com/i.test(out)) {
+    return out.replace(/cover_(xl|big|square(_big)?)\b/i, "cover_medium");
+  }
+  // SoundCloud: -large / -t500x500 -> -t300x300
+  if (/sndcdn\.com|soundcloud\.com/i.test(out)) {
+    return out.replace(/-(large|t\d+x\d+)\b/i, "-t300x300");
+  }
+  // JioSaavn: 500x500 -> 300x300
+  if (/saavncdn\.com/i.test(out)) {
+    return out.replace(/\d+x\d+/, "300x300");
+  }
+  // Spotify: i.scdn.co/image/<hash> — نسخهٔ کوچک در دسترس نیست
+  return undefined;
 }
 
 export function normalizeMusicText(input: string): string {

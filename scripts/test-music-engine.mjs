@@ -18,6 +18,18 @@ import { join } from "node:path";
 import { build } from "esbuild";
 
 const root = process.cwd();
+
+// ---------- حفاظ شبکه: هیچ تستی نباید به اینترنت واقعی وصل شود ----------
+const __origFetch = globalThis.fetch;
+globalThis.fetch = async (input, init) => {
+  const url = String(input);
+  const isCatalog = /itunes\.apple\.com|api\.deezer\.com/.test(url);
+  if (isCatalog && !globalThis.__allowEnrichFetch) {
+    return new Response("blocked in tests", { status: 404 });
+  }
+  return __origFetch(input, init);
+};
+
 const dir = mkdtempSync(join(tmpdir(), "music-engine-test-"));
 const entry = join(dir, "entry.ts");
 
@@ -32,7 +44,7 @@ await writeFile(
     `export * from ${JSON.stringify(join(root, "lib/music/shazam"))};`,
     `export * from ${JSON.stringify(join(root, "lib/music/cache"))};`,
     `export * from ${JSON.stringify(join(root, "lib/music/pipeline"))};`,
-    `export { detectAudioContainerExt, hasValidAudioSignature, isBogusUpstreamPayload, fetchCoverBuffer, transcodeWebmToM4a, setHandlerFfmpegForTests } from ${JSON.stringify(join(root, "lib/music/handler"))};`,
+    `export { detectAudioContainerExt, hasValidAudioSignature, isBogusUpstreamPayload, fetchCoverBuffer, transcodeWebmToM4a, setHandlerFfmpegForTests, buildMusicCaptionHtml, detectId3v2TagSize, stripId3v2Tag, buildId3v2Tag, prepareAudioThumbnail, scaleCoverToJpeg, createId3RewrittenMp3Stream } from ${JSON.stringify(join(root, "lib/music/handler"))};`,
     `export { setDbForTests } from ${JSON.stringify(join(root, "lib/db"))};`,
     `export { setRedisForTests } from ${JSON.stringify(join(root, "lib/rateLimit"))};`,
     `export { Shazam } from "node-shazam";`,
@@ -1375,9 +1387,9 @@ await test("shazam 3 windows + cover download + webm->m4a transcode", async () =
   m.setShazamFfmpegForTests(null);
   m.setShazamFactoryForTests(null);
 
-  // 2) Cover buffer validation: valid JPEG accepted, >200KB & HTML rejected safely
+  // 2) Cover buffer validation: JPEG up to 2MB accepted (پیام کاور)، بزرگ‌تر و HTML رد می‌شود
   const origFetch = globalThis.fetch;
-  globalThis.fetch = async (url) => {
+  globalThis.fetch = async (url, init) => {
     const s = String(url);
     if (s.includes("good.jpg")) {
       return new Response(Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]), {
@@ -1385,8 +1397,14 @@ await test("shazam 3 windows + cover download + webm->m4a transcode", async () =
         headers: { "content-type": "image/jpeg" },
       });
     }
+    if (s.includes("mid.jpg")) {
+      return new Response(Buffer.alloc(900 * 1024, 0xff), {
+        status: 200,
+        headers: { "content-type": "image/jpeg" },
+      });
+    }
     if (s.includes("huge.jpg")) {
-      return new Response(Buffer.alloc(210 * 1024, 0xff), {
+      return new Response(Buffer.alloc(2100 * 1024, 0xff), {
         status: 200,
         headers: { "content-type": "image/jpeg" },
       });
@@ -1395,10 +1413,14 @@ await test("shazam 3 windows + cover download + webm->m4a transcode", async () =
   };
   try {
     const okCover = await m.fetchCoverBuffer("https://cdn.example/good.jpg");
-    assert.ok(okCover && okCover.length === 6);
-    assert.equal(await m.fetchCoverBuffer("https://cdn.example/huge.jpg"), undefined);
+    assert.equal(okCover?.length, 6);
+    // سقف جدید 2MB برای پیام تصویر: کااور ۹۰۰ کیلوبایتی پذیرفته و ۲.۱ مگابایتی رد می‌شود
+    assert.equal((await m.fetchCoverBuffer("https://cdn.example/mid.jpg"))?.length, 900 * 1024);
+    assert.equal((await m.fetchCoverBuffer("https://cdn.example/huge.jpg"))?.length, undefined);
     assert.equal(await m.fetchCoverBuffer("https://cdn.example/bad.html"), undefined);
     assert.equal(await m.fetchCoverBuffer("http://127.0.0.1/ssrf.jpg"), undefined);
+    // سقف سخت‌گیرانهٔ thumbnail تلگرام (<200KB) هنگام درخواست با maxBytes اعمال می‌شود
+    assert.equal(await m.fetchCoverBuffer("https://cdn.example/mid.jpg", 195 * 1024), undefined);
   } finally {
     globalThis.fetch = origFetch;
   }
@@ -1421,6 +1443,607 @@ await test("shazam 3 windows + cover download + webm->m4a transcode", async () =
   assert.equal(failedTranscode, null);
   m.setHandlerFfmpegForTests(null);
 });
+
+await test("خروجی دو مرحله‌ای: کپشن بولد پیام کاور (Artist/Track/Release date)", async () => {
+  const caption = m.buildMusicCaptionHtml({
+    artist: "Younes Bayat",
+    title: "Bia To Migam",
+    releaseDate: "2019-04-11",
+  });
+  assert.equal(
+    caption,
+    "<b>Artist : Younes Bayat\nTrack : Bia To Migam\n\nRelease date: 2019-04-11</b>"
+  );
+
+  // نبود تاریخ انتشار → Unknown و فرار کاراکترهای HTML در نام‌ها
+  const unknown = m.buildMusicCaptionHtml({ artist: "Unknown Artist", title: "A&B <x>" });
+  assert.equal(
+    unknown,
+    "<b>Artist : Unknown Artist\nTrack : A&amp;B &lt;x&gt;\n\nRelease date: Unknown</b>"
+  );
+
+  // فقط سال مشخص باشد، همان سال درج می‌شود
+  assert.equal(
+    m.buildMusicCaptionHtml({ artist: "X", title: "Y", releaseDate: "1998" }),
+    "<b>Artist : X\nTrack : Y\n\nRelease date: 1998</b>"
+  );
+
+  // normalizeReleaseDate: ISO، تاریخ شمسی/میلادی متنی، yyyy/mm/dd و سال خالی
+  assert.equal(m.normalizeReleaseDate("2019-04-11T00:00:00Z"), "2019-04-11");
+  assert.equal(m.normalizeReleaseDate("2019/4/11"), "2019-04-11");
+  assert.equal(m.normalizeReleaseDate("Jun 15, 2011"), "2011-06-15");
+  assert.equal(m.normalizeReleaseDate("15 June 2011"), "2011-06-15");
+  assert.equal(m.normalizeReleaseDate("2011"), "2011");
+  assert.equal(m.normalizeReleaseDate("نامعلوم"), undefined);
+  assert.equal(m.formatReleaseDateLabel(undefined), "Unknown");
+  assert.equal(m.formatReleaseDateLabel(" 2020-01-02 "), "2020-01-02");
+
+  // نگاشت لینک کاور: نسخهٔ بزرگ برای پیام و 300x300 برای تامبنیل
+  const art = "https://is1-ssl.mzstatic.com/image/thumb/Music/100x100bb.jpg";
+  assert.equal(m.toLargeCoverUrl(art), "https://is1-ssl.mzstatic.com/image/thumb/Music/600x600bb.jpg");
+  assert.equal(m.toSmallCoverUrl(art), "https://is1-ssl.mzstatic.com/image/thumb/Music/300x300bb.jpg");
+  assert.equal(
+    m.toSmallCoverUrl("https://cdn.deezer.com/cover/1/2/3/cover_xl-1000x1000.jpg"),
+    "https://cdn.deezer.com/cover/1/2/3/cover_medium-1000x1000.jpg"
+  );
+});
+
+await test("ID3v2.3: حذف تگ تبلیغاتی و نوشتن TIT2/TPE1/APIC در ابتدای MP3", async () => {
+  const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x04, 0x01, 0x02, 0xff, 0xd9]);
+
+  // 1) ساخت تگ استاندارد با JPEG کاور
+  const tag = m.buildId3v2Tag({ title: "Shape of You", artist: "Ed Sheeran", coverJpeg: jpeg });
+  assert.ok(tag);
+  assert.equal(tag.subarray(0, 3).toString("ascii"), "ID3");
+  assert.equal(tag[3], 0x03, "نسخهٔ تگ باید ID3v2.3 باشد");
+  assert.equal(tag.subarray(10, 14).toString("ascii"), "TIT2");
+  assert.ok(tag.includes(Buffer.from("Shape of You", "latin1")));
+  assert.ok(tag.includes(Buffer.from("Ed Sheeran", "latin1")));
+  const apicIdx = tag.indexOf("APIC", "ascii");
+  assert.ok(apicIdx > 0);
+  assert.ok(tag.subarray(apicIdx).includes(Buffer.from("image/jpeg", "latin1")));
+  assert.ok(tag.subarray(apicIdx + 10).includes(jpeg), "تصویر کاور باید در فریم APIC باشد");
+
+  // 2) اندازهٔ synchsafe هدر باید با طول بدنه بخواند
+  const bodySize = ((tag[6] & 0x7f) << 21) | ((tag[7] & 0x7f) << 14) | ((tag[8] & 0x7f) << 7) | (tag[9] & 0x7f);
+  assert.equal(bodySize, tag.length - 10);
+
+  // 3) متن فارسی با UTF-16 (BOM) و بدون تگ برای عنوان خالی
+  const faTag = m.buildId3v2Tag({ title: "تقدیر", artist: "شادمهر عقیلی" });
+  assert.ok(faTag.includes(Buffer.from([0x01, 0xff, 0xfe])));
+  assert.ok(faTag.includes(Buffer.from("تقدیر", "utf16le")));
+  assert.equal(m.buildId3v2Tag({ title: "Unknown Track", artist: "Unknown Artist" }), null);
+
+  // 4) تگ تبلیغاتی قبلی باید رد شود و تگ تازه جایش بنشیند
+  const adTag = m.buildId3v2Tag({ title: "DOWNLOAD FROM MUSIC-FA", artist: "MUSIC-FA" });
+  const mp3Body = Buffer.from([0xff, 0xfb, 0x90, 0x00, 0x01, 0x02, 0x03, 0x04]);
+  const dirty = Buffer.concat([adTag, mp3Body]);
+  assert.equal(m.detectId3v2TagSize(dirty), adTag.length - 10);
+  assert.equal(m.stripId3v2Tag(dirty).equals(mp3Body), true);
+
+  const clean = Buffer.concat([m.buildId3v2Tag({ title: "Kooh", artist: "Mohsen Chavoshi", coverJpeg: jpeg }), mp3Body]);
+  assert.equal(clean.subarray(m.detectId3v2TagSize(clean) + 10).equals(mp3Body), true);
+  assert.ok(!clean.includes(Buffer.from("MUSIC-FA", "latin1")), "تگ تبلیغاتی نباید باقی بماند");
+
+  // 5) فایل بدون تگ: detect صفر و strip بدون تغییر
+  const bare = Buffer.concat([Buffer.from([0xff, 0xfb, 0x90, 0x00]), mp3Body]);
+  assert.equal(m.detectId3v2TagSize(bare), 0);
+  assert.equal(m.stripId3v2Tag(bare).equals(bare), true);
+
+  // 6) تگ خراب/نامعتبر (نسخهٔ ناشناخته یا اندازهٔ فراتر از حد): صدا نباید بلعیده شود
+  const malformed = Buffer.concat([Buffer.from("ID3-part1-", "latin1"), mp3Body]);
+  assert.equal(m.detectId3v2TagSize(malformed), 0);
+  assert.equal(m.stripId3v2Tag(malformed).equals(malformed), true);
+  const oversized = Buffer.concat([
+    Buffer.from("ID3"),
+    Buffer.from([0x04, 0x00, 0x00]),
+    Buffer.from([0x7f, 0x7f, 0x7f, 0x7f]), // ~256MB
+    mp3Body,
+  ]);
+  assert.equal(m.detectId3v2TagSize(oversized), 0);
+});
+
+await test("استریم MP3 با بازنویسی تگ: حذف هدر قبلی و درج تگ تازه (stream upload)", async () => {
+  const cover = Buffer.from([0xff, 0xd8, 0xff, 0xdb, 0x00, 0x43, 0x11, 0x22, 0xff, 0xd9]);
+  const tag = m.buildId3v2Tag({ title: "Viva La Vida", artist: "Coldplay", coverJpeg: cover });
+  const adTag = m.buildId3v2Tag({ title: "MUSIC-FA.TLD", artist: "MUSIC-FA" });
+  const frame1 = Buffer.from([0xff, 0xfb, 0x90, 0x00, 0xaa, 0xbb, 0xcc, 0xdd]);
+  const frame2 = Buffer.from([0xff, 0xfb, 0x90, 0x01, 0x11, 0x22, 0x33, 0x44]);
+  const dirty = Buffer.concat([adTag, frame1, frame2]);
+
+  async function* source() {
+    // قطعات ریز: هدر ID3 روی چند بخش پخش شده تا مسیر «هنوز هدر کامل نشده» هم پوشش داده شود
+    for (let i = 0; i < dirty.length; i += 7) yield dirty.subarray(i, Math.min(i + 7, dirty.length));
+  }
+
+  const out = [];
+  for await (const chunk of m.createId3RewrittenMp3Stream(source(), { title: "Viva La Vida", artist: "Coldplay" }, cover)) {
+    out.push(chunk);
+  }
+  const result = Buffer.concat(out);
+
+  assert.equal(result.subarray(0, 3).toString("ascii"), "ID3");
+  assert.equal(m.detectId3v2TagSize(result), tag.length - 10);
+  assert.equal(result.subarray(0, tag.length).equals(tag), true, "تگ تازه باید دقیقاً در ابتدای استریم باشد");
+  assert.equal(result.subarray(tag.length).equals(Buffer.concat([frame1, frame2])), true);
+  assert.ok(!result.includes(Buffer.from("MUSIC-FA", "latin1")));
+});
+
+await test("thumbnail تلگرام: JPEG حداکثر 320x320 و کمتر از 200KB (ffmpeg + fallback)", async () => {
+  const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x01, 0x02, 0xff, 0xd9]);
+  const origFetch = globalThis.fetch;
+
+  // 1) با ffmpeg: مقیاس 300 و فرمت image2 اعمال می‌شود
+  let ffmpegArgs = null;
+  globalThis.fetch = async () => new Response("nope", { status: 404 });
+  m.setHandlerFfmpegForTests(async (args) => {
+    ffmpegArgs = args;
+    await writeFile(args[args.length - 1], Buffer.concat([jpeg, Buffer.alloc(1200, 0x7f)]));
+  });
+  const thumb = await m.prepareAudioThumbnail(jpeg, null);
+  assert.ok(thumb && thumb.length < 195 * 1024);
+  assert.ok(ffmpegArgs.includes("-frames:v"));
+  assert.ok(String(ffmpegArgs).includes("scale=300:300:force_original_aspect_ratio=decrease"));
+  assert.ok(ffmpegArgs.includes("image2"));
+  m.setHandlerFfmpegForTests(null);
+
+  // 2) نسخهٔ کوچکِ آمادهٔ کاور (300x300bb) بدون نیاز به ffmpeg پذیرفته می‌شود
+  globalThis.fetch = async (url) => {
+    if (String(url).includes("300x300bb")) {
+      return new Response(Buffer.concat([jpeg, Buffer.alloc(40 * 1024, 0x7f)]), {
+        status: 200,
+        headers: { "content-type": "image/jpeg" },
+      });
+    }
+    return new Response("nope", { status: 404 });
+  };
+  const smallThumb = await m.prepareAudioThumbnail(null, "https://mzstatic.example/300x300bb.jpg");
+  assert.ok(smallThumb && smallThumb.length > jpeg.length);
+
+  // 3) PNG و فایل بیش‌ازحد بزرگ رد می‌شوند (تلگرام فقط JPEG کوچک را می‌پذیرد)
+  globalThis.fetch = async () =>
+    new Response(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]), {
+      status: 200,
+      headers: { "content-type": "image/png" },
+    });
+  assert.equal(await m.prepareAudioThumbnail(Buffer.from([0x89, 0x50, 0x4e, 0x47, 1, 2]), null), undefined);
+
+  globalThis.fetch = origFetch;
+
+  // 4) بدون ffmpeg: فقط JPEG کوچک‌تر از سقف مجاز است
+  assert.equal((await m.prepareAudioThumbnail(jpeg, null))?.length, jpeg.length);
+});
+
+await test("enrichTrackMetadata: iTunes (تاریخ دقیق + کاور 600/300) و Deezer (cover_xl + /track/id)", async () => {
+  const origFetch = globalThis.fetch;
+  globalThis.__allowEnrichFetch = true;
+  m.setProviderFetchForTests(async (url) => {
+    if (url.startsWith("https://itunes.apple.com/search")) {
+      assert.ok(url.includes("term=Ed%20Sheeran%20Shape%20of%20You"));
+      assert.ok(url.includes("entity=song"));
+      return new Response(
+        JSON.stringify({
+          resultCount: 2,
+          results: [
+            { artistName: "Someone Else", trackName: "Other Song", releaseDate: "2001-01-01T00:00:00Z", artworkUrl100: "https://mzstatic.example/100x100bb.jpg" },
+            {
+              artistName: "Ed Sheeran",
+              trackName: "Shape of You",
+              releaseDate: "2017-01-06T00:00:00Z",
+              artworkUrl100: "https://is1-ssl.mzstatic.com/image/thumb/Music/100x100bb.jpg",
+              trackTimeMillis: 234_000,
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    }
+    return new Response("nope", { status: 404 });
+  });
+
+  const meta = await m.enrichTrackMetadata({ artist: "Ed Sheeran", title: "Shape of You", durationSec: 234 });
+  assert.ok(meta);
+  assert.equal(meta.releaseDate, "2017-01-06");
+  assert.equal(meta.artist, "Ed Sheeran");
+  assert.equal(meta.title, "Shape of You");
+  assert.equal(meta.coverUrl, "https://is1-ssl.mzstatic.com/image/thumb/Music/600x600bb.jpg");
+  assert.equal(meta.coverThumbUrl, "https://is1-ssl.mzstatic.com/image/thumb/Music/300x300bb.jpg");
+  assert.equal(meta.matched, true);
+
+  // Deezer fallback: جستجو تاریخ ندارد → از /track/{id} گرفته می‌شود و cover_xl برای پیام استفاده می‌شود
+  m.setProviderFetchForTests(async (url) => {
+    if (url.startsWith("https://api.deezer.com/search")) {
+      return new Response(
+        JSON.stringify({
+          data: [
+            {
+              id: 9911,
+              title: "Bia To Migam",
+              artist: { name: "Younes Bayat" },
+              album: {
+                cover_xl: "https://cdn.deezer.com/cover_xl-1000x1000.jpg",
+                cover_medium: "https://cdn.deezer.com/cover_medium-250x250.jpg",
+              },
+              duration: 231,
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    }
+    if (url === "https://api.deezer.com/track/9911") {
+      return new Response(JSON.stringify({ id: 9911, release_date: "2019-04-11" }), { status: 200 });
+    }
+    return new Response("nope", { status: 404 });
+  });
+
+  const faMeta = await m.enrichTrackMetadata({ artist: "Younes Bayat", title: "Bia To Migam" });
+  assert.ok(faMeta);
+  assert.equal(faMeta.releaseDate, "2019-04-11");
+  assert.equal(faMeta.coverUrl, "https://cdn.deezer.com/cover_xl-1000x1000.jpg");
+  assert.equal(faMeta.coverThumbUrl, "https://cdn.deezer.com/cover_medium-250x250.jpg");
+
+  // آهنگی که در هیچ منبعی نیست → null (تاریخ جعلی به کاربر نشان داده نمی‌شود)
+  m.setProviderFetchForTests(async () => new Response(JSON.stringify({ results: [], data: [] }), { status: 200 }));
+  assert.equal(await m.enrichTrackMetadata({ artist: "Nobody", title: "Nothing At All" }), null);
+
+  m.setProviderFetchForTests(null);
+  globalThis.__allowEnrichFetch = false;
+  globalThis.fetch = origFetch;
+});
+
+await test("pipeline: اعمال غنی‌سازی روی آهنگ (تاریخ، کاور، نام استاندارد و کش‌کی کلید)", async () => {
+  const base = {
+    title: "Shape of You (Official Video)",
+    artist: "edsheeranVEVO",
+    cacheKey: "track:edsheeranvevo - shape of you",
+    isPersian: false,
+    identifiedBy: "youtube",
+    coverUrl: "https://i.ytimg.com/vi/x/hqdefault.jpg",
+  };
+
+  // تطابق مطمئن: نام استاندارد + تاریخ + کاور iTunes و بازمحاسبهٔ cacheKey
+  const strong = m.applyMetadataEnrichment(base, {
+    artist: "Ed Sheeran",
+    title: "Shape of You",
+    releaseDate: "2017-01-06",
+    coverUrl: "https://mzstatic.example/600x600bb.jpg",
+    coverThumbUrl: "https://mzstatic.example/300x300bb.jpg",
+    matched: true,
+  });
+  assert.equal(strong.artist, "Ed Sheeran");
+  assert.equal(strong.title, "Shape of You");
+  assert.equal(strong.releaseDate, "2017-01-06");
+  assert.equal(strong.coverUrl, "https://mzstatic.example/600x600bb.jpg");
+  assert.equal(strong.coverThumbUrl, "https://mzstatic.example/300x300bb.jpg");
+  assert.equal(strong.cacheKey, m.buildTrackCacheKey("Ed Sheeran", "Shape of You", undefined));
+
+  // تطابق ضعیف: فقط تاریخ/کاور در صورت نبود، نام‌ها دست‌نخورده
+  const weak = m.applyMetadataEnrichment(base, {
+    artist: "Someone Else",
+    title: "Other",
+    releaseDate: "1999-09-09",
+    coverUrl: "https://mzstatic.example/other.jpg",
+    matched: false,
+  });
+  assert.equal(weak.artist, "edsheeranVEVO");
+  assert.equal(weak.title, "Shape of You (Official Video)");
+  assert.equal(weak.releaseDate, "1999-09-09");
+  // تطابق ضعیف: کاور موجود (یوتیوب) با کاور منبع نامطمئن جایگزین نمی‌شود
+  assert.equal(weak.coverUrl, "https://i.ytimg.com/vi/x/hqdefault.jpg");
+
+  // کاشتن غنی‌سازی در جریان جستجوی متنی (iTunes mock) → track تاریخ و تامبنیل می‌گیرد
+  const redis = createMockRedis();
+  const db = createMockDb();
+  m.setRedisForTests(redis);
+  m.setDbForTests(db);
+  m.setYoutubeSearchForTests(async () => [
+    {
+      id: "bayat1",
+      title: "Younes Bayat - Bia To Migam (Official Audio)",
+      url: "https://www.youtube.com/watch?v=bayat1",
+      duration: 231_000,
+      live: false,
+      shorts: false,
+      views: 900_000,
+      channel: { name: "Younes Bayat", verified: true },
+    },
+  ]);
+  m.setPersianFetchForTests(async () => new Response("<html><body>یافت نشد</body></html>", { status: 200 }));
+  m.setCobaltFetchForTests(null);
+  globalThis.__allowEnrichFetch = true;
+  m.setProviderFetchForTests(async (url) => {
+    if (url === "https://m.soundcloud.com") {
+      return new Response('{"clientId":"scBayatClient1234567890"}', { status: 200 });
+    }
+    if (url.startsWith("https://api-v2.soundcloud.com/search/tracks")) {
+      return new Response(
+        JSON.stringify({
+          collection: [
+            {
+              id: 4411,
+              title: "Bia To Migam",
+              duration: 231_000,
+              full_duration: 231_000,
+              policy: "ALLOW",
+              streamable: true,
+              release_date: "2019-04-11T00:00:00Z",
+              user: { username: "Younes Bayat" },
+              media: {
+                transcodings: [
+                  {
+                    url: "https://api-v2.soundcloud.com/media/bayat_prog",
+                    format: { protocol: "progressive", mime_type: "audio/mpeg" },
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    }
+    if (url.startsWith("https://api-v2.soundcloud.com/media/bayat_prog")) {
+      return new Response(JSON.stringify({ url: "https://cf-media.sndcdn.com/bayat.mp3" }), { status: 200 });
+    }
+    if (url.startsWith("https://itunes.apple.com/search")) {
+      return new Response(
+        JSON.stringify({
+          resultCount: 1,
+          results: [
+            {
+              artistName: "Younes Bayat",
+              trackName: "Bia To Migam",
+              releaseDate: "2019-04-11T00:00:00Z",
+              artworkUrl100: "https://is1-ssl.mzstatic.com/x/100x100bb.jpg",
+              trackTimeMillis: 231_000,
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    }
+    return new Response("nope", { status: 404 });
+  });
+
+  const res = await m.resolveMusicFromText("Younes Bayat Bia To Migam", { bypassCache: true });
+  assert.equal(res.kind, "sourced");
+  assert.equal(res.mp3.mp3Url, "https://cf-media.sndcdn.com/bayat.mp3");
+  assert.equal(res.track.releaseDate, "2019-04-11");
+  assert.equal(res.track.coverThumbUrl, "https://is1-ssl.mzstatic.com/x/300x300bb.jpg");
+  assert.equal(res.track.coverUrl, "https://is1-ssl.mzstatic.com/x/600x600bb.jpg");
+  assert.equal(res.track.title, "Bia To Migam");
+  assert.equal(res.track.artist, "Younes Bayat");
+
+  m.setYoutubeSearchForTests(null);
+  m.setPersianFetchForTests(null);
+  m.setProviderFetchForTests(null);
+  globalThis.__allowEnrichFetch = false;
+  m.setRedisForTests(undefined);
+  m.setDbForTests(null);
+});
+
+await test("تاریخ انتشار از منابع موجود: Spotify، SoundCloud، JioSaavn، Shazam و سایت فارسی", async () => {
+  // 1) SoundCloud: release_date / display_date / created_at
+  m.setProviderFetchForTests(async (url) => {
+    if (url === "https://m.soundcloud.com") {
+      return new Response('{"clientId":"scDateClient1234567890ab"}', { status: 200 });
+    }
+    if (url.startsWith("https://api-v2.soundcloud.com/search/tracks")) {
+      return new Response(
+        JSON.stringify({
+          collection: [
+            {
+              id: 900,
+              title: "Nightcall",
+              duration: 258_000,
+              full_duration: 258_000,
+              policy: "ALLOW",
+              streamable: true,
+              release_date: "2013-02-28T12:00:00Z",
+              created_at: "2020-01-01T00:00:00Z",
+              user: { username: "Kavinsky" },
+              artwork_url: "https://i1.sndcdn.com/artworks-000-abc-large.jpg",
+              media: {
+                transcodings: [
+                  {
+                    url: "https://api-v2.soundcloud.com/media/date_prog",
+                    format: { protocol: "progressive", mime_type: "audio/mpeg" },
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    }
+    if (url.startsWith("https://api-v2.soundcloud.com/media/date_prog")) {
+      return new Response(JSON.stringify({ url: "https://cf-media.sndcdn.com/nightcall.mp3" }), { status: 200 });
+    }
+    return new Response("nope", { status: 404 });
+  });
+  const sc = await m.fetchSoundCloudMp3("Kavinsky", "Nightcall", 258);
+  assert.ok(sc);
+  assert.equal(sc.releaseDate, "2013-02-28", "نخست release_date و بعد display_date/created_at خوانده می‌شود");
+  assert.equal(sc.coverThumbUrl, "https://i1.sndcdn.com/artworks-000-abc-t300x300.jpg");
+  m.setProviderFetchForTests(null);
+
+  // 2) JioSaavn: more_info.release_date
+  m.setProviderFetchForTests(async (url) => {
+    if (url.includes("search.getResults")) {
+      return new Response(
+        JSON.stringify({
+          results: [
+            {
+              id: "js9",
+              title: "Calm Down",
+              subtitle: "Rema",
+              image: "https://aac.saavncdn.com/artists/500x500.jpg",
+              more_info: {
+                encrypted_media_url: "enc_token_value",
+                duration: "239",
+                release_date: "2022-05-04",
+                "320kbps": "true",
+                singers: "Rema",
+                artistMap: { primary_artists: [{ name: "Rema" }] },
+              },
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    }
+    if (url.includes("song.generateAuthToken")) {
+      return new Response(
+        JSON.stringify({ auth_url: "https://aac.saavncdn.com/123/calm_320.mp4", type: "mp4" }),
+        { status: 200 }
+      );
+    }
+    return new Response("nope", { status: 404 });
+  });
+  const js = await m.fetchJioSaavnMp3("Rema", "Calm Down", 239);
+  assert.ok(js);
+  assert.equal(js.releaseDate, "2022-05-04");
+  m.setProviderFetchForTests(null);
+
+  // 3) Spotify: موزیک‌تگ‌های صفحهٔ Embed و JSON درون‌خطی
+  m.setProviderFetchForTests(async (url) => {
+    if (url.startsWith("https://open.spotify.com/oembed")) {
+      return new Response(JSON.stringify({ title: "Blinding Lights" }), { status: 200 });
+    }
+    if (url.startsWith("https://open.spotify.com/embed/track/")) {
+      return new Response(
+        `<html><head>
+           <meta property="music:release_date" content="2019-11-29" />
+           <meta property="og:image" content="https://i.scdn.co/image/abcover" />
+         </head><title>Blinding Lights - song and lyrics by The Weeknd | Spotify</title></html>`,
+        { status: 200 }
+      );
+    }
+    return new Response("nope", { status: 404 });
+  });
+  const sp = await m.resolveSpotifyLinkMeta({
+    kind: "spotify",
+    url: "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT",
+    originalUrl: "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT",
+    trackId: "4cOdK2wGLETKBW3PvgPWqT",
+  });
+  assert.ok(sp);
+  assert.equal(sp.releaseDate, "2019-11-29");
+  assert.equal(sp.coverUrl, "https://i.scdn.co/image/abcover");
+  m.setProviderFetchForTests(null);
+
+  // 4) Shazam: sections[].metadata با برچسب Released
+  const mapped = m.mapShazamResult({
+    matches: [],
+    analyzeurl: "",
+    track: {
+      title: "Happier",
+      subtitle: "Marshmello",
+      images: { coverarthq: "https://cdn.shazam.example/cover.jpg" },
+      sections: [
+        { type: "SONG", tabname: "Overview", metadata: [{ title: "Released", text: "22 June 2018" }] },
+      ],
+    },
+  });
+  assert.equal(mapped.releaseDate, "2018-06-22");
+  assert.equal(mapped.coverUrl, "https://cdn.shazam.example/cover.jpg");
+
+  // 5) سایت فارسی: متا تگ article:published_time و فیلد date در WP REST API
+  const postHtml = `
+    <html><head>
+      <meta property="article:published_time" content="2024-05-11T08:30:00+03:30" />
+      <meta property="og:image" content="https://music-fa.com/uploads/kooh.jpg" />
+    </head><body>
+      <h1>محسن چاوشی - کوه</h1>
+      <a href="https://dl.music-fa.com/Kooh-320.mp3">کیفیت 320</a>
+    </body></html>`;
+  const faPost = m.parseMusicFaPostHtml(postHtml, "https://music-fa.com/kooh/");
+  assert.equal(faPost.releaseDate, "2024-05-11");
+
+  m.setPersianFetchForTests(async (url) => {
+    if (url.includes("?s=")) return new Response("<html><body>نیافتم</body></html>", { status: 200 });
+    if (url.includes("/wp-json/wp/v2/posts")) {
+      return new Response(
+        JSON.stringify([
+          {
+            link: "https://music-fa.com/ali-yasini-mah/",
+            date: "2023-08-02T10:00:00",
+            title: { rendered: "دانلود آهنگ علی یاسینی ماه" },
+            content: { rendered: '<p><a href="https://dl.music-fa.com/Mah-320.mp3">320</a></p>' },
+          },
+        ]),
+        { status: 200, headers: { "content-type": "application/json" } }
+      );
+    }
+    return new Response("nope", { status: 404 });
+  });
+  const wpHit = await m.searchSingleSiteWpRest("https://music-fa.com", "علی یاسینی ماه");
+  assert.ok(wpHit);
+  assert.equal(wpHit.releaseDate, "2023-08-02", "تاریخ WP REST باید به فرمت YYYY-MM-DD استخراج شود");
+  m.setPersianFetchForTests(null);
+});
+
+await test("کش: ذخیرهٔ releaseDate و coverFileId در Redis و کنارِ ردیف دیتابیس (بدون تغییر اسکما)", async () => {
+  const redis = createMockRedis();
+  const db = createMockDb();
+  m.setRedisForTests(redis);
+  m.setDbForTests(db);
+
+  const cacheKey = "track:younes bayat - bia to migam";
+  await m.saveMusicCache(
+    {
+      cacheKey,
+      title: "Bia To Migam",
+      artist: "Younes Bayat",
+      source: "persian",
+      telegramFileId: "tg_audio_bayat",
+      durationSec: 231,
+      coverUrl: "https://mzstatic.example/600x600bb.jpg",
+      coverThumbUrl: "https://mzstatic.example/300x300bb.jpg",
+      coverFileId: "tg_cover_bayat",
+      releaseDate: "2019-04-11",
+    },
+    "Younes Bayat Bia To Migam"
+  );
+
+  // 1) پیلود ردیس شامل فیلدهای تازه است
+  const raw = JSON.parse(redis.store.get(`music:track:${cacheKey}`));
+  assert.equal(raw.releaseDate, "2019-04-11");
+  assert.equal(raw.coverFileId, "tg_cover_bayat");
+  assert.equal(raw.coverThumbUrl, "https://mzstatic.example/300x300bb.jpg");
+
+  const redisHit = await m.lookupMusicCache({ cacheKey });
+  assert.equal(redisHit.releaseDate, "2019-04-11");
+  assert.equal(redisHit.coverFileId, "tg_cover_bayat");
+
+  // 2) پس از خالی‌شدن Redis، ردیف دیتابیس + متادیتای جانبی (جدول cache) بازیابی می‌شود
+  redis.store.clear();
+  const dbHit = await m.lookupMusicCache({ cacheKey });
+  assert.ok(dbHit);
+  assert.equal(dbHit.telegramFileId, "tg_audio_bayat");
+  assert.equal(dbHit.releaseDate, "2019-04-11");
+  assert.equal(dbHit.coverFileId, "tg_cover_bayat");
+  assert.ok(redis.store.size > 0, "پس از DB hit باید ردیس دوباره گرم شود");
+  assert.equal(JSON.parse(redis.store.get(`music:track:${cacheKey}`)).releaseDate, "2019-04-11");
+
+  // 3) جدول music_cache تغییر اسکیمای مخربی ندارد (بدون ستون جدید)
+  const schemaSrc = await readFile(join(root, "lib/schema.ts"), "utf8");
+  const musicTable = schemaSrc.slice(schemaSrc.indexOf("export const musicCache"), schemaSrc.indexOf("music_cache_yt_idx"));
+  assert.ok(!/release_date|cover_file_id/.test(musicTable), "نباید ستون تازه به جدول اضافه شود");
+  const cacheSrc = await readFile(join(root, "lib/music/cache.ts"), "utf8");
+  assert.ok(cacheSrc.includes("music_meta:"), "متادیتای جانبی باید در جدول jsonb کش ذخیره شود");
+
+  // 4) ابطال کش، ردیف متادیتا را هم پاک می‌کند
+  await m.invalidateMusicCache(cacheKey, null, "Younes Bayat Bia To Migam");
+  assert.equal(db.rows.size, 0);
+  assert.equal([...db.cacheRows.keys()].filter((k) => k.startsWith("music_meta:")).length, 0);
+
+  m.setRedisForTests(undefined);
+  m.setDbForTests(null);
+});
+
 } finally {
   rmSync(dir, { recursive: true, force: true });
   rmSync(outFile, { force: true });

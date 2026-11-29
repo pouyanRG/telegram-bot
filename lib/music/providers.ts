@@ -10,8 +10,11 @@ import {
   isPersianText,
   isSafeHttpUrl,
   normalizeMusicText,
+  normalizeReleaseDate,
   parseArtistAndTitle,
   resolvePersianArtistAlias,
+  toLargeCoverUrl,
+  toSmallCoverUrl,
   type IdentifiedTrack,
   type MusicAudioExtension,
   type ParsedMusicLink,
@@ -85,6 +88,43 @@ function extractTokens(text: string): string[] {
     .filter((t) => t.length >= 2);
   const filtered = all.filter((t) => !stop.has(t));
   return filtered.length > 0 ? filtered : all;
+}
+
+function withProviderTimeout<T>(promise: Promise<T>, ms: number): Promise<T | null> {
+  return new Promise<T | null>((resolve) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      resolve(null);
+    }, ms);
+    promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(value);
+      },
+      () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(null);
+      }
+    );
+  });
+}
+
+/** نسبت توکن‌های مشترک دو رشته (برای اطمینان از تطابق آهنگ در سرویس‌های متادیتا) */
+function tokenOverlapRatio(target: string, candidate: string): number {
+  const tokens = extractTokens(target);
+  if (tokens.length === 0) return 0;
+  const hay = normalizeMusicText(candidate).toLowerCase();
+  let matched = 0;
+  for (const tok of tokens) {
+    if (hay.includes(tok)) matched++;
+  }
+  return matched / tokens.length;
 }
 
 function decodeBasicEntities(val: string): string {
@@ -392,10 +432,24 @@ type SoundCloudTrackItem = {
   streamable?: boolean;
   artwork_url?: string | null;
   track_authorization?: string;
+  release_date?: string | null;
+  display_date?: string | null;
+  start_date?: string | null;
+  created_at?: string | null;
   user?: { username?: string | null };
   publisher_metadata?: { artist?: string | null; release_title?: string | null };
   media?: { transcodings?: SoundCloudTranscoding[] };
 };
+
+/** SoundCloud تاریخ انتشار را در یکی از فیلدهای زیر می‌فرستد */
+function pickSoundCloudReleaseDate(item: SoundCloudTrackItem): string | undefined {
+  return (
+    normalizeReleaseDate(item.release_date) ??
+    normalizeReleaseDate(item.display_date) ??
+    normalizeReleaseDate(item.start_date) ??
+    normalizeReleaseDate(item.created_at)
+  );
+}
 
 function scoreSoundCloudCandidate(
   item: SoundCloudTrackItem,
@@ -534,6 +588,7 @@ async function resolveSoundCloudStreamFromItem(
         item.publisher_metadata?.artist || item.user?.username
       );
       const rawArtwork = item.artwork_url?.replace(/-large\b/, "-t500x500");
+      const releaseDate = pickSoundCloudReleaseDate(item);
 
       const fileExt: MusicAudioExtension = mime.includes("ogg")
         ? "ogg"
@@ -551,6 +606,8 @@ async function resolveSoundCloudStreamFromItem(
         artist: parsedMeta.artist !== "Unknown Artist" ? parsedMeta.artist : undefined,
         durationSec: item.duration ? Math.round(item.duration / 1000) : undefined,
         coverUrl: isSafeHttpUrl(rawArtwork) ? rawArtwork : undefined,
+        coverThumbUrl: toSmallCoverUrl(rawArtwork),
+        releaseDate,
       };
     } catch {
       continue;
@@ -810,6 +867,8 @@ type JioSaavnSongItem = {
   more_info?: {
     encrypted_media_url?: string;
     duration?: string | number;
+    release_date?: string;
+    release_year?: string | number;
     "320kbps"?: string | boolean;
     music?: string;
     singers?: string;
@@ -824,6 +883,7 @@ type PublicSaavnSongItem = {
   name?: string;
   title?: string;
   duration?: string | number;
+  releaseDate?: string;
   primaryArtists?: string;
   artists?: { primary?: { name?: string }[]; all?: { name?: string }[] };
   image?: ({ quality?: string; url?: string; link?: string } | string)[];
@@ -975,6 +1035,8 @@ async function searchJioSaavnPublicMirrors(
             fileExtension: /\.mp3(?:$|\?)/i.test(rawUrl) ? "mp3" : "m4a",
             durationSec: candidate.durSec > 0 ? candidate.durSec : undefined,
             coverUrl: isSafeHttpUrl(safeCover) ? safeCover : undefined,
+            coverThumbUrl: toSmallCoverUrl(safeCover),
+            releaseDate: normalizeReleaseDate(candidate.song.releaseDate),
           };
         }
       }
@@ -1069,6 +1131,11 @@ export async function searchJioSaavnMp3(
           ?.replace(/\d+x\d+/, "500x500")
           .replace(/^http:\/\//i, "https://");
 
+        // JioSaavn more_info.release_date دقیقاً YYYY-MM-DD است (و release_year فقط سال)
+        const saavnReleaseDate =
+          normalizeReleaseDate(candidate.song.more_info?.release_date) ??
+          normalizeReleaseDate(candidate.song.more_info?.release_year);
+
         return {
           mp3Url: directUrl,
           source: "jiosaavn",
@@ -1076,6 +1143,8 @@ export async function searchJioSaavnMp3(
           fileExtension: "m4a",
           durationSec: candidate.durSec > 0 ? candidate.durSec : undefined,
           coverUrl: isSafeHttpUrl(rawCover) ? rawCover : undefined,
+          coverThumbUrl: toSmallCoverUrl(rawCover),
+          releaseDate: saavnReleaseDate,
         };
       }
     }
@@ -1561,8 +1630,15 @@ function parseSpotifyEmbedHtml(html: string): {
   artist?: string;
   durationSec?: number;
   coverUrl?: string;
+  releaseDate?: string;
 } {
-  const out: { title?: string; artist?: string; durationSec?: number; coverUrl?: string } = {};
+  const out: {
+    title?: string;
+    artist?: string;
+    durationSec?: number;
+    coverUrl?: string;
+    releaseDate?: string;
+  } = {};
 
   // 1) Try Next.js __NEXT_DATA__ JSON inside Spotify embed
   const nextDataMatch = html.match(
@@ -1580,6 +1656,9 @@ function parseSpotifyEmbedHtml(html: string): {
                   title?: string;
                   subtitle?: string;
                   duration?: number;
+                  releaseDate?: string;
+                  release_date?: string;
+                  released_at?: string;
                   artists?: { name?: string }[];
                   visualIdentity?: { image?: { url?: string }[] };
                   coverArt?: { sources?: { url?: string }[] };
@@ -1613,6 +1692,8 @@ function parseSpotifyEmbedHtml(html: string): {
         const cover =
           entity.coverArt?.sources?.[0]?.url || entity.visualIdentity?.image?.[0]?.url;
         if (isSafeHttpUrl(cover)) out.coverUrl = cover;
+        const rawRelease = entity.releaseDate || entity.release_date || entity.released_at;
+        out.releaseDate = normalizeReleaseDate(rawRelease);
       }
     } catch {
       // Fallback to regex / meta extraction
@@ -1671,6 +1752,30 @@ function parseSpotifyEmbedHtml(html: string): {
   if (!out.durationSec) {
     const durTag = extractMetaTag(html, "music:duration");
     if (durTag && Number(durTag) > 0) out.durationSec = Math.round(Number(durTag));
+  }
+
+  if (!out.releaseDate) {
+    const metaDate =
+      extractMetaTag(html, "music:release_date") ||
+      extractMetaTag(html, "og:release_date") ||
+      extractMetaTag(html, "article:published_time");
+    out.releaseDate = normalizeReleaseDate(metaDate);
+  }
+
+  if (!out.releaseDate) {
+    // inline JSON inside the embed payload ({"release_date":"2011-06-15"...})
+    const inline =
+      html.match(/"release_date"\s*:\s*"([^"]{4,40})"/i)?.[1] ??
+      html.match(/"releaseDate"\s*:\s*"?([0-9]{4}(?:-[0-9]{2}(?:-[0-9]{2})?)?)"?/i)?.[1];
+    out.releaseDate = normalizeReleaseDate(inline);
+  }
+
+  if (!out.releaseDate) {
+    // "… · Song · 2011." style year in the og:description
+    const yearInDesc = extractMetaTag(html, "og:description")?.match(
+      /·\s*(19|20)\d{2}\s*\.?\s*$/
+    );
+    if (yearInDesc?.[0]) out.releaseDate = normalizeReleaseDate(yearInDesc[0].replace(/[^\d]/g, ""));
   }
 
   return out;
@@ -1751,6 +1856,7 @@ export async function resolveSpotifyLinkMeta(
           artist: embedMeta.artist || pageMeta.artist,
           durationSec: embedMeta.durationSec ?? pageMeta.durationSec,
           coverUrl: embedMeta.coverUrl || pageMeta.coverUrl,
+          releaseDate: embedMeta.releaseDate || pageMeta.releaseDate,
         };
       }
     } catch {
@@ -1769,6 +1875,8 @@ export async function resolveSpotifyLinkMeta(
     isPersian: isLikelyPersianTrack(finalArtist, finalTitle),
     durationSec: embedMeta.durationSec,
     coverUrl: embedMeta.coverUrl || oembedCover,
+    coverThumbUrl: toSmallCoverUrl(embedMeta.coverUrl || oembedCover),
+    releaseDate: embedMeta.releaseDate,
     identifiedBy: "query",
   };
 }
@@ -1845,6 +1953,8 @@ export async function resolveSoundCloudLinkTrack(
             isPersian: isLikelyPersianTrack(parsedMeta.artist, parsedMeta.title),
             durationSec: durSec,
             coverUrl: isSafeHttpUrl(rawArtwork) ? rawArtwork : undefined,
+            coverThumbUrl: toSmallCoverUrl(rawArtwork),
+            releaseDate: pickSoundCloudReleaseDate(item),
             identifiedBy: "query",
           };
           const fullDurMs = Number(item.full_duration ?? item.duration ?? 0);
@@ -1921,6 +2031,214 @@ export async function resolveSoundCloudLinkTrack(
     // ignore
   }
 
+  return null;
+}
+
+// ============================================================================
+// ۵.۵) Metadata Enrichment: iTunes Search + Deezer Public (releaseDate / cover / canonical names)
+// ============================================================================
+
+const ENRICH_TIMEOUT_MS = 4_000;
+const ENRICH_DETAIL_TIMEOUT_MS = 1_500;
+
+export interface MusicMetaEnrichment {
+  artist?: string;
+  title?: string;
+  /** YYYY-MM-DD (یا فقط سال) */
+  releaseDate?: string;
+  /** کاور مربع باکیفیت برای پیام تصویر (≥600px) */
+  coverUrl?: string;
+  /** کاور کوچک JPEG (≤320x320) برای پارامتر thumbnail فایل صوتی */
+  coverThumbUrl?: string;
+  /** تطابق مطمئن با آهنگ درخواستی (برای جایگزینی نام استاندارد) */
+  matched: boolean;
+}
+
+type ItunesSearchItem = {
+  artistName?: string;
+  trackName?: string;
+  collectionName?: string;
+  releaseDate?: string;
+  artworkUrl100?: string;
+  trackTimeMillis?: number;
+  kind?: string;
+};
+
+async function enrichFromItunes(query: string, target: EnrichTarget): Promise<MusicMetaEnrichment | null> {
+  const doFetch = getFetch();
+  const url = `https://itunes.apple.com/search?term=${encodeURIComponent(query)}&media=music&entity=song&limit=5`;
+  try {
+    const res = await doFetch(url, {
+      headers: { Accept: "application/json", "User-Agent": BROWSER_UA },
+      signal: AbortSignal.timeout(ENRICH_TIMEOUT_MS),
+    });
+    if (!res.ok) return null;
+    const json = (await res.json()) as { resultCount?: number; results?: ItunesSearchItem[] };
+    const items = Array.isArray(json?.results) ? json.results : [];
+    if (items.length === 0) return null;
+
+    let best: { item: ItunesSearchItem; score: number } | null = null;
+    for (const item of items) {
+      if (!item?.trackName) continue;
+      const haystack = `${item.artistName ?? ""} ${item.trackName}`;
+      const titleRatio = tokenOverlapRatio(target.title, item.trackName);
+      const artistRatio = target.artist ? tokenOverlapRatio(target.artist, haystack) : 0;
+      let score = titleRatio * 100 + artistRatio * 40;
+      if (target.durationSec && item.trackTimeMillis) {
+        const diff = Math.abs(item.trackTimeMillis / 1000 - target.durationSec);
+        if (diff <= 15) score += 12;
+        else if (diff > 90) score -= 25;
+      }
+      if (score < 45) continue;
+      if (!best || score > best.score) best = { item, score };
+    }
+    if (!best) return null;
+
+    const item = best.item;
+    const rawCover = typeof item.artworkUrl100 === "string" ? item.artworkUrl100 : undefined;
+    // Apple الگوی ثابتی دارد: /100x100bb.jpg → /600x600bb.jpg (پیام تصویر) و /300x300bb.jpg (تامنیل صوت)
+    const coverUrl = toLargeCoverUrl(rawCover) ?? (isSafeHttpUrl(rawCover) ? rawCover : undefined);
+    const coverThumbUrl = toSmallCoverUrl(rawCover);
+    const titleRatio = tokenOverlapRatio(target.title, item.trackName ?? "");
+    const artistRatio = target.artist ? tokenOverlapRatio(target.artist, item.artistName ?? "") : 0;
+
+    return {
+      artist: item.artistName ? cleanMediaTitle(item.artistName) || undefined : undefined,
+      title: item.trackName ? cleanMediaTitle(item.trackName) || undefined : undefined,
+      releaseDate: normalizeReleaseDate(item.releaseDate),
+      coverUrl,
+      coverThumbUrl,
+      matched: titleRatio >= 0.6 || (titleRatio >= 0.4 && artistRatio >= 0.5),
+    };
+  } catch (err) {
+    console.warn("itunes enrich error:", err instanceof Error ? err.message : "unknown");
+    return null;
+  }
+}
+
+type DeezerSearchItem = {
+  id?: number;
+  title?: string;
+  artist?: { name?: string };
+  album?: { cover_xl?: string; cover_medium?: string; cover_big?: string };
+  duration?: number;
+  explicit_lyrics?: boolean;
+};
+
+async function enrichFromDeezer(query: string, target: EnrichTarget): Promise<MusicMetaEnrichment | null> {
+  const doFetch = getFetch();
+  try {
+    const res = await doFetch(`https://api.deezer.com/search?q=${encodeURIComponent(query)}&limit=5`, {
+      headers: { Accept: "application/json", "User-Agent": BROWSER_UA },
+      signal: AbortSignal.timeout(ENRICH_TIMEOUT_MS),
+    });
+    if (!res.ok) return null;
+    const json = (await res.json()) as { data?: DeezerSearchItem[] };
+    const items = Array.isArray(json?.data) ? json.data : [];
+    if (items.length === 0) return null;
+
+    let best: { item: DeezerSearchItem; score: number } | null = null;
+    for (const item of items) {
+      if (!item?.title) continue;
+      const haystack = `${item.artist?.name ?? ""} ${item.title}`;
+      const titleRatio = tokenOverlapRatio(target.title, item.title);
+      const artistRatio = target.artist ? tokenOverlapRatio(target.artist, haystack) : 0;
+      let score = titleRatio * 100 + artistRatio * 40;
+      if (target.durationSec && item.duration) {
+        const diff = Math.abs(item.duration - target.durationSec);
+        if (diff <= 15) score += 12;
+        else if (diff > 90) score -= 25;
+      }
+      if (score < 45) continue;
+      if (!best || score > best.score) best = { item, score };
+    }
+    if (!best) return null;
+
+    const item = best.item;
+    const coverUrl = toLargeCoverUrl(item.album?.cover_xl ?? item.album?.cover_big);
+    const coverThumbUrl = toSmallCoverUrl(item.album?.cover_medium ?? item.album?.cover_xl);
+    const titleRatio = tokenOverlapRatio(target.title, item.title ?? "");
+    const artistRatio = target.artist ? tokenOverlapRatio(target.artist, item.artist?.name ?? "") : 0;
+
+    let releaseDate = normalizeReleaseDate((item as { release_date?: string }).release_date);
+    if (!releaseDate && item.id) {
+      // /track/{id} releases the exact publication date (search endpoint omits it)
+      const detail = await withProviderTimeout(
+        (async () => {
+          const dRes = await doFetch(`https://api.deezer.com/track/${item.id}`, {
+            headers: { Accept: "application/json", "User-Agent": BROWSER_UA },
+            signal: AbortSignal.timeout(ENRICH_DETAIL_TIMEOUT_MS),
+          });
+          if (!dRes.ok) return null;
+          return (await dRes.json()) as { release_date?: string };
+        })(),
+        ENRICH_DETAIL_TIMEOUT_MS + 250
+      );
+      releaseDate = normalizeReleaseDate(detail?.release_date);
+    }
+
+    return {
+      artist: item.artist?.name ? cleanMediaTitle(item.artist.name) || undefined : undefined,
+      title: item.title ? cleanMediaTitle(item.title) || undefined : undefined,
+      releaseDate,
+      coverUrl,
+      coverThumbUrl,
+      matched: titleRatio >= 0.6 || (titleRatio >= 0.4 && artistRatio >= 0.5),
+    };
+  } catch (err) {
+    console.warn("deezer enrich error:", err instanceof Error ? err.message : "unknown");
+    return null;
+  }
+}
+
+type EnrichTarget = { artist: string; title: string; durationSec?: number };
+
+function buildEnrichQuery(target: EnrichTarget, rawQuery?: string): string {
+  const primary = cleanTrackQuery(target.artist, target.title);
+  if (primary && !isPersianText(primary)) return primary;
+  const persianAlias = resolvePersianArtistAlias(target.artist);
+  if (persianAlias && target.title) {
+    const aliasQuery = cleanTrackQuery(persianAlias, target.title);
+    if (aliasQuery) return aliasQuery;
+  }
+  const raw = rawQuery ? cleanTrackQuery("", rawQuery) : "";
+  if (raw && !isPersianText(raw) && !isLikelyLyrics(rawQuery ?? "")) return raw;
+  return primary || cleanTrackQuery(target.artist, "") || target.title;
+}
+
+/**
+ * غنی‌سازی سریع و بدون کلید متادیتای استاندارد آهنگ (artist/title/releaseDate/cover).
+ * iTunes Search (دقیق‌ترین تاریخ انتشار برای آهنگ‌های ایرانی و جهانی) + Deezer Public به‌عنوان پشتیبان.
+ */
+export async function enrichTrackMetadata(
+  target: EnrichTarget & { rawQuery?: string }
+): Promise<MusicMetaEnrichment | null> {
+  const artist = target.artist && target.artist !== "Unknown Artist" ? target.artist : "";
+  const title = target.title && target.title !== "Unknown Track" ? target.title : "";
+  if (!artist && !title) return null;
+
+  const query = buildEnrichQuery({ artist, title, durationSec: target.durationSec }, target.rawQuery);
+  if (!query || query.length < 3) return null;
+
+  const normalizedTarget: EnrichTarget = { artist, title: title || artist, durationSec: target.durationSec };
+
+  const [itunesRes, deezerRes] = await Promise.all([
+    withProviderTimeout(enrichFromItunes(query, normalizedTarget), ENRICH_TIMEOUT_MS),
+    withProviderTimeout(enrichFromDeezer(query, normalizedTarget), ENRICH_TIMEOUT_MS),
+  ]);
+
+  const itunes = itunesRes ?? null;
+  const deezer = deezerRes ?? null;
+
+  if (itunes?.matched && (itunes.releaseDate || itunes.coverUrl)) return itunes;
+  if (deezer?.matched && (deezer.releaseDate || deezer.coverUrl)) return deezer;
+
+  // آهنگ در هر دو منبع فقط نیمه‌متطابق بود: نام‌ها قابل اعتماد نیستند،
+  // ولی تاریخ/کاور (وقتی خودِ آهنگ در منابع اصلی چیزی ندارد) قابل استفاده است.
+  const loose = itunes ?? deezer;
+  if (loose && (loose.releaseDate || loose.coverUrl)) {
+    return { ...loose, artist: undefined, title: undefined, matched: false };
+  }
   return null;
 }
 

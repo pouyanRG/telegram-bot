@@ -12,7 +12,7 @@ const USER_STATE_KEY = (userId: number) => `news-state:iranintl:${userId}`;
 const ALERT_CURSOR_KEY = "news:alerts:cursor:v1";
 const FEED_TTL_MS = 12 * 60_000;
 const MAX_STORIES = 100;
-const DEFAULT_CATEGORY = "بدون دسته‌بندی";
+const DEFAULT_CATEGORY = "بدون دسته‌بندی"; // داده: در شناسهٔ هش‌شده و پیکربندی‌های ذخیره‌شده استفاده می‌شود
 
 export type NewsStory = {
   id: string;
@@ -230,7 +230,7 @@ async function loadNewsFeed(forceRefresh = false): Promise<NewsFeed> {
     if (cached && row) {
       return { ...cached, updatedAt: row.updatedAt.toISOString(), stale: true };
     }
-    throw new UserError("فعلاً نمی‌توانم خبرها را دریافت کنم. کمی بعد دوباره امتحان کن.");
+    throw new UserError("😕 خبرها الان نمی‌رسن.\nچند لحظه دیگه دوباره امتحان کن.");
   }
 
   const now = new Date();
@@ -399,7 +399,7 @@ export async function toggleNewsCategoryDraft(
   categories: NewsCategory[]
 ) {
   if (!categories.some((category) => category.id === categoryId)) {
-    throw new UserError("این دسته‌بندی دیگر در فید موجود نیست؛ فهرست را دوباره باز کن.");
+    throw new UserError("🏷 این دسته دیگه تو فید نیست. فهرست رو دوباره باز کن.");
   }
   const selected = await getNewsCategoryDraft(userId, categories);
   const next = new Set(selected);
@@ -460,7 +460,7 @@ export function formatNewsItem(
         dateStyle: "short",
         timeStyle: "short",
       })
-    : "زمان نامشخص";
+    : "بدون زمان";
   const title = formatNewsTitle(story.title);
   const titleLength = Math.min(Array.from(story.title).length, 350);
   const descriptionLength = Math.min(550, Math.max(0, maxLength - titleLength - 200));

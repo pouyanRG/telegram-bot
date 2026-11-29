@@ -212,8 +212,8 @@ export function formatPrices(s: Snapshot, updatedAt?: Date) {
   });
 
   const out: string[] = [
-    `${RLM}📊 <b>وضعیت بازار ارزهای دیجیتال</b>`,
-    `${RLM}🕒 بروزرسانی: ${time}`,
+    `${RLM}📊 <b>بازار رمزارزها</b>`,
+    `${RLM}🕒 آخرین بروزرسانی: ${time}`,
     "",
     `<pre>${table}</pre>`,
   ];
@@ -227,7 +227,7 @@ export function formatPrices(s: Snapshot, updatedAt?: Date) {
 
     out.push(
       "",
-      `${RLM}🎯 <b>برترین‌های ۲۴ ساعت</b> <i>(برای دیدن لمس کن)</i>`,
+      `${RLM}🎯 <b>برترین‌های ۲۴ ساعت</b> <i>(لمس کن)</i>`,
       `${RLM}🚀 بیشترین رشد: <tg-spoiler>${LRM}${esc(best.symbol)} ${pctText(best.p.usd_24h_change)}${LRM}</tg-spoiler>`,
       `${RLM}${worstIcon} ${worstLabel}: <tg-spoiler>${LRM}${esc(worst.symbol)} ${pctText(worstCh)}${LRM}</tg-spoiler>`
     );
@@ -265,7 +265,7 @@ export function formatPrices(s: Snapshot, updatedAt?: Date) {
 
   out.push(
     "",
-    "<blockquote>برای دریافت اطلاعات و مشخصات و نمودار ارزهای دیجیتال، نام یا نماد آن را ارسال کنید</blockquote>"
+    "<blockquote>🔍 اسم یا نماد هر ارز رو بفرست؛ قیمت، نمودار و جزئیاتش میاد</blockquote>"
   );
   return out.join("\n");
 }
@@ -279,11 +279,11 @@ export function formatTopMovers(s: Snapshot, direction: "gainers" | "losers") {
         : a.price.usd_24h_change! - b.price.usd_24h_change!
     )
     .slice(0, 5);
-  const title = direction === "gainers" ? "بیشترین رشد ۲۴ ساعت" : "بیشترین افت ۲۴ ساعت";
+  const title = direction === "gainers" ? "🚀 بیشترین رشد ۲۴ ساعت" : "📉 بیشترین افت ۲۴ ساعت";
   const lines = rows.map(({ symbol, price }) =>
     `${RLM}${direction === "gainers" ? "🟢" : "🔴"} <b>${esc(symbol)}</b>  $${fmtPrice(price.usd)}  ${pctText(price.usd_24h_change)}`
   );
-  return [`${RLM}🏆 <b>${title}</b>`, "", ...lines].join("\n");
+  return [`${RLM}<b>${title}</b>`, "", ...lines].join("\n");
 }
 
 export type CryptoQuickView =
@@ -303,43 +303,43 @@ export function formatCryptoQuickView(snapshot: Snapshot, view: CryptoQuickView)
 
   if (view === "fear-greed") {
     const fearGreed = snapshot.fng;
-    if (!fearGreed) return "😨 <b>شاخص ترس و طمع</b>\n\nدادهٔ این شاخص فعلاً در دسترس نیست.";
+    if (!fearGreed) return "😨 <b>ترس یا طمع؟</b>\n\nاین شاخص فعلاً داده نداره.";
     const translated = FNG_FA[fearGreed.label] ?? { text: esc(fearGreed.label), icon: "⬜️" };
     return [
-      "😨 <b>شاخص ترس و طمع</b>",
+      "😨 <b>ترس یا طمع؟</b>",
       "",
-      `${translated.icon} وضعیت فعلی: <b>${translated.text}</b>`,
+      `${translated.icon} الان: <b>${translated.text}</b>`,
       `امتیاز: <b>${fearGreed.value} از ۱۰۰</b>`,
       `<code>${gauge(fearGreed.value)}</code>`,
     ].join("\n");
   }
 
   if (view === "market-cap") {
-    if (!global) return "💰 <b>حجم کل مارکت</b>\n\nدادهٔ بازار جهانی فعلاً در دسترس نیست.";
+    if (!global) return "💰 <b>حجم بازار</b>\n\nدادهٔ بازار جهانی الان در دسترس نیست.";
     return [
-      "💰 <b>حجم کل مارکت</b>",
+      "💰 <b>حجم بازار</b>",
       "",
-      `ارزش کل بازار: <b>${fmtUsd(global.marketCap)}</b>`,
-      `حجم معاملات ۲۴ ساعت: <b>${fmtUsd(global.volume)}</b>`,
-      `ارزهای فعال: <b>${global.active.toLocaleString("fa-IR")}</b>`,
+      `📊 ارزش کل بازار: <b>${fmtUsd(global.marketCap)}</b>`,
+      `🔄 حجم ۲۴ ساعت: <b>${fmtUsd(global.volume)}</b>`,
+      `🪙 ارزهای فعال: <b>${global.active.toLocaleString("fa-IR")}</b>`,
     ].join("\n");
   }
 
   if (view === "bitcoin-dominance") {
-    if (!global) return "👑 <b>دامیننس بیت‌کوین</b>\n\nدادهٔ بازار جهانی فعلاً در دسترس نیست.";
+    if (!global) return "👑 <b>سهم بازار بیت‌کوین</b>\n\nدادهٔ بازار جهانی الان در دسترس نیست.";
     return [
-      "👑 <b>دامیننس بیت‌کوین</b>",
+      "👑 <b>سهم بازار بیت‌کوین</b>",
       "",
-      `بیت‌کوین: <b>${global.btcDom.toFixed(2)}%</b>`,
-      `اتریوم: <b>${global.ethDom.toFixed(2)}%</b>`,
-      `آلت‌کوین‌ها: <b>${(100 - global.btcDom).toFixed(2)}%</b>`,
+      `🟠 بیت‌کوین: <b>${global.btcDom.toFixed(2)}%</b>`,
+      `⚪️ اتریوم: <b>${global.ethDom.toFixed(2)}%</b>`,
+      `🪙 آلت‌کوین‌ها: <b>${(100 - global.btcDom).toFixed(2)}%</b>`,
     ].join("\n");
   }
 
   if (view === "usdt") {
     return snapshot.usdtToman
-      ? `💲 <b>قیمت تتر امروز</b>\n\nهر تتر: <b>${snapshot.usdtToman.toLocaleString("fa-IR")} تومان</b>`
-      : "💲 <b>قیمت تتر امروز</b>\n\nدادهٔ تتر فعلاً در دسترس نیست.";
+      ? `💵 <b>قیمت تتر امروز</b>\n\nهر تتر: <b>${snapshot.usdtToman.toLocaleString("fa-IR")} تومان</b>`
+      : "💵 <b>قیمت تتر امروز</b>\n\nدادهٔ تتر فعلاً نیست.";
   }
 
   const ordered = [...rows].sort((left, right) => {
@@ -349,8 +349,8 @@ export function formatCryptoQuickView(snapshot: Snapshot, view: CryptoQuickView)
     if (view === "popular") return Math.abs(rightChange) - Math.abs(leftChange);
     return COINS.findIndex((coin) => coin.id === left.id) - COINS.findIndex((coin) => coin.id === right.id);
   });
-  const title = view === "top" ? "🏆 ارزهای برتر" : view === "trending" ? "🔥 ارزهای ترند" : "👀 محبوب‌ترین‌ها";
-  const subtitle = view === "trending" ? "بر پایهٔ بیشترین رشد در میان ارزهای منتخب" : "";
+  const title = view === "top" ? "🏆 ارزهای برتر" : view === "trending" ? "🔥 ترندها" : "👀 محبوب‌ترین‌ها";
+  const subtitle = view === "trending" ? "بر پایهٔ بیشترین رشد در ارزهای منتخب" : "";
   const list = ordered.slice(0, 8).map((coin, index) => {
     const change = coin.price!.usd_24h_change;
     return `${index + 1}. <b>${coin.symbol}</b> · $${fmtPrice(coin.price!.usd)}${change === undefined ? "" : ` · ${pctText(change)}`}`;
@@ -454,7 +454,7 @@ export function formatCoin(c: CoinInfo) {
   const dot = ch === undefined ? "⚪️" : ch >= 0 ? "🟢" : "🔴";
 
   const out: string[] = [
-    `${RLM}🪙 <b>${esc(c.name)}</b> (${esc(c.symbol)})${c.rank ? `  •  رتبه #${c.rank}` : ""}`,
+    `${RLM}🪙 <b>${esc(c.name)}</b> (${esc(c.symbol)})${c.rank ? `  •  <b>رتبه #${c.rank}</b>` : ""}`,
     "",
     "<pre>" +
       [
@@ -472,7 +472,7 @@ export function formatCoin(c: CoinInfo) {
   ];
 
   const extra: string[] = [];
-  if (c.marketCap) extra.push(`${RLM}💰 مارکت‌کپ: ${fmtUsd(c.marketCap)}`);
+  if (c.marketCap) extra.push(`${RLM}💰 ارزش بازار: ${fmtUsd(c.marketCap)}`);
   if (c.volume24h) extra.push(`${RLM}🔄 حجم ۲۴ ساعت: ${fmtUsd(c.volume24h)}`);
   if (extra.length) out.push("", `<blockquote>${extra.join("\n")}</blockquote>`);
 
