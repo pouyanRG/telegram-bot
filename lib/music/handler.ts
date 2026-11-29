@@ -7,7 +7,7 @@ import { Readable } from "node:stream";
 import type { ReadableStream as WebReadableStream } from "node:stream/web";
 import ffmpegPath from "ffmpeg-static";
 import { Bot, GrammyError, InlineKeyboard, InputFile, type Context } from "grammy";
-import { isFeatureEnabled } from "../adminControls";
+import { isFeatureEnabled, sendButtonIntro } from "../adminControls";
 import { isAdminUser } from "../admins";
 import { UserError } from "../errors";
 import { BTN, mainMenu } from "../menu";
@@ -1423,6 +1423,7 @@ export function registerMusic(
   const enterMusicMode = async (ctx: Context) => {
     const uid = ctx.from?.id;
     if (!uid) return;
+    if (await sendButtonIntro(ctx, "music")) return;
     if (options?.beforeEnter) {
       await options.beforeEnter(ctx).catch(() => {});
     } else {

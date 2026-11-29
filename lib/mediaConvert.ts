@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { eq } from "drizzle-orm";
 import { Bot, GrammyError, InlineKeyboard, InputFile, type Context } from "grammy";
-import { isFeatureEnabled } from "./adminControls";
+import { isFeatureEnabled, sendButtonIntro } from "./adminControls";
 import { clearAdminInput, isAdminUser, takePendingSticker } from "./admins";
 import { getDb } from "./db";
 import { logOperationalError } from "./operationalErrors";
@@ -339,6 +339,7 @@ export function registerMediaConvert(bot: Bot) {
     mode: "media_stickers" | "media_video_note"
   ) => {
     const uid = ctx.from!.id;
+    if (await sendButtonIntro(ctx, mode === "media_stickers" ? "media_stickers" : "media_video_note")) return;
     await Promise.all([takePendingSticker(uid), clearAdminInput(uid)]).catch(() => {});
     await setMediaMode(uid, mode);
     const selectedGuide = mediaGuide(mode);

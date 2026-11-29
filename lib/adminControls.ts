@@ -52,6 +52,67 @@ export async function resetCustomHelpText() {
   runtimeCache.set("admin:help_text", { value: null, expiresAt: Date.now() + CACHE_MS });
 }
 
+// ---------- متن ورودی دکمه‌های منو (قابل‌تنظیم از پنل) ----------
+
+/**
+ * هشت دکمهٔ منوی اصلی؛ کلیدها فقط برای نام‌گذاری ردیف تنظیمات استفاده می‌شوند
+ * و برچسب هر دکمه از همان منبع یکتای BTN خوانده می‌شود.
+ */
+export const BUTTON_INTRO_BUTTONS = [
+  { key: "voice", btn: "voice" },
+  { key: "music", btn: "music" },
+  { key: "news", btn: "news" },
+  { key: "prices", btn: "prices" },
+  { key: "media_video_note", btn: "mediaVideoNote" },
+  { key: "media_stickers", btn: "mediaStickers" },
+  { key: "feedback", btn: "feedback" },
+  { key: "help", btn: "help" },
+] as const;
+
+export type ButtonIntroKey = (typeof BUTTON_INTRO_BUTTONS)[number]["key"];
+
+const buttonIntroKey = (key: ButtonIntroKey) => `admin:button_intro:${key}`;
+
+/** فقط کلیدهای شناخته‌شده مجازند؛ ورودی هر جای دیگر (callback ادمین) با همین اعتبارسنجی می‌شود. */
+export function isButtonIntroKey(value: string): value is ButtonIntroKey {
+  return BUTTON_INTRO_BUTTONS.some((entry) => entry.key === value);
+}
+
+export async function getButtonIntro(key: string): Promise<string | null> {
+  if (!isButtonIntroKey(key)) return null;
+  return getSetting<string | null>(buttonIntroKey(key), null);
+}
+
+export async function getAllButtonIntros() {
+  const entries = await Promise.all(
+    BUTTON_INTRO_BUTTONS.map(async (entry) => [entry.key, await getButtonIntro(entry.key)] as const)
+  );
+  return new Map<string, string | null>(entries);
+}
+
+/** متن عیناً ذخیره می‌شود (بدون trim یا تغییر قالب)؛ مقدار خالی یعنی بازگشت به پاسخ پیش‌فرض. */
+export async function setButtonIntro(key: string, text: string | null) {
+  if (!isButtonIntroKey(key)) return;
+  if (text === null) {
+    await getDb().delete(cache).where(eq(cache.key, buttonIntroKey(key)));
+    runtimeCache.set(buttonIntroKey(key), { value: null, expiresAt: Date.now() + CACHE_MS });
+    return;
+  }
+  await setSetting(buttonIntroKey(key), text);
+}
+
+/** اگر ادمین متنی برای این دکمه تنظیم کرده باشد، عیناً فرستاده می‌شود و true برمی‌گردد. */
+export async function sendButtonIntro(
+  ctx: { reply: (text: string, extra?: never) => Promise<unknown> },
+  key: string
+) {
+  if (!isButtonIntroKey(key)) return false;
+  const text = await getButtonIntro(key);
+  if (!text) return false;
+  await ctx.reply(text);
+  return true;
+}
+
 export async function getMaintenanceMode() {
   return getSetting("admin:maintenance", false);
 }
