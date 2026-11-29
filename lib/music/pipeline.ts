@@ -5,18 +5,24 @@ import {
 import { fetchCobaltMp3, isCobaltConfiguredOrMocked } from "./cobalt";
 import { buildPersianSearchQueries, searchPersianMp3 } from "./persian";
 import {
+  fetchYoutubeOembed,
   resolveMultiProviderAudio,
+  resolveSoundCloudLinkTrack,
+  resolveSpotifyLinkMeta,
   searchDirectCatalogFallback,
 } from "./providers";
 import { identifyWithShazam } from "./shazam";
 import {
   buildTrackCacheKey,
+  cleanTrackQuery,
   isLikelyInstrumental,
   isLikelyPersianTrack,
   isPersianText,
   normalizeMusicText,
+  parseMusicLink,
   type CachedMusicEntry,
   type IdentifiedTrack,
+  type ParsedMusicLink,
   type SourcedMp3,
 } from "./types";
 import { searchYoutubeTrack } from "./youtube";
@@ -73,8 +79,10 @@ async function sourceMp3ForTrack(
   // Ensure YouTube URL & metadata are resolved before YouTube-based extractors
   let resolvedTrack = track;
   if (!resolvedTrack.youtubeUrl) {
-    const ytQuery = `${track.artist !== "Unknown Artist" ? track.artist : ""} ${track.title}`.trim();
-    const ytTrack = await searchYoutubeTrack(ytQuery);
+    const ytQuery =
+      cleanTrackQuery(track.artist, track.title) ||
+      `${track.artist !== "Unknown Artist" ? track.artist : ""} ${track.title}`.trim();
+    const ytTrack = ytQuery ? await searchYoutubeTrack(ytQuery) : null;
     if (ytTrack) {
       resolvedTrack = {
         ...track,
@@ -94,7 +102,7 @@ async function sourceMp3ForTrack(
     }
   }
 
-  // Path 3: Zero-key Multi-Provider Audio Engine (SaveTube + SoundCloud + JioSaavn + Secondary YT Converters)
+  // Path 3: Zero-key Multi-Provider Audio Engine (SaveTube + CnvMP3 + Piped + SoundCloud + JioSaavn + OceanSaver + InnerTube)
   const multiHit = await resolveMultiProviderAudio(resolvedTrack, {
     rawQuery,
     instrumental,
@@ -114,14 +122,198 @@ async function sourceMp3ForTrack(
   return null;
 }
 
+async function resolveMusicFromLink(
+  link: ParsedMusicLink,
+  bypassCache: boolean
+): Promise<MusicResolution> {
+  // Fast alias cache check for the canonical link URL (and original tracking URL)
+  if (!bypassCache) {
+    const aliasHit =
+      (await lookupMusicByQueryAlias(link.url)) ||
+      (link.originalUrl !== link.url ? await lookupMusicByQueryAlias(link.originalUrl) : null);
+    if (aliasHit) return { kind: "cache-hit", entry: aliasHit, rawQuery: link.url };
+  }
+
+  // 1) YouTube & YouTube Music
+  if (link.kind === "youtube") {
+    if (!bypassCache) {
+      const ytCacheHit = await lookupMusicCache({
+        youtubeId: link.videoId,
+        rawQuery: link.url,
+      });
+      if (ytCacheHit) return { kind: "cache-hit", entry: ytCacheHit, rawQuery: link.url };
+    }
+
+    let oembed = await fetchYoutubeOembed(link.videoId);
+    let ytMeta = !oembed ? await searchYoutubeTrack(link.videoId).catch(() => null) : null;
+    if (!oembed && ytMeta && ytMeta.youtubeId !== link.videoId) {
+      // If search returned a different video, prefer canonical videoId
+      ytMeta = {
+        ...ytMeta,
+        youtubeId: link.videoId,
+        youtubeUrl: link.url,
+      };
+    }
+
+    const title = oembed?.title || ytMeta?.title || `Track ${link.videoId}`;
+    const artist = oembed?.artist || ytMeta?.artist || "Unknown Artist";
+    const track: IdentifiedTrack = {
+      title,
+      artist,
+      cacheKey: buildTrackCacheKey(artist, title, link.videoId),
+      isPersian: isLikelyPersianTrack(artist, title),
+      youtubeId: link.videoId,
+      youtubeUrl: link.url,
+      durationSec: ytMeta?.durationSec,
+      coverUrl: oembed?.thumbnailUrl || ytMeta?.coverUrl,
+      identifiedBy: "youtube",
+    };
+
+    if (!bypassCache) {
+      const cached = await lookupMusicCache({
+        cacheKey: track.cacheKey,
+        youtubeId: track.youtubeId,
+        rawQuery: link.url,
+      });
+      if (cached) return { kind: "cache-hit", entry: cached, rawQuery: link.url };
+    }
+
+    const cleanHint = cleanTrackQuery(track.artist, track.title);
+    const sourced = await sourceMp3ForTrack(track, {
+      rawQuery: cleanHint || undefined,
+      preferPersian: track.isPersian,
+      instrumental: isLikelyInstrumental(`${track.artist} ${track.title}`),
+    });
+
+    if (!sourced) {
+      return { kind: "not-found", reason: "mp3_not_found", track };
+    }
+
+    return {
+      kind: "sourced",
+      track: sourced.track,
+      mp3: sourced.mp3,
+      fallbacks: sourced.fallbacks,
+      rawQuery: link.url,
+    };
+  }
+
+  // 2) Spotify (open.spotify.com/track/..., /intl-xx/track/..., spotify.link/...)
+  if (link.kind === "spotify") {
+    const spotifyTrack = await resolveSpotifyLinkMeta(link);
+    if (!spotifyTrack) {
+      return { kind: "not-found", reason: "track_not_found" };
+    }
+
+    if (!bypassCache) {
+      const cached = await lookupMusicCache({
+        cacheKey: spotifyTrack.cacheKey,
+        rawQuery: link.url,
+      });
+      if (cached) return { kind: "cache-hit", entry: cached, rawQuery: link.url };
+    }
+
+    const searchHint = cleanTrackQuery(spotifyTrack.artist, spotifyTrack.title);
+    let enrichedTrack = spotifyTrack;
+    if (searchHint) {
+      const ytMatch = await searchYoutubeTrack(searchHint).catch(() => null);
+      if (ytMatch) {
+        enrichedTrack = {
+          ...spotifyTrack,
+          youtubeId: ytMatch.youtubeId,
+          youtubeUrl: ytMatch.youtubeUrl,
+          durationSec: spotifyTrack.durationSec ?? ytMatch.durationSec,
+          coverUrl: spotifyTrack.coverUrl ?? ytMatch.coverUrl,
+        };
+        if (!bypassCache && enrichedTrack.youtubeId) {
+          const ytHit = await lookupMusicCache({
+            cacheKey: enrichedTrack.cacheKey,
+            youtubeId: enrichedTrack.youtubeId,
+            rawQuery: link.url,
+          });
+          if (ytHit) return { kind: "cache-hit", entry: ytHit, rawQuery: link.url };
+        }
+      }
+    }
+
+    const sourced = await sourceMp3ForTrack(enrichedTrack, {
+      rawQuery: searchHint || undefined,
+      preferPersian: enrichedTrack.isPersian,
+      instrumental: isLikelyInstrumental(`${enrichedTrack.artist} ${enrichedTrack.title}`),
+    });
+
+    if (!sourced) {
+      return { kind: "not-found", reason: "mp3_not_found", track: enrichedTrack };
+    }
+
+    return {
+      kind: "sourced",
+      track: sourced.track,
+      mp3: sourced.mp3,
+      fallbacks: sourced.fallbacks,
+      rawQuery: link.url,
+    };
+  }
+
+  // 3) SoundCloud (soundcloud.com/<artist>/<track>, on.soundcloud.com/...)
+  const scResolved = await resolveSoundCloudLinkTrack(link);
+  if (!scResolved) {
+    return { kind: "not-found", reason: "track_not_found" };
+  }
+
+  const cacheAlias = scResolved.canonicalUrl || link.url;
+  if (!bypassCache) {
+    const cached = await lookupMusicCache({
+      cacheKey: scResolved.track.cacheKey,
+      rawQuery: cacheAlias,
+    });
+    if (cached) return { kind: "cache-hit", entry: cached, rawQuery: cacheAlias };
+  }
+
+  const searchHint = cleanTrackQuery(scResolved.track.artist, scResolved.track.title);
+  if (scResolved.mp3) {
+    return {
+      kind: "sourced",
+      track: scResolved.track,
+      mp3: scResolved.mp3,
+      rawQuery: cacheAlias,
+    };
+  }
+
+  const sourced = await sourceMp3ForTrack(scResolved.track, {
+    rawQuery: searchHint || undefined,
+    preferPersian: scResolved.track.isPersian,
+    instrumental: isLikelyInstrumental(`${scResolved.track.artist} ${scResolved.track.title}`),
+  });
+
+  if (!sourced) {
+    return { kind: "not-found", reason: "mp3_not_found", track: scResolved.track };
+  }
+
+  return {
+    kind: "sourced",
+    track: sourced.track,
+    mp3: sourced.mp3,
+    fallbacks: sourced.fallbacks,
+    rawQuery: cacheAlias,
+  };
+}
+
 export async function resolveMusicFromText(
   rawQuery: string,
   options?: { bypassCache?: boolean }
 ): Promise<MusicResolution> {
+  const bypassCache = Boolean(options?.bypassCache);
+
+  // Detect YouTube / YouTube Music / Spotify / SoundCloud links first
+  const musicLink = parseMusicLink(rawQuery);
+  if (musicLink) {
+    return await resolveMusicFromLink(musicLink, bypassCache);
+  }
+
   const query = normalizeMusicText(rawQuery);
   if (!query) return { kind: "not-found", reason: "track_not_found" };
 
-  const bypassCache = Boolean(options?.bypassCache);
   const persianQuery = isPersianText(query) || isLikelyPersianTrack(undefined, undefined, query);
   const instrumental = isLikelyInstrumental(query);
   const lyrics = query.includes("\n") || query.split(/\s+/).length >= 6;

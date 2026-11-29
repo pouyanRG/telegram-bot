@@ -82,7 +82,7 @@ const server = createServer((req, res) => {
         );
         return;
       }
-      const isMultipart = typeof body === "string" && body.includes("multipart/form-data");
+      const isMultipart = String(req.headers["content-type"] || "").includes("multipart/form-data");
       res.end(
         JSON.stringify({
           ok: true,
@@ -138,6 +138,15 @@ const autoFetch = (input, init) => {
       new Response(Buffer.from("ID3-streamed-mp3"), {
         status: 200,
         headers: { "content-type": "audio/mpeg", "content-length": "16" },
+      })
+    );
+  }
+  if (url === "https://aac.saavncdn.example/rick_320.mp4") {
+    const ftypM4a = Buffer.from([0x00, 0x00, 0x00, 0x20, 0x66, 0x74, 0x79, 0x70, 0x4d, 0x34, 0x41, 0x20, 0x00, 0x00, 0x00, 0x00]);
+    return Promise.resolve(
+      new Response(ftypM4a, {
+        status: 200,
+        headers: { "content-type": "audio/mp4", "content-length": String(ftypM4a.length) },
       })
     );
   }
@@ -1070,6 +1079,64 @@ await test("موتور موزیک و شزم: جستجوی متنی + کش file_i
   const failoverAudios = failoverBatch.filter((c) => c.method === "sendAudio");
   assert.equal(failoverAudios.length, 2, "باید پس از خرابی لینک اول، از منبع جایگزین HLS ارسال شود");
   assert.ok(!failoverBatch.some((c) => textOf(c).includes("لینک مستقیم MP3 از منبع دریافت نشد")));
+
+  // ۶.۷) ارسال لینک Spotify در حالت موزیک -> دانلود استریم M4A (ftyp) از JioSaavn و ارسال فایل صوتی
+  setYoutubeSearchForTests(async () => [
+    {
+      id: "rick_yt",
+      title: "Rick Astley - Never Gonna Give You Up",
+      url: "https://www.youtube.com/watch?v=rick_yt",
+      duration: 213_000,
+      live: false,
+      shorts: false,
+      views: 9_000_000,
+      channel: { name: "Rick Astley", verified: true },
+    },
+  ]);
+  setProviderFetchForTests(async (url) => {
+    if (url.startsWith("https://open.spotify.com/oembed")) {
+      return new Response(
+        JSON.stringify({ title: "Never Gonna Give You Up" }),
+        { status: 200 }
+      );
+    }
+    if (url === "https://open.spotify.com/embed/track/4cOdK2wGLETKBW3PvgPWqT") {
+      return new Response(
+        `<html><title>Never Gonna Give You Up - song and lyrics by Rick Astley | Spotify</title></html>`,
+        { status: 200 }
+      );
+    }
+    if (url.startsWith("https://saavn.dev/api/search/songs")) {
+      return new Response(
+        JSON.stringify({
+          data: {
+            results: [
+              {
+                name: "Never Gonna Give You Up",
+                duration: 213,
+                artists: { primary: [{ name: "Rick Astley" }] },
+                downloadUrl: [
+                  { quality: "320kbps", url: "https://aac.saavncdn.example/rick_320.mp4" },
+                ],
+              },
+            ],
+          },
+        }),
+        { status: 200 }
+      );
+    }
+    return new Response("not found", { status: 404 });
+  });
+  globalThis.__failAudioOnce = "https://aac.saavncdn.example/rick_320.mp4";
+  const spotifyBatch = await run(msg(musicUser, "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT?si=tracking999"));
+  const spotifyAudios = spotifyBatch.filter((c) => c.method === "sendAudio");
+  assert.equal(spotifyAudios.length, 2, "باید پس از خطای 400 URL مستقیم، استریم .m4a ارسال شود");
+  assert.ok(String(spotifyAudios[1].body || "").includes(".m4a"), "استریم M4A دارای امضای ftyp باید با پسوند .m4a آپلود شود");
+
+  // ارسال مجدد همان لینک باید از کش file_id سرویس شود
+  const spotifyCachedBatch = await run(msg(musicUser, "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT?si=tracking999"));
+  const spotifyCachedAudio = spotifyCachedBatch.find((c) => c.method === "sendAudio");
+  assert.ok(spotifyCachedAudio && String(spotifyCachedAudio.body.audio || "").startsWith("tg_audio_stream_"));
   setProviderFetchForTests(null);
 
   // ۷) غیرفعال‌کردن قابلیت music در تنظیمات و خروج به منوی اصلی
