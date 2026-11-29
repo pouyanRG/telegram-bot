@@ -2,7 +2,7 @@ const DEFS = {
   help: { emoji: "❓", text: "راهنما" },
   feedback: { emoji: "📮", text: "نظرت چیه؟" },
   prices: { emoji: "💰", text: "قیمت ارزها" },
-  voice: { emoji: "🎙", text: "🎙ویس ⟵ متن" },
+  voice: { emoji: "🎙", text: "ویس ⟵ متن" },
   music: { emoji: "🎵", text: "موزیک یاب" },
   news: { emoji: "📰", text: "خبرهای امروز" },
   mediaStickers: { emoji: "🎨", text: "استیکر و گیف بساز" },

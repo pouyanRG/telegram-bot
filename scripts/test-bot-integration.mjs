@@ -874,7 +874,7 @@ await test("/start منوی دکمه‌ای کامل می‌فرستد", async (
   const s = sent(await run(msg(USER_ID, "/start")));
   assert.equal(s.length, 1, q(await run(msg(USER_ID, "/start"))).join("\n"));
   const kb = JSON.stringify(kbOf(s[0]));
-  for (const label of ["🎙ویس ⟵ متن", "موزیک یاب", "خبرهای امروز", "قیمت ارزها", "استیکر و گیف بساز", "ویدیو مسیج بساز", "نظرت چیه؟", "راهنما", "تنظیمات"]) {
+  for (const label of ["ویس ⟵ متن", "موزیک یاب", "خبرهای امروز", "قیمت ارزها", "استیکر و گیف بساز", "ویدیو مسیج بساز", "نظرت چیه؟", "راهنما", "تنظیمات"]) {
     assert.ok(kb.includes(label), "دکمهٔ " + label + " نیست");
   }
 });
