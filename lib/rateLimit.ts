@@ -4,7 +4,7 @@ import { getAdminRateLimit } from "./adminControls";
 
 let _redis: Redis | null | undefined;
 
-function redis() {
+export function getRedis() {
   if (_redis !== undefined) return _redis;
   const url = process.env.UPSTASH_REDIS_REST_URL ?? process.env.KV_REST_API_URL;
   const token = process.env.UPSTASH_REDIS_REST_TOKEN ?? process.env.KV_REST_API_TOKEN;
@@ -12,11 +12,16 @@ function redis() {
   return _redis;
 }
 
+/** فقط برای تست‌های خودکار */
+export function setRedisForTests(client: Redis | null | undefined) {
+  _redis = client;
+}
+
 type Kind = "general";
 let _limiter: { key: string; value: Ratelimit } | null = null;
 
 async function limiter(kind: Kind) {
-  const r = redis();
+  const r = getRedis();
   if (!r) return null;
   const settings = await getAdminRateLimit();
   const key = `${kind}:${settings.limit}:${settings.windowSeconds}`;
@@ -46,7 +51,7 @@ export async function checkRate(kind: Kind, userId: number) {
 /** فقط یک بار در ۳۰ ثانیه true می‌دهد تا خودمان اسپم هشدار نفرستیم */
 export async function shouldWarn(userId: number) {
   try {
-    const r = redis();
+    const r = getRedis();
     if (!r) return false;
     return (await r.set(`rl:warn:${userId}`, 1, { nx: true, ex: 30 })) === "OK";
   } catch {

@@ -9,7 +9,7 @@ import { logOperationalError } from "@/lib/operationalErrors";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
-export const maxDuration = 300;
+export const maxDuration = 60;
 
 // آپدیت‌های تلگرام کوچک‌اند؛ بدنه‌ی خیلی بزرگ قطعاً جعلی است
 const MAX_BODY_BYTES = 1_000_000;
@@ -38,7 +38,7 @@ let _handler: ((req: Request) => Promise<Response>) | null = null;
 function classicHandler() {
   return (_handler ??= webhookCallback(getBot(), "std/http", {
     secretToken: process.env.WEBHOOK_SECRET,
-    timeoutMilliseconds: 280_000,
+    timeoutMilliseconds: 55_000,
     // اگر پردازش طولانی شد، 200 بده تا تلگرام آپدیت را تکرار نکند
     onTimeout: "return",
   }));

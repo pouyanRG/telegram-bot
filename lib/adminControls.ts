@@ -4,6 +4,7 @@ import { cache } from "./schema";
 
 export const MANAGED_FEATURES = [
   { key: "voice", label: "ویس به متن", emoji: "🎙" },
+  { key: "music", label: "موزیک و شزم", emoji: "🎵" },
   { key: "coin", label: "رمزارزها و قیمت", emoji: "💰" },
   { key: "news", label: "اخبار روز", emoji: "📰" },
   { key: "media", label: "تبدیل رسانه", emoji: "🎨" },

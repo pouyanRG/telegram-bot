@@ -3,6 +3,7 @@ const DEFS = {
   feedback: { emoji: "📮", text: "انتقادات و پیشنهادات" },
   prices: { emoji: "💰", text: "رمزارزها" },
   voice: { emoji: "🎙", text: "ویس به متن" },
+  music: { emoji: "🎵", text: "موزیک و شزم" },
   news: { emoji: "📰", text: "اخبار روز" },
   mediaStickers: { emoji: "🎨", text: "استیکر و گیف" },
   mediaVideoNote: { emoji: "📽️", text: "ویدیو مسیج" },
@@ -19,6 +20,7 @@ export const BTN = {
   feedback: label("feedback"),
   prices: label("prices"),
   voice: label("voice"),
+  music: label("music"),
   news: label("news"),
   mediaStickers: label("mediaStickers"),
   mediaVideoNote: label("mediaVideoNote"),
@@ -44,7 +46,7 @@ export const BTN = {
  */
 export function mainMenu(_isAdmin = false) {
   const keyboard = [
-    [BTN.voice],
+    [BTN.voice, BTN.music],
     [BTN.news, BTN.prices],
     [BTN.mediaVideoNote, BTN.mediaStickers],
     [BTN.feedback, BTN.help],

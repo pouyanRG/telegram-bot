@@ -69,7 +69,54 @@ const server = createServer((req, res) => {
       );
       return;
     }
-    // getChatAction / answerCallbackQuery / getFile و ...
+    if (method === "sendAudio") {
+      if (globalThis.__failAudioOnce && body && body.audio === globalThis.__failAudioOnce) {
+        globalThis.__failAudioOnce = null;
+        res.statusCode = 400;
+        res.end(
+          JSON.stringify({
+            ok: false,
+            error_code: 400,
+            description: "Bad Request: wrong file identifier/HTTP url specified",
+          })
+        );
+        return;
+      }
+      const isMultipart = typeof body === "string" && body.includes("multipart/form-data");
+      res.end(
+        JSON.stringify({
+          ok: true,
+          result: {
+            message_id: calls.length,
+            date: 0,
+            chat: { id: (body && body.chat_id) || USER_ID, type: "private" },
+            audio: {
+              file_id: isMultipart ? "tg_audio_stream_" + calls.length : "tg_audio_file_" + calls.length,
+              file_unique_id: "uniq_" + calls.length,
+              duration: (body && body.duration) || 210,
+              title: body && body.title,
+              performer: body && body.performer,
+            },
+          },
+        })
+      );
+      return;
+    }
+    if (method === "getFile") {
+      res.end(
+        JSON.stringify({
+          ok: true,
+          result: {
+            file_id: body && body.file_id,
+            file_unique_id: "uniq_in",
+            file_size: 1024,
+            file_path: "music/test-sample.ogg",
+          },
+        })
+      );
+      return;
+    }
+    // getChatAction / answerCallbackQuery / deleteMessage و ...
     res.end(JSON.stringify({ ok: true, result: true }));
   });
 });
@@ -78,9 +125,23 @@ const port = server.address().port;
 const autoFetch = (input, init) => {
   const url = String(input);
   const m = url.match(/^https:\/\/api\.telegram\.org\/bot([^/]+)\/(\w+)/);
-  if (!m) return Promise.reject(new Error("unexpected outbound call: " + url));
-  const { agent, compress, ...rest } = init || {};
-  return cjsRequire("node-fetch")(`http://127.0.0.1:${port}/bot/${m[2]}`, rest);
+  if (m) {
+    const { agent, compress, ...rest } = init || {};
+    return cjsRequire("node-fetch")(`http://127.0.0.1:${port}/bot/${m[2]}`, rest);
+  }
+  const f = url.match(/^https:\/\/api\.telegram\.org\/file\/bot([^/]+)\/(.+)/);
+  if (f) {
+    return Promise.resolve(new Response(Buffer.from("fake-audio-payload"), { status: 200 }));
+  }
+  if (url === "https://stream.example/fallback.mp3") {
+    return Promise.resolve(
+      new Response(Buffer.from("ID3-streamed-mp3"), {
+        status: 200,
+        headers: { "content-type": "audio/mpeg", "content-length": "16" },
+      })
+    );
+  }
+  return Promise.reject(new Error("unexpected outbound call: " + url));
 };
 
 // grammy روی Node از node-fetch استفاده می‌کند؛ قبل از بارگذاری grammy آن را هدایت می‌کنیم
@@ -165,6 +226,7 @@ import { getDb } from "./db";
 import { cache } from "./schema";
 export const MANAGED_FEATURES = [
   { key: "voice", label: "ویس به متن", emoji: "🎙" },
+  { key: "music", label: "موزیک و شزم", emoji: "🎵" },
   { key: "coin", label: "رمزاrزها", emoji: "💰" },
   { key: "news", label: "اخبار روز", emoji: "📰" },
   { key: "media", label: "تبدیل رسانه", emoji: "🎨" },
@@ -187,7 +249,7 @@ export async function enableAllFeatures() {}
 export const RATE_LIMIT_PRESETS = [];
 export async function getAdminRateLimit() { return { limit: 10, windowSeconds: 5 }; }
 export async function setAdminRateLimit() {}`,
-  "lib/rateLimit": `export async function checkRate(){ return true; }\nexport async function shouldWarn(){ return false; }`,
+  "lib/rateLimit": `export function getRedis(){ return null; }\nexport function setRedisForTests(){}\nexport async function checkRate(){ return true; }\nexport async function shouldWarn(){ return false; }`,
   "lib/voice": `import { BTN } from "./menu";
 const m = () => (globalThis.__modes ??= new Map());
 export async function voiceGuide(ctx){ await ctx.reply("🎙 ویس بفرست تا متنش را بدهم."); }
@@ -230,7 +292,7 @@ export const collectHealthChecks = async ()=>({ checks: [], runtime: { uptimeSec
 const TABLE_NAMES = [
   "users","admins","cache","processed_updates","bans","quotas","feedback","operational_errors",
   "admin_audit_logs","voice_jobs","news_items","news_reads","news_favorites","news_user_settings",
-  "news_category_draft","news_selection","price_alerts","watchlist","processedUpdates",
+  "news_category_draft","news_selection","price_alerts","watchlist","processedUpdates","music_cache",
 ];
 
 const postgresStub = `
@@ -305,7 +367,17 @@ stubs["postgres"] = postgresStub;
 // ---------- ساخت باندل ----------
 const dir = mkdtempSync(join(tmpdir(), "bot-e2e-"));
 const entry = join(dir, "entry.ts");
-await writeFile(entry, `export { getBot } from ${JSON.stringify(join(root, "lib/bot.ts"))};\n`, "utf8");
+await writeFile(
+  entry,
+  [
+    `export { getBot } from ${JSON.stringify(join(root, "lib/bot"))};`,
+    `export { setYoutubeSearchForTests } from ${JSON.stringify(join(root, "lib/music/youtube"))};`,
+    `export { setPersianFetchForTests } from ${JSON.stringify(join(root, "lib/music/persian"))};`,
+    `export { setCobaltFetchForTests } from ${JSON.stringify(join(root, "lib/music/cobalt"))};`,
+    `export { setShazamFactoryForTests } from ${JSON.stringify(join(root, "lib/music/shazam"))};`,
+  ].join("\n") + "\n",
+  "utf8"
+);
 
 const result = await build({
   entryPoints: [entry],
@@ -370,7 +442,7 @@ await writeFile(out, result.outputFiles[0].text, "utf8");
 
 // fetch جهانی هم به سرور محلی اشاره کند (برای مسیرهایی که از globalThis.fetch استفاده می‌کنند)
 globalThis.__feedbackSeq = 100;
-globalThis.__memory = { cache: new Map(), users: new Map(), admins: new Map() };
+globalThis.__memory = { cache: new Map(), users: new Map(), admins: new Map(), musicCache: new Map() };
 
 // ---------- شبیه‌ساز کوچک SQL ----------
 /** پارامترهای واقعی از دستور آماده (prepared) در آخرین پارامتر آمده‌اند */
@@ -456,7 +528,47 @@ globalThis.__sql = (query, params) => {
       if (m) return Promise.resolve(asRows(sqlText, adminRows.filter((r) => r.userId === p[Number(m[1]) - 1]).slice(0, 1)));
       return Promise.resolve(asRows(sqlText, adminRows));
     }
+    if (/from\s+"?music_cache"?/i.test(sqlText)) {
+      const rows = [...mem.musicCache.values()];
+      const ck = sqlText.match(/"cache_key"\s*=\s*\$(\d+)/);
+      const yt = sqlText.match(/"youtube_id"\s*=\s*\$(\d+)/);
+      const filtered = rows.filter((r) => {
+        const matchCk = ck ? r.cache_key === p[Number(ck[1]) - 1] : false;
+        const matchYt = yt ? r.youtube_id === p[Number(yt[1]) - 1] : false;
+        return ck && yt ? (matchCk || matchYt) : ck ? matchCk : yt ? matchYt : true;
+      });
+      return Promise.resolve(asRows(sqlText, filtered.slice(0, 1)));
+    }
     return Promise.resolve([]);
+  }
+
+  if (/^insert\s+into\s+"?music_cache"?/i.test(sqlText)) {
+    const m = sqlText.match(/\(([^)]*)\)\s*values\s*\(([^)]*)\)/i);
+    const cols = m[1].split(",").map((c) => c.trim().replace(/"/g, ""));
+    const slots = m[2].split(",").map((c) => c.trim());
+    const row = {};
+    slots.forEach((slot, i) => {
+      const mm = slot.match(/^\$(\d+)$/);
+      row[cols[i]] = mm ? p[Number(mm[1]) - 1] : undefined;
+    });
+    const record = {
+      id: mem.musicCache.size + 1,
+      cache_key: row.cache_key,
+      title: row.title,
+      artist: row.artist,
+      source: row.source,
+      youtube_id: row.youtube_id ?? null,
+      youtube_url: row.youtube_url ?? null,
+      mp3_url: row.mp3_url ?? null,
+      telegram_file_id: row.telegram_file_id,
+      duration_sec: row.duration_sec ?? null,
+      cover_url: row.cover_url ?? null,
+      hit_count: 1,
+      created_at: new Date(),
+      updated_at: new Date(),
+    };
+    mem.musicCache.set(record.cache_key, record);
+    return Promise.resolve([record]);
   }
 
   if (/^insert\s+into\s+"?cache"?/i.test(sqlText)) {
@@ -531,6 +643,12 @@ globalThis.__sql = (query, params) => {
     return Promise.resolve([{ update_id: p[0] }]);
   }
   if (/^delete\s+from/i.test(sqlText)) {
+    if (/from\s+"?music_cache"?/i.test(sqlText)) {
+      const m = sqlText.match(/"cache_key"\s*=\s*\$(\d+)/);
+      if (m) mem.musicCache.delete(p[Number(m[1]) - 1]);
+      else mem.musicCache.clear();
+      return Promise.resolve([]);
+    }
     if (/from\s+"?cache"?/i.test(sqlText)) {
       const m = sqlText.match(/"key"\s*=\s*\$(\d+)/);
       if (m) {
@@ -550,7 +668,13 @@ globalThis.__sql = (query, params) => {
 
 globalThis.fetch = autoFetch;
 
-const { getBot } = await import("file://" + out);
+const {
+  getBot,
+  setYoutubeSearchForTests,
+  setPersianFetchForTests,
+  setCobaltFetchForTests,
+  setShazamFactoryForTests,
+} = await import("file://" + out);
 
 // ---------- ابزار سناریو ----------
 let uid = 1000;
@@ -615,7 +739,7 @@ await test("/start منوی دکمه‌ای کامل می‌فرستد", async (
   const s = sent(await run(msg(USER_ID, "/start")));
   assert.equal(s.length, 1, q(await run(msg(USER_ID, "/start"))).join("\n"));
   const kb = JSON.stringify(kbOf(s[0]));
-  for (const label of ["ویس به متن", "اخبار روز", "رمزارزها", "استیکر و گیف", "ویدیو مسیج", "انتقادات و پیشنهادات", "راهنما", "تنظیمات"]) {
+  for (const label of ["ویس به متن", "موزیک و شزم", "اخبار روز", "رمزارزها", "استیکر و گیف", "ویدیو مسیج", "انتقادات و پیشنهادات", "راهنما", "تنظیمات"]) {
     assert.ok(kb.includes(label), "دکمهٔ " + label + " نیست");
   }
 });
@@ -726,8 +850,162 @@ await test("setMyCommands فقط دو دستور را ثبت می‌کند", asy
   assert.deepEqual(cmds.sort(), ["help", "start"]);
 });
 
+await test("موتور موزیک و شزم: جستجوی متنی + کش file_id + ویس شزم + محدودیت ۲۰ مگابایت", async () => {
+  let ytCalls = 0;
+  let cobaltCalls = 0;
+  setYoutubeSearchForTests(async (query) => {
+    ytCalls++;
+    return [
+      {
+        id: "abc123music",
+        title: "Coldplay - Viva La Vida (Official Audio)",
+        url: "https://www.youtube.com/watch?v=abc123music",
+        duration: 242_000,
+        live: false,
+        shorts: false,
+        views: 1_000_000,
+        channel: { name: "Coldplay", verified: true },
+        thumbnail: { url: "https://i.ytimg.com/vi/abc123music/hqdefault.jpg" },
+        music: [{ title: "Viva La Vida", artist: "Coldplay" }],
+      },
+    ];
+  });
+  setCobaltFetchForTests(async () => {
+    cobaltCalls++;
+    return new Response(
+      JSON.stringify({ status: "tunnel", url: "https://dl.cobalt.example/viva.mp3" }),
+      { status: 200, headers: { "content-type": "application/json" } }
+    );
+  });
+  setShazamFactoryForTests(() => ({
+    recognise: async () => ({
+      matches: [{ id: "1", offset: 0, timeskew: 0, frequencyskew: 0 }],
+      track: {
+        title: "Viva La Vida",
+        subtitle: "Coldplay",
+        images: { coverarthq: "https://cdn.shazam.example/viva.jpg" },
+      },
+    }),
+  }));
+
+  const musicUser = USER_ID + 55;
+  const enterBatch = await run(msg(musicUser, "🎵 موزیک و شزم"));
+  assert.match(textOf(sent(enterBatch)[0]), /موتور هوشمند موزیک و شزم/);
+
+  // ۱) جستجوی آهنگ خارجی -> ارسال پیام در حال جستجو + sendAudio با لینک مستقیم Cobalt + ذخیره file_id
+  const searchBatch = await run(msg(musicUser, "Coldplay Viva La Vida"));
+  assert.ok(searchBatch.some((c) => c.method === "sendMessage" && textOf(c).includes("در حال جستجو")));
+  const audio1 = searchBatch.find((c) => c.method === "sendAudio");
+  assert.ok(audio1, "sendAudio فراخوانی نشد: " + q(searchBatch).join(" | "));
+  assert.equal(audio1.body.audio, "https://dl.cobalt.example/viva.mp3");
+  assert.equal(cobaltCalls, 1);
+
+  // ۲) ارسال ویس همان آهنگ -> تشخیص با Shazam + کش Supabase بدون فراخوانی دوباره Cobalt!
+  const voiceBatch = await run(
+    msg(musicUser, undefined, {
+      voice: { file_id: "voice_music_1", file_unique_id: "vu1", duration: 8, file_size: 2048, mime_type: "audio/ogg" },
+    })
+  );
+  const audio2 = voiceBatch.find((c) => c.method === "sendAudio");
+  assert.ok(audio2, "sendAudio برای ویس فراخوانی نشد: " + q(voiceBatch).join(" | "));
+  assert.ok(String(audio2.body.audio).startsWith("tg_audio_file_"), "باید از file_id کش‌شده استفاده شود");
+  assert.equal(cobaltCalls, 1, "نباید برای آهنگ کش‌شده دوباره Cobalt صدا زده شود");
+
+  // ۳) ویدیوی بالای ۲۰ مگابایت باید رد شود
+  const bigVideoBatch = await run(
+    msg(musicUser, undefined, {
+      video: { file_id: "big_vid", file_unique_id: "bv1", duration: 60, width: 1280, height: 720, file_size: 25 * 1024 * 1024 },
+    })
+  );
+  assert.match(textOf(sent(bigVideoBatch)[0]), /۲۰ مگابایت/);
+
+  // ۴) بازیابی خودکار از file_id منقضی‌شده + مسیر آهنگ فارسی با cheerio
+  const cachedFileId = String(audio1.body.audio).startsWith("tg_") ? "tg_audio_file_" : "";
+  const storedViva = mem.musicCache.get("track:coldplay - viva la vida");
+  assert.ok(storedViva && storedViva.telegram_file_id);
+  globalThis.__failAudioOnce = storedViva.telegram_file_id;
+  const recoveredBatch = await run(msg(musicUser, "Coldplay Viva La Vida"));
+  const recoveredAudio = recoveredBatch.find((c) => c.method === "sendAudio" && c.body.audio === "https://dl.cobalt.example/viva.mp3");
+  assert.ok(recoveredAudio, "باید پس از خطای 400 file_id کش منقضی حذف و فایل تازه ارسال شود");
+
+  // ۵) آهنگ فارسی با cheerio (موزیکفا) و لینک 320
+  setYoutubeSearchForTests(async () => [
+    {
+      id: "fa_shadmehr",
+      title: "شادمهر عقیلی - تقدیر",
+      url: "https://www.youtube.com/watch?v=fa_shadmehr",
+      duration: 255_000,
+      live: false,
+      shorts: false,
+      views: 800_000,
+      channel: { name: "Shadmehr", verified: true },
+    },
+  ]);
+  setPersianFetchForTests(async (url) => {
+    if (url.includes("?s=")) {
+      return new Response(`<article><h2><a href="/taghdir/">شادمهر عقیلی تقدیر</a></h2></article>`, { status: 200 });
+    }
+    return new Response(
+      `<h1>شادمهر عقیلی - تقدیر</h1><a href="https://dl.music-fa.com/taghdir-320.mp3">کیفیت 320</a>`,
+      { status: 200 }
+    );
+  });
+  const persianBatch = await run(msg(musicUser, "شادمهر عقیلی تقدیر"));
+  const persianAudio = persianBatch.find((c) => c.method === "sendAudio");
+  assert.ok(persianAudio);
+  assert.equal(persianAudio.body.audio, "https://dl.music-fa.com/taghdir-320.mp3");
+
+  // ۶) ویدیوی زیر ۲۰ مگابایت با Shazam + تست stream fallback هنگام خطای 400 لینک مستقیم
+  setShazamFactoryForTests(() => ({
+    recognise: async () => ({
+      matches: [{ id: "2", offset: 0, timeskew: 0, frequencyskew: 0 }],
+      track: { title: "Believer", subtitle: "Imagine Dragons" },
+    }),
+  }));
+  setYoutubeSearchForTests(async () => [
+    {
+      id: "believer1",
+      title: "Imagine Dragons - Believer (Official Audio)",
+      url: "https://www.youtube.com/watch?v=believer1",
+      duration: 204_000,
+      live: false,
+      shorts: false,
+      views: 1_000_000,
+      channel: { name: "Imagine Dragons", verified: true },
+    },
+  ]);
+  setCobaltFetchForTests(async () =>
+    new Response(JSON.stringify({ status: "tunnel", url: "https://stream.example/fallback.mp3" }), { status: 200 })
+  );
+  globalThis.__failAudioOnce = "https://stream.example/fallback.mp3";
+  const videoBatch = await run(
+    msg(musicUser, undefined, {
+      video: { file_id: "vid_ok", file_unique_id: "vok1", duration: 15, width: 720, height: 1280, file_size: 4 * 1024 * 1024 },
+    })
+  );
+  const streamedAudio = videoBatch.filter((c) => c.method === "sendAudio");
+  assert.equal(streamedAudio.length, 2, "باید پس از رد URL توسط تلگرام از stream fallback استفاده شود");
+
+  // ۷) غیرفعال‌کردن قابلیت music در تنظیمات و خروج به منوی اصلی
+  globalThis.__settings.set("admin:feature:music", false);
+  const blockedBatch = await run(msg(musicUser, "Another Song"));
+  assert.match(textOf(sent(blockedBatch)[0]), /غیرفعال است/);
+  globalThis.__settings.set("admin:feature:music", true);
+
+  await run(msg(musicUser, "🏠 منوی اصلی"));
+  const afterExit = await run(msg(musicUser, "سلام چطوری؟"));
+  assert.match(textOf(sent(afterExit)[0]), /دکمه‌های پایین صفحه/);
+
+  setYoutubeSearchForTests(null);
+  setCobaltFetchForTests(null);
+  setShazamFactoryForTests(null);
+  setPersianFetchForTests(null);
+  assert.ok(ytCalls >= 1);
+  assert.ok(cachedFileId !== undefined);
+});
+
 await test("در کد فقط /start و /help ثبت شده‌اند", async () => {
-  const files = ["lib/bot.ts", "lib/adminPanel.ts", "lib/mediaConvert.ts"];
+  const files = ["lib/bot.ts", "lib/adminPanel.ts", "lib/mediaConvert.ts", "lib/music/handler.ts"];
   const found = [];
   for (const f of files) {
     const src = await readFile(join(root, f), "utf8");
@@ -737,7 +1015,7 @@ await test("در کد فقط /start و /help ثبت شده‌اند", async () =
 });
 
 await test("هیچ متن کاربرپسندی به دستور حذف‌شده ارجاع نمی‌دهد", async () => {
-  const files = ["lib/bot.ts", "lib/adminPanel.ts", "lib/menu.ts", "lib/voice.ts", "lib/mediaConvert.ts", "lib/middleware.ts", "README.md"];
+  const files = ["lib/bot.ts", "lib/adminPanel.ts", "lib/menu.ts", "lib/voice.ts", "lib/mediaConvert.ts", "lib/middleware.ts", "lib/music/handler.ts", "README.md"];
   const bad = [];
   for (const f of files) {
     const src = await readFile(join(root, f), "utf8");
