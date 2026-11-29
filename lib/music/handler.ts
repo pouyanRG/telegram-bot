@@ -1,5 +1,11 @@
+import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Readable } from "node:stream";
 import type { ReadableStream as WebReadableStream } from "node:stream/web";
+import ffmpegPath from "ffmpeg-static";
 import { Bot, GrammyError, InlineKeyboard, InputFile, type Context } from "grammy";
 import { isFeatureEnabled } from "../adminControls";
 import { isAdminUser } from "../admins";
@@ -35,7 +41,18 @@ import { searchYoutubeTrack } from "./youtube";
 const HTML = { parse_mode: "HTML" as const };
 const STREAM_FALLBACK_TIMEOUT_MS = 25_000;
 const LOCK_TTL_SEC = 45;
-const MAX_HLS_SEGMENTS = 120;
+const MAX_HLS_SEGMENTS = 240;
+const MAX_COVER_BYTES = 200 * 1024;
+const COVER_FETCH_TIMEOUT_MS = 3_500;
+const WEBM_TRANSCODE_TIMEOUT_MS = 20_000;
+
+type TranscodeFfmpegRunner = (args: string[]) => Promise<void>;
+let _transcodeFfmpegOverride: TranscodeFfmpegRunner | null = null;
+
+/** فقط برای تست‌های خودکار */
+export function setHandlerFfmpegForTests(runner: TranscodeFfmpegRunner | null) {
+  _transcodeFfmpegOverride = runner;
+}
 
 const DEFAULT_AUDIO_FETCH_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
@@ -357,31 +374,206 @@ async function assembleHlsMp3Buffer(
   return combined;
 }
 
+function isValidImageChunk(chunk: Uint8Array, contentType: string): boolean {
+  if (chunk.length < 4) return false;
+  // JPEG: FF D8
+  if (chunk[0] === 0xff && chunk[1] === 0xd8) return true;
+  // PNG: 89 50 4E 47
+  if (chunk[0] === 0x89 && chunk[1] === 0x50 && chunk[2] === 0x4e && chunk[3] === 0x47) return true;
+  // WEBP: RIFF....WEBP
+  if (
+    chunk.length >= 12 &&
+    chunk[0] === 0x52 &&
+    chunk[1] === 0x49 &&
+    chunk[2] === 0x46 &&
+    chunk[3] === 0x46 &&
+    chunk[8] === 0x57 &&
+    chunk[9] === 0x45 &&
+    chunk[10] === 0x42 &&
+    chunk[11] === 0x50
+  ) {
+    return true;
+  }
+  return contentType.startsWith("image/");
+}
+
+export async function fetchCoverBuffer(coverUrl?: string): Promise<Buffer | undefined> {
+  if (!isSafeHttpUrl(coverUrl)) return undefined;
+  try {
+    const res = await fetch(coverUrl, {
+      redirect: "follow",
+      headers: { "User-Agent": DEFAULT_AUDIO_FETCH_UA },
+      signal: AbortSignal.timeout(COVER_FETCH_TIMEOUT_MS),
+    });
+    if (!res.ok || !res.body) return undefined;
+
+    const contentType = (res.headers.get("content-type") ?? "").toLowerCase();
+    if (
+      contentType.includes("text/") ||
+      contentType.includes("json") ||
+      contentType.includes("xml")
+    ) {
+      await res.body.cancel().catch(() => {});
+      return undefined;
+    }
+
+    const declared = Number(res.headers.get("content-length") ?? 0);
+    if (declared > MAX_COVER_BYTES) {
+      await res.body.cancel().catch(() => {});
+      return undefined;
+    }
+
+    const webStream = res.body as unknown as WebReadableStream<Uint8Array>;
+    const reader = webStream.getReader();
+    const chunks: Buffer[] = [];
+    let total = 0;
+
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        total += value.byteLength;
+        if (total > MAX_COVER_BYTES) {
+          await reader.cancel().catch(() => {});
+          return undefined;
+        }
+        chunks.push(Buffer.from(value));
+      }
+    } finally {
+      reader.releaseLock();
+    }
+
+    if (total === 0) return undefined;
+    const buffer = Buffer.concat(chunks, total);
+    if (!isValidImageChunk(buffer, contentType)) return undefined;
+    return buffer;
+  } catch {
+    return undefined;
+  }
+}
+
+function resolveHandlerFfmpegBinary(): string | null {
+  if (_transcodeFfmpegOverride) return "__test_ffmpeg__";
+  if (ffmpegPath && existsSync(ffmpegPath)) return ffmpegPath;
+  return null;
+}
+
+function runHandlerFfmpeg(binary: string, args: string[]): Promise<void> {
+  if (_transcodeFfmpegOverride) {
+    return _transcodeFfmpegOverride(args);
+  }
+  return new Promise((resolve, reject) => {
+    const child = spawn(
+      binary,
+      ["-hide_banner", "-loglevel", "error", "-nostdin", "-y", ...args],
+      { windowsHide: true, stdio: ["ignore", "ignore", "pipe"] }
+    );
+    let stderr = "";
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      reject(new Error("ffmpeg webm transcode timed out"));
+    }, WEBM_TRANSCODE_TIMEOUT_MS);
+
+    child.stderr?.on("data", (chunk: Buffer) => {
+      if (stderr.length < 1000) stderr += chunk.toString("utf8").slice(0, 1000 - stderr.length);
+    });
+    child.once("error", (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.once("close", (code) => {
+      clearTimeout(timer);
+      if (code === 0) resolve();
+      else reject(new Error(`ffmpeg transcode failed (${code}): ${stderr.slice(-300)}`));
+    });
+  });
+}
+
+export async function transcodeWebmToM4a(webmBuffer: Buffer): Promise<Buffer | null> {
+  if (!webmBuffer.length) return null;
+  const binary = resolveHandlerFfmpegBinary();
+  if (!binary) return null;
+
+  let tempDir: string | null = null;
+  try {
+    tempDir = await mkdtemp(join(tmpdir(), "music-webm-"));
+    const inputPath = join(tempDir, "input.webm");
+    const outputPath = join(tempDir, "output.m4a");
+    await writeFile(inputPath, webmBuffer, { flag: "wx" });
+
+    await runHandlerFfmpeg(binary, [
+      "-i",
+      inputPath,
+      "-vn",
+      "-c:a",
+      "aac",
+      "-b:a",
+      "192k",
+      "-movflags",
+      "+faststart",
+      outputPath,
+    ]);
+
+    if (!existsSync(outputPath)) return null;
+    const out = await readFile(outputPath);
+    if (out.length === 0 || out.length > MAX_TELEGRAM_AUDIO_URL_BYTES) return null;
+    return out;
+  } catch (err) {
+    console.warn("webm->m4a transcode fallback:", err instanceof Error ? err.message : "unknown");
+    return null;
+  } finally {
+    if (tempDir) {
+      await rm(tempDir, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+}
+
 async function streamUrlToTelegramAudio(
   ctx: Context,
   candidate: SourcedMp3,
-  meta: { title: string; artist: string; durationSec?: number; caption: string; replyToId: number }
+  meta: {
+    title: string;
+    artist: string;
+    durationSec?: number;
+    caption: string;
+    replyToId: number;
+    coverBuffer?: Buffer;
+  }
 ) {
   const mp3Url = candidate.mp3Url;
   if (!isSafeHttpUrl(mp3Url)) {
     throw new Error("Unsafe MP3 URL");
   }
 
-  if (isHlsPlaylistUrl(mp3Url)) {
-    const hlsBuffer = await assembleHlsMp3Buffer(mp3Url, candidate.requestHeaders);
-    const hlsExt = detectAudioContainerExt(hlsBuffer, "audio/mpeg", candidate.fileExtension);
-    const hlsFile = new InputFile(
-      hlsBuffer,
-      safeAudioFilename(meta.artist, meta.title, hlsExt)
-    );
-    return await ctx.replyWithAudio(hlsFile, {
+  const thumbInput = meta.coverBuffer ? new InputFile(meta.coverBuffer, "cover.jpg") : undefined;
+
+  const sendBufferedAudio = async (buf: Buffer, ext: MusicAudioExtension) => {
+    let finalBuf = buf;
+    let finalExt = ext;
+    if (ext === "webm") {
+      const m4a = await transcodeWebmToM4a(buf);
+      if (m4a) {
+        finalBuf = m4a;
+        finalExt = "m4a";
+      }
+    }
+    const file = new InputFile(finalBuf, safeAudioFilename(meta.artist, meta.title, finalExt));
+    return await ctx.replyWithAudio(file, {
       title: meta.title.slice(0, 64),
       performer: meta.artist !== "Unknown Artist" ? meta.artist.slice(0, 64) : undefined,
       duration: meta.durationSec,
       caption: meta.caption,
       parse_mode: "HTML",
+      thumbnail: thumbInput,
       reply_parameters: { message_id: meta.replyToId },
     });
+  };
+
+  if (isHlsPlaylistUrl(mp3Url)) {
+    const hlsBuffer = await assembleHlsMp3Buffer(mp3Url, candidate.requestHeaders);
+    const hlsExt = detectAudioContainerExt(hlsBuffer, "audio/mpeg", candidate.fileExtension);
+    return await sendBufferedAudio(hlsBuffer, hlsExt);
   }
 
   const headers: Record<string, string> = {
@@ -407,18 +599,7 @@ async function streamUrlToTelegramAudio(
     await response.body.cancel().catch(() => {});
     const hlsBuffer = await assembleHlsMp3Buffer(finalPlaylistUrl, candidate.requestHeaders);
     const hlsExt = detectAudioContainerExt(hlsBuffer, "audio/mpeg", candidate.fileExtension);
-    const hlsFile = new InputFile(
-      hlsBuffer,
-      safeAudioFilename(meta.artist, meta.title, hlsExt)
-    );
-    return await ctx.replyWithAudio(hlsFile, {
-      title: meta.title.slice(0, 64),
-      performer: meta.artist !== "Unknown Artist" ? meta.artist.slice(0, 64) : undefined,
-      duration: meta.durationSec,
-      caption: meta.caption,
-      parse_mode: "HTML",
-      reply_parameters: { message_id: meta.replyToId },
-    });
+    return await sendBufferedAudio(hlsBuffer, hlsExt);
   }
   if (contentType.includes("text/html") || contentType.includes("application/json")) {
     throw new Error(`Upstream returned non-audio (${contentType})`);
@@ -440,6 +621,29 @@ async function streamUrlToTelegramAudio(
 
   const firstChunk = firstRead.value;
   const detectedExt = detectAudioContainerExt(firstChunk, contentType, candidate.fileExtension);
+
+  // If container is .webm, buffer & transcode to .m4a (if ffmpeg-static exists) for native Telegram playback
+  if (detectedExt === "webm") {
+    const webmChunks: Buffer[] = [Buffer.from(firstChunk)];
+    let totalBytes = firstChunk.byteLength;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          totalBytes += value.byteLength;
+          if (totalBytes > MAX_TELEGRAM_AUDIO_URL_BYTES) {
+            await reader.cancel().catch(() => {});
+            throw new UserError("📦 حجم فایل صوتی بیشتر از سقف ۵۰ مگابایت تلگرام است.");
+          }
+          webmChunks.push(Buffer.from(value));
+        }
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    return await sendBufferedAudio(Buffer.concat(webmChunks, totalBytes), "webm");
+  }
 
   async function* audioChunkGenerator() {
     let transferred = firstChunk.byteLength;
@@ -472,6 +676,7 @@ async function streamUrlToTelegramAudio(
     duration: meta.durationSec,
     caption: meta.caption,
     parse_mode: "HTML",
+    thumbnail: thumbInput,
     reply_parameters: { message_id: meta.replyToId },
   });
 }
@@ -479,9 +684,18 @@ async function streamUrlToTelegramAudio(
 async function sendSingleAudioCandidate(
   ctx: Context,
   candidate: SourcedMp3,
-  meta: { title: string; artist: string; durationSec?: number; replyToId: number }
+  meta: {
+    title: string;
+    artist: string;
+    durationSec?: number;
+    coverUrl?: string;
+    coverBuffer?: Buffer;
+    replyToId: number;
+  }
 ) {
   const caption = buildAudioCaption(meta.artist, meta.title, candidate.qualityLabel);
+  const coverBuffer =
+    meta.coverBuffer ?? (await fetchCoverBuffer(meta.coverUrl ?? candidate.coverUrl));
   const directAllowed = !candidate.preferStreamUpload && !isHlsPlaylistUrl(candidate.mp3Url);
 
   if (directAllowed) {
@@ -492,6 +706,7 @@ async function sendSingleAudioCandidate(
         duration: meta.durationSec,
         caption,
         parse_mode: "HTML",
+        thumbnail: coverBuffer ? new InputFile(coverBuffer, "cover.jpg") : undefined,
         reply_parameters: { message_id: meta.replyToId },
       });
     } catch (err) {
@@ -509,6 +724,7 @@ async function sendSingleAudioCandidate(
 
   return await streamUrlToTelegramAudio(ctx, candidate, {
     ...meta,
+    coverBuffer,
     caption,
   });
 }
@@ -585,6 +801,11 @@ async function deliverMusicResolution(
   let lazyFallbacksLoaded = Boolean(fallbacks && fallbacks.length > 0);
   let secondaryYoutubeLoaded = false;
 
+  const initialCoverUrl = track.coverUrl ?? mp3.coverUrl;
+  let sharedCoverBuffer = initialCoverUrl
+    ? await fetchCoverBuffer(initialCoverUrl)
+    : undefined;
+
   let sent = null;
   let deliveredSource: SourcedMp3 = mp3;
   let idx = 0;
@@ -592,10 +813,15 @@ async function deliverMusicResolution(
   while (idx < candidateQueue.length) {
     const current = candidateQueue[idx++];
     try {
+      if (!sharedCoverBuffer && current.coverUrl && current.coverUrl !== initialCoverUrl) {
+        sharedCoverBuffer = await fetchCoverBuffer(current.coverUrl);
+      }
       sent = await sendSingleAudioCandidate(ctx, current, {
         title: track.title,
         artist: track.artist,
         durationSec: track.durationSec ?? current.durationSec,
+        coverUrl: track.coverUrl ?? current.coverUrl,
+        coverBuffer: sharedCoverBuffer,
         replyToId,
       });
       deliveredSource = current;

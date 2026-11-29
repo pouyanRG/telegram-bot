@@ -3,9 +3,6 @@ import { isIP } from "node:net";
 
 export const MAX_MUSIC_INPUT_BYTES = 20 * 1024 * 1024;
 export const MAX_TELEGRAM_AUDIO_URL_BYTES = 50 * 1024 * 1024;
-export const MUSIC_FETCH_TIMEOUT_MS = 12_000;
-
-export type MusicInputKind = "text" | "voice" | "video" | "audio";
 
 export type MusicAudioSource =
   | "persian"

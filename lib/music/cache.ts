@@ -1,15 +1,17 @@
 import { eq, or, sql } from "drizzle-orm";
 import { getDb } from "../db";
 import { getRedis } from "../rateLimit";
-import { musicCache } from "../schema";
+import { cache, musicCache } from "../schema";
 import { buildQueryHashKey, type CachedMusicEntry } from "./types";
 
 const REDIS_TRACK_TTL_SEC = 60 * 60 * 24 * 30; // 30 days
 const REDIS_QUERY_TTL_SEC = 60 * 60 * 24 * 7; // 7 days
+const DB_QUERY_ALIAS_MAX_AGE_MS = 60 * 60 * 24 * 30 * 1000; // 30 days
 
 const trackRedisKey = (cacheKey: string) => `music:track:${cacheKey}`;
 const ytRedisKey = (youtubeId: string) => `music:yt:${youtubeId}`;
 const queryRedisKey = (rawQuery: string) => `music:q:${buildQueryHashKey(rawQuery)}`;
+const queryDbAliasKey = (rawQuery: string) => `music_q:${buildQueryHashKey(rawQuery)}`;
 
 function parseCachedPayload(raw: unknown): CachedMusicEntry | null {
   if (!raw) return null;
@@ -65,14 +67,40 @@ async function warmRedis(entry: CachedMusicEntry, rawQuery?: string) {
 }
 
 export async function lookupMusicByQueryAlias(rawQuery: string): Promise<CachedMusicEntry | null> {
+  if (!rawQuery.trim()) return null;
+
+  // 1) Fast L1 path: Upstash Redis
   const redis = getRedis();
-  if (!redis || !rawQuery.trim()) return null;
+  if (redis) {
+    try {
+      const mappedKey = await redis.get<string>(queryRedisKey(rawQuery));
+      if (mappedKey && typeof mappedKey === "string") {
+        const hit = await lookupMusicCache({ cacheKey: mappedKey, rawQuery });
+        if (hit) return hit;
+      }
+    } catch (err) {
+      console.warn("music redis query lookup error:", err instanceof Error ? err.message : "unknown");
+    }
+  }
+
+  // 2) Persistent L2 path: PostgreSQL `cache` table (`music_q:<hash>`)
   try {
-    const mappedKey = await redis.get<string>(queryRedisKey(rawQuery));
-    if (!mappedKey || typeof mappedKey !== "string") return null;
+    const [row] = await getDb()
+      .select()
+      .from(cache)
+      .where(eq(cache.key, queryDbAliasKey(rawQuery)))
+      .limit(1);
+
+    const mappedKey = (row?.data as { cacheKey?: unknown } | undefined)?.cacheKey;
+    if (typeof mappedKey !== "string" || !mappedKey) return null;
+
+    if (row.updatedAt && Date.now() - row.updatedAt.getTime() > DB_QUERY_ALIAS_MAX_AGE_MS) {
+      return null;
+    }
+
     return await lookupMusicCache({ cacheKey: mappedKey, rawQuery });
   } catch (err) {
-    console.warn("music redis query lookup error:", err instanceof Error ? err.message : "unknown");
+    console.warn("music db query lookup error:", err instanceof Error ? err.message : "unknown");
     return null;
   }
 }
@@ -195,6 +223,22 @@ export async function saveMusicCache(
     console.error("music db save error:", err instanceof Error ? err.message : "unknown");
   }
 
+  if (rawQuery?.trim()) {
+    try {
+      const aliasKey = queryDbAliasKey(rawQuery);
+      const data = { cacheKey: entry.cacheKey };
+      await getDb()
+        .insert(cache)
+        .values({ key: aliasKey, data })
+        .onConflictDoUpdate({
+          target: cache.key,
+          set: { data, updatedAt: new Date() },
+        });
+    } catch (err) {
+      console.warn("music db query alias save error:", err instanceof Error ? err.message : "unknown");
+    }
+  }
+
   await warmRedis(entry, rawQuery);
 }
 
@@ -205,6 +249,9 @@ export async function invalidateMusicCache(
 ) {
   try {
     await getDb().delete(musicCache).where(eq(musicCache.cacheKey, cacheKey));
+    if (rawQuery?.trim()) {
+      await getDb().delete(cache).where(eq(cache.key, queryDbAliasKey(rawQuery)));
+    }
   } catch (err) {
     console.warn("music db delete error:", err instanceof Error ? err.message : "unknown");
   }
