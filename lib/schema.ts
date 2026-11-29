@@ -163,3 +163,28 @@ export const processedUpdates = pgTable(
     byCreated: index("processed_updates_created_idx").on(t.createdAt),
   })
 );
+
+// کش فایل‌های صوتی تلگرام (file_id) برای ارسال زیر نیم‌ثانیه در درخواست‌های بعدی
+export const musicCache = pgTable(
+  "music_cache",
+  {
+    id: serial("id").primaryKey(),
+    cacheKey: text("cache_key").notNull().unique(),
+    title: text("title").notNull(),
+    artist: text("artist").notNull(),
+    source: text("source").notNull(),
+    youtubeId: text("youtube_id"),
+    youtubeUrl: text("youtube_url"),
+    mp3Url: text("mp3_url"),
+    telegramFileId: text("telegram_file_id").notNull(),
+    durationSec: integer("duration_sec"),
+    coverUrl: text("cover_url"),
+    hitCount: integer("hit_count").default(1).notNull(),
+    createdAt: ts("created_at").defaultNow().notNull(),
+    updatedAt: ts("updated_at").defaultNow().notNull(),
+  },
+  (t) => ({
+    byYoutubeId: index("music_cache_yt_idx").on(t.youtubeId),
+    byTrack: index("music_cache_track_idx").on(t.title, t.artist),
+  })
+);

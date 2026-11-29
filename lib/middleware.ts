@@ -4,6 +4,7 @@ import { getDb } from "./db";
 import { getMaintenanceMode, isFeatureEnabled, type ManagedFeature } from "./adminControls";
 import { expireStaleBans, isAdminUser, isOwner } from "./admins";
 import { BTN } from "./menu";
+import { getMode } from "./mode";
 import { bans, processedUpdates, users } from "./schema";
 import { checkRate, shouldWarn } from "./rateLimit";
 
@@ -168,9 +169,10 @@ export async function userGuard(ctx: Context, next: NextFunction) {
   await next();
 }
 
-function updateFeature(ctx: Context): ManagedFeature | null {
+async function updateFeature(ctx: Context): Promise<ManagedFeature | null> {
   const data = ctx.callbackQuery?.data;
   if (data === "menu:voice" || data?.startsWith("voice:")) return "voice";
+  if (data === "menu:music" || data?.startsWith("music:")) return "music";
   if (
     data === "menu:prices" ||
     data?.startsWith("prices:") ||
@@ -192,19 +194,34 @@ function updateFeature(ctx: Context): ManagedFeature | null {
   if (ctx.message && "text" in ctx.message && typeof ctx.message.text === "string") {
     const text = ctx.message.text;
     if (text === BTN.voice) return "voice";
+    if (text === BTN.music) return "music";
     if (text === BTN.news) return "news";
     if (text === BTN.mediaStickers || text === BTN.mediaVideoNote) return "media";
     if (CRYPTO_MENU_TEXTS.has(text)) {
       return "coin";
     }
+    if (!text.startsWith("/") && ctx.from && (await getMode(ctx.from.id)) === "music") {
+      return "music";
+    }
   }
 
-  if (ctx.message && ("voice" in ctx.message || "audio" in ctx.message)) return "voice";
+  if (
+    ctx.message &&
+    ("voice" in ctx.message ||
+      "audio" in ctx.message ||
+      "video" in ctx.message ||
+      "video_note" in ctx.message)
+  ) {
+    const mode = ctx.from ? await getMode(ctx.from.id) : undefined;
+    if (mode === "music") return "music";
+    if (mode === "media_stickers" || mode === "media_video_note") return "media";
+    if ("voice" in ctx.message || "audio" in ctx.message) return "voice";
+  }
   return null;
 }
 
 export async function featureGuard(ctx: Context, next: NextFunction) {
-  const feature = updateFeature(ctx);
+  const feature = await updateFeature(ctx);
   if (!feature || !ctx.from || (await isAdminUser(ctx.from.id))) return next();
 
   if (await isFeatureEnabled(feature)) return next();

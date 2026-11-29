@@ -9,6 +9,10 @@ export async function setVoiceMode(userId: number) {
   await setMode(userId, "voice");
 }
 
+export async function setMusicMode(userId: number) {
+  await setMode(userId, "music");
+}
+
 export async function setMediaMode(userId: number, mode: "media_stickers" | "media_video_note") {
   await setMode(userId, mode);
 }
@@ -31,6 +35,10 @@ export async function clearMode(userId: number) {
 
 export async function isVoiceMode(userId: number) {
   return (await getMode(userId)) === "voice";
+}
+
+export async function isMusicMode(userId: number) {
+  return (await getMode(userId)) === "music";
 }
 
 export async function getMode(userId: number) {

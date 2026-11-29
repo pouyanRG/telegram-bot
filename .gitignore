@@ -20,5 +20,6 @@ my-bot/
 .vercel
 .env*
 
-# artifacts of scripts/test-bot-integration.mjs
+# artifacts of test scripts
 .arena-bot-e2e-bundle.mjs
+.arena-music-test-bundle.mjs

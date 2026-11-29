@@ -48,8 +48,9 @@ import {
 import { dedupeUpdates, featureGuard, userGuard, throttle } from "./middleware";
 import { getCustomHelpText, isFeatureEnabled } from "./adminControls";
 import { logOperationalError } from "./operationalErrors";
-import { cryptoMenu, mainMenu, BTN } from "./menu";
+import { BTN, cryptoMenu, mainMenu } from "./menu";
 import { handleVoice, voiceGuide } from "./voice";
+import { handleMusicText, registerMusic } from "./music/handler";
 import { clearMode, getMode, setCryptoCalculatorMode, setVoiceMode } from "./mode";
 import {
   clearAdminInput,
@@ -74,6 +75,7 @@ const HELP_USER = [
   "",
   "▫️ همهٔ بخش‌ها از دکمه‌های پایین صفحه باز می‌شوند.",
   "▫️ 🎙 «ویس به متن» را بزن و بعد ویس بفرست تا متنش را بگیری",
+  "▫️ 🎵 «موزیک و شزم» را بزن؛ اسم آهنگ، متن شعر، ویس یا ویدیو بفرست تا فایل MP3 اصلی را بگیری",
   "▫️ 💰 «رمزارزها» را بزن تا وضعیت بازار را ببینی؛ نام یا نماد هر ارز (مثل <code>btc</code> یا <code>solana</code> یا <code>بیت‌کوین</code>) را هم می‌توانی بفرستی",
   "▫️ 📰 «اخبار روز» را بزن، دسته‌های دلخواهت را انتخاب کن و خبرها را بخوان",
   "▫️ 🎨 «استیکر و گیف» و 📽️ «ویدیو مسیج» برای تبدیل رسانه است",
@@ -704,6 +706,7 @@ export function getBot() {
   });
 
   registerAdminPanel(bot);
+  registerMusic(bot, { beforeEnter: resetState });
   registerMediaConvert(bot);
 
   // ================= ناوبری منو (ویرایش همان پیام) =================
@@ -837,8 +840,8 @@ export function getBot() {
   );
 
   // ================= بخش‌های در دست ساخت =================
-  // menu:news عمداً مستثنی است (handler خودش پایین‌تر است)
-  bot.callbackQuery(/^menu:(?!news$)/, async (ctx) => {
+  // menu:news و menu:music عمداً مستثنی هستند (handler خودشان ثبت شده است)
+  bot.callbackQuery(/^menu:(?!news$|music$)/, async (ctx) => {
     await resetState(ctx);
     await ctx.answerCallbackQuery({ text: "این بخش به‌زودی فعال می‌شود 🚧" });
   });
@@ -1115,7 +1118,11 @@ export function getBot() {
   // متن آزاد: نام یا نماد ارز (باید بعد از همه‌ی hears/commandها بیاید)
   bot.on("message:text", async (ctx) => {
     const userId = ctx.from.id;
-    if ((await getMode(userId)) === "crypto_calculator") {
+    const mode = await getMode(userId);
+    if (mode === "music") {
+      return void (await handleMusicText(ctx));
+    }
+    if (mode === "crypto_calculator") {
       if (!(await isFeatureEnabled("coin")) && !(await isAdminUser(userId))) {
         await clearMode(userId);
         return void (await ctx.reply("⏸ قابلیت رمزارزها موقتاً غیرفعال است."));
