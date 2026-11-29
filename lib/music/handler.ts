@@ -19,13 +19,18 @@ import {
   resolveMusicFromText,
   type MusicResolution,
 } from "./pipeline";
-import { resolveMultiProviderAudio } from "./providers";
+import {
+  fetchSecondaryYoutubeMp3,
+  resolveMultiProviderAudio,
+} from "./providers";
 import {
   isSafeHttpUrl,
   MAX_MUSIC_INPUT_BYTES,
   MAX_TELEGRAM_AUDIO_URL_BYTES,
+  type MusicAudioExtension,
   type SourcedMp3,
 } from "./types";
+import { searchYoutubeTrack } from "./youtube";
 
 const HTML = { parse_mode: "HTML" as const };
 const STREAM_FALLBACK_TIMEOUT_MS = 25_000;
@@ -44,9 +49,10 @@ function musicGuideText() {
   return [
     "🎵 <b>موتور هوشمند موزیک و شزم</b>",
     "",
-    "هر کدوم از این ۴ ورودی رو بفرست تا فایل صوتی اصلی (MP3) رو با کیفیت بالا برات پیدا و ارسال کنم:",
+    "هر کدوم از این ورودی‌ها رو بفرست تا فایل صوتی اصلی رو با کیفیت بالا برات پیدا و ارسال کنم:",
     "▫️ <b>نام آهنگ یا خواننده</b> (فارسی، خارجی، بی‌کلام)",
     "▫️ <b>بخشی از متن شعر (Lyrics)</b> که یادته",
+    "▫️ <b>لینک آهنگ</b> (YouTube، YouTube Music، Spotify یا SoundCloud)",
     "▫️ <b>ویس (Voice)</b> ضبط شده از محیط یا صدای خودت",
     "▫️ <b>ویدیو</b> (مثلاً کلیپ اینستاگرام، حداکثر ۲۰ مگابایت)",
     "",
@@ -99,7 +105,7 @@ function buildAudioCaption(artist: string, title: string, quality?: string) {
   return `🎵 <b>${displayArtist}${escapeHtml(title)}</b>${badge}`;
 }
 
-function safeAudioFilename(artist: string, title: string, ext: "mp3" | "m4a" = "mp3") {
+function safeAudioFilename(artist: string, title: string, ext: MusicAudioExtension = "mp3") {
   const raw = artist && artist !== "Unknown Artist" ? `${artist} - ${title}` : title;
   const cleaned = raw
     .replace(/[<>:"/\\|?*\u0000-\u001f]+/g, " ")
@@ -117,8 +123,67 @@ function isHlsPlaylistUrl(url: string): boolean {
   }
 }
 
-function isBogusUpstreamPayload(firstChunk: Uint8Array, contentType: string): boolean {
+export function hasValidAudioSignature(firstChunk: Uint8Array): boolean {
+  // MP4 / M4A container: bytes 4..8 == "ftyp"
+  if (
+    firstChunk.length >= 8 &&
+    firstChunk[4] === 0x66 && // f
+    firstChunk[5] === 0x74 && // t
+    firstChunk[6] === 0x79 && // y
+    firstChunk[7] === 0x70 // p
+  ) {
+    return true;
+  }
+  // OGG / Opus container: bytes 0..4 == "OggS"
+  if (
+    firstChunk.length >= 4 &&
+    firstChunk[0] === 0x4f && // O
+    firstChunk[1] === 0x67 && // g
+    firstChunk[2] === 0x67 && // g
+    firstChunk[3] === 0x53 // S
+  ) {
+    return true;
+  }
+  // WebM / Matroska EBML header: 1A 45 DF A3
+  if (
+    firstChunk.length >= 4 &&
+    firstChunk[0] === 0x1a &&
+    firstChunk[1] === 0x45 &&
+    firstChunk[2] === 0xdf &&
+    firstChunk[3] === 0xa3
+  ) {
+    return true;
+  }
+  // MP3 ID3 tag
+  if (
+    firstChunk.length >= 3 &&
+    firstChunk[0] === 0x49 && // I
+    firstChunk[1] === 0x44 && // D
+    firstChunk[2] === 0x33 // 3
+  ) {
+    return true;
+  }
+  // MPEG / ADTS frame sync (MP3 / AAC)
+  if (firstChunk.length >= 2 && firstChunk[0] === 0xff && (firstChunk[1] & 0xe0) === 0xe0) {
+    return true;
+  }
+  // RIFF/WAV
+  if (
+    firstChunk.length >= 4 &&
+    firstChunk[0] === 0x52 &&
+    firstChunk[1] === 0x49 &&
+    firstChunk[2] === 0x46 &&
+    firstChunk[3] === 0x46
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function isBogusUpstreamPayload(firstChunk: Uint8Array, contentType: string): boolean {
   if (firstChunk.length === 0) return true;
+  if (hasValidAudioSignature(firstChunk)) return false;
+
   if (
     contentType.includes("text/html") ||
     contentType.includes("application/xhtml") ||
@@ -147,11 +212,12 @@ function isBogusUpstreamPayload(firstChunk: Uint8Array, contentType: string): bo
   return false;
 }
 
-function detectAudioContainerExt(
+export function detectAudioContainerExt(
   firstChunk: Uint8Array,
   contentType: string,
-  fallback?: "mp3" | "m4a"
-): "mp3" | "m4a" {
+  fallback?: MusicAudioExtension
+): MusicAudioExtension {
+  // MP4 / M4A: bytes 4..8 == "ftyp"
   if (
     firstChunk.length >= 8 &&
     firstChunk[4] === 0x66 && // f
@@ -159,21 +225,46 @@ function detectAudioContainerExt(
     firstChunk[6] === 0x79 && // y
     firstChunk[7] === 0x70 // p
   ) {
-    return "m4a";
+    return fallback === "mp4" ? "mp4" : "m4a";
   }
+  // OGG: bytes 0..4 == "OggS"
   if (
-    firstChunk.length >= 3 &&
-    firstChunk[0] === 0x49 && // I
-    firstChunk[1] === 0x44 && // D
-    firstChunk[2] === 0x33 // 3
+    firstChunk.length >= 4 &&
+    firstChunk[0] === 0x4f &&
+    firstChunk[1] === 0x67 &&
+    firstChunk[2] === 0x67 &&
+    firstChunk[3] === 0x53
+  ) {
+    return "ogg";
+  }
+  // WebM: bytes 0..4 == 1A 45 DF A3
+  if (
+    firstChunk.length >= 4 &&
+    firstChunk[0] === 0x1a &&
+    firstChunk[1] === 0x45 &&
+    firstChunk[2] === 0xdf &&
+    firstChunk[3] === 0xa3
+  ) {
+    return "webm";
+  }
+  // MP3 ID3 or sync frame
+  if (
+    (firstChunk.length >= 3 &&
+      firstChunk[0] === 0x49 &&
+      firstChunk[1] === 0x44 &&
+      firstChunk[2] === 0x33) ||
+    (firstChunk.length >= 2 && firstChunk[0] === 0xff && (firstChunk[1] & 0xe0) === 0xe0)
   ) {
     return "mp3";
   }
-  if (firstChunk.length >= 2 && firstChunk[0] === 0xff && (firstChunk[1] & 0xe0) === 0xe0) {
-    return "mp3";
+  if (contentType.includes("audio/mp4") || contentType.includes("audio/x-m4a") || contentType.includes("video/mp4")) {
+    return fallback === "mp4" ? "mp4" : "m4a";
   }
-  if (contentType.includes("audio/mp4") || contentType.includes("audio/x-m4a")) {
-    return "m4a";
+  if (contentType.includes("audio/ogg") || contentType.includes("application/ogg")) {
+    return "ogg";
+  }
+  if (contentType.includes("audio/webm") || contentType.includes("video/webm")) {
+    return "webm";
   }
   if (contentType.includes("audio/mpeg") || contentType.includes("audio/mp3")) {
     return "mp3";
@@ -278,9 +369,10 @@ async function streamUrlToTelegramAudio(
 
   if (isHlsPlaylistUrl(mp3Url)) {
     const hlsBuffer = await assembleHlsMp3Buffer(mp3Url, candidate.requestHeaders);
+    const hlsExt = detectAudioContainerExt(hlsBuffer, "audio/mpeg", candidate.fileExtension);
     const hlsFile = new InputFile(
       hlsBuffer,
-      safeAudioFilename(meta.artist, meta.title, "mp3")
+      safeAudioFilename(meta.artist, meta.title, hlsExt)
     );
     return await ctx.replyWithAudio(hlsFile, {
       title: meta.title.slice(0, 64),
@@ -307,6 +399,27 @@ async function streamUrlToTelegramAudio(
   }
 
   const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
+  if (
+    contentType.includes("application/vnd.apple.mpegurl") ||
+    contentType.includes("application/x-mpegurl")
+  ) {
+    const finalPlaylistUrl = response.url && isSafeHttpUrl(response.url) ? response.url : mp3Url;
+    await response.body.cancel().catch(() => {});
+    const hlsBuffer = await assembleHlsMp3Buffer(finalPlaylistUrl, candidate.requestHeaders);
+    const hlsExt = detectAudioContainerExt(hlsBuffer, "audio/mpeg", candidate.fileExtension);
+    const hlsFile = new InputFile(
+      hlsBuffer,
+      safeAudioFilename(meta.artist, meta.title, hlsExt)
+    );
+    return await ctx.replyWithAudio(hlsFile, {
+      title: meta.title.slice(0, 64),
+      performer: meta.artist !== "Unknown Artist" ? meta.artist.slice(0, 64) : undefined,
+      duration: meta.durationSec,
+      caption: meta.caption,
+      parse_mode: "HTML",
+      reply_parameters: { message_id: meta.replyToId },
+    });
+  }
   if (contentType.includes("text/html") || contentType.includes("application/json")) {
     throw new Error(`Upstream returned non-audio (${contentType})`);
   }
@@ -466,9 +579,11 @@ async function deliverMusicResolution(
   }
 
   // resolution.kind === "sourced"
-  const { track, mp3, fallbacks, rawQuery } = resolution;
+  const { mp3, fallbacks, rawQuery } = resolution;
+  let track = resolution.track;
   const candidateQueue: SourcedMp3[] = [mp3, ...(fallbacks ?? [])];
   let lazyFallbacksLoaded = Boolean(fallbacks && fallbacks.length > 0);
+  let secondaryYoutubeLoaded = false;
 
   let sent = null;
   let deliveredSource: SourcedMp3 = mp3;
@@ -498,15 +613,41 @@ async function deliverMusicResolution(
         err instanceof Error ? err.message : "unknown"
       );
 
-      // If primary persian/cobalt link was dead (404/403), lazily load multi-provider fallbacks
+      // If primary persian/cobalt/soundcloud link was dead, lazily load multi-provider & secondary YT fallbacks
       if (!lazyFallbacksLoaded && idx >= candidateQueue.length) {
         lazyFallbacksLoaded = true;
+        if (!track.youtubeUrl) {
+          const ytMatch = await searchYoutubeTrack(
+            `${track.artist !== "Unknown Artist" ? track.artist : ""} ${track.title}`.trim()
+          ).catch(() => null);
+          if (ytMatch) {
+            track = {
+              ...track,
+              youtubeId: ytMatch.youtubeId,
+              youtubeUrl: ytMatch.youtubeUrl,
+              durationSec: track.durationSec ?? ytMatch.durationSec,
+              coverUrl: track.coverUrl ?? ytMatch.coverUrl,
+            };
+          }
+        }
         const extra = await resolveMultiProviderAudio(track, { rawQuery }).catch(() => null);
         if (extra) {
           for (const item of [extra.primary, ...extra.fallbacks]) {
             if (!candidateQueue.some((c) => c.mp3Url === item.mp3Url)) {
               candidateQueue.push(item);
             }
+          }
+        }
+      }
+
+      if (!secondaryYoutubeLoaded && idx >= candidateQueue.length && track.youtubeUrl) {
+        secondaryYoutubeLoaded = true;
+        const secondaryHits = await fetchSecondaryYoutubeMp3(track.youtubeUrl, track.title).catch(
+          () => []
+        );
+        for (const item of secondaryHits) {
+          if (!candidateQueue.some((c) => c.mp3Url === item.mp3Url)) {
+            candidateQueue.push(item);
           }
         }
       }
@@ -620,8 +761,8 @@ export async function handleMusicText(ctx: Context): Promise<void> {
   }
 
   const query = msg.text.trim();
-  if (query.length < 2 || query.length > 400) {
-    await ctx.reply("🎵 لطفاً نام آهنگ، خواننده یا بخش کوتاه‌تری از متن شعر (۲ تا ۴۰۰ نویسه) بفرست.", {
+  if (query.length < 2 || query.length > 600) {
+    await ctx.reply("🎵 لطفاً نام آهنگ، لینک، نام خواننده یا بخش کوتاه‌تری از متن شعر (۲ تا ۶۰۰ نویسه) بفرست.", {
       reply_parameters: { message_id: msg.message_id },
     });
     return;

@@ -32,6 +32,7 @@ await writeFile(
     `export * from ${JSON.stringify(join(root, "lib/music/shazam"))};`,
     `export * from ${JSON.stringify(join(root, "lib/music/cache"))};`,
     `export * from ${JSON.stringify(join(root, "lib/music/pipeline"))};`,
+    `export { detectAudioContainerExt, hasValidAudioSignature, isBogusUpstreamPayload } from ${JSON.stringify(join(root, "lib/music/handler"))};`,
     `export { setDbForTests } from ${JSON.stringify(join(root, "lib/db"))};`,
     `export { setRedisForTests } from ${JSON.stringify(join(root, "lib/rateLimit"))};`,
     `export { Shazam } from "node-shazam";`,
@@ -698,6 +699,423 @@ await test("zero-config multi-provider: استخراج مستقیم MP3 از Sav
   m.setProviderFetchForTests(null);
   m.setRedisForTests(undefined);
   m.setDbForTests(null);
+});
+
+await test("types & links: cleanTrackQuery و تشخیص لینک‌های یوتیوب، اسپاتیفای و ساندکلاد", async () => {
+  assert.equal(
+    m.cleanTrackQuery("Bruno Mars - Topic", "Bruno Mars - 24K Magic (Official Music Video) [HD] ft. Someone Prod. by X"),
+    "Bruno Mars 24K Magic"
+  );
+  assert.equal(
+    m.cleanTrackQuery("Mohsen Yeganeh", "Behet Ghol Midam (Official Audio) [Lyrics] 4K"),
+    "Mohsen Yeganeh Behet Ghol Midam"
+  );
+  assert.equal(
+    m.cleanTrackQuery("WeekndVEVO", "The Weeknd - Blinding Lights (Visualizer)"),
+    "The Weeknd Blinding Lights"
+  );
+
+  // YouTube & YouTube Music
+  const ytMusic = m.parseMusicLink("https://music.youtube.com/watch?v=dQw4w9WgXcQ&list=RDAMVM");
+  assert.deepEqual(ytMusic, {
+    kind: "youtube",
+    videoId: "dQw4w9WgXcQ",
+    url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+    originalUrl: "https://music.youtube.com/watch?v=dQw4w9WgXcQ&list=RDAMVM",
+  });
+  const ytShort = m.parseMusicLink("https://youtu.be/fJ9rUzIMcZQ?t=12");
+  assert.equal(ytShort?.kind, "youtube");
+  assert.equal(ytShort?.videoId, "fJ9rUzIMcZQ");
+  const ytShorts = m.parseMusicLink("https://www.youtube.com/shorts/abcDEF12345");
+  assert.equal(ytShorts?.kind, "youtube");
+  assert.equal(ytShorts?.videoId, "abcDEF12345");
+
+  // Spotify (standard, intl, shortlink)
+  const spStd = m.parseMusicLink("https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT?si=tracking123");
+  assert.equal(spStd?.kind, "spotify");
+  assert.equal(spStd?.trackId, "4cOdK2wGLETKBW3PvgPWqT");
+  const spIntl = m.parseMusicLink("https://open.spotify.com/intl-fa/track/6rqhFgbbKwnb9MLmUQDhG6");
+  assert.equal(spIntl?.kind, "spotify");
+  assert.equal(spIntl?.trackId, "6rqhFgbbKwnb9MLmUQDhG6");
+  const spShort = m.parseMusicLink("https://spotify.link/abcXYZ12");
+  assert.equal(spShort?.kind, "spotify");
+  assert.equal(spShort?.trackId, undefined);
+
+  // SoundCloud (track URL & shortlink; sets/system routes ignored)
+  const scTrack = m.parseMusicLink("https://m.soundcloud.com/daft-punk-official/instant-crush?utm_source=x");
+  assert.equal(scTrack?.kind, "soundcloud");
+  assert.equal(scTrack?.url, "https://soundcloud.com/daft-punk-official/instant-crush");
+  const scShort = m.parseMusicLink("https://on.soundcloud.com/xyz999");
+  assert.equal(scShort?.kind, "soundcloud");
+  assert.equal(m.parseMusicLink("https://soundcloud.com/user/sets/my-playlist"), null);
+  assert.equal(m.parseMusicLink("https://soundcloud.com/discover"), null);
+  assert.equal(m.parseMusicLink("https://example.com/music"), null);
+});
+
+await test("jiosaavn auth & mirrors + soundcloud widget: بدون des-ecb و با ریلکس مدت زمان", async () => {
+  // 1) Official JioSaavn search.getResults -> song.generateAuthToken (bitrate=320) + 45s duration diff tolerance
+  m.setProviderFetchForTests(async (url) => {
+    if (url.includes("search.getResults")) {
+      return new Response(
+        JSON.stringify({
+          results: [
+            {
+              id: "js123",
+              title: "Calm Down",
+              subtitle: "Rema",
+              more_info: {
+                encrypted_media_url: "enc_token_value",
+                duration: "239",
+                "320kbps": "true",
+                singers: "Rema",
+                artistMap: { primary_artists: [{ name: "Rema" }] },
+              },
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    }
+    if (url.includes("song.generateAuthToken")) {
+      return new Response(
+        JSON.stringify({
+          auth_url: "https://aac.saavncdn.com/123/calm_down_320.mp4?Expires=9999",
+          type: "mp4",
+        }),
+        { status: 200 }
+      );
+    }
+    return new Response("not found", { status: 404 });
+  });
+
+  // 280s target vs 239s JioSaavn track => 41s diff (< 60s relaxed window!)
+  const jsAuth = await m.fetchJioSaavnMp3("Rema", "Calm Down (Official Video)", 280);
+  assert.ok(jsAuth);
+  assert.equal(jsAuth.source, "jiosaavn");
+  assert.equal(jsAuth.fileExtension, "m4a");
+  assert.equal(jsAuth.qualityLabel, "320kbps");
+  assert.ok(jsAuth.mp3Url.includes("calm_down_320.mp4"));
+
+  // 2) Fallback to saavn.dev mirror when official JioSaavn fails
+  m.setProviderFetchForTests(async (url) => {
+    if (url.startsWith("https://saavn.dev/api/search/songs")) {
+      return new Response(
+        JSON.stringify({
+          data: {
+            results: [
+              {
+                name: "Levitating",
+                duration: 203,
+                artists: { primary: [{ name: "Dua Lipa" }] },
+                downloadUrl: [
+                  { quality: "160kbps", url: "https://aac.saavncdn.com/lev_160.mp4" },
+                  { quality: "320kbps", url: "https://aac.saavncdn.com/lev_320.mp4" },
+                ],
+              },
+            ],
+          },
+        }),
+        { status: 200 }
+      );
+    }
+    return new Response("down", { status: 503 });
+  });
+
+  const jsMirror = await m.fetchJioSaavnMp3("Dua Lipa", "Levitating [Lyrics]", undefined);
+  assert.ok(jsMirror);
+  assert.equal(jsMirror.mp3Url, "https://aac.saavncdn.com/lev_320.mp4");
+  assert.equal(jsMirror.qualityLabel, "320kbps");
+
+  // 3) SoundCloud lightweight widget client_id scraping when m.soundcloud.com is blocked
+  m.setProviderFetchForTests(async (url) => {
+    if (url === "https://m.soundcloud.com") return new Response("blocked", { status: 403 });
+    if (url.startsWith("https://w.soundcloud.com/player/")) {
+      return new Response(
+        `<script src="https://widget.sndcdn.com/widget-abc.js"></script>`,
+        { status: 200 }
+      );
+    }
+    if (url === "https://widget.sndcdn.com/widget-abc.js") {
+      return new Response(`var cfg={client_id:"WidgetClientId1234567890abcd"};`, { status: 200 });
+    }
+    if (url.startsWith("https://api-v2.soundcloud.com/search/tracks") && url.includes("WidgetClientId1234567890abcd")) {
+      return new Response(
+        JSON.stringify({
+          collection: [
+            {
+              id: 501,
+              title: "Nightcall",
+              duration: 258_000,
+              full_duration: 258_000,
+              policy: "ALLOW",
+              streamable: true,
+              user: { username: "Kavinsky" },
+              media: {
+                transcodings: [
+                  {
+                    url: "https://api-v2.soundcloud.com/media/sc_widget_hls",
+                    format: { protocol: "hls", mime_type: "audio/mpeg" },
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    }
+    if (url.startsWith("https://api-v2.soundcloud.com/media/sc_widget_hls")) {
+      return new Response(JSON.stringify({ url: "https://cf-hls-media.sndcdn.com/nightcall.m3u8" }), { status: 200 });
+    }
+    return new Response("not found", { status: 404 });
+  });
+
+  const scWidgetRes = await m.fetchSoundCloudMp3("Kavinsky", "Nightcall (Official Audio)", 258);
+  assert.ok(scWidgetRes);
+  assert.equal(scWidgetRes.source, "soundcloud");
+  assert.equal(scWidgetRes.mp3Url, "https://cf-hls-media.sndcdn.com/nightcall.m3u8");
+  assert.equal(scWidgetRes.preferStreamUpload, true);
+  m.setProviderFetchForTests(null);
+});
+
+await test("youtube extractors: OceanSaver (poll 10x), CnvMP3 و Piped audioStreams", async () => {
+  m.setOceanSaverPollDelayForTests(0);
+  let pollCount = 0;
+
+  // 1) OceanSaver polling up to success === 1 after 4 pending polls
+  m.setProviderFetchForTests(async (url) => {
+    if (url.startsWith("https://p.oceansaver.in/ajax/download.php")) {
+      return new Response(JSON.stringify({ success: true, id: "os_job_99" }), { status: 200 });
+    }
+    if (url.startsWith("https://p.oceansaver.in/ajax/progress.php?id=os_job_99")) {
+      pollCount++;
+      if (pollCount < 4) {
+        return new Response(JSON.stringify({ success: 0, progress: pollCount * 250 }), { status: 200 });
+      }
+      return new Response(
+        JSON.stringify({ success: 1, download_url: "https://cdn.oceansaver.example/audio-os.mp3" }),
+        { status: 200 }
+      );
+    }
+    return new Response("not found", { status: 404 });
+  });
+
+  const osHit = await m.fetchOceanSaverMp3("https://www.youtube.com/watch?v=dQw4w9WgXcQ", "Test Track");
+  assert.ok(osHit);
+  assert.equal(osHit.source, "youtube-converter");
+  assert.equal(pollCount, 4);
+  assert.equal(osHit.mp3Url, "https://cdn.oceansaver.example/audio-os.mp3");
+
+  // 2) CnvMP3 check_database -> download_video_ucep.php
+  m.setProviderFetchForTests(async (url) => {
+    if (url === "https://cnvmp3.com/check_database.php") {
+      return new Response(JSON.stringify({ success: false }), { status: 200 });
+    }
+    if (url === "https://cnvmp3.com/download_video_ucep.php") {
+      return new Response(
+        JSON.stringify({ success: true, download_link: "https://dl.cnvmp3.com/files/dQw4w9WgXcQ.mp3" }),
+        { status: 200 }
+      );
+    }
+    return new Response("not found", { status: 404 });
+  });
+
+  const cnvHit = await m.fetchCnvMp3("https://www.youtube.com/watch?v=dQw4w9WgXcQ", "Test Track");
+  assert.ok(cnvHit);
+  assert.equal(cnvHit.source, "cnvmp3");
+  assert.equal(cnvHit.mp3Url, "https://dl.cnvmp3.com/files/dQw4w9WgXcQ.mp3");
+
+  // 3) Piped prefers audio/mp4 (m4a) over opus/webm at best bitrate
+  m.setProviderFetchForTests(async (url) => {
+    if (url === "https://pipedapi.kavin.rocks/streams/dQw4w9WgXcQ") {
+      return new Response(
+        JSON.stringify({
+          title: "Never Gonna Give You Up",
+          duration: 213,
+          audioStreams: [
+            { url: "https://piped-proxy.example/opus.webm", mimeType: "audio/webm", bitrate: 160000 },
+            { url: "https://piped-proxy.example/aac-low.m4a", mimeType: "audio/mp4", bitrate: 48000 },
+            { url: "https://piped-proxy.example/aac-hq.m4a", mimeType: "audio/mp4", bitrate: 130000 },
+          ],
+        }),
+        { status: 200 }
+      );
+    }
+    return new Response("not found", { status: 404 });
+  });
+
+  const pipedHit = await m.fetchPipedAudio("https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+  assert.ok(pipedHit);
+  assert.equal(pipedHit.source, "piped");
+  assert.equal(pipedHit.fileExtension, "m4a");
+  assert.equal(pipedHit.mp3Url, "https://piped-proxy.example/aac-hq.m4a");
+  assert.equal(pipedHit.preferStreamUpload, true);
+
+  m.setOceanSaverPollDelayForTests(null);
+  m.setProviderFetchForTests(null);
+});
+
+await test("link inputs pipeline: لینک‌های YouTube Music، Spotify و SoundCloud", async () => {
+  const redis = createMockRedis();
+  const db = createMockDb();
+  m.setRedisForTests(redis);
+  m.setDbForTests(db);
+  m.setCobaltFetchForTests(null);
+
+  // 1) YouTube Music URL -> oembed + Piped audio stream
+  m.setProviderFetchForTests(async (url) => {
+    if (url.startsWith("https://www.youtube.com/oembed")) {
+      return new Response(
+        JSON.stringify({
+          title: "Coldplay - Paradise (Official Video)",
+          author_name: "Coldplay",
+          thumbnail_url: "https://i.ytimg.com/vi/1G4isv_Fylg/hqdefault.jpg",
+        }),
+        { status: 200 }
+      );
+    }
+    if (url === "https://pipedapi.kavin.rocks/streams/1G4isv_Fylg") {
+      return new Response(
+        JSON.stringify({
+          duration: 278,
+          audioStreams: [
+            { url: "https://piped.example/paradise.m4a", mimeType: "audio/mp4", bitrate: 128000 },
+          ],
+        }),
+        { status: 200 }
+      );
+    }
+    return new Response("not found", { status: 404 });
+  });
+
+  const ytLinkRes = await m.resolveMusicFromText("https://music.youtube.com/watch?v=1G4isv_Fylg&feature=share");
+  assert.equal(ytLinkRes.kind, "sourced");
+  assert.equal(ytLinkRes.track.artist, "Coldplay");
+  assert.equal(ytLinkRes.track.title, "Paradise");
+  assert.equal(ytLinkRes.mp3.source, "piped");
+  assert.equal(ytLinkRes.mp3.mp3Url, "https://piped.example/paradise.m4a");
+
+  // 2) Spotify Track URL -> oembed + embed/track -> YouTube -> CnvMP3
+  m.setYoutubeSearchForTests(async (q) => {
+    assert.ok(q.includes("Blinding Lights"));
+    return [
+      {
+        id: "4NRXx6U8ABQ",
+        title: "The Weeknd - Blinding Lights",
+        url: "https://www.youtube.com/watch?v=4NRXx6U8ABQ",
+        duration: 200_000,
+        live: false,
+        shorts: false,
+        views: 5_000_000,
+        channel: { name: "The Weeknd", verified: true },
+      },
+    ];
+  });
+  m.setProviderFetchForTests(async (url) => {
+    if (url.startsWith("https://open.spotify.com/oembed")) {
+      return new Response(
+        JSON.stringify({
+          title: "Blinding Lights",
+          thumbnail_url: "https://i.scdn.co/image/blinding",
+        }),
+        { status: 200 }
+      );
+    }
+    if (url === "https://open.spotify.com/embed/track/0VjIjW4GlUZAMYd2vXMi3b") {
+      return new Response(
+        `<html><title>Blinding Lights - song and lyrics by The Weeknd | Spotify</title><script>{"duration":200040}</script></html>`,
+        { status: 200 }
+      );
+    }
+    if (url === "https://cnvmp3.com/check_database.php") {
+      return new Response(
+        JSON.stringify({ success: true, data: { download_link: "https://cnvmp3.com/dl/blinding.mp3" } }),
+        { status: 200 }
+      );
+    }
+    return new Response("not found", { status: 404 });
+  });
+
+  const spotifyRes = await m.resolveMusicFromText("https://open.spotify.com/intl-de/track/0VjIjW4GlUZAMYd2vXMi3b?si=1234");
+  assert.equal(spotifyRes.kind, "sourced");
+  assert.equal(spotifyRes.track.artist, "The Weeknd");
+  assert.equal(spotifyRes.track.title, "Blinding Lights");
+  assert.equal(spotifyRes.mp3.source, "cnvmp3");
+  assert.equal(spotifyRes.mp3.mp3Url, "https://cnvmp3.com/dl/blinding.mp3");
+
+  // 3) SoundCloud Direct Track URL -> api-v2/resolve -> progressive MP3
+  m.setProviderFetchForTests(async (url) => {
+    if (url === "https://m.soundcloud.com") {
+      return new Response('{"clientId":"scResolveClient1234567890"}', { status: 200 });
+    }
+    if (url.startsWith("https://api-v2.soundcloud.com/resolve")) {
+      return new Response(
+        JSON.stringify({
+          kind: "track",
+          id: 901,
+          title: "Starboy",
+          duration: 230_000,
+          full_duration: 230_000,
+          policy: "ALLOW",
+          streamable: true,
+          permalink_url: "https://soundcloud.com/theweeknd/starboy",
+          user: { username: "The Weeknd" },
+          media: {
+            transcodings: [
+              {
+                url: "https://api-v2.soundcloud.com/media/starboy_prog",
+                format: { protocol: "progressive", mime_type: "audio/mpeg" },
+              },
+            ],
+          },
+        }),
+        { status: 200 }
+      );
+    }
+    if (url.startsWith("https://api-v2.soundcloud.com/media/starboy_prog")) {
+      return new Response(JSON.stringify({ url: "https://cf-media.sndcdn.com/starboy.mp3" }), { status: 200 });
+    }
+    return new Response("not found", { status: 404 });
+  });
+
+  const scLinkRes = await m.resolveMusicFromText("https://soundcloud.com/theweeknd/starboy?ref=clipboard");
+  assert.equal(scLinkRes.kind, "sourced");
+  assert.equal(scLinkRes.track.artist, "The Weeknd");
+  assert.equal(scLinkRes.track.title, "Starboy");
+  assert.equal(scLinkRes.mp3.source, "soundcloud");
+  assert.equal(scLinkRes.mp3.mp3Url, "https://cf-media.sndcdn.com/starboy.mp3");
+
+  m.setYoutubeSearchForTests(null);
+  m.setProviderFetchForTests(null);
+  m.setRedisForTests(undefined);
+  m.setDbForTests(null);
+});
+
+await test("audio container signatures: پذیرش mp3, m4a (ftyp), mp4, ogg (OggS), webm و رد HTML", async () => {
+  const m4aBytes = Uint8Array.from([0x00, 0x00, 0x00, 0x20, 0x66, 0x74, 0x79, 0x70, 0x4d, 0x34, 0x41, 0x20]); // ftypM4A
+  const oggBytes = Uint8Array.from([0x4f, 0x67, 0x67, 0x53, 0x00, 0x02]); // OggS
+  const webmBytes = Uint8Array.from([0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42]); // EBML
+  const mp3Bytes = Uint8Array.from([0x49, 0x44, 0x33, 0x03, 0x00, 0x00]); // ID3
+  const htmlBytes = Buffer.from("<!DOCTYPE html><html><body>Error</body></html>", "utf8");
+
+  assert.equal(m.hasValidAudioSignature(m4aBytes), true);
+  assert.equal(m.isBogusUpstreamPayload(m4aBytes, "application/octet-stream"), false);
+  assert.equal(m.detectAudioContainerExt(m4aBytes, "application/octet-stream"), "m4a");
+  assert.equal(m.detectAudioContainerExt(m4aBytes, "audio/mp4", "mp4"), "mp4");
+
+  assert.equal(m.hasValidAudioSignature(oggBytes), true);
+  assert.equal(m.isBogusUpstreamPayload(oggBytes, "audio/ogg"), false);
+  assert.equal(m.detectAudioContainerExt(oggBytes, "application/octet-stream"), "ogg");
+
+  assert.equal(m.hasValidAudioSignature(webmBytes), true);
+  assert.equal(m.isBogusUpstreamPayload(webmBytes, "audio/webm"), false);
+  assert.equal(m.detectAudioContainerExt(webmBytes, "application/octet-stream"), "webm");
+
+  assert.equal(m.hasValidAudioSignature(mp3Bytes), true);
+  assert.equal(m.detectAudioContainerExt(mp3Bytes, "audio/mpeg"), "mp3");
+
+  assert.equal(m.hasValidAudioSignature(htmlBytes), false);
+  assert.equal(m.isBogusUpstreamPayload(htmlBytes, "text/html"), true);
 });
 } finally {
   rmSync(dir, { recursive: true, force: true });

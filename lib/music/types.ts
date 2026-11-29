@@ -13,8 +13,17 @@ export type MusicAudioSource =
   | "savetube"
   | "soundcloud"
   | "jiosaavn"
+  | "piped"
+  | "cnvmp3"
   | "youtube-converter"
   | "youtube-direct";
+
+export type MusicAudioExtension = "mp3" | "m4a" | "mp4" | "ogg" | "webm";
+
+export type ParsedMusicLink =
+  | { kind: "youtube"; url: string; originalUrl: string; videoId: string }
+  | { kind: "spotify"; url: string; originalUrl: string; trackId?: string }
+  | { kind: "soundcloud"; url: string; originalUrl: string; isShortLink: boolean };
 
 export interface IdentifiedTrack {
   title: string;
@@ -37,7 +46,7 @@ export interface SourcedMp3 {
   coverUrl?: string;
   durationSec?: number;
   requestHeaders?: Record<string, string>;
-  fileExtension?: "mp3" | "m4a";
+  fileExtension?: MusicAudioExtension;
   preferStreamUpload?: boolean;
 }
 
@@ -371,4 +380,180 @@ export function isSafeHttpUrl(rawUrl: string | null | undefined): rawUrl is stri
   }
   if (isPrivateIpAddress(host)) return false;
   return true;
+}
+
+export function cleanTrackQuery(artist: string, title = ""): string {
+  const cleanPart = (raw: string, isArtist = false) => {
+    let text = normalizeMusicText(raw);
+    if (!text) return "";
+
+    // Remove all bracketed / parenthesized / curly segments such as (Official Video), [Lyrics], (Visualizer)
+    text = text.replace(/\([^)]*\)/g, " ").replace(/\[[^\]]*\]/g, " ").replace(/\{[^}]*\}/g, " ");
+
+    // Remove YouTube auto-channel suffixes
+    text = text.replace(/\s*-\s*Topic\b/gi, " ").replace(/\s*VEVO$/i, "");
+    if (isArtist) {
+      text = text.replace(/Official$/i, "").replace(/\bOfficial\b/gi, " ");
+    }
+
+    // Remove featuring / producer suffixes and stray quality markers
+    text = text
+      .replace(/(?:^|\s)(?:ft\.?|feat\.?|featuring)\s+[^|–—-]+/gi, " ")
+      .replace(/(?:^|\s)prod\.?\s*by\s+[^|–—-]+/gi, " ")
+      .replace(
+        /\b(?:official\s+(?:music\s+)?video|official\s+audio|official\s+visualizer|lyric\s+video|lyrics?|visualizer|audio\s+only|full\s+hd|4k|8k|hd|hq|uhd)\b/gi,
+        " "
+      );
+
+    return text
+      .replace(/\s*[-–—|]+\s*$/g, "")
+      .replace(/^\s*[-–—|]+\s*/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+  };
+
+  const rawArtist = artist && artist !== "Unknown Artist" ? cleanPart(artist, true) : "";
+  const rawTitle = cleanPart(title, false);
+
+  if (rawArtist && rawTitle) {
+    const artistLower = rawArtist.toLowerCase();
+    const titleLower = rawTitle.toLowerCase();
+    const escapedArtist = artistLower.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const titleIncludesArtist = new RegExp(`(?:^|\\b)${escapedArtist}(?:\\b|$)`).test(titleLower);
+    if (
+      titleLower === artistLower ||
+      titleLower.startsWith(`${artistLower} `) ||
+      titleLower.startsWith(`${artistLower}-`) ||
+      titleLower.startsWith(`${artistLower} -`) ||
+      (titleIncludesArtist && /\s[-–—]\s/.test(rawTitle))
+    ) {
+      return rawTitle.replace(/\s*[-–—]\s*/g, " ").replace(/\s+/g, " ").trim();
+    }
+    return `${rawArtist} ${rawTitle}`.replace(/\s+/g, " ").trim();
+  }
+  return (rawTitle || rawArtist).replace(/\s*[-–—]\s*/g, " ").replace(/\s+/g, " ").trim();
+}
+
+export function extractYoutubeVideoId(rawUrl?: string | null): string | null {
+  if (!rawUrl) return null;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, "").replace(/^m\./, "");
+    if (host === "youtu.be") {
+      const id = parsed.pathname.split("/").filter(Boolean)[0];
+      return id && /^[A-Za-z0-9_-]{11}$/.test(id) ? id : null;
+    }
+    if (host === "youtube.com" || host === "music.youtube.com" || host.endsWith(".youtube.com")) {
+      const v = parsed.searchParams.get("v");
+      if (v && /^[A-Za-z0-9_-]{11}$/.test(v)) return v;
+      const parts = parsed.pathname.split("/").filter(Boolean);
+      const markerIdx = parts.findIndex((p) => ["shorts", "embed", "live", "v"].includes(p));
+      if (markerIdx >= 0 && parts[markerIdx + 1] && /^[A-Za-z0-9_-]{11}$/.test(parts[markerIdx + 1])) {
+        return parts[markerIdx + 1];
+      }
+    }
+  } catch {
+    // ignore invalid URL
+  }
+  const regexMatch = rawUrl.match(/(?:youtu\.be\/|[?&]v=|shorts\/|embed\/|live\/)([A-Za-z0-9_-]{11})/);
+  return regexMatch?.[1] ?? null;
+}
+
+export function parseMusicLink(input: string): ParsedMusicLink | null {
+  if (!input || typeof input !== "string") return null;
+  const match = input.match(/https?:\/\/[^\s<>"'`]+/i);
+  if (!match) return null;
+
+  const rawUrl = match[0].replace(/[),.;!?]+$/, "");
+  if (!isSafeHttpUrl(rawUrl)) return null;
+
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return null;
+  }
+
+  const host = parsed.hostname.toLowerCase().replace(/^www\./, "").replace(/^m\./, "");
+
+  // 1) YouTube & YouTube Music
+  if (
+    host === "youtu.be" ||
+    host === "youtube.com" ||
+    host === "music.youtube.com" ||
+    host.endsWith(".youtube.com")
+  ) {
+    const videoId = extractYoutubeVideoId(rawUrl);
+    if (!videoId) return null;
+    return {
+      kind: "youtube",
+      url: `https://www.youtube.com/watch?v=${videoId}`,
+      originalUrl: rawUrl,
+      videoId,
+    };
+  }
+
+  // 2) Spotify (open.spotify.com/track/..., /intl-xx/track/..., spotify.link/..., spoti.fi/...)
+  if (host === "open.spotify.com") {
+    const trackMatch = parsed.pathname.match(/^\/(?:intl-[a-z0-9-]+\/)?track\/([A-Za-z0-9]{22})(?:\/|$)/i);
+    if (!trackMatch) return null;
+    const trackId = trackMatch[1];
+    return {
+      kind: "spotify",
+      url: `https://open.spotify.com/track/${trackId}`,
+      originalUrl: rawUrl,
+      trackId,
+    };
+  }
+  if (host === "spotify.link" || host === "spoti.fi") {
+    const segs = parsed.pathname.split("/").filter(Boolean);
+    if (segs.length === 0) return null;
+    return {
+      kind: "spotify",
+      url: rawUrl,
+      originalUrl: rawUrl,
+    };
+  }
+
+  // 3) SoundCloud (soundcloud.com/<artist>/<track>, on.soundcloud.com/..., snd.sc/...)
+  if (host === "on.soundcloud.com" || host === "snd.sc") {
+    const segs = parsed.pathname.split("/").filter(Boolean);
+    if (segs.length === 0) return null;
+    return {
+      kind: "soundcloud",
+      url: rawUrl,
+      originalUrl: rawUrl,
+      isShortLink: true,
+    };
+  }
+  if (host === "soundcloud.com") {
+    const segs = parsed.pathname.split("/").filter(Boolean);
+    const nonTrackRoots = new Set([
+      "discover",
+      "search",
+      "stream",
+      "charts",
+      "upload",
+      "you",
+      "settings",
+      "stations",
+      "people",
+      "tags",
+    ]);
+    if (
+      segs.length >= 2 &&
+      !nonTrackRoots.has(segs[0].toLowerCase()) &&
+      segs[1].toLowerCase() !== "sets"
+    ) {
+      const cleanUrl = `https://soundcloud.com/${segs[0]}/${segs[1]}`;
+      return {
+        kind: "soundcloud",
+        url: cleanUrl,
+        originalUrl: rawUrl,
+        isShortLink: false,
+      };
+    }
+  }
+
+  return null;
 }
