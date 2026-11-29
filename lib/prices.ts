@@ -265,7 +265,7 @@ export function formatPrices(s: Snapshot, updatedAt?: Date) {
 
   out.push(
     "",
-    "<blockquote>🔍 اسم یا نماد هر ارز رو بفرست؛ قیمت، نمودار و جزئیاتش میاد</blockquote>"
+    "<blockquote>🔍 اسم یا نماد هر ارز رو بفرست؛ قیمت، نمودار و جزئیاتش برات میفرستم</blockquote>"
   );
   return out.join("\n");
 }
