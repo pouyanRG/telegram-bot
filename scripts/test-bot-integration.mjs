@@ -70,7 +70,11 @@ const server = createServer((req, res) => {
       return;
     }
     if (method === "sendAudio") {
-      if (globalThis.__failAudioOnce && body && body.audio === globalThis.__failAudioOnce) {
+      if (
+        globalThis.__failAudioOnce &&
+        ((body && body.audio === globalThis.__failAudioOnce) ||
+          (typeof body === "string" && body.includes(globalThis.__failAudioOnce)))
+      ) {
         globalThis.__failAudioOnce = null;
         res.statusCode = 400;
         res.end(
@@ -147,6 +151,25 @@ const autoFetch = (input, init) => {
       new Response(ftypM4a, {
         status: 200,
         headers: { "content-type": "audio/mp4", "content-length": String(ftypM4a.length) },
+      })
+    );
+  }
+  if (url === "https://cdn.example/album-cover.jpg") {
+    return Promise.resolve(
+      new Response(Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]), {
+        status: 200,
+        headers: { "content-type": "image/jpeg" },
+      })
+    );
+  }
+  if (url === "https://cdn.example/broken-cover.jpg") {
+    return Promise.resolve(new Response("not found", { status: 404 }));
+  }
+  if (url === "https://piped.example/opus-track.webm") {
+    return Promise.resolve(
+      new Response(Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42]), {
+        status: 200,
+        headers: { "content-type": "audio/webm" },
       })
     );
   }
@@ -407,6 +430,7 @@ await writeFile(
     `export { setCobaltFetchForTests } from ${JSON.stringify(join(root, "lib/music/cobalt"))};`,
     `export { setProviderFetchForTests } from ${JSON.stringify(join(root, "lib/music/providers"))};`,
     `export { setShazamFactoryForTests } from ${JSON.stringify(join(root, "lib/music/shazam"))};`,
+    `export { setHandlerFfmpegForTests } from ${JSON.stringify(join(root, "lib/music/handler"))};`,
   ].join("\n") + "\n",
   "utf8"
 );
@@ -707,6 +731,7 @@ const {
   setCobaltFetchForTests,
   setProviderFetchForTests,
   setShazamFactoryForTests,
+  setHandlerFfmpegForTests,
 } = await import("file://" + out);
 
 // ---------- ابزار سناریو ----------
@@ -1133,10 +1158,53 @@ await test("موتور موزیک و شزم: جستجوی متنی + کش file_i
   assert.equal(spotifyAudios.length, 2, "باید پس از خطای 400 URL مستقیم، استریم .m4a ارسال شود");
   assert.ok(String(spotifyAudios[1].body || "").includes(".m4a"), "استریم M4A دارای امضای ftyp باید با پسوند .m4a آپلود شود");
 
-  // ارسال مجدد همان لینک باید از کش file_id سرویس شود
+  // ارسال مجدد همان لینک باید بدون نیاز به Redis، از کش alias در دیتابیس و کش file_id سرویس شود
+  let spotifyNetworkCallsOnRepeat = 0;
+  setProviderFetchForTests(async () => {
+    spotifyNetworkCallsOnRepeat++;
+    return new Response("should not be called", { status: 500 });
+  });
   const spotifyCachedBatch = await run(msg(musicUser, "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT?si=tracking999"));
   const spotifyCachedAudio = spotifyCachedBatch.find((c) => c.method === "sendAudio");
   assert.ok(spotifyCachedAudio && String(spotifyCachedAudio.body.audio || "").startsWith("tg_audio_stream_"));
+  assert.equal(spotifyNetworkCallsOnRepeat, 0, "تکرار لینک Spotify باید بدون درخواست بیرونی از کش DB alias سرویس شود");
+  setProviderFetchForTests(null);
+
+  // ۶.۸) تست کاور آلبوم (thumbnail) + تبدیل خودکار webm -> m4a با ffmpeg
+  setYoutubeSearchForTests(async () => [
+    {
+      id: "piped_webm1",
+      title: "Daft Punk - Voyager",
+      url: "https://www.youtube.com/watch?v=piped_webm1",
+      duration: 227_000,
+      live: false,
+      shorts: false,
+      views: 500_000,
+      channel: { name: "Daft Punk", verified: true },
+      thumbnail: { url: "https://cdn.example/album-cover.jpg" },
+    },
+  ]);
+  setProviderFetchForTests(async (url) => {
+    if (url === "https://pipedapi.kavin.rocks/streams/piped_webm1") {
+      return new Response(
+        JSON.stringify({
+          duration: 227,
+          audioStreams: [{ url: "https://piped.example/opus-track.webm", mimeType: "audio/webm", bitrate: 160000 }],
+        }),
+        { status: 200 }
+      );
+    }
+    return new Response("not found", { status: 404 });
+  });
+  setHandlerFfmpegForTests(async (args) => {
+    await writeFile(args[args.length - 1], Buffer.from([0x00, 0x00, 0x00, 0x20, 0x66, 0x74, 0x79, 0x70]));
+  });
+  const webmCoverBatch = await run(msg(musicUser, "Daft Punk Voyager"));
+  const webmCoverAudio = webmCoverBatch.find((c) => c.method === "sendAudio");
+  assert.ok(webmCoverAudio, "فایل webm باید با موفقیت ارسال شود");
+  assert.ok(String(webmCoverAudio.body || "").includes(".m4a"), "استریم webm باید به .m4a تبدیل و آپلود شود");
+  assert.ok(String(webmCoverAudio.body || "").includes("cover.jpg"), "کاور آلبوم باید به‌عنوان thumbnail آپلود شود");
+  setHandlerFfmpegForTests(null);
   setProviderFetchForTests(null);
 
   // ۷) غیرفعال‌کردن قابلیت music در تنظیمات و خروج به منوی اصلی

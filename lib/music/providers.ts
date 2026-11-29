@@ -1,4 +1,5 @@
 import { createDecipheriv } from "node:crypto";
+import { getRedis } from "../rateLimit";
 import {
   buildTrackCacheKey,
   cleanMediaTitle,
@@ -32,10 +33,8 @@ let _oceanSaverPollDelayMs = 1_500;
 /** فقط برای تست‌های خودکار */
 export function setProviderFetchForTests(fn: FetchLike | null) {
   _providerFetchOverride = fn;
-  if (!fn) {
-    _scClientId = null;
-    _scClientIdExpiresAt = 0;
-  }
+  _scClientId = null;
+  _scClientIdExpiresAt = 0;
 }
 
 /** فقط برای تست‌های خودکار */
@@ -244,6 +243,8 @@ export async function fetchSaveTubeMp3(youtubeUrl: string): Promise<SourcedMp3 |
 let _scClientId: string | null = null;
 let _scClientIdExpiresAt = 0;
 const SC_CLIENT_ID_TTL_MS = 30 * 60 * 1000;
+const SC_CLIENT_ID_REDIS_KEY = "music:sc:client_id";
+const SC_CLIENT_ID_REDIS_TTL_SEC = 6 * 60 * 60; // 6 hours (21600s)
 const SC_WIDGET_PLAYER_URL =
   "https://w.soundcloud.com/player/?url=https%3A//api.soundcloud.com/tracks/293";
 
@@ -259,14 +260,41 @@ async function resolveSoundCloudClientId(forceRefresh = false): Promise<string |
   const envId = process.env.SOUNDCLOUD_CLIENT_ID?.trim();
   if (envId && /^[A-Za-z0-9]{16,64}$/.test(envId)) return envId;
 
-  if (!forceRefresh && _scClientId && Date.now() < _scClientIdExpiresAt) {
-    return _scClientId;
+  const redis = getRedis();
+
+  if (forceRefresh) {
+    _scClientId = null;
+    _scClientIdExpiresAt = 0;
+    if (redis) {
+      await redis.del(SC_CLIENT_ID_REDIS_KEY).catch(() => {});
+    }
+  } else {
+    if (_scClientId && Date.now() < _scClientIdExpiresAt) {
+      return _scClientId;
+    }
+    if (redis) {
+      try {
+        const cached = await redis.get<string>(SC_CLIENT_ID_REDIS_KEY);
+        if (typeof cached === "string" && /^[A-Za-z0-9]{16,64}$/.test(cached)) {
+          _scClientId = cached;
+          _scClientIdExpiresAt = Date.now() + SC_CLIENT_ID_TTL_MS;
+          return cached;
+        }
+      } catch {
+        // Continue to scrape if Redis read fails
+      }
+    }
   }
 
   const doFetch = getFetch();
-  const cacheAndReturn = (cid: string) => {
+  const cacheAndReturn = async (cid: string) => {
     _scClientId = cid;
     _scClientIdExpiresAt = Date.now() + SC_CLIENT_ID_TTL_MS;
+    if (redis) {
+      await redis
+        .set(SC_CLIENT_ID_REDIS_KEY, cid, { ex: SC_CLIENT_ID_REDIS_TTL_SEC })
+        .catch(() => {});
+    }
     return cid;
   };
 
@@ -279,7 +307,7 @@ async function resolveSoundCloudClientId(forceRefresh = false): Promise<string |
     });
     if (mobRes.ok) {
       const cid = matchSoundCloudClientId(await mobRes.text());
-      if (cid) return cacheAndReturn(cid);
+      if (cid) return await cacheAndReturn(cid);
     }
   } catch {
     // Fallback to lightweight widget player page
@@ -295,7 +323,7 @@ async function resolveSoundCloudClientId(forceRefresh = false): Promise<string |
     if (widgetRes.ok) {
       const html = await widgetRes.text();
       const inlineCid = matchSoundCloudClientId(html);
-      if (inlineCid) return cacheAndReturn(inlineCid);
+      if (inlineCid) return await cacheAndReturn(inlineCid);
 
       const widgetScripts = [
         ...html.matchAll(/src="(https:\/\/(?:w\.soundcloud\.com|widget\.sndcdn\.com)\/[^"]+\.js)"/g),
@@ -308,7 +336,7 @@ async function resolveSoundCloudClientId(forceRefresh = false): Promise<string |
         });
         if (!jsRes.ok) continue;
         const cid = matchSoundCloudClientId(await jsRes.text());
-        if (cid) return cacheAndReturn(cid);
+        if (cid) return await cacheAndReturn(cid);
       }
     }
   } catch {
@@ -335,7 +363,7 @@ async function resolveSoundCloudClientId(forceRefresh = false): Promise<string |
         });
         if (!jsRes.ok) continue;
         const cid = matchSoundCloudClientId(await jsRes.text());
-        if (cid) return cacheAndReturn(cid);
+        if (cid) return await cacheAndReturn(cid);
       }
     }
   } catch {
@@ -1774,19 +1802,33 @@ export async function resolveSoundCloudLinkTrack(
   }
 
   // 1) Try official api-v2/resolve to grab exact track metadata + stream immediately
-  const clientId = await resolveSoundCloudClientId(false);
+  let clientId = await resolveSoundCloudClientId(false);
   if (clientId) {
     try {
-      const resolveUrl = `https://api-v2.soundcloud.com/resolve?url=${encodeURIComponent(targetUrl)}&client_id=${encodeURIComponent(clientId)}`;
-      const res = await doFetch(resolveUrl, {
-        headers: {
-          Origin: "https://soundcloud.com",
-          Referer: "https://soundcloud.com/",
-          "User-Agent": BROWSER_UA,
-          Accept: "application/json",
-        },
+      const buildResolveUrl = (cid: string) =>
+        `https://api-v2.soundcloud.com/resolve?url=${encodeURIComponent(targetUrl)}&client_id=${encodeURIComponent(cid)}`;
+
+      const headers = {
+        Origin: "https://soundcloud.com",
+        Referer: "https://soundcloud.com/",
+        "User-Agent": BROWSER_UA,
+        Accept: "application/json",
+      };
+
+      let res = await doFetch(buildResolveUrl(clientId), {
+        headers,
         signal: AbortSignal.timeout(5_500),
       });
+      if ((res.status === 401 || res.status === 403) && !process.env.SOUNDCLOUD_CLIENT_ID) {
+        const refreshed = await resolveSoundCloudClientId(true);
+        if (refreshed && refreshed !== clientId) {
+          clientId = refreshed;
+          res = await doFetch(buildResolveUrl(clientId), {
+            headers,
+            signal: AbortSignal.timeout(5_500),
+          });
+        }
+      }
       if (res.ok) {
         const item = (await res.json()) as SoundCloudTrackItem;
         if (item && item.kind === "track" && item.title) {

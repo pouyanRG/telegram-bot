@@ -42,8 +42,12 @@ async function housekeeping() {
            or (key like 'admin_input:%' and updated_at < now() - interval '1 day')
            or (key like 'admin_search:%' and updated_at < now() - interval '7 days')
            or (key like 'media_conversion:%' and updated_at < now() - interval '10 minutes')
+           or (key like 'music_q:%' and updated_at < now() - interval '30 days')
            or key like 'report:%'
            or (key like 'coin:%' and updated_at < now() - interval '1 day')`,
+    sql`delete from music_cache
+        where created_at < now() - interval '90 days'
+          and hit_count <= 1`,
     sql`delete from quotas where day < to_char(now() - interval '30 days', 'YYYY-MM-DD')`,
     sql`delete from voice_jobs
         where status <> 'processing' and created_at < now() - interval '30 days'`,

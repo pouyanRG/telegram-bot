@@ -24,20 +24,31 @@ export interface ShazamClientLike {
 }
 
 type ShazamFactory = () => ShazamClientLike;
+type FfmpegRunnerLike = (args: string[]) => Promise<void>;
 
 let _shazamFactory: ShazamFactory | null = null;
+let _ffmpegRunnerOverride: FfmpegRunnerLike | null = null;
 
 /** فقط برای تست‌های خودکار */
 export function setShazamFactoryForTests(factory: ShazamFactory | null) {
   _shazamFactory = factory;
 }
 
+/** فقط برای تست‌های خودکار */
+export function setShazamFfmpegForTests(runner: FfmpegRunnerLike | null) {
+  _ffmpegRunnerOverride = runner;
+}
+
 function resolveFfmpegBinary(): string | null {
+  if (_ffmpegRunnerOverride) return "__test_ffmpeg__";
   if (ffmpegPath && existsSync(ffmpegPath)) return ffmpegPath;
   return null;
 }
 
 function runFfmpeg(binary: string, args: string[]): Promise<void> {
+  if (_ffmpegRunnerOverride) {
+    return _ffmpegRunnerOverride(args);
+  }
   return new Promise((resolve, reject) => {
     const child = spawn(binary, ["-hide_banner", "-loglevel", "error", "-nostdin", "-y", ...args], {
       windowsHide: true,
@@ -200,11 +211,12 @@ export async function identifyWithShazam(
 
     // Window 2: if media is longer than 16s, try middle 12s snippet (in case intro was silent/speech)
     const dur = options?.durationSec ?? 0;
+    let startSec2 = 0;
     if (dur >= 16) {
-      const startSec = Math.min(Math.floor(dur / 3), 20);
+      startSec2 = Math.min(Math.floor(dur / 3), 20);
       const wav2 = join(tempDir, "clip2.wav");
       await runFfmpeg(ffmpegBin, [
-        "-ss", String(startSec),
+        "-ss", String(startSec2),
         "-i", inputPath,
         "-vn",
         "-t", "12",
@@ -217,7 +229,32 @@ export async function identifyWithShazam(
 
       if (existsSync(wav2)) {
         const secondHit = await recognizeWav(shazam, wav2);
-        return mapShazamResult(secondHit);
+        const mappedSecond = mapShazamResult(secondHit);
+        if (mappedSecond) return mappedSecond;
+      }
+    }
+
+    // Window 3: for longer clips (>= 36s), try 65% mark (capped at 45s) if first two windows missed
+    if (dur >= 36) {
+      const startSec3 = Math.min(Math.floor(dur * 0.65), 45);
+      if (startSec3 > startSec2) {
+        const wav3 = join(tempDir, "clip3.wav");
+        await runFfmpeg(ffmpegBin, [
+          "-ss", String(startSec3),
+          "-i", inputPath,
+          "-vn",
+          "-t", "12",
+          "-ac", "1",
+          "-ar", "16000",
+          "-c:a", "pcm_s16le",
+          "-f", "wav",
+          wav3,
+        ]).catch(() => undefined);
+
+        if (existsSync(wav3)) {
+          const thirdHit = await recognizeWav(shazam, wav3);
+          return mapShazamResult(thirdHit);
+        }
       }
     }
 

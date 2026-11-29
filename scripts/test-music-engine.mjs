@@ -32,7 +32,7 @@ await writeFile(
     `export * from ${JSON.stringify(join(root, "lib/music/shazam"))};`,
     `export * from ${JSON.stringify(join(root, "lib/music/cache"))};`,
     `export * from ${JSON.stringify(join(root, "lib/music/pipeline"))};`,
-    `export { detectAudioContainerExt, hasValidAudioSignature, isBogusUpstreamPayload } from ${JSON.stringify(join(root, "lib/music/handler"))};`,
+    `export { detectAudioContainerExt, hasValidAudioSignature, isBogusUpstreamPayload, fetchCoverBuffer, transcodeWebmToM4a, setHandlerFfmpegForTests } from ${JSON.stringify(join(root, "lib/music/handler"))};`,
     `export { setDbForTests } from ${JSON.stringify(join(root, "lib/db"))};`,
     `export { setRedisForTests } from ${JSON.stringify(join(root, "lib/rateLimit"))};`,
     `export { Shazam } from "node-shazam";`,
@@ -110,6 +110,7 @@ function createMockRedis() {
 
 function createMockDb() {
   const rows = new Map();
+  const cacheRows = new Map();
   const fakeSql = Object.assign(
     () => Promise.resolve([]),
     {
@@ -136,6 +137,17 @@ function createMockDb() {
               : [];
             return filtered.slice(0, 1).map((obj) => cols.map((c) => obj[c] ?? null));
           }
+          if (/^select\b/i.test(sqlText) && /from\s+"?cache"?/i.test(sqlText)) {
+            const k = sqlText.match(/"key"\s*=\s*\$(\d+)/);
+            const list = k
+              ? [...cacheRows.values()].filter((r) => r.key === params[Number(k[1]) - 1])
+              : [...cacheRows.values()];
+            const colsMatch = sqlText.match(/^select\s+([\s\S]*?)\s+from\s/i);
+            const cols = colsMatch
+              ? colsMatch[1].split(",").map((c) => c.trim().replace(/^.*\./, "").replace(/"/g, ""))
+              : [];
+            return list.slice(0, 1).map((obj) => cols.map((c) => obj[c] ?? null));
+          }
           if (/^insert\s+into\s+"?music_cache"?/i.test(sqlText)) {
             const colMatch = sqlText.match(/\(([^)]*)\)\s*values\s*\(([^)]*)\)/i);
             const cols = colMatch[1].split(",").map((c) => c.trim().replace(/"/g, ""));
@@ -149,6 +161,22 @@ function createMockDb() {
               id: rows.size + 1,
               ...rec,
               created_at: new Date(),
+              updated_at: new Date(),
+            });
+            return [];
+          }
+          if (/^insert\s+into\s+"?cache"?/i.test(sqlText)) {
+            const colMatch = sqlText.match(/\(([^)]*)\)\s*values\s*\(([^)]*)\)/i);
+            const cols = colMatch[1].split(",").map((c) => c.trim().replace(/"/g, ""));
+            const slots = colMatch[2].split(",").map((c) => c.trim());
+            const rec = {};
+            slots.forEach((slot, i) => {
+              const pm = slot.match(/^\$(\d+)$/);
+              rec[cols[i]] = pm ? params[Number(pm[1]) - 1] : new Date();
+            });
+            cacheRows.set(rec.key, {
+              key: rec.key,
+              data: typeof rec.data === "string" ? JSON.parse(rec.data) : rec.data,
               updated_at: new Date(),
             });
             return [];
@@ -167,6 +195,12 @@ function createMockDb() {
             else rows.clear();
             return [];
           }
+          if (/^delete\s+from\s+"?cache"?/i.test(sqlText)) {
+            const k = sqlText.match(/"key"\s*=\s*\$(\d+)/);
+            if (k) cacheRows.delete(params[Number(k[1]) - 1]);
+            else cacheRows.clear();
+            return [];
+          }
           return [];
         };
 
@@ -181,6 +215,7 @@ function createMockDb() {
   );
   const db = m.drizzle(fakeSql, { schema: m.schema });
   db.rows = rows;
+  db.cacheRows = cacheRows;
   return db;
 }
 
@@ -1116,6 +1151,275 @@ await test("audio container signatures: پذیرش mp3, m4a (ftyp), mp4, ogg (Og
 
   assert.equal(m.hasValidAudioSignature(htmlBytes), false);
   assert.equal(m.isBogusUpstreamPayload(htmlBytes, "text/html"), true);
+});
+
+await test("persian m4a & wp rest: پشتیبانی از لینک‌های m4a و بازیابی از WP REST API", async () => {
+  // 1) parseMusicFaPostHtml accepts .m4a and still prefers .mp3 at equal bitrate
+  const m4aOnlyPost = `
+    <html><body>
+      <h1>عرفان طهماسبی - ستاره</h1>
+      <a href="https://dl.music-fa.com/setareh.m4a">دانلود کیفیت عالی</a>
+    </body></html>
+  `;
+  const m4aHit = m.parseMusicFaPostHtml(m4aOnlyPost, "https://music-fa.com/setareh/");
+  assert.ok(m4aHit);
+  assert.equal(m4aHit.fileExtension, "m4a");
+  assert.equal(m4aHit.mp3Url, "https://dl.music-fa.com/setareh.m4a");
+
+  // 2) searchSingleSiteWpRest resolves via /wp-json/wp/v2/posts when HTML search fails
+  m.setPersianFetchForTests(async (url) => {
+    if (url.includes("?s=")) {
+      return new Response("<html><body>یافت نشد</body></html>", { status: 200 });
+    }
+    if (url.includes("/wp-json/wp/v2/posts")) {
+      return new Response(
+        JSON.stringify([
+          {
+            link: "https://music-fa.com/ali-yasini-mah/",
+            title: { rendered: "دانلود آهنگ علی یاسینی ماه" },
+            content: {
+              rendered: `<p><a href="https://dl.music-fa.com/Ali-Yasini-Mah-320.mp3">کیفیت 320</a></p>`,
+            },
+          },
+        ]),
+        { status: 200, headers: { "content-type": "application/json; charset=utf-8" } }
+      );
+    }
+    return new Response("not found", { status: 404 });
+  });
+
+  const wpHit = await m.searchSingleSiteWpRest("https://music-fa.com", "علی یاسینی ماه");
+  assert.ok(wpHit);
+  assert.equal(wpHit.source, "persian");
+  assert.equal(wpHit.qualityLabel, "320kbps");
+  assert.equal(wpHit.mp3Url, "https://dl.music-fa.com/Ali-Yasini-Mah-320.mp3");
+
+  // And searchPersianMp3 automatically falls back to WP REST when ?s= HTML has no match
+  const endToEndWp = await m.searchPersianMp3("علی یاسینی ماه");
+  assert.ok(endToEndWp);
+  assert.equal(endToEndWp.mp3Url, "https://dl.music-fa.com/Ali-Yasini-Mah-320.mp3");
+
+  m.setPersianFetchForTests(null);
+});
+
+await test("soundcloud client_id redis & db alias cache: کش توزیع‌شده، پاک‌سازی 401 و کش کوئری بدون Redis", async () => {
+  const redis = createMockRedis();
+  const db = createMockDb();
+  m.setRedisForTests(redis);
+  m.setDbForTests(db);
+
+  // 1) SoundCloud client_id saved to Redis (key: music:sc:client_id) and reused on cold start
+  let scrapeCalls = 0;
+  let force401Once = false;
+  m.setProviderFetchForTests(async (url) => {
+    if (url === "https://m.soundcloud.com") {
+      scrapeCalls++;
+      const cid = scrapeCalls === 1 ? "RedisCachedClientId123456" : "RefreshedClientId78901234";
+      return new Response(JSON.stringify({ clientId: cid }), { status: 200 });
+    }
+    if (url.startsWith("https://api-v2.soundcloud.com/search/tracks")) {
+      if (force401Once && url.includes("RedisCachedClientId123456")) {
+        return new Response("Unauthorized", { status: 401 });
+      }
+      return new Response(
+        JSON.stringify({
+          collection: [
+            {
+              id: 300,
+              title: "Midnight City",
+              duration: 243_000,
+              full_duration: 243_000,
+              policy: "ALLOW",
+              streamable: true,
+              user: { username: "M83" },
+              media: {
+                transcodings: [
+                  {
+                    url: "https://api-v2.soundcloud.com/media/m83_prog",
+                    format: { protocol: "progressive", mime_type: "audio/mpeg" },
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    }
+    if (url.startsWith("https://api-v2.soundcloud.com/media/m83_prog")) {
+      return new Response(JSON.stringify({ url: "https://cf-media.sndcdn.com/m83.mp3" }), { status: 200 });
+    }
+    return new Response("not found", { status: 404 });
+  });
+
+  const firstSc = await m.fetchSoundCloudMp3("M83", "Midnight City", 243);
+  assert.ok(firstSc);
+  assert.equal(scrapeCalls, 1);
+  assert.equal(redis.store.get("music:sc:client_id"), "RedisCachedClientId123456");
+
+  // Simulate Vercel Cold Start: reset in-memory _scClientId via setProviderFetchForTests with same mock
+  const prevMock = async (url) => {
+    if (url === "https://m.soundcloud.com") {
+      scrapeCalls++;
+      return new Response(JSON.stringify({ clientId: "RefreshedClientId78901234" }), { status: 200 });
+    }
+    if (url.startsWith("https://api-v2.soundcloud.com/search/tracks")) {
+      if (force401Once && url.includes("RedisCachedClientId123456")) {
+        return new Response("Unauthorized", { status: 401 });
+      }
+      return new Response(
+        JSON.stringify({
+          collection: [
+            {
+              id: 300,
+              title: "Midnight City",
+              duration: 243_000,
+              full_duration: 243_000,
+              policy: "ALLOW",
+              streamable: true,
+              user: { username: "M83" },
+              media: {
+                transcodings: [
+                  {
+                    url: "https://api-v2.soundcloud.com/media/m83_prog",
+                    format: { protocol: "progressive", mime_type: "audio/mpeg" },
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    }
+    if (url.startsWith("https://api-v2.soundcloud.com/media/m83_prog")) {
+      return new Response(JSON.stringify({ url: "https://cf-media.sndcdn.com/m83.mp3" }), { status: 200 });
+    }
+    return new Response("not found", { status: 404 });
+  };
+  m.setProviderFetchForTests(prevMock);
+  const coldStartSc = await m.fetchSoundCloudMp3("M83", "Midnight City", 243);
+  assert.ok(coldStartSc);
+  assert.equal(scrapeCalls, 1, "در Cold Start باید client_id از Redis خوانده شود و دوباره اسکرپ نکند");
+
+  // 401 triggers Redis eviction + re-scrape of new client_id
+  force401Once = true;
+  m.setProviderFetchForTests(prevMock);
+  const refreshedSc = await m.fetchSoundCloudMp3("M83", "Midnight City", 243);
+  assert.ok(refreshedSc);
+  assert.equal(scrapeCalls, 2);
+  assert.equal(redis.store.get("music:sc:client_id"), "RefreshedClientId78901234");
+
+  // 2) DB Query Alias Cache works even when Redis is completely disabled (null)
+  await m.saveMusicCache(
+    {
+      cacheKey: "track:m83 - midnight city",
+      title: "Midnight City",
+      artist: "M83",
+      source: "soundcloud",
+      telegramFileId: "tg_m83_alias_test",
+      durationSec: 243,
+    },
+    "https://open.spotify.com/track/1eyzqe2QqGZUmfcPZtrIyt"
+  );
+  assert.ok(db.cacheRows.size >= 1, "کلید alias باید در جدول cache دیتابیس ذخیره شود");
+
+  m.setRedisForTests(null); // Disable Redis completely!
+  const dbAliasHit = await m.lookupMusicByQueryAlias("https://open.spotify.com/track/1eyzqe2QqGZUmfcPZtrIyt");
+  assert.ok(dbAliasHit);
+  assert.equal(dbAliasHit.telegramFileId, "tg_m83_alias_test");
+
+  await m.invalidateMusicCache(
+    "track:m83 - midnight city",
+    null,
+    "https://open.spotify.com/track/1eyzqe2QqGZUmfcPZtrIyt"
+  );
+  assert.equal(db.cacheRows.size, 0, "ابطال کش باید alias دیتابیس را هم حذف کند");
+
+  // Verify middleware housekeeping SQL includes music_cache (>90 days) & music_q:% (>30 days)
+  const mwSrc = await readFile(join(root, "lib/middleware.ts"), "utf8");
+  assert.ok(mwSrc.includes("delete from music_cache") && mwSrc.includes("90 days") && mwSrc.includes("hit_count <= 1"));
+  assert.ok(mwSrc.includes("music_q:%"));
+
+  m.setProviderFetchForTests(null);
+  m.setRedisForTests(undefined);
+  m.setDbForTests(null);
+});
+
+await test("shazam 3 windows + cover download + webm->m4a transcode", async () => {
+  // 1) Shazam 3rd window (65% capped at 45s) triggers when dur >= 36 and windows 1 & 2 miss
+  const ssOffsets = [];
+  m.setShazamFfmpegForTests(async (args) => {
+    const ssIdx = args.indexOf("-ss");
+    if (ssIdx >= 0) ssOffsets.push(Number(args[ssIdx + 1]));
+    const outPath = args[args.length - 1];
+    await writeFile(outPath, Buffer.alloc(100));
+  });
+  m.setShazamFactoryForTests(() => ({
+    recognise: async (filePath) => {
+      if (filePath.endsWith("clip3.wav")) {
+        return {
+          matches: [{ id: "w3", offset: 0, timeskew: 0, frequencyskew: 0 }],
+          track: { title: "Late Chorus", subtitle: "Test Band" },
+        };
+      }
+      return null;
+    },
+  }));
+
+  const hit3 = await m.identifyWithShazam(Buffer.from("dummy-audio"), { durationSec: 45, filenameHint: "clip.mp4" });
+  assert.ok(hit3);
+  assert.equal(hit3.title, "Late Chorus");
+  assert.deepEqual(ssOffsets, [0, 15, 29], "سه پنجره باید در زمان‌های 0، 15 و 29 ثانیه استخراج شوند");
+
+  m.setShazamFfmpegForTests(null);
+  m.setShazamFactoryForTests(null);
+
+  // 2) Cover buffer validation: valid JPEG accepted, >200KB & HTML rejected safely
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    const s = String(url);
+    if (s.includes("good.jpg")) {
+      return new Response(Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]), {
+        status: 200,
+        headers: { "content-type": "image/jpeg" },
+      });
+    }
+    if (s.includes("huge.jpg")) {
+      return new Response(Buffer.alloc(210 * 1024, 0xff), {
+        status: 200,
+        headers: { "content-type": "image/jpeg" },
+      });
+    }
+    return new Response("<html>err</html>", { status: 200, headers: { "content-type": "text/html" } });
+  };
+  try {
+    const okCover = await m.fetchCoverBuffer("https://cdn.example/good.jpg");
+    assert.ok(okCover && okCover.length === 6);
+    assert.equal(await m.fetchCoverBuffer("https://cdn.example/huge.jpg"), undefined);
+    assert.equal(await m.fetchCoverBuffer("https://cdn.example/bad.html"), undefined);
+    assert.equal(await m.fetchCoverBuffer("http://127.0.0.1/ssrf.jpg"), undefined);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  // 3) transcodeWebmToM4a uses -vn -c:a aac -b:a 192k and falls back safely when ffmpeg missing
+  let capturedArgs = null;
+  m.setHandlerFfmpegForTests(async (args) => {
+    capturedArgs = args;
+    const outPath = args[args.length - 1];
+    await writeFile(outPath, Buffer.from([0x00, 0x00, 0x00, 0x20, 0x66, 0x74, 0x79, 0x70]));
+  });
+  const m4aOut = await m.transcodeWebmToM4a(Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0x01]));
+  assert.ok(m4aOut);
+  assert.ok(capturedArgs.includes("-vn") && capturedArgs.includes("aac") && capturedArgs.includes("192k"));
+
+  m.setHandlerFfmpegForTests(async () => {
+    throw new Error("ffmpeg error");
+  });
+  const failedTranscode = await m.transcodeWebmToM4a(Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0x01]));
+  assert.equal(failedTranscode, null);
+  m.setHandlerFfmpegForTests(null);
 });
 } finally {
   rmSync(dir, { recursive: true, force: true });

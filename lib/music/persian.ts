@@ -37,10 +37,6 @@ export function setPersianFetchForTests(fn: FetchLike | null) {
   _fetchOverride = fn;
 }
 
-export function hasPersianFetchTestOverride(): boolean {
-  return _fetchOverride !== null;
-}
-
 function stripWww(hostname: string): string {
   return hostname.toLowerCase().replace(/^www\./, "");
 }
@@ -249,12 +245,13 @@ export function parseMusicFaPostHtml(html: string, postUrl: string): SourcedMp3 
       return;
     }
     if (!isSafeHttpUrl(resolved)) return;
-    if (!/\.mp3(?:$|\?|#)/i.test(resolved)) return;
+    if (!/\.(?:mp3|m4a)(?:$|\?|#)/i.test(resolved)) return;
     if (seen.has(resolved)) return;
     seen.add(resolved);
 
     const label = normalizeMusicText(rawLabel).toLowerCase();
     const urlLower = resolved.toLowerCase();
+    const pathname = new URL(resolved).pathname;
     let score = 0;
 
     if (urlLower.includes("320") || label.includes("320") || label.includes("کیفیت عالی")) {
@@ -265,7 +262,9 @@ export function parseMusicFaPostHtml(html: string, postUrl: string): SourcedMp3 
       score += 50;
     }
 
-    if (/\.mp3$/i.test(new URL(resolved).pathname)) score += 10;
+    if (/\.mp3$/i.test(pathname)) score += 10;
+    else if (/\.m4a$/i.test(pathname)) score += 5;
+
     if (
       urlLower.includes("demo") ||
       urlLower.includes("preview") ||
@@ -295,11 +294,12 @@ export function parseMusicFaPostHtml(html: string, postUrl: string): SourcedMp3 
     );
   });
 
-  // Fallback for sites that inject direct MP3 URLs inside inline JS players
+  // Fallback for sites that inject direct MP3/M4A URLs inside inline JS players
   if (links.length === 0) {
-    const inlineMatches = html.match(/https?:\/\/[^\s"'<>\\]+\.mp3(?:\?[^\s"'<>\\]*)?/gi) ?? [];
+    const inlineMatches =
+      html.match(/https?:\/\/[^\s"'<>\\]+\.(?:mp3|m4a)(?:\?[^\s"'<>\\]*)?/gi) ?? [];
     for (const m of inlineMatches) {
-      considerUrl(m, "inline mp3");
+      considerUrl(m, "inline audio");
     }
   }
 
@@ -308,6 +308,7 @@ export function parseMusicFaPostHtml(html: string, postUrl: string): SourcedMp3 
 
   validLinks.sort((a, b) => b.score - a.score);
   const best = validLinks[0];
+  const isM4a = /\.m4a(?:$|\?|#)/i.test(best.url);
 
   const rawHeading =
     $("h1").first().text().trim() ||
@@ -333,8 +334,8 @@ export function parseMusicFaPostHtml(html: string, postUrl: string): SourcedMp3 
   return {
     mp3Url: best.url,
     source: "persian",
-    qualityLabel: best.score >= 100 ? "320kbps" : "MP3",
-    fileExtension: "mp3",
+    qualityLabel: best.score >= 100 ? "320kbps" : isM4a ? "M4A" : "MP3",
+    fileExtension: isM4a ? "m4a" : "mp3",
     title: parsedMeta?.title,
     artist:
       parsedMeta?.artist && parsedMeta.artist !== "Unknown Artist" ? parsedMeta.artist : undefined,
@@ -348,13 +349,16 @@ type WpRestPost = {
   content?: { rendered?: string };
 };
 
-async function searchSingleSiteWpRest(baseUrl: string, query: string): Promise<SourcedMp3 | null> {
-  if (_fetchOverride) return null;
+export async function searchSingleSiteWpRest(
+  baseUrl: string,
+  query: string
+): Promise<SourcedMp3 | null> {
   const apiUrl = `${baseUrl}/wp-json/wp/v2/posts?search=${encodeURIComponent(query)}&per_page=5&_fields=link,title,content`;
   if (!isSafeHttpUrl(apiUrl)) return null;
 
+  const doFetch: FetchLike = _fetchOverride ?? ((u, init) => fetch(u, init));
   try {
-    const res = await fetch(apiUrl, {
+    const res = await doFetch(apiUrl, {
       headers: {
         "User-Agent": DEFAULT_HEADERS["User-Agent"],
         Accept: "application/json",
@@ -383,7 +387,7 @@ async function searchSingleSiteWpRest(baseUrl: string, query: string): Promise<S
 
     for (const item of scored.slice(0, 2)) {
       const renderedContent = item.post.content?.rendered ?? "";
-      if (renderedContent.includes(".mp3")) {
+      if (renderedContent.includes(".mp3") || renderedContent.includes(".m4a")) {
         const syntheticHtml = `<html><body><h1>${item.rawTitle}</h1><article>${renderedContent}</article></body></html>`;
         const directHit = parseMusicFaPostHtml(syntheticHtml, item.link);
         if (directHit) return directHit;
@@ -414,10 +418,8 @@ async function searchSinglePersianSite(baseUrl: string, query: string): Promise<
     }
   }
 
-  if (!_fetchOverride) {
-    const wpHit = await searchSingleSiteWpRest(baseUrl, query);
-    if (wpHit) return wpHit;
-  }
+  const wpHit = await searchSingleSiteWpRest(baseUrl, query);
+  if (wpHit) return wpHit;
 
   return null;
 }
