@@ -26,6 +26,7 @@ export const BTN = {
   mediaVideoNote: label("mediaVideoNote"),
   settings: label("settings"),
   menu: label("menu"),
+  cancel: "✖️ لغو",
   cryptoMarket: "📈 وضعیت بازار",
   cryptoFearGreed: "😨 ترس یا طمع؟",
   cryptoMarketCap: "💰 حجم بازار",
@@ -57,6 +58,15 @@ export function mainMenu(_isAdmin = false) {
     keyboard,
     resize_keyboard: true,
     input_field_placeholder: "یکی از دکمه‌ها رو بزن ✨",
+  };
+}
+
+/** منوی تک‌دکمه‌ای لغو برای بخش‌های حالت‌دار (ویس، موزیک، نظرات، استیکر، ویدیو مسیج) */
+export function cancelMenu(placeholder = "برای خروج، «✖️ لغو» رو بزن") {
+  return {
+    keyboard: [[BTN.cancel]],
+    resize_keyboard: true,
+    input_field_placeholder: placeholder,
   };
 }
 

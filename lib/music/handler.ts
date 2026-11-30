@@ -10,7 +10,7 @@ import { Bot, GrammyError, InlineKeyboard, InputFile, type Context } from "gramm
 import { isFeatureEnabled, sendButtonIntro } from "../adminControls";
 import { isAdminUser } from "../admins";
 import { UserError } from "../errors";
-import { BTN, mainMenu } from "../menu";
+import { BTN, cancelMenu, mainMenu } from "../menu";
 import { clearMode, getMode, setMusicMode } from "../mode";
 import { logOperationalError } from "../operationalErrors";
 import { getRedis } from "../rateLimit";
@@ -83,16 +83,10 @@ function musicGuideText() {
   ].join("\n");
 }
 
-function musicGuideKeyboard() {
-  return new InlineKeyboard()
-    .text("✖️ بی‌خیال", "music:cancel")
-    .text("🏠 منوی اصلی", "menu:home");
-}
-
 export async function sendMusicGuide(ctx: Context) {
   await ctx.reply(musicGuideText(), {
     ...HTML,
-    reply_markup: musicGuideKeyboard(),
+    reply_markup: cancelMenu("اسم آهنگ، شعر، ویس یا لینک بفرست 🎵"),
   });
 }
 
@@ -1421,13 +1415,13 @@ export function registerMusic(
   const enterMusicMode = async (ctx: Context) => {
     const uid = ctx.from?.id;
     if (!uid) return;
-    if (await sendButtonIntro(ctx, "music")) return;
     if (options?.beforeEnter) {
       await options.beforeEnter(ctx).catch(() => {});
     } else {
       await clearMode(uid).catch(() => {});
     }
     await setMusicMode(uid);
+    if (await sendButtonIntro(ctx, "music", cancelMenu("اسم آهنگ، شعر، ویس یا لینک بفرست 🎵"))) return;
     await sendMusicGuide(ctx);
   };
 

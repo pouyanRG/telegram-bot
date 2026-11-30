@@ -4,8 +4,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { eq } from "drizzle-orm";
 import ffmpegPath from "ffmpeg-static";
-import { InlineKeyboard, type Context } from "grammy";
+import { type Context } from "grammy";
 import { VOICE, pickVoiceTier, formatResetIn } from "./config";
+import { cancelMenu } from "./menu";
 import { getDb } from "./db";
 import { UserError } from "./errors";
 import { chargeJob, dailyLimit, getUsedToday, getUserState } from "./tokens";
@@ -223,7 +224,7 @@ export async function voiceGuide(ctx: Context) {
       "",
       "👇 همین‌جا بفرست",
     ].join("\n") + extra,
-    { ...HTML, reply_markup: new InlineKeyboard().text("🏠 منوی اصلی", "menu:home") }
+    { ...HTML, reply_markup: cancelMenu("ویس یا فایل صوتی بفرست 🎙") }
   );
 }
 

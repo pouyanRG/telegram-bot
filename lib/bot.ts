@@ -48,7 +48,7 @@ import {
 import { dedupeUpdates, featureGuard, userGuard, throttle } from "./middleware";
 import { isFeatureEnabled, sendButtonIntro } from "./adminControls";
 import { logOperationalError } from "./operationalErrors";
-import { BTN, cryptoMenu, mainMenu } from "./menu";
+import { BTN, cancelMenu, cryptoMenu, mainMenu } from "./menu";
 import { handleVoice, voiceGuide } from "./voice";
 import { handleMusicText, registerMusic } from "./music/handler";
 import { clearMode, getMode, setCryptoCalculatorMode, setVoiceMode } from "./mode";
@@ -651,6 +651,15 @@ export function getBot() {
   // ================= کیبورد ثابت پایین =================
 
   bot.hears(BTN.menu, showHome);
+  bot.hears(BTN.cancel, async (ctx) => {
+    const mode = ctx.from ? await getMode(ctx.from.id) : undefined;
+    await resetState(ctx);
+    if (mode === "crypto_calculator") {
+      await ctx.reply("↩️ برگشتی به بخش قیمت ارزها.", { reply_markup: cryptoMenu() });
+      return;
+    }
+    await ctx.reply("🏠 برگشتی به منوی اصلی.", { reply_markup: await menuFor(ctx) });
+  });
   bot.hears(BTN.help, async (ctx) => {
     if (await sendUserIntro(ctx)) return;
     await sendUserHelp(ctx);
@@ -707,7 +716,10 @@ export function getBot() {
     if (userId === undefined) return;
     await resetState(ctx);
     await setCryptoCalculatorMode(userId);
-    await ctx.reply("🧮 <b>🧮مقایسه دو ارز</b>\nمقدار و نماد رو بفرست:\n<code>2.5 BTC</code> · <code>100 usdt</code>", HTML);
+    await ctx.reply("🧮 <b>🧮مقایسه دو ارز</b>\nمقدار و نماد رو بفرست:\n<code>2.5 BTC</code> · <code>100 usdt</code>", {
+      ...HTML,
+      reply_markup: cancelMenu("مقدار و اسم ارز رو بنویس (مثلاً 2 btc) 🧮"),
+    });
   });
 
   bot.hears(BTN.news, async (ctx) => {
@@ -718,9 +730,9 @@ export function getBot() {
   bot.hears(BTN.voice, async (ctx) => {
     const id = ctx.from?.id;
     if (!id) return;
-    if (await sendButtonIntro(ctx, "voice")) return;
     await resetState(ctx);
     await setVoiceMode(id);
+    if (await sendButtonIntro(ctx, "voice", cancelMenu("ویس یا فایل صوتی بفرست 🎙"))) return;
     await voiceGuide(ctx);
   });
 
