@@ -1,5 +1,5 @@
 import { eq } from "drizzle-orm";
-import type { MessageEntity } from "grammy/types";
+import type { MessageEntity, ReplyKeyboardMarkup } from "grammy/types";
 import { getDb } from "./db";
 import { cache } from "./schema";
 
@@ -112,14 +112,23 @@ export async function setButtonIntro(
 
 /** اگر ادمین متنی برای این دکمه تنظیم کرده باشد، عیناً با همان قالب‌بندی (entities) فرستاده می‌شود و true برمی‌گردد. */
 export async function sendButtonIntro(
-  ctx: { reply: (text: string, other?: { entities?: MessageEntity[] }) => Promise<unknown> },
-  key: string
+  ctx: {
+    reply: (
+      text: string,
+      other?: { entities?: MessageEntity[]; reply_markup?: ReplyKeyboardMarkup }
+    ) => Promise<unknown>;
+  },
+  key: string,
+  replyMarkup?: ReplyKeyboardMarkup
 ) {
   if (!isButtonIntroKey(key)) return false;
   const entry = await getButtonIntroEntry(key);
   if (!entry) return false;
-  if (entry.entities?.length) {
-    await ctx.reply(entry.text, { entities: entry.entities });
+  const other: { entities?: MessageEntity[]; reply_markup?: ReplyKeyboardMarkup } = {};
+  if (entry.entities?.length) other.entities = entry.entities;
+  if (replyMarkup !== undefined) other.reply_markup = replyMarkup;
+  if (Object.keys(other).length > 0) {
+    await ctx.reply(entry.text, other);
   } else {
     await ctx.reply(entry.text);
   }

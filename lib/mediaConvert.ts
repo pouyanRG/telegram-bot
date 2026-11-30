@@ -11,7 +11,7 @@ import { logOperationalError } from "./operationalErrors";
 import { downloadTelegramFile } from "./telegramFile";
 import { UserError } from "./errors";
 import { clearMode, getMode, setMediaMode } from "./mode";
-import { BTN } from "./menu";
+import { BTN, cancelMenu, mainMenu } from "./menu";
 import { cache } from "./schema";
 import {
   convertMedia,
@@ -162,17 +162,14 @@ async function handleMediaInput(
 }
 
 function mediaGuide(mode: "media_stickers" | "media_video_note") {
-  const keyboard = new InlineKeyboard()
-    .text("✖️ لغو", "media:cancel")
-    .text("🏠 منوی اصلی", "menu:home");
   return mode === "media_stickers"
     ? {
         text: "🎨 <b>استیکر و گیف بساز</b>\n\nاول 🖼 عکس یا 🎬 ویدیوی کوتاه (۳ تا ۶۰ ثانیه) رو بفرست، بعد انتخاب کن چی‌ش کنم.\n\n<i>هر بار فقط همون فایل پردازش می‌شه؛ برای فایل بعدی دوباره بیا تو این بخش.</i>",
-        keyboard,
+        placeholder: "عکس، ویدیو یا استیکر بفرست 🎨",
       }
     : {
         text: "🎬 <b>ویدیو مسیج بساز</b>\n\nکافیه ویدیوتو بفرستی تا تبدیلش کنم به:\n\n🔹 ویدئو مسیج\n🔹 ویس\n🔹 گیف\n\n<b>⚡ سریع و بدون دردسر!</b>",
-        keyboard,
+        placeholder: "یه ویدیو بفرست 📽️",
       };
 }
 
@@ -304,10 +301,12 @@ async function processConversion(ctx: Context, state: ConversionState) {
     if (size > MAX_OUTPUT_BYTES) throw new UserError("📦 خروجی بیشتر از ۱۰ مگابایت شد؛\nیه فایل کوتاه‌تر بفرست.");
     if (state.pack) {
       const stickerSetUrl = await addToStickerPack(ctx, outputPath, state.kind, state.packName);
-      await ctx.reply(`${action?.message ?? "✅ به پکت اضافه شد."}\n${stickerSetUrl}`);
+      await ctx.reply(`${action?.message ?? "✅ به پکت اضافه شد."}\n${stickerSetUrl}`, {
+        reply_markup: mainMenu(),
+      });
     } else {
       await deliver(ctx, outputPath, state.kind);
-      await ctx.reply(action?.message ?? "✅ آماده شد!");
+      await ctx.reply(action?.message ?? "✅ آماده شد!", { reply_markup: mainMenu() });
     }
   } catch (error) {
     if (!(error instanceof UserError)) {
@@ -339,13 +338,14 @@ export function registerMediaConvert(bot: Bot) {
     mode: "media_stickers" | "media_video_note"
   ) => {
     const uid = ctx.from!.id;
-    if (await sendButtonIntro(ctx, mode === "media_stickers" ? "media_stickers" : "media_video_note")) return;
     await Promise.all([takePendingSticker(uid), clearAdminInput(uid)]).catch(() => {});
     await setMediaMode(uid, mode);
     const selectedGuide = mediaGuide(mode);
+    const markup = cancelMenu(selectedGuide.placeholder);
+    if (await sendButtonIntro(ctx, mode === "media_stickers" ? "media_stickers" : "media_video_note", markup)) return;
     await ctx.reply(selectedGuide.text, {
       parse_mode: "HTML",
-      reply_markup: selectedGuide.keyboard,
+      reply_markup: markup,
     });
   };
 

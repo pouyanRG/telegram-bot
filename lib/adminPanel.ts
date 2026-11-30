@@ -65,7 +65,7 @@ import {
   users,
   voiceJobs,
 } from "./schema";
-import { BTN, mainMenu } from "./menu";
+import { BTN, cancelMenu, mainMenu } from "./menu";
 import { clearMode, getMode } from "./mode";
 import { buildAdminExport, collectHealthChecks } from "./adminObservability";
 
@@ -1207,14 +1207,14 @@ export function registerAdminPanel(bot: Bot) {
 
   bot.hears(BTN.feedback, async (ctx) => {
     const userId = fromId(ctx);
-    if (await sendButtonIntro(ctx, "feedback")) return;
     await clearMode(userId);
     await takePendingSticker(userId);
-    await promptInput(
-      ctx,
+    await setAdminInput(userId, { kind: "feedback", back: "menu:home" });
+    const markup = cancelMenu("نظرت رو بنویس و بفرست ✍️");
+    if (await sendButtonIntro(ctx, "feedback", markup)) return;
+    await ctx.reply(
       "📮 <b>نظرت چیه؟</b>\nانتقاد یا پیشنهادت رو همین‌جا بنویس (۱۰ تا ۲۰۰۰ نویسه):",
-      { kind: "feedback" },
-      "menu:home"
+      { ...HTML, reply_markup: markup }
     );
   });
 

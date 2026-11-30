@@ -200,6 +200,7 @@ async function updateFeature(ctx: Context): Promise<ManagedFeature | null> {
 
   if (ctx.message && "text" in ctx.message && typeof ctx.message.text === "string") {
     const text = ctx.message.text;
+    if (text === BTN.cancel || text === BTN.menu) return null;
     if (text === BTN.voice) return "voice";
     if (text === BTN.music) return "music";
     if (text === BTN.news) return "news";

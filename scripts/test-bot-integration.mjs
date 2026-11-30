@@ -429,10 +429,13 @@ export async function getAllButtonIntros() {
   const entries = await Promise.all(BUTTON_INTRO_BUTTONS.map(async (e) => [e.key, await getButtonIntro(e.key)]));
   return new Map(entries);
 }
-export async function sendButtonIntro(ctx, key) {
+export async function sendButtonIntro(ctx, key, replyMarkup) {
   const entry = await getButtonIntroEntry(key);
   if (!entry) return false;
-  if (entry.entities && entry.entities.length) await ctx.reply(entry.text, { entities: entry.entities });
+  const other = {};
+  if (entry.entities && entry.entities.length) other.entities = entry.entities;
+  if (replyMarkup !== undefined) other.reply_markup = replyMarkup;
+  if (Object.keys(other).length) await ctx.reply(entry.text, other);
   else await ctx.reply(entry.text);
   return true;
 }
@@ -1024,7 +1027,7 @@ await test("ذخیرهٔ متن دکمه عیناً (بدون تغییر) و ف�
   assert.equal(s.length, 1, q(await run(msg(USER_ID + 71, "🎙 ویس ⟵ متن"))).join(" | "));
   assert.equal(textOf(s[0]), INTRO_VOICE);
   assert.equal(s[0].body.parse_mode, undefined, "متن سفارشی نباید با قالب بفرستد");
-  assert.equal(s[0].body.reply_markup, undefined, "متن سفارشی نباید دکمه داشته باشد");
+  assert.deepEqual(s[0].body.reply_markup?.keyboard, [["✖️ لغو"]], "متن سفارشی دکمهٔ حالت‌دار باید کیبورد لغو داشته باشد");
   const other = sent(await run(msg(USER_ID + 71, "🎵 موزیک یاب")));
   assert.ok(other.length >= 1, "دکمهٔ دیگر باید پاسخ بدهد");
   assert.ok(!other.some((c) => textOf(c) === INTRO_VOICE), "متن این دکمه نباید به دکمهٔ دیگر برسد");
