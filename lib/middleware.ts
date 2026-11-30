@@ -3,11 +3,18 @@ import { eq, sql } from "drizzle-orm";
 import { getDb } from "./db";
 import { getMaintenanceMode, isFeatureEnabled, type ManagedFeature } from "./adminControls";
 import { expireStaleBans, isAdminUser, isOwner } from "./admins";
+import {
+  getCtxIsAdmin,
+  getCtxMode,
+  setCtxIsAdmin,
+  setCtxMode,
+  setCtxUserState,
+} from "./ctxCache";
 import { reapAllStaleJobs } from "./jobs";
 import { BTN } from "./menu";
 import { getMode } from "./mode";
 import { bans, processedUpdates, users } from "./schema";
-import { checkRate, shouldWarn } from "./rateLimit";
+import { checkRate, getRedis, shouldWarn } from "./rateLimit";
 
 const CRYPTO_MENU_TEXTS = new Set<string>([
   BTN.prices,
@@ -66,19 +73,37 @@ async function housekeeping() {
 
 /** هر update_id فقط یک بار پردازش می‌شود (تلگرام در تأخیر/خطا آپدیت را دوباره می‌فرستد) */
 export async function dedupeUpdates(ctx: Context, next: NextFunction) {
-  try {
-    const rows = await getDb()
-      .insert(processedUpdates)
-      .values({ updateId: ctx.update.update_id })
-      .onConflictDoNothing()
-      .returning({ id: processedUpdates.updateId });
-    if (rows.length === 0) return; // تکراری
+  const updateId = ctx.update.update_id;
+  let dedupedViaRedis = false;
 
-    // حدود هر ۲۰۰ آپدیت یک بار پاک‌سازی
-    if (Math.random() < 0.005) await housekeeping();
-  } catch (e) {
-    // اگر دیتابیس مشکل داشت، userGuard خودش خطا را به کاربر نشان می‌دهد
-    console.error("dedupeUpdates error:", e);
+  const redis = getRedis();
+  if (redis) {
+    try {
+      const ok = await redis.set(`dedupe:upd:${updateId}`, 1, { nx: true, ex: 86_400 });
+      if (ok !== "OK") return; // تکراری
+      dedupedViaRedis = true;
+    } catch (e) {
+      console.warn("dedupeUpdates redis error:", e instanceof Error ? e.message : "unknown");
+    }
+  }
+
+  if (!dedupedViaRedis) {
+    try {
+      const rows = await getDb()
+        .insert(processedUpdates)
+        .values({ updateId })
+        .onConflictDoNothing()
+        .returning({ id: processedUpdates.updateId });
+      if (rows.length === 0) return; // تکراری
+    } catch (e) {
+      // اگر دیتابیس مشکل داشت، userGuard خودش خطا را به کاربر نشان می‌دهد
+      console.error("dedupeUpdates error:", e);
+    }
+  }
+
+  // حدود هر ۲۰۰ آپدیت یک بار پاک‌سازی غیرمسدودکننده در پس‌زمینه
+  if (Math.random() < 0.005) {
+    void housekeeping().catch((e) => console.error("housekeeping error:", e));
   }
   await next();
 }
@@ -103,21 +128,27 @@ export async function userGuard(ctx: Context, next: NextFunction) {
   try {
     const db = getDb();
 
-    // خواندن همیشه انجام می‌شود (وضعیت مسدودی باید لحظه‌ای باشد)، نوشتن فقط در صورت نیاز
-    const [cur] = await db
-      .select({
-        isBanned: users.isBanned,
-        banUntil: users.banUntil,
-        lastSeenAt: users.lastSeenAt,
-        username: users.username,
-        firstName: users.firstName,
-        language: users.language,
-      })
-      .from(users)
-      .where(eq(users.telegramId, from.id));
+    // خواندن کاربر و وضعیت تعمیرات به‌صورت موازی
+    const [[cur], maintenance] = await Promise.all([
+      db
+        .select({
+          isBanned: users.isBanned,
+          banUntil: users.banUntil,
+          proUntil: users.proUntil,
+          lastSeenAt: users.lastSeenAt,
+          username: users.username,
+          firstName: users.firstName,
+          language: users.language,
+        })
+        .from(users)
+        .where(eq(users.telegramId, from.id)),
+      getMaintenanceMode(),
+    ]);
 
     let isBanned: boolean;
     const owner = isOwner(from.id);
+    if (owner) setCtxIsAdmin(ctx, true);
+
     if (
       cur?.isBanned &&
       (owner || (cur.banUntil && cur.banUntil.getTime() <= Date.now()))
@@ -133,14 +164,24 @@ export async function userGuard(ctx: Context, next: NextFunction) {
           .where(sql`${bans.userId} = ${from.id} and ${bans.unbannedAt} is null`);
       });
       isBanned = false;
-    } else if (
-      cur &&
-      cur.username === username &&
-      cur.firstName === firstName &&
-      cur.language === language &&
-      Date.now() - cur.lastSeenAt.getTime() < TOUCH_MS
-    ) {
+    } else if (cur) {
       isBanned = owner ? false : cur.isBanned;
+      // اگر کاربر موجود است و بن نیست، آپدیت پروفایل/آخرین بازدید را غیرمسدودکننده انجام بده
+      const needsTouch =
+        cur.username !== username ||
+        cur.firstName !== firstName ||
+        cur.language !== language ||
+        Date.now() - cur.lastSeenAt.getTime() >= TOUCH_MS;
+      if (!isBanned && needsTouch) {
+        void db
+          .insert(users)
+          .values({ telegramId: from.id, username, firstName, language })
+          .onConflictDoUpdate({
+            target: users.telegramId,
+            set: { username, firstName, language, lastSeenAt: sql`now()` },
+          })
+          .catch((e) => console.error("userGuard touch error:", e));
+      }
     } else {
       const [row] = await db
         .insert(users)
@@ -153,14 +194,21 @@ export async function userGuard(ctx: Context, next: NextFunction) {
       isBanned = owner ? false : !!row?.isBanned;
     }
 
+    setCtxUserState(ctx, {
+      isBanned,
+      isPro: !!cur?.proUntil && cur.proUntil.getTime() > Date.now(),
+    });
+
     if (isBanned) {
       if (ctx.callbackQuery) await ctx.answerCallbackQuery();
       await ctx.reply("⛔️ دسترسی این حساب بسته شده.");
       return;
     }
 
-    if (await getMaintenanceMode()) {
-      if (!(await isAdminUser(from.id))) {
+    if (maintenance) {
+      const admin = getCtxIsAdmin(ctx) ?? (await isAdminUser(from.id));
+      setCtxIsAdmin(ctx, admin);
+      if (!admin) {
         if (ctx.callbackQuery) await ctx.answerCallbackQuery();
         await ctx.reply("🛠 ربات فعلاً در حال تعمیراته.\nچند دقیقه دیگه دوباره سر بزن.");
         return;
@@ -174,6 +222,14 @@ export async function userGuard(ctx: Context, next: NextFunction) {
   }
 
   await next();
+}
+
+async function loadCtxMode(ctx: Context): Promise<string | undefined> {
+  const cached = getCtxMode(ctx);
+  if (cached.loaded) return cached.mode;
+  const mode = ctx.from ? await getMode(ctx.from.id) : undefined;
+  setCtxMode(ctx, mode);
+  return mode;
 }
 
 async function updateFeature(ctx: Context): Promise<ManagedFeature | null> {
@@ -208,7 +264,7 @@ async function updateFeature(ctx: Context): Promise<ManagedFeature | null> {
     if (CRYPTO_MENU_TEXTS.has(text)) {
       return "coin";
     }
-    if (!text.startsWith("/") && ctx.from && (await getMode(ctx.from.id)) === "music") {
+    if (!text.startsWith("/") && ctx.from && (await loadCtxMode(ctx)) === "music") {
       return "music";
     }
   }
@@ -220,7 +276,7 @@ async function updateFeature(ctx: Context): Promise<ManagedFeature | null> {
       "video" in ctx.message ||
       "video_note" in ctx.message)
   ) {
-    const mode = ctx.from ? await getMode(ctx.from.id) : undefined;
+    const mode = await loadCtxMode(ctx);
     if (mode === "music") return "music";
     if (mode === "media_stickers" || mode === "media_video_note") return "media";
     if (
@@ -236,9 +292,18 @@ async function updateFeature(ctx: Context): Promise<ManagedFeature | null> {
 
 export async function featureGuard(ctx: Context, next: NextFunction) {
   const feature = await updateFeature(ctx);
-  if (!feature || !ctx.from || (await isAdminUser(ctx.from.id))) return next();
+  if (!feature || !ctx.from) return next();
 
-  if (await isFeatureEnabled(feature)) return next();
+  const cachedAdmin = getCtxIsAdmin(ctx);
+  if (cachedAdmin === true) return next();
+
+  const [admin, enabled] = await Promise.all([
+    cachedAdmin !== undefined ? Promise.resolve(cachedAdmin) : isAdminUser(ctx.from.id),
+    isFeatureEnabled(feature),
+  ]);
+  setCtxIsAdmin(ctx, admin);
+  if (admin || enabled) return next();
+
   if (ctx.callbackQuery) await ctx.answerCallbackQuery().catch(() => {});
   await ctx.reply("⏸ این قابلیت فعلاً غیرفعاله.").catch((e) => {
     console.error("feature notice error:", e);

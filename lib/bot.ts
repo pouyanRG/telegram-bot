@@ -51,18 +51,21 @@ import { logOperationalError } from "./operationalErrors";
 import { BTN, cancelMenu, cryptoMenu, mainMenu } from "./menu";
 import { handleVoice, voiceGuide } from "./voice";
 import { handleMusicText, registerMusic } from "./music/handler";
-import { clearMode, getMode, setCryptoCalculatorMode, setVoiceMode } from "./mode";
+import { clearMode, getMode, setCryptoCalculatorMode, setMode, setVoiceMode } from "./mode";
+import { getCtxIsAdmin, getCtxMode, setCtxIsAdmin, setCtxMode } from "./ctxCache";
 import {
   clearAdminInput,
   isAdminUser,
   takePendingSticker,
 } from "./admins";
 
-let _bot: Bot | null = null;
+const globalForBot = globalThis as typeof globalThis & { __telegramBot?: Bot | null };
+let _bot: Bot | null = globalForBot.__telegramBot ?? null;
 
 /** فقط برای تست‌های خودکار */
 export function resetBotForTests() {
   _bot = null;
+  globalForBot.__telegramBot = null;
 }
 
 // ---------- متن‌ها ----------
@@ -327,15 +330,21 @@ async function editOrReply(ctx: Context, text: string, reply_markup: InlineKeybo
 /** منوی اصلی؛ گزینه‌های مدیریتی فقط برای ادمین‌ها نمایش داده می‌شوند */
 async function menuFor(ctx: Context) {
   const uid = ctx.from?.id;
-  return mainMenu(!!uid && (await isAdminUser(uid)));
+  if (!uid) return mainMenu(false);
+  const cached = getCtxIsAdmin(ctx);
+  if (cached !== undefined) return mainMenu(cached);
+  const admin = await isAdminUser(uid);
+  setCtxIsAdmin(ctx, admin);
+  return mainMenu(admin);
 }
 
 /** هر بار که کاربر در منو جابه‌جا می‌شود، حالت‌های موقت پاک می‌شوند */
-async function resetState(ctx: Context) {
+async function resetState(ctx: Context, nextMode?: string) {
   const uid = ctx.from?.id;
   if (!uid) return;
+  setCtxMode(ctx, nextMode);
   await Promise.all([
-    clearMode(uid),
+    nextMode ? setMode(uid, nextMode) : clearMode(uid),
     takePendingSticker(uid),
     clearPendingPriceAlert(uid),
     clearAdminInput(uid),
@@ -652,7 +661,8 @@ export function getBot() {
 
   bot.hears(BTN.menu, showHome);
   bot.hears(BTN.cancel, async (ctx) => {
-    const mode = ctx.from ? await getMode(ctx.from.id) : undefined;
+    const cached = getCtxMode(ctx);
+    const mode = cached.loaded ? cached.mode : ctx.from ? await getMode(ctx.from.id) : undefined;
     await resetState(ctx);
     if (mode === "crypto_calculator") {
       await ctx.reply("↩️ برگشتی به بخش قیمت ارزها.", { reply_markup: cryptoMenu() });
@@ -714,8 +724,7 @@ export function getBot() {
   bot.hears(BTN.cryptoCalculator, async (ctx) => {
     const userId = ctx.from?.id;
     if (userId === undefined) return;
-    await resetState(ctx);
-    await setCryptoCalculatorMode(userId);
+    await resetState(ctx, "crypto_calculator");
     await ctx.reply("🧮 <b>🧮مقایسه دو ارز</b>\nمقدار و نماد رو بفرست:\n<code>2.5 BTC</code> · <code>100 usdt</code>", {
       ...HTML,
       reply_markup: cancelMenu("مقدار و اسم ارز رو بنویس (مثلاً 2 btc) 🧮"),
@@ -730,8 +739,7 @@ export function getBot() {
   bot.hears(BTN.voice, async (ctx) => {
     const id = ctx.from?.id;
     if (!id) return;
-    await resetState(ctx);
-    await setVoiceMode(id);
+    await resetState(ctx, "voice");
     if (await sendButtonIntro(ctx, "voice", cancelMenu("ویس یا فایل صوتی بفرست 🎙"))) return;
     await voiceGuide(ctx);
   });
@@ -1259,5 +1267,6 @@ export function getBot() {
   });
 
   _bot = bot;
+  globalForBot.__telegramBot = bot;
   return bot;
 }

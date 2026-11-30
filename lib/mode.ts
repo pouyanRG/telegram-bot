@@ -21,7 +21,7 @@ export async function setCryptoCalculatorMode(userId: number) {
   await setMode(userId, "crypto_calculator");
 }
 
-async function setMode(userId: number, mode: string) {
+export async function setMode(userId: number, mode: string) {
   const data = { mode };
   await getDb()
     .insert(cache)
