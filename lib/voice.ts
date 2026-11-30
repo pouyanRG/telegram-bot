@@ -1,28 +1,210 @@
+import { spawn } from "node:child_process";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { eq } from "drizzle-orm";
+import ffmpegPath from "ffmpeg-static";
 import { InlineKeyboard, type Context } from "grammy";
 import { VOICE, pickVoiceTier, formatResetIn } from "./config";
+import { getDb } from "./db";
 import { UserError } from "./errors";
 import { chargeJob, dailyLimit, getUsedToday, getUserState } from "./tokens";
-import { failJob, finishJob, reapStaleJobs, startJob } from "./jobs";
+import { failJob, finishJob, isJobProcessing, reapStaleJobs, startJob } from "./jobs";
 import { downloadTelegramFile } from "./telegramFile";
 import { oggOpusDurationSec } from "./ogg";
 import { withThinking } from "./admins";
 import { proofreadText, transcribeAudio } from "./gemini";
 import { isVoiceMode } from "./mode";
+import { logOperationalError } from "./operationalErrors";
+import { getRedis } from "./rateLimit";
+import { cache } from "./schema";
 
 const HTML = { parse_mode: "HTML" as const };
 
 const PRO_REQUIRED = "💎 ویس ۵ تا ۱۰ دقیقه‌ای فقط برای اعضای پرو.";
 const TOO_LONG = "⏱ ویس نباید بیشتر از ۱۰ دقیقه باشه.";
 const NOT_ACTIVE =
-  "🎙 اول دکمهٔ ویس ⟵ متن رو بزن،\nبعد ویستو بفرست تا متنش کنم.";
+  "🎙 اول دکمهٔ ویس ⟵ متن رو بزن،\nبعد ویس، فایل صوتی یا ویدیو مسیجت رو بفرست تا متنش کنم.";
+
+const VOICE_CACHE_TTL_SEC = 24 * 60 * 60;
+const VOICE_CACHE_TTL_MS = VOICE_CACHE_TTL_SEC * 1000;
+const FFMPEG_TIMEOUT_MS = 20_000;
+
+type CachedVoiceResult = { text: string; billedSec: number };
 
 const chunk = (s: string, n = 4000) =>
   Array.from({ length: Math.ceil(s.length / n) }, (_, i) => s.slice(i * n, (i + 1) * n));
+
+function voiceCacheKey(fileUniqueId: string) {
+  return `voice:result:${fileUniqueId}`;
+}
+
+async function getCachedVoiceResult(fileUniqueId: string): Promise<CachedVoiceResult | null> {
+  const key = voiceCacheKey(fileUniqueId);
+  const redis = getRedis();
+  if (redis) {
+    try {
+      const hit = await redis.get<CachedVoiceResult>(key);
+      if (hit && typeof hit.text === "string" && hit.text.length > 0) return hit;
+    } catch (e) {
+      console.warn("voice cache redis read failed:", e instanceof Error ? e.message : "unknown");
+    }
+  }
+
+  try {
+    const [row] = await getDb()
+      .select({ data: cache.data, updatedAt: cache.updatedAt })
+      .from(cache)
+      .where(eq(cache.key, key));
+    if (!row || Date.now() - row.updatedAt.getTime() > VOICE_CACHE_TTL_MS) return null;
+    const data = row.data as Partial<CachedVoiceResult> | null;
+    if (data && typeof data.text === "string" && data.text.length > 0) {
+      return { text: data.text, billedSec: Number(data.billedSec) || 0 };
+    }
+  } catch (e) {
+    console.warn("voice cache db read failed:", e instanceof Error ? e.message : "unknown");
+  }
+  return null;
+}
+
+async function setCachedVoiceResult(fileUniqueId: string, value: CachedVoiceResult) {
+  const key = voiceCacheKey(fileUniqueId);
+  try {
+    await getDb()
+      .insert(cache)
+      .values({ key, data: value })
+      .onConflictDoUpdate({ target: cache.key, set: { data: value, updatedAt: new Date() } });
+  } catch (e) {
+    console.warn("voice cache db write failed:", e instanceof Error ? e.message : "unknown");
+  }
+
+  const redis = getRedis();
+  if (redis) {
+    try {
+      await redis.set(key, value, { ex: VOICE_CACHE_TTL_SEC });
+    } catch (e) {
+      console.warn("voice cache redis write failed:", e instanceof Error ? e.message : "unknown");
+    }
+  }
+}
+
+async function convertToOggOpus(input: Buffer): Promise<Buffer> {
+  const bin = ffmpegPath;
+  if (!bin) throw new Error("ffmpeg-static binary is not available on this platform");
+  let dir: string | null = null;
+  try {
+    dir = await mkdtemp(join(tmpdir(), "voice-conv-"));
+    const inputPath = join(dir, "input");
+    const outputPath = join(dir, "output.ogg");
+    await writeFile(inputPath, input, { flag: "wx" });
+
+    await new Promise<void>((resolve, reject) => {
+      const child = spawn(
+        bin,
+        [
+          "-hide_banner",
+          "-loglevel",
+          "error",
+          "-nostdin",
+          "-y",
+          "-i",
+          inputPath,
+          "-vn",
+          "-c:a",
+          "libopus",
+          "-ar",
+          "16000",
+          "-ac",
+          "1",
+          "-b:a",
+          "24k",
+          outputPath,
+        ],
+        { windowsHide: true, stdio: ["ignore", "ignore", "pipe"] }
+      );
+      let stderr = "";
+      const timeout = setTimeout(() => {
+        child.kill("SIGKILL");
+        reject(new Error("ffmpeg voice conversion timed out"));
+      }, FFMPEG_TIMEOUT_MS);
+
+      child.stderr?.on("data", (c: Buffer) => {
+        if (stderr.length < 2000) stderr += c.toString("utf8").slice(0, 2000 - stderr.length);
+      });
+      child.once("error", (err) => {
+        clearTimeout(timeout);
+        reject(err);
+      });
+      child.once("close", (code) => {
+        clearTimeout(timeout);
+        if (code === 0) resolve();
+        else reject(new Error(`ffmpeg voice conversion failed (${code}): ${stderr.slice(-500)}`));
+      });
+    });
+
+    return await readFile(outputPath);
+  } finally {
+    if (dir) {
+      await rm(dir, { recursive: true, force: true }).catch((err) => {
+        console.error("voice temp cleanup failed:", err instanceof Error ? err.message : "unknown");
+      });
+    }
+  }
+}
+
+async function sendWithRetry(fn: () => Promise<unknown>) {
+  try {
+    await fn();
+  } catch {
+    await new Promise((r) => setTimeout(r, 400));
+    await fn();
+  }
+}
+
+type VoiceMedia = {
+  fileId: string;
+  fileUniqueId: string;
+  duration: number;
+  fileSize?: number;
+  isNativeOggVoice: boolean;
+};
+
+function extractVoiceMedia(msg: NonNullable<Context["message"]>): VoiceMedia | null {
+  if ("voice" in msg && msg.voice) {
+    return {
+      fileId: msg.voice.file_id,
+      fileUniqueId: msg.voice.file_unique_id,
+      duration: msg.voice.duration,
+      fileSize: msg.voice.file_size,
+      isNativeOggVoice: !msg.voice.mime_type || msg.voice.mime_type === "audio/ogg",
+    };
+  }
+  if ("audio" in msg && msg.audio) {
+    return {
+      fileId: msg.audio.file_id,
+      fileUniqueId: msg.audio.file_unique_id,
+      duration: msg.audio.duration,
+      fileSize: msg.audio.file_size,
+      isNativeOggVoice: false,
+    };
+  }
+  if ("video_note" in msg && msg.video_note) {
+    return {
+      fileId: msg.video_note.file_id,
+      fileUniqueId: msg.video_note.file_unique_id,
+      duration: msg.video_note.duration,
+      fileSize: msg.video_note.file_size,
+      isNativeOggVoice: false,
+    };
+  }
+  return null;
+}
 
 export async function voiceGuide(ctx: Context) {
   const userId = ctx.from?.id;
   let extra = "";
   if (userId) {
+    await reapStaleJobs(userId).catch((e) => console.error("voiceGuide reapStaleJobs error:", e));
     const u = await getUserState(userId);
     if (u) {
       const limit = dailyLimit(u.isPro);
@@ -32,38 +214,42 @@ export async function voiceGuide(ctx: Context) {
   }
   await ctx.reply(
     [
-      "🎙 <b>ویستو بفرست تا متنش کنم</b> 😎",
+      "🎙 <b>ویس، فایل صوتی یا ویدیو مسیجت رو بفرست تا متنش کنم</b> 😎",
       "غلط‌های نگارشی رو هم درست می‌کنم.",
       "",
       "⏱ کمتر از ۱ دقیقه ⟵ ۲ توکن",
       "⏱ ۱ تا ۵ دقیقه ⟵ ۵ توکن",
       "💎 ۵ تا ۱۰ دقیقه ⟵ فقط پرو",
       "",
-      "👇 ویس رو همین‌جا بفرست",
+      "👇 همین‌جا بفرست",
     ].join("\n") + extra,
     { ...HTML, reply_markup: new InlineKeyboard().text("🏠 منوی اصلی", "menu:home") }
   );
 }
 
 export async function handleVoice(ctx: Context) {
+  const startedAt = Date.now();
   const msg = ctx.message;
-  const voice = msg?.voice;
   const from = ctx.from;
-  if (!msg || !voice || !from) return;
+  if (!msg || !from) return;
+  const media = extractVoiceMedia(msg);
+  if (!media) return;
+
   const userId = from.id;
   const reply = (text: string) =>
     ctx.reply(text, { reply_parameters: { message_id: msg.message_id } });
 
   // ۰) فقط وقتی کاربر بخش «ویس به متن» را از منو باز کرده فعال است
-  if (!(await isVoiceMode(userId))) return void (await reply(NOT_ACTIVE));
+  if (!(await isVoiceMode(userId))) {
+    // برای ویدیومسیج در خارج از حالت ویس، مزاحم کاربر نشو
+    if ("video_note" in msg && msg.video_note) return;
+    return void (await reply(NOT_ACTIVE));
+  }
 
   // ۱) فیلترهای ارزان، قبل از هر کار پرهزینه
-  if (voice.duration > VOICE.maxSeconds) return void (await reply(TOO_LONG));
-  if (!voice.file_size || voice.file_size > VOICE.maxBytes) {
-    return void (await reply("📦 حجم این ویس از حد مجاز بیشتره."));
-  }
-  if (voice.mime_type && voice.mime_type !== "audio/ogg") {
-    return void (await reply("🎙 فعلاً فقط ویس تلگرام رو می‌تونم متن کنم."));
+  if (media.duration > VOICE.maxSeconds) return void (await reply(TOO_LONG));
+  if (!media.fileSize || media.fileSize > VOICE.maxBytes) {
+    return void (await reply("📦 حجم این فایل از حد مجاز (۶ مگابایت) بیشتره."));
   }
 
   // ۲) وضعیت کاربر
@@ -71,9 +257,23 @@ export async function handleVoice(ctx: Context) {
   if (!user || user.isBanned) return;
   const limit = dailyLimit(user.isPro);
 
-  const declaredTier = pickVoiceTier(voice.duration);
+  const declaredTier = pickVoiceTier(media.duration);
   if (!declaredTier) return void (await reply(TOO_LONG));
   if (declaredTier.pro && !user.isPro) return void (await reply(PRO_REQUIRED));
+
+  // ۲.۵) کش نتیجه بر اساس file_unique_id (بدون هزینه Gemini و توکن)
+  const cached = await getCachedVoiceResult(media.fileUniqueId);
+  if (cached) {
+    for (const part of chunk(cached.text)) {
+      await sendWithRetry(() =>
+        ctx.reply(part, {
+          reply_parameters: { message_id: msg.message_id },
+          link_preview_options: { is_disabled: true },
+        })
+      );
+    }
+    return;
+  }
 
   // ۳) گرفتن slot (ضد تکرار وبهوک و ضد ویس موازی)
   await reapStaleJobs(userId);
@@ -81,8 +281,8 @@ export async function handleVoice(ctx: Context) {
     userId,
     chatId: ctx.chat!.id,
     messageId: msg.message_id,
-    fileUniqueId: voice.file_unique_id,
-    declaredSec: voice.duration,
+    fileUniqueId: media.fileUniqueId,
+    declaredSec: media.duration,
   });
   if (job.status === "duplicate") return; // تلگرام دوباره ارسال کرده
   if (job.status === "busy") {
@@ -92,12 +292,17 @@ export async function handleVoice(ctx: Context) {
   try {
     await ctx.replyWithChatAction("typing");
 
-    // ۴) دانلود و تأیید مدت واقعی
-    const audio = await downloadTelegramFile(ctx.api, voice.file_id, VOICE.maxBytes);
-    const realSec = oggOpusDurationSec(audio);
-    if (realSec === null) throw new UserError("🤔 این فایل یه ویس معتبر نیست.");
+    // ۴) دانلود، تبدیل در صورت نیاز و تأیید مدت واقعی
+    const rawAudio = await downloadTelegramFile(ctx.api, media.fileId, VOICE.maxBytes);
+    let audio: Buffer = rawAudio;
+    let realSec = media.isNativeOggVoice ? oggOpusDurationSec(audio) : null;
+    if (realSec === null) {
+      audio = await convertToOggOpus(rawAudio);
+      realSec = oggOpusDurationSec(audio);
+    }
+    if (realSec === null) throw new UserError("🤔 این فایل یه صدای معتبر نیست.");
 
-    const billedSec = Math.ceil(Math.max(voice.duration, realSec));
+    const billedSec = Math.ceil(Math.max(media.duration, realSec));
     const tier = pickVoiceTier(billedSec);
     if (!tier) throw new UserError(TOO_LONG);
     if (tier.pro && !user.isPro) throw new UserError(PRO_REQUIRED);
@@ -115,51 +320,63 @@ export async function handleVoice(ctx: Context) {
       );
     }
 
-    // ۶) Gemini: مرحله‌ی اول استخراج متن، مرحله‌ی دوم ویرایش نگارشی
-    // هر دو مرحله داخل withThinking هستند تا استیکر فکرکردن تا آخر بماند.
-    // proofreadText خطا نمی‌دهد؛ در صورت مشکل همان متن خام برمی‌گردد.
+    // ۶) Gemini: مرحله‌ی اول استخراج متن، مرحله‌ی دوم ویرایش نگارشی با بودجه زمانی پویا
     const maxOut = Math.min(8192, 400 + billedSec * 25);
-    const { text, promptTokens } = await withThinking(ctx, async () => {
+    const { text: rawText, promptTokens, truncated } = await withThinking(ctx, async () => {
       const r = await transcribeAudio(audio, "audio/ogg", maxOut);
       if (!r.text) return r;
-      return { ...r, text: await proofreadText(r.text) };
+      const elapsedMs = Date.now() - startedAt;
+      if (elapsedMs > 35_000 || r.text.length < 30) {
+        return r;
+      }
+      const proofreadTimeout = Math.min(15_000, Math.max(5_000, 50_000 - elapsedMs));
+      return { ...r, text: await proofreadText(r.text, proofreadTimeout) };
     });
-    if (!text) throw new UserError("🔇 صدایی که بشه فهمید پیدا نشد.\nتوکن برگشت، دوباره بفرست.");
+    if (!rawText) throw new UserError("🔇 صدایی که بشه فهمید پیدا نشد.\nتوکن برگشت، دوباره بفرست.");
+
+    const finalText = truncated
+      ? `${rawText}\n\n⚠️ به دلیل طولانی بودن گفتار، انتهای متن بریده شده است.`
+      : rawText;
 
     // نشانه‌ی دوم: Gemini حدود ۳۲ توکن در ثانیه برای صدا حساب می‌کند
     if (promptTokens && promptTokens / 32 > Math.max(billedSec * 1.5, billedSec + 15)) {
       console.warn("voice-duration-mismatch", { userId, billedSec, promptTokens });
     }
 
-    // ۷) تثبیت job؛ اگر وسط کار reap شده باشد، نتیجه تحویل داده نمی‌شود
-    if (!(await finishJob(job.id, billedSec))) {
+    // ۷) بررسی اینکه job وسط کار reap نشده باشد
+    if (!(await isJobProcessing(job.id))) {
       throw new UserError("⚠️ پردازش طولانی شد و لغو شد.\nتوکن برگشت؛ دوباره بفرست.");
     }
 
-    // ۸) ارسال نتیجه. از اینجا به بعد job در وضعیت done است و failJob اثری ندارد،
-    // پس خطای ارسال نباید به کاربر بگوید «توکن برگردانده شد».
-    try {
-      // متن ساده، بدون parse_mode: خروجی مدل را قابل‌اعتماد فرض نمی‌کنیم
-      for (const part of chunk(text)) {
-        await ctx.reply(part, {
+    // ۸) ارسال نتیجه با Retry؛ اگر تحویل کامل شکست بخورد، در catch توکن رفاند می‌شود
+    for (const part of chunk(finalText)) {
+      await sendWithRetry(() =>
+        ctx.reply(part, {
           reply_parameters: { message_id: msg.message_id },
           link_preview_options: { is_disabled: true },
-        });
-      }
-      await ctx.reply(
-        `🎙 ${billedSec} ثانیه • ${tier.cost} توکن • امروز ${Math.max(limit - charge.used, 0)} توکن دیگه داری`
+        })
       );
-    } catch (sendErr) {
-      console.error("voice send error:", sendErr instanceof Error ? sendErr.message : "unknown");
-      await reply("⚠️ متن آماده شد ولی ارسالش گیر کرد.\nتوکن این ویس کسر شده.").catch(() => {});
     }
+
+    // ۹) تثبیت job و ذخیره در کش (پس از تحویل موفق به کاربر)
+    await finishJob(job.id, billedSec);
+    await setCachedVoiceResult(media.fileUniqueId, { text: finalText, billedSec });
+
+    await ctx
+      .reply(
+        `🎙 ${billedSec} ثانیه • ${tier.cost} توکن • امروز ${Math.max(limit - charge.used, 0)} توکن دیگه داری`
+      )
+      .catch(() => {});
   } catch (e) {
     await failJob(job.id).catch((err) => console.error("failJob error:", err));
     if (e instanceof UserError) {
-      await reply(e.message);
+      await reply(e.message).catch(() => {});
     } else {
       console.error("voice error:", e instanceof Error ? e.message : "unknown");
-      await reply("😕 یه مشکلی پیش اومد؛ اگه توکنی کسر شده بود برگشت.\nچند لحظه دیگه دوباره امتحان کن.");
+      await logOperationalError("voice.handle", e);
+      await reply("😕 یه مشکلی پیش اومد؛ اگه توکنی کسر شده بود برگشت.\nچند لحظه دیگه دوباره امتحان کن.").catch(
+        () => {}
+      );
     }
   }
 }

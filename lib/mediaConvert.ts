@@ -394,11 +394,13 @@ export function registerMediaConvert(bot: Bot) {
     }
   });
 
-  bot.on("message:video_note", async (ctx) => {
+  bot.on("message:video_note", async (ctx, next) => {
     const mode = await getMode(ctx.from.id);
     if (mode === "media_stickers" || mode === "media_video_note") {
       await ctx.reply("❗️ این فرمت برای تبدیل مناسب نیست؛\n🎬 خود ویدیو رو بفرست، نه پیام ویدیویی.");
+      return;
     }
+    await next();
   });
 
   bot.on("message:animation", async (ctx) => {

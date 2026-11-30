@@ -3,6 +3,7 @@ import { eq, sql } from "drizzle-orm";
 import { getDb } from "./db";
 import { getMaintenanceMode, isFeatureEnabled, type ManagedFeature } from "./adminControls";
 import { expireStaleBans, isAdminUser, isOwner } from "./admins";
+import { reapAllStaleJobs } from "./jobs";
 import { BTN } from "./menu";
 import { getMode } from "./mode";
 import { bans, processedUpdates, users } from "./schema";
@@ -28,6 +29,7 @@ const CRYPTO_MENU_TEXTS = new Set<string>([
 async function housekeeping() {
   const db = getDb();
   await expireStaleBans().catch((e) => console.error("housekeeping expireStaleBans error:", e));
+  await reapAllStaleJobs().catch((e) => console.error("housekeeping reapAllStaleJobs error:", e));
   const steps = [
     sql`delete from processed_updates where created_at < now() - interval '2 days'`,
     sql`delete from cache
@@ -43,6 +45,7 @@ async function housekeeping() {
            or (key like 'admin_search:%' and updated_at < now() - interval '7 days')
            or (key like 'media_conversion:%' and updated_at < now() - interval '10 minutes')
            or (key like 'music_q:%' and updated_at < now() - interval '30 days')
+           or (key like 'voice:result:%' and updated_at < now() - interval '1 day')
            or key like 'report:%'
            or (key like 'coin:%' and updated_at < now() - interval '1 day')`,
     sql`delete from music_cache
@@ -219,6 +222,12 @@ async function updateFeature(ctx: Context): Promise<ManagedFeature | null> {
     const mode = ctx.from ? await getMode(ctx.from.id) : undefined;
     if (mode === "music") return "music";
     if (mode === "media_stickers" || mode === "media_video_note") return "media";
+    if (
+      mode === "voice" &&
+      ("voice" in ctx.message || "audio" in ctx.message || "video_note" in ctx.message)
+    ) {
+      return "voice";
+    }
     if ("voice" in ctx.message || "audio" in ctx.message) return "voice";
   }
   return null;

@@ -864,9 +864,8 @@ export function getBot() {
   });
 
   bot.on("message:voice", handleVoice);
-  bot.on("message:audio", (ctx) =>
-    ctx.reply("🎙 فعلاً فقط ویسِ خود تلگرام رو می‌گیرم")
-  );
+  bot.on("message:audio", handleVoice);
+  bot.on("message:video_note", handleVoice);
 
   // ================= بخش‌های در دست ساخت =================
   // menu:news و menu:music عمداً مستثنی هستند (handler خودشان ثبت شده است)
