@@ -171,7 +171,7 @@ function mediaGuide(mode: "media_stickers" | "media_video_note") {
         keyboard,
       }
     : {
-        text: "🎬 <b>ویدیو مسیج بساز</b>\n\nکافیه ویدیوتو بفرستی تا تبدیلش کنم به:\n\n<blockquote>🔹 ویدئو مسیج\n🔹 ویس\n🔹 گیف</blockquote>\n\n<b>⚡ سریع و بدون دردسر!</b>",
+        text: "🎬 <b>ویدیو مسیج بساز</b>\n\nکافیه ویدیوتو بفرستی تا تبدیلش کنم به:\n\n🔹 ویدئو مسیج\n🔹 ویس\n🔹 گیف\n\n<b>⚡ سریع و بدون دردسر!</b>",
         keyboard,
       };
 }

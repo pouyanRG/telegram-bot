@@ -466,7 +466,7 @@ export function formatNewsItem(
   const descriptionLength = Math.min(550, Math.max(0, maxLength - titleLength - 200));
   const descriptionText = truncateNewsText(story.description, descriptionLength);
   const description = descriptionText
-    ? `<blockquote><b>${escapeHtml(descriptionText)}</b></blockquote>`
+    ? `<b>${escapeHtml(descriptionText)}</b>`
     : "";
   const category = `\u2067${escapeHtml(Array.from(story.category).slice(0, 80).join(""))}\u2069`;
   return [

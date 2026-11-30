@@ -46,7 +46,7 @@ import {
   type PriceAlert,
 } from "./crypto";
 import { dedupeUpdates, featureGuard, userGuard, throttle } from "./middleware";
-import { getCustomHelpText, isFeatureEnabled, sendButtonIntro } from "./adminControls";
+import { isFeatureEnabled, sendButtonIntro } from "./adminControls";
 import { logOperationalError } from "./operationalErrors";
 import { BTN, cryptoMenu, mainMenu } from "./menu";
 import { handleVoice, voiceGuide } from "./voice";
@@ -100,15 +100,6 @@ const HELP_ADMIN = [
   "🛠 <b>بخش ادمین</b>",
   "⚙️ <b>تنظیمات</b> = پنل مدیریت ربات",
 ].join("\n");
-
-/**
- * متن راهنما دقیقاً همان‌طور که ادمین ذخیره کرده برگردانده می‌شود
- * (بدون افزودن، حذف، escape یا تغییر قالب). افزودن بخش ادمین هم فقط
- * وقتی انجام می‌شود که متن پیش‌فرض فعال باشد.
- */
-async function userHelpText() {
-  return (await getCustomHelpText()) ?? HELP_USER;
-}
 
 const HTML = { parse_mode: "HTML" as const };
 const NO_PREVIEW = { link_preview_options: { is_disabled: true } };
@@ -497,7 +488,7 @@ async function showNewsList(ctx: Context, feed: NewsFeed, kind: NewsListKind, pa
   const keyboard = new InlineKeyboard();
   const headlines = visibleStories.map((story, index) => {
     const number = (start + index + 1).toLocaleString("fa-IR-u-nu-latn");
-    return `<blockquote>\u200f${number}. ${formatNewsTitle(story.title, 110)}</blockquote>`;
+    return `\u200f${number}. ${formatNewsTitle(story.title, 110)}`;
   });
   visibleStories.forEach((story, index) => {
     const number = (start + index + 1).toLocaleString("fa-IR-u-nu-latn");
@@ -634,9 +625,9 @@ export function getBot() {
   // ================= دستورهای مجاز: فقط /start و /help =================
   // بقیهٔ دستورها حذف شده‌اند؛ همهٔ کارها با دکمه‌های منو انجام می‌شود.
 
-  /** متن پیش‌فرض راهنما؛ بخش ادمین فقط برای ادمین‌ها و فقط روی متن پیش‌فرض */
+  /** متن پیش‌فرض راهنما؛ بخش ادمین فقط برای ادمین‌ها */
   const defaultHelpText = async (id?: number) => {
-    let text = await userHelpText();
+    let text = HELP_USER;
     if (id && (await isAdminUser(id))) text += "\n" + HELP_ADMIN;
     return text;
   };
@@ -646,9 +637,8 @@ export function getBot() {
 
   const sendUserHelp = async (ctx: Context) => {
     await resetState(ctx);
-    const custom = await getCustomHelpText();
-    // متن سفارشی ادمین بدون هیچ تغییر، escape یا قالبی و با همان قالب متنی خودش فرستاده می‌شود
-    await ctx.reply(custom ?? (await defaultHelpText(ctx.from?.id)), custom ? {} : { ...HTML, reply_markup: await menuFor(ctx) });
+    if (await sendUserIntro(ctx)) return;
+    await ctx.reply(await defaultHelpText(ctx.from?.id), { ...HTML, reply_markup: await menuFor(ctx) });
   };
 
   bot.command("start", async (ctx) => {

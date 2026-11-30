@@ -57,7 +57,52 @@ const server = createServer((req, res) => {
       );
       return;
     }
+    const ALLOWED_HTML_TAGS = new Set(["b", "strong", "i", "em", "u", "ins", "s", "strike", "del", "code", "pre", "a", "tg-spoiler"]);
+    const validateTelegramHtml = (text) => {
+      if (typeof text !== "string") return null;
+      const stack = [];
+      let i = 0;
+      while (i < text.length) {
+        const lt = text.indexOf("<", i);
+        const gt = text.indexOf(">", i);
+        if (gt !== -1 && (lt === -1 || gt < lt)) {
+          return 'Unescaped ">" character';
+        }
+        if (lt === -1) break;
+        const end = text.indexOf(">", lt + 1);
+        if (end === -1) return 'Unclosed "<" character';
+        const inner = text.slice(lt + 1, end);
+        if (inner.includes("<")) return 'Unescaped "<" inside tag';
+        const m = inner.match(/^(\/?)([a-zA-Z0-9-]+)(?:\s+href="[^"]*")?$/);
+        if (!m) return `Invalid HTML tag <${inner}>`;
+        const isClose = m[1] === "/";
+        const tag = m[2].toLowerCase();
+        if (!ALLOWED_HTML_TAGS.has(tag)) return `Disallowed HTML tag <${tag}>`;
+        if (isClose) {
+          if (stack.length === 0 || stack[stack.length - 1] !== tag) {
+            return `Unexpected closing tag </${tag}>`;
+          }
+          stack.pop();
+        } else {
+          stack.push(tag);
+        }
+        i = end + 1;
+      }
+      if (stack.length > 0) {
+        return `Can't find end tag corresponding to start tag "${stack[stack.length - 1]}"`;
+      }
+      return null;
+    };
+
     if (method === "sendPhoto") {
+      if (body && body.parse_mode === "HTML" && body.caption) {
+        const htmlErr = validateTelegramHtml(body.caption);
+        if (htmlErr) {
+          res.statusCode = 400;
+          res.end(JSON.stringify({ ok: false, error_code: 400, description: `Bad Request: can't parse entities: ${htmlErr}` }));
+          return;
+        }
+      }
       res.end(
         JSON.stringify({
           ok: true,
@@ -76,6 +121,14 @@ const server = createServer((req, res) => {
       return;
     }
     if (method === "sendMessage" || method === "editMessageText") {
+      if (body && body.parse_mode === "HTML" && body.text) {
+        const htmlErr = validateTelegramHtml(body.text);
+        if (htmlErr) {
+          res.statusCode = 400;
+          res.end(JSON.stringify({ ok: false, error_code: 400, description: `Bad Request: can't parse entities: ${htmlErr}` }));
+          return;
+        }
+      }
       res.end(
         JSON.stringify({
           ok: true,
@@ -350,9 +403,6 @@ async function getSetting(key, fallback) {
   return store.has(key) ? store.get(key) : fallback;
 }
 async function setSetting(key, value) { store.set(key, value); }
-export async function getCustomHelpText() { return getSetting("admin:help_text", null); }
-export async function setCustomHelpText(text) { await setSetting("admin:help_text", text); }
-export async function resetCustomHelpText() { store.delete("admin:help_text"); }
 export const BUTTON_INTRO_BUTTONS = [
   { key: "voice", btn: "voice" },
   { key: "music", btn: "music" },
@@ -364,16 +414,26 @@ export const BUTTON_INTRO_BUTTONS = [
   { key: "help", btn: "help" },
 ];
 export function isButtonIntroKey(v) { return BUTTON_INTRO_BUTTONS.some((e) => e.key === v); }
-export async function getButtonIntro(key) { return getSetting("admin:button_intro:" + key, null); }
-export async function setButtonIntro(key, text) { if (text === null) store.delete("admin:button_intro:" + key); else await setSetting("admin:button_intro:" + key, text); }
+export async function getButtonIntroEntry(key) {
+  const raw = await getSetting("admin:button_intro:" + key, null);
+  if (!raw) return null;
+  if (typeof raw === "string") return { text: raw };
+  return raw.text ? { text: raw.text, entities: raw.entities } : null;
+}
+export async function getButtonIntro(key) { return (await getButtonIntroEntry(key))?.text ?? null; }
+export async function setButtonIntro(key, text, entities) {
+  if (text === null) store.delete("admin:button_intro:" + key);
+  else await setSetting("admin:button_intro:" + key, entities && entities.length ? { text, entities } : text);
+}
 export async function getAllButtonIntros() {
   const entries = await Promise.all(BUTTON_INTRO_BUTTONS.map(async (e) => [e.key, await getButtonIntro(e.key)]));
   return new Map(entries);
 }
 export async function sendButtonIntro(ctx, key) {
-  const t = await getButtonIntro(key);
-  if (!t) return false;
-  await ctx.reply(t);
+  const entry = await getButtonIntroEntry(key);
+  if (!entry) return false;
+  if (entry.entities && entry.entities.length) await ctx.reply(entry.text, { entities: entry.entities });
+  else await ctx.reply(entry.text);
   return true;
 }
 export async function getMaintenanceMode() { return getSetting("admin:maintenance", false); }
@@ -905,22 +965,28 @@ await test("/start منوی دکمه‌ای کامل می‌فرستد", async (
 // تلگرام متن پیام را با فاصله شروع نمی‌کند؛ بقیهٔ کاراکترها و فاصله‌های داخلی/پایانی باید حفظ شوند
 const CUSTOM = "<b>سلام</b> & «متن» *دقیقاً* 100% حفظ می‌شود\n\nخط دوم\tبا تب  \n<i>tail</i>  ";
 
-await test("ثبت متن راهنما دقیقاً همان‌طور که فرستاده شده (بدون تغییر)", async () => {
+await test("ثبت متن راهنما از بخش «متن دکمه‌های کاربران» دقیقاً همان‌طور که فرستاده شده (با entities)", async () => {
   globalThis.__memory.admins.set(OWNER_ID, { userId: OWNER_ID, title: "مالک", permissions: [], createdAt: new Date() });
-  await run(msg(OWNER_ID, "⚙️ تنظیمات"));
-  await run(cb(OWNER_ID, "admin:help"));
-  await run(cb(OWNER_ID, "admin:help:edit"));
-  await run(msg(OWNER_ID, CUSTOM));
-  const rec = globalThis.__settings.get("admin:help_text") ? { data: { value: globalThis.__settings.get("admin:help_text") } } : undefined;
-  assert.ok(rec, "متن راهنما ذخیره نشد");
-  assert.equal(rec.data.value, CUSTOM, "متن ذخیره‌شده تغییر کرده: " + JSON.stringify(rec.data.value));
+  const panelKb = JSON.stringify(kbOf(sent(await run(msg(OWNER_ID, "⚙️ تنظیمات")))[0]));
+  assert.ok(!panelKb.includes("📝 متن راهنما"), "دکمهٔ تکراری متن راهنما باید حذف شده باشد");
+  assert.ok(panelKb.includes("🔤 متن دکمه‌های کاربران"), "دکمهٔ متن دکمه‌های کاربران نیست");
+  await run(cb(OWNER_ID, "admin:intro"));
+  await run(cb(OWNER_ID, "admin:intro:edit:help"));
+  const helpEntities = [{ type: "bold", offset: 0, length: 6 }, { type: "blockquote", offset: 7, length: 10 }];
+  const helpMsg = msg(OWNER_ID, CUSTOM);
+  helpMsg.message.entities = helpEntities;
+  await run(helpMsg);
+  const rec = globalThis.__settings.get("admin:button_intro:help");
+  assert.ok(rec && rec.text === CUSTOM, "متن راهنما ذخیره نشد");
+  assert.deepEqual(rec.entities, helpEntities, "entities (بولد/نقل‌قول) ذخیره نشد");
 });
 
-await test("/help متن سفارشی را عیناً و بدون parse_mode می‌فرستد", async () => {
+await test("/help متن سفارشی را عیناً با entities و بدون parse_mode می‌فرستد", async () => {
   const s = sent(await run(msg(USER_ID, "/help")));
   assert.equal(s.length, 1);
   assert.equal(textOf(s[0]), CUSTOM);
   assert.equal(s[0].body.parse_mode, undefined);
+  assert.ok(Array.isArray(s[0].body.entities) && s[0].body.entities.length === 2, "entities ارسال نشد");
   assert.equal(s[0].body.reply_markup, undefined);
 });
 
@@ -940,6 +1006,7 @@ const INTRO_VOICE = "سلام! 🎙 ویست رو بفرست؛ چند لحظه �
 const INTRO_MUSIC = "🎵 اسم آهنگ یا یک تیکه از شعرش رو بفرست 🎧";
 
 await test("پنل: دکمهٔ «🔤 متن دکمه‌های کاربران» و فهرست ۸ دکمه", async () => {
+  await run(cb(OWNER_ID, "admin:intro:reset:help"));
   const panelKb = JSON.stringify(kbOf(sent(await run(msg(OWNER_ID, "⚙️ تنظیمات")))[0]));
   assert.ok(panelKb.includes("🔤 متن دکمه‌های کاربران"), "دکمهٔ پنل نیست: " + panelKb);
   const mgr = textOf(sent(await run(cb(OWNER_ID, "admin:intro")))[0]);
@@ -988,12 +1055,12 @@ await test("جایگزینی متن دکمهٔ موزیک، راهنمای ور�
   assert.equal(globalThis.__settings.get("admin:button_intro:music"), undefined);
 });
 
-await test("متن دکمهٔ راهنما بر «متن راهنمای سفارشی» اولویت دارد و پس از لغو برمی‌گردد", async () => {
+await test("متن دکمهٔ راهنما پس از لغو به راهنمای پیش‌فرض برمی‌گردد", async () => {
   await run(cb(OWNER_ID, "admin:intro:edit:help"));
   await run(msg(OWNER_ID, "راهنما بعداً 🙏"));
   assert.equal(textOf(sent(await run(msg(USER_ID + 75, "❓ راهنما")))[0]), "راهنما بعداً 🙏");
   await run(cb(OWNER_ID, "admin:intro:reset:help"));
-  assert.equal(textOf(sent(await run(msg(USER_ID + 75, "❓ راهنما")))[0]), CUSTOM, "باید به متن راهنمای سفارشی برگردد");
+  assert.match(textOf(sent(await run(msg(USER_ID + 75, "❓ راهنما")))[0]), /راهنما/, "باید به متن پیش‌فرض راهنما برگردد");
 });
 
 
@@ -1122,7 +1189,7 @@ await test("موتور موزیک: دو پیام متوالی (کاور با ک�
 
   const musicUser = USER_ID + 55;
   const enterBatch = await run(msg(musicUser, "🎵 موزیک یاب"));
-  assert.match(textOf(sent(enterBatch)[0]), /موتور هوشمند موزیک و شزم/);
+  assert.match(textOf(sent(enterBatch)[0]), /موزیک رو پیدا کنم/);
 
   // ── ۱) جستجوی متنی: پیام اول کاور با کپشن بولد، پیام دوم صوت بدون کپشن ──
   const searchBatch = await run(msg(musicUser, "Coldplay Viva La Vida"));

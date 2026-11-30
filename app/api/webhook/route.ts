@@ -7,6 +7,25 @@ import { isAdmin } from "@/lib/adminAuth";
 import { maybeRunDueCryptoAlerts } from "@/lib/cryptoAlerts";
 import { logOperationalError } from "@/lib/operationalErrors";
 
+// فیلتر ایمن هشدار DEP0169 (url.parse در پکیج‌های وابسته) تا لاگ خطای Vercel تمیز بماند
+const g = globalThis as typeof globalThis & { __dep0169Filtered?: boolean };
+if (!g.__dep0169Filtered) {
+  g.__dep0169Filtered = true;
+  const origEmitWarning = process.emitWarning.bind(process);
+  process.emitWarning = ((warning: string | Error, ...args: unknown[]) => {
+    const code =
+      typeof args[1] === "string"
+        ? args[1]
+        : typeof args[0] === "object" && args[0] !== null && "code" in args[0]
+          ? (args[0] as { code?: unknown }).code
+          : typeof warning === "object" && warning !== null && "code" in warning
+            ? (warning as { code?: unknown }).code
+            : undefined;
+    if (code === "DEP0169") return;
+    return (origEmitWarning as (...a: unknown[]) => void)(warning, ...args);
+  }) as typeof process.emitWarning;
+}
+
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
