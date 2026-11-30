@@ -30,6 +30,14 @@ export async function startJob(p: {
   }
 }
 
+export async function isJobProcessing(id: number) {
+  const [row] = await getDb()
+    .select({ id: voiceJobs.id })
+    .from(voiceJobs)
+    .where(and(eq(voiceJobs.id, id), eq(voiceJobs.status, "processing")));
+  return !!row;
+}
+
 export async function finishJob(id: number, billedSec: number) {
   const rows = await getDb()
     .update(voiceJobs)
@@ -66,6 +74,20 @@ export async function reapStaleJobs(userId: number) {
     .where(
       and(
         eq(voiceJobs.userId, userId),
+        eq(voiceJobs.status, "processing"),
+        lt(voiceJobs.createdAt, new Date(Date.now() - VOICE.staleJobMs))
+      )
+    );
+  for (const s of stale) await failJob(s.id);
+}
+
+/** پاک‌سازی سراسری تمام jobهای معلق قدیمی‌تر از ۲ دقیقه (برای housekeeping) */
+export async function reapAllStaleJobs() {
+  const stale = await getDb()
+    .select({ id: voiceJobs.id })
+    .from(voiceJobs)
+    .where(
+      and(
         eq(voiceJobs.status, "processing"),
         lt(voiceJobs.createdAt, new Date(Date.now() - VOICE.staleJobMs))
       )
