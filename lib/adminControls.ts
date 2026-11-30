@@ -15,29 +15,30 @@ export type ManagedFeature = (typeof MANAGED_FEATURES)[number]["key"];
 
 type RuntimeSetting = { value: unknown; expiresAt: number };
 const runtimeCache = new Map<string, RuntimeSetting>();
-const CACHE_MS = 5000;
+const SETTINGS_CACHE_MS = 20_000;
+const INTRO_CACHE_MS = 5_000;
 
 export function clearAdminRuntimeCache() {
   runtimeCache.clear();
 }
 
-async function getSetting<T>(key: string, fallback: T): Promise<T> {
+async function getSetting<T>(key: string, fallback: T, ttlMs = SETTINGS_CACHE_MS): Promise<T> {
   const cached = runtimeCache.get(key);
   if (cached && cached.expiresAt > Date.now()) return cached.value as T;
 
   const [row] = await getDb().select({ data: cache.data }).from(cache).where(eq(cache.key, key));
   const value = (row?.data as { value?: T } | undefined)?.value ?? fallback;
-  runtimeCache.set(key, { value, expiresAt: Date.now() + CACHE_MS });
+  runtimeCache.set(key, { value, expiresAt: Date.now() + ttlMs });
   return value;
 }
 
-async function setSetting(key: string, value: unknown) {
+async function setSetting(key: string, value: unknown, ttlMs = SETTINGS_CACHE_MS) {
   const data = { value };
   await getDb()
     .insert(cache)
     .values({ key, data })
     .onConflictDoUpdate({ target: cache.key, set: { data, updatedAt: new Date() } });
-  runtimeCache.set(key, { value, expiresAt: Date.now() + CACHE_MS });
+  runtimeCache.set(key, { value, expiresAt: Date.now() + ttlMs });
 }
 
 // ---------- متن ورودی دکمه‌های منو (قابل‌تنظیم از پنل) ----------
@@ -70,7 +71,7 @@ export function isButtonIntroKey(value: string): value is ButtonIntroKey {
 
 export async function getButtonIntroEntry(key: string): Promise<ButtonIntroEntry | null> {
   if (!isButtonIntroKey(key)) return null;
-  const raw = await getSetting<StoredButtonIntro>(buttonIntroKey(key), null);
+  const raw = await getSetting<StoredButtonIntro>(buttonIntroKey(key), null, INTRO_CACHE_MS);
   if (!raw) return null;
   if (typeof raw === "string") return { text: raw };
   if (typeof raw.text === "string" && raw.text.length > 0) {
@@ -102,12 +103,12 @@ export async function setButtonIntro(
   if (!isButtonIntroKey(key)) return;
   if (text === null) {
     await getDb().delete(cache).where(eq(cache.key, buttonIntroKey(key)));
-    runtimeCache.set(buttonIntroKey(key), { value: null, expiresAt: Date.now() + CACHE_MS });
+    runtimeCache.set(buttonIntroKey(key), { value: null, expiresAt: Date.now() + INTRO_CACHE_MS });
     return;
   }
   const value: StoredButtonIntro =
     entities && entities.length > 0 ? { text, entities } : text;
-  await setSetting(buttonIntroKey(key), value);
+  await setSetting(buttonIntroKey(key), value, INTRO_CACHE_MS);
 }
 
 /** اگر ادمین متنی برای این دکمه تنظیم کرده باشد، عیناً با همان قالب‌بندی (entities) فرستاده می‌شود و true برمی‌گردد. */

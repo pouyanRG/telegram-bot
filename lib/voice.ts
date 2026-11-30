@@ -6,6 +6,7 @@ import { eq } from "drizzle-orm";
 import ffmpegPath from "ffmpeg-static";
 import { type Context } from "grammy";
 import { VOICE, pickVoiceTier, formatResetIn } from "./config";
+import { getCtxUserState } from "./ctxCache";
 import { cancelMenu } from "./menu";
 import { getDb } from "./db";
 import { UserError } from "./errors";
@@ -205,8 +206,11 @@ export async function voiceGuide(ctx: Context) {
   const userId = ctx.from?.id;
   let extra = "";
   if (userId) {
-    await reapStaleJobs(userId).catch((e) => console.error("voiceGuide reapStaleJobs error:", e));
-    const u = await getUserState(userId);
+    const cachedUser = getCtxUserState(ctx);
+    const [, u] = await Promise.all([
+      reapStaleJobs(userId).catch((e) => console.error("voiceGuide reapStaleJobs error:", e)),
+      cachedUser.loaded ? Promise.resolve(cachedUser.userState) : getUserState(userId),
+    ]);
     if (u) {
       const limit = dailyLimit(u.isPro);
       const left = Math.max(limit - (await getUsedToday(userId)), 0);

@@ -142,10 +142,22 @@ export async function getAdminProfile(id: number): Promise<AdminProfile> {
   };
 }
 
+const adminCheckCache = new Map<number, { value: boolean; expiresAt: number }>();
+const ADMIN_CACHE_MS = 20_000;
+
+export function invalidateAdminCache(userId?: number) {
+  if (userId === undefined) adminCheckCache.clear();
+  else adminCheckCache.delete(userId);
+}
+
 export async function isAdminUser(id: number) {
   if (isOwner(id)) return true;
+  const cached = adminCheckCache.get(id);
+  if (cached && cached.expiresAt > Date.now()) return cached.value;
   const [r] = await getDb().select({ userId: admins.userId }).from(admins).where(eq(admins.userId, id));
-  return !!r;
+  const value = !!r;
+  adminCheckCache.set(id, { value, expiresAt: Date.now() + ADMIN_CACHE_MS });
+  return value;
 }
 
 export async function hasAdminPermission(id: number, permission: AdminPermission) {
@@ -184,11 +196,13 @@ export async function addAdmin(userId: number, addedBy: number) {
     .values({ userId, addedBy, permissions: [] })
     .onConflictDoNothing()
     .returning({ userId: admins.userId });
+  invalidateAdminCache(userId);
   return rows.length > 0;
 }
 
 export async function removeAdmin(userId: number) {
   await getDb().delete(admins).where(eq(admins.userId, userId));
+  invalidateAdminCache(userId);
 }
 
 export async function listAdmins() {
