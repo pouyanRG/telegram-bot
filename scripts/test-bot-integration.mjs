@@ -23,6 +23,56 @@ process.env.BOT_TOKEN = "12345:TEST";
 process.env.DATABASE_URL = "postgres://fake/fake";
 process.env.OWNER_ID = String(OWNER_ID);
 
+// Strict stack parsing: matching counts alone would miss crossed tags.
+function validateTelegramHtml(html) {
+  assert.equal(typeof html, "string");
+  const stack = [];
+  const allowed = new Set(["b", "i", "u", "s", "code", "pre", "a", "blockquote", "tg-spoiler"]);
+  const checkText = (text) => {
+    assert.ok(!/[<>]/.test(text), "Unescaped angle bracket");
+    assert.ok(!/&(?!amp;|lt;|gt;|quot;|#(?:[0-9]+|x[0-9a-fA-F]+);)/.test(text), "Unescaped or unsupported entity");
+    for (const entity of text.matchAll(/&#(x[0-9a-fA-F]+|[0-9]+);/g)) {
+      const point = entity[1][0] === "x" ? parseInt(entity[1].slice(1), 16) : Number(entity[1]);
+      assert.ok(point > 0 && point <= 0x10ffff && !(point >= 0xd800 && point <= 0xdfff), "Invalid numeric entity");
+    }
+  };
+  let offset = 0;
+  for (const match of html.matchAll(/<[^<>]*>/g)) {
+    checkText(html.slice(offset, match.index));
+    const tag = /^<(\/?)([a-z-]+)([^<>]*)>$/.exec(match[0]);
+    assert.ok(tag, "Malformed HTML tag: " + match[0]);
+    const [, closing, name, attrs] = tag;
+    assert.ok(allowed.has(name), "Unsupported HTML tag: " + name);
+    if (closing) {
+      assert.equal(attrs, "", "Attributes on closing tag");
+      assert.equal(stack.pop(), name, "Crossed or unmatched closing tag: " + name);
+    } else {
+      const validAttrs = attrs === "" ||
+        (name === "blockquote" && attrs === " expandable") ||
+        (name === "a" && /^ href=(?:"[^"<>]+"|'[^'<>]+')$/.test(attrs)) ||
+        (name === "code" && /^ class="language-[a-zA-Z0-9_+-]+"$/.test(attrs));
+      assert.ok(validAttrs, "Invalid attributes: " + match[0]);
+      checkText(attrs);
+      assert.ok(!(name === "blockquote" && stack.includes(name)), "Nested blockquote");
+      assert.ok(!stack.includes("code"), "Formatting inside code");
+      assert.ok(!stack.includes("pre") || (name === "code" && stack.at(-1) === "pre"), "Formatting inside pre");
+      assert.ok(!["code", "pre"].includes(name) || stack.length === 0 ||
+        (name === "code" && stack.length === 1 && stack[0] === "pre"), "Code/pre nested in formatting");
+      stack.push(name);
+    }
+    offset = match.index + match[0].length;
+  }
+  checkText(html.slice(offset));
+  assert.deepEqual(stack, [], "Unclosed HTML tags: " + stack.join(", "));
+}
+
+function validateOutgoingHtml(call) {
+  if (!["sendMessage", "editMessageText", "sendPhoto"].includes(call.method)) return;
+  if (fieldOf(call, "parse_mode") !== "HTML") return;
+  validateTelegramHtml(fieldOf(call, call.method === "sendPhoto" ? "caption" : "text") ?? "");
+}
+const htmlFailures = [];
+
 // ---------- سرور جعلی Bot API ----------
 const calls = [];
 const server = createServer((req, res) => {
@@ -40,6 +90,16 @@ const server = createServer((req, res) => {
     }
     calls.push({ method, body, raw: rawBuf.toString("latin1"), rawText: rawBuf.toString("utf8") });
     res.setHeader("content-type", "application/json");
+    try {
+      validateOutgoingHtml(calls.at(-1));
+    } catch (error) {
+      // Keep a permanent failure record: handlers may catch API errors and retry.
+      htmlFailures.push(method + ": " + error.message);
+      res.statusCode = 400;
+      res.end(JSON.stringify({ ok: false, error_code: 400, description: "Bad Request: can't parse entities: " + error.message }));
+      return;
+    }
+
     if (method === "getMe") {
       res.end(
         JSON.stringify({
@@ -1122,7 +1182,11 @@ await test("موتور موزیک: دو پیام متوالی (کاور با ک�
 
   const musicUser = USER_ID + 55;
   const enterBatch = await run(msg(musicUser, "🎵 موزیک یاب"));
-  assert.match(textOf(sent(enterBatch)[0]), /موتور هوشمند موزیک و شزم/);
+  const guide = textOf(sent(enterBatch)[0]);
+  assert.match(guide, /موزیک رو پیدا کنم/);
+  assert.equal((guide.match(/<blockquote>/g) || []).length, 7);
+  assert.equal((guide.match(/<\/blockquote>/g) || []).length, 7);
+  validateTelegramHtml(guide);
 
   // ── ۱) جستجوی متنی: پیام اول کاور با کپشن بولد، پیام دوم صوت بدون کپشن ──
   const searchBatch = await run(msg(musicUser, "Coldplay Viva La Vida"));
@@ -1532,6 +1596,27 @@ await test("هیچ متن کاربرپسندی به دستور حذف‌شده �
     }
   }
   assert.deepEqual(bad, [], "ارجاع به دستور حذف‌شده: " + bad.join(", "));
+});
+
+await test("HTML validator rejects malformed tags and checks all outgoing HTML", async () => {
+  for (const name of ["b", "i", "u", "s", "code", "pre", "a", "blockquote"]) {
+    const opening = name === "a" ? '<a href="https://example.com/?a=1&amp;b=2">' : `<${name}>`;
+    validateTelegramHtml(`${opening}safe &lt; &gt; &amp;</${name}>`);
+    assert.throws(() => validateTelegramHtml(`${opening}unclosed`));
+    assert.throws(() => validateTelegramHtml(`</${name}>`));
+  }
+  validateTelegramHtml('<blockquote expandable><b>safe</b></blockquote><pre><code class="language-js">a &lt; b</code></pre><tg-spoiler>hidden</tg-spoiler>');
+  for (const html of ["<blockquote>one<blockquote>", "<b><i>crossed</b></i>", "a < b", "a > b", "a & b", "&unknown;", "&#x110000;", "<code><b>bad</b></code>"]) {
+    assert.throws(() => validateTelegramHtml(html), html);
+  }
+  for (const method of ["sendMessage", "editMessageText", "sendPhoto"]) {
+    const field = method === "sendPhoto" ? "caption" : "text";
+    assert.throws(() => validateOutgoingHtml({ method, body: { parse_mode: "HTML", [field]: "<b>broken" } }));
+    validateOutgoingHtml({ method, body: { [field]: "plain < & text" } });
+    const rawText = `--boundary\r\nContent-Disposition: form-data; name="parse_mode"\r\n\r\nHTML\r\n--boundary\r\nContent-Disposition: form-data; name="${field}"\r\n\r\n<blockquote>broken\r\n--boundary--\r\n`;
+    assert.throws(() => validateOutgoingHtml({ method, body: rawText, rawText }));
+  }
+  assert.deepEqual(htmlFailures, [], "Invalid outgoing HTML (including caught API errors)");
 });
 
 server.close();
