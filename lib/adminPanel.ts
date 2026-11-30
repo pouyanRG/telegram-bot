@@ -45,15 +45,12 @@ import {
   getAllButtonIntros,
   getAllFeatureStates,
   getButtonIntro,
-  getCustomHelpText,
   getMaintenanceMode,
   isFeatureEnabled,
   MANAGED_FEATURES,
   RATE_LIMIT_PRESETS,
-  resetCustomHelpText,
   setAdminRateLimit,
   setButtonIntro,
-  setCustomHelpText,
   sendButtonIntro,
   BUTTON_INTRO_BUTTONS,
   setFeatureEnabled,
@@ -252,9 +249,8 @@ function settingsKeyboard(
   if (allowed.has("maintenance_manage")) kb.text(maintLabel, "admin:maintenance");
   if (allowed.has("features_manage") || allowed.has("maintenance_manage")) kb.row();
 
-  if (allowed.has("help_manage")) kb.text("📝 متن راهنما", "admin:help");
   if (allowed.has("sticker_manage")) kb.text("🎞 استیکر پردازش", "admin:sticker");
-  if (allowed.has("help_manage")) kb.text("🔤 متن دکمه‌های کاربران", "admin:intro").row();
+  if (allowed.has("help_manage")) kb.text("🔤 متن دکمه‌های کاربران", "admin:intro");
   if (allowed.has("help_manage") || allowed.has("sticker_manage")) kb.row();
 
   if (allowed.has("rate_limit_manage")) kb.text("⏱ محدودیت نرخ", "admin:rate");
@@ -903,7 +899,7 @@ async function showFeedbackItem(ctx: Context, id: number) {
       `▫️ وضعیت: ${statusLine}`,
       `▫️ زمان ثبت: ${formatFaDateTime(item.createdAt)}`,
       "",
-      `<blockquote>${escapeHtml(item.message).slice(0, 2800)}</blockquote>`,
+      `${escapeHtml(item.message).slice(0, 2800)}`,
     ].join("\n"),
     keyboard
   );
@@ -982,38 +978,6 @@ async function showRateLimit(ctx: Context) {
     ].join("\n"),
     kb
   );
-}
-
-async function showHelpManager(ctx: Context) {
-  const custom = await getCustomHelpText();
-  const kb = new InlineKeyboard()
-    .text("✏️ ویرایش متن راهنما", "admin:help:edit");
-  if (custom) {
-    kb.text("↩️ بازگردانی به پیش‌فرض", "admin:help:reset");
-  }
-  kb.row().text("🔙 بازگشت به پنل", "menu:settings");
-
-  await render(
-    ctx,
-    [
-      "📝 <b>مدیریت متن راهنمای کاربران</b>",
-      custom
-        ? "وضعیت: <b>متن سفارشی فعال است</b>"
-        : "وضعیت: <b>متن پیش‌فرض ربات فعال است</b>",
-      "",
-      custom
-        ? "▫️ متن شما بدون هیچ تغییر یا قالب‌بندی به کاربران نشان داده می‌شود."
-        : "▫️ با زدن «ویرایش متن راهنما» هر متنی بفرستی، دقیقاً همان‌طور (بدون هیچ تغییری) برای کاربران نمایش داده می‌شود.",
-    ].join("\n"),
-    kb
-  );
-
-  // پیش‌نمایش، متن ذخیره‌شده را همان‌طور که هست (بدون HTML) نشان می‌دهد
-  if (custom) {
-    const preview =
-      [...custom].length > 3800 ? [...custom].slice(0, 3800).join("") + "…" : custom;
-    await ctx.reply(preview);
-  }
 }
 
 // ---------- متن ورودی دکمه‌های منو ----------
@@ -1433,23 +1397,6 @@ export function registerAdminPanel(bot: Bot) {
       return;
     }
 
-    if (state.kind === "help") {
-      if (!(await hasAdminPermission(ctx.from.id, "help_manage"))) {
-        return void (await ctx.reply("⛔️ دسترسی ویرایش راهنما برای شما فعال نیست."));
-      }
-      // متن دقیقاً همان‌طور که آمده ذخیره می‌شود: بدون trim، escape، قالب‌بندی یا تغییر.
-      const length = [...text].length;
-      if (length < 1 || length > 3500 || /[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(text)) {
-        await promptInput(ctx, "⚠️ متن راهنما باید بین ۱ تا ۳۵۰۰ نویسه باشد؛ دوباره بفرست:", state, "admin:help");
-        return;
-      }
-      await setCustomHelpText(text);
-      await recordAdminAction(ctx.from.id, "help.update", null, { length });
-      await ctx.reply("✅ متن راهنما دقیقاً همان‌طور که فرستادی ذخیره شد و برای کاربران نمایش داده می‌شود.");
-      await showHelpManager(ctx);
-      return;
-    }
-
     if (state.kind === "intro") {
       if (!(await hasAdminPermission(ctx.from.id, "help_manage"))) {
         return void (await ctx.reply("⛔️ دسترسی ویرایش متن دکمه‌ها برای شما فعال نیست."));
@@ -1460,7 +1407,7 @@ export function registerAdminPanel(bot: Bot) {
         await clearAdminInput(ctx.from.id).catch(() => {});
         return void (await ctx.reply("⚠️ دکمه نامشخص است؛ از پنل دوباره شروع کن."));
       }
-      // متن دقیقاً همان‌طور که آمده ذخیره می‌شود: بدون trim، escape، قالب‌بندی یا تغییر.
+      // متن و قالب‌بندی (entities: بولد، نقل‌قول و ...) دقیقاً همان‌طور که آمده ذخیره می‌شود.
       const length = [...text].length;
       if (length < 1 || length > 3500 || /[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(text)) {
         await promptInput(
@@ -1471,9 +1418,9 @@ export function registerAdminPanel(bot: Bot) {
         );
         return;
       }
-      await setButtonIntro(key, text);
+      await setButtonIntro(key, text, ctx.message?.entities);
       await recordAdminAction(ctx.from.id, "button_intro.update", null, { button: key, length });
-      await ctx.reply(`✅ متن دکمهٔ «${BTN[entry.btn]}» ذخیره شد و از این پس همان متن برای کاربران می‌رود.`);
+      await ctx.reply(`✅ متن دکمهٔ «${BTN[entry.btn]}» با حفظ کامل قالب‌بندی ذخیره شد و از این پس همان متن برای کاربران می‌رود.`);
       await showIntroManager(ctx);
       return;
     }
@@ -1557,8 +1504,6 @@ export function registerAdminPanel(bot: Bot) {
     if (back && back !== "menu:home" && (await isAdminUser(ctx.from.id))) {
       if (back === "admin:users:back" || back === "admin:users") {
         await showUsers(ctx);
-      } else if (back === "admin:help") {
-        await showHelpManager(ctx);
       } else if (back === "admin:intro") {
         await showIntroManager(ctx);
       } else if (back.startsWith("admin:intro:edit:")) {
@@ -1600,33 +1545,6 @@ export function registerAdminPanel(bot: Bot) {
     if (!(await permitted(ctx, "dashboard"))) return;
     await ctx.answerCallbackQuery();
     await showDashboard(ctx);
-  });
-
-  // ---------- راهنما ----------
-
-  bot.callbackQuery("admin:help", async (ctx) => {
-    if (!(await permitted(ctx, "help_manage"))) return;
-    await ctx.answerCallbackQuery();
-    await showHelpManager(ctx);
-  });
-
-  bot.callbackQuery("admin:help:edit", async (ctx) => {
-    if (!(await permitted(ctx, "help_manage"))) return;
-    await ctx.answerCallbackQuery();
-    await promptInput(
-      ctx,
-      "✏️ متن راهنمای جدید را در یک پیام بفرست (۱ تا ۳۵۰۰ نویسه).\nمتن دقیقاً همان‌طور که می‌فرستی ذخیره و نمایش داده می‌شود؛ بدون هیچ تغییر یا قالب‌بندی.",
-      { kind: "help" },
-      "admin:help"
-    );
-  });
-
-  bot.callbackQuery("admin:help:reset", async (ctx) => {
-    if (!(await permitted(ctx, "help_manage"))) return;
-    await resetCustomHelpText();
-    await recordAdminAction(ctx.from.id, "help.reset");
-    await ctx.answerCallbackQuery({ text: "✅ راهنمای پیش‌فرض فعال شد." });
-    await showHelpManager(ctx);
   });
 
   // ---------- متن پیام دکمه‌های منو ----------
@@ -2028,7 +1946,7 @@ export function registerAdminPanel(bot: Bot) {
         `▫️ اولین رخداد: ${formatFaDateTime(row.firstSeenAt)}`,
         `▫️ آخرین رخداد: ${formatFaDateTime(row.lastSeenAt)}`,
         "",
-        `<blockquote>${escapeHtml(row.message)}</blockquote>`,
+        `${escapeHtml(row.message)}`,
       ].join("\n"),
       keyboard
     );

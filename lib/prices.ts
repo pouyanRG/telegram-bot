@@ -239,13 +239,13 @@ export function formatPrices(s: Snapshot, updatedAt?: Date) {
     out.push(
       "",
       [
-        `<blockquote expandable>${RLM}🌐 <b>نمای کلی بازار</b>`,
+        `${RLM}🌐 <b>نمای کلی بازار</b>`,
         `${RLM}💰 مارکت‌کپ: ${fmtUsd(g.marketCap)}`,
         `${RLM}🪙 آلت‌کوین‌ها: ${fmtUsd(g.marketCap * (1 - g.btcDom / 100))}`,
         `${RLM}🔄 حجم معاملات: ${fmtUsd(g.volume)}`,
         `${RLM}🟠 دامیننس بیت‌کوین: ${g.btcDom.toFixed(2)}%`,
         `${RLM}⚪️ دامیننس اتریوم: ${g.ethDom.toFixed(2)}%`,
-        `${RLM}🟡 ارزهای فعال: ${g.active.toLocaleString("en-US")}+</blockquote>`,
+        `${RLM}🟡 ارزهای فعال: ${g.active.toLocaleString("en-US")}+`,
       ].join("\n")
     );
   }
@@ -265,7 +265,7 @@ export function formatPrices(s: Snapshot, updatedAt?: Date) {
 
   out.push(
     "",
-    "<blockquote>🔍 اسم یا نماد هر ارز رو بفرست؛ قیمت، نمودار و جزئیاتش برات میفرستم</blockquote>"
+    "🔍 اسم یا نماد هر ارز رو بفرست؛ قیمت، نمودار و جزئیاتش برات میفرستم"
   );
   return out.join("\n");
 }
@@ -474,7 +474,7 @@ export function formatCoin(c: CoinInfo) {
   const extra: string[] = [];
   if (c.marketCap) extra.push(`${RLM}💰 ارزش بازار: ${fmtUsd(c.marketCap)}`);
   if (c.volume24h) extra.push(`${RLM}🔄 حجم ۲۴ ساعت: ${fmtUsd(c.volume24h)}`);
-  if (extra.length) out.push("", `<blockquote>${extra.join("\n")}</blockquote>`);
+  if (extra.length) out.push("", `${extra.join("\n")}`);
 
   return out.join("\n");
 }

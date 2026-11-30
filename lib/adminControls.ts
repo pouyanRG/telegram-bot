@@ -1,4 +1,5 @@
 import { eq } from "drizzle-orm";
+import type { MessageEntity } from "grammy/types";
 import { getDb } from "./db";
 import { cache } from "./schema";
 
@@ -39,19 +40,6 @@ async function setSetting(key: string, value: unknown) {
   runtimeCache.set(key, { value, expiresAt: Date.now() + CACHE_MS });
 }
 
-export async function getCustomHelpText() {
-  return getSetting<string | null>("admin:help_text", null);
-}
-
-export async function setCustomHelpText(text: string) {
-  await setSetting("admin:help_text", text);
-}
-
-export async function resetCustomHelpText() {
-  await getDb().delete(cache).where(eq(cache.key, "admin:help_text"));
-  runtimeCache.set("admin:help_text", { value: null, expiresAt: Date.now() + CACHE_MS });
-}
-
 // ---------- متن ورودی دکمه‌های منو (قابل‌تنظیم از پنل) ----------
 
 /**
@@ -70,6 +58,8 @@ export const BUTTON_INTRO_BUTTONS = [
 ] as const;
 
 export type ButtonIntroKey = (typeof BUTTON_INTRO_BUTTONS)[number]["key"];
+export type ButtonIntroEntry = { text: string; entities?: MessageEntity[] };
+type StoredButtonIntro = string | ButtonIntroEntry | null;
 
 const buttonIntroKey = (key: ButtonIntroKey) => `admin:button_intro:${key}`;
 
@@ -78,9 +68,22 @@ export function isButtonIntroKey(value: string): value is ButtonIntroKey {
   return BUTTON_INTRO_BUTTONS.some((entry) => entry.key === value);
 }
 
-export async function getButtonIntro(key: string): Promise<string | null> {
+export async function getButtonIntroEntry(key: string): Promise<ButtonIntroEntry | null> {
   if (!isButtonIntroKey(key)) return null;
-  return getSetting<string | null>(buttonIntroKey(key), null);
+  const raw = await getSetting<StoredButtonIntro>(buttonIntroKey(key), null);
+  if (!raw) return null;
+  if (typeof raw === "string") return { text: raw };
+  if (typeof raw.text === "string" && raw.text.length > 0) {
+    return {
+      text: raw.text,
+      entities: Array.isArray(raw.entities) && raw.entities.length > 0 ? raw.entities : undefined,
+    };
+  }
+  return null;
+}
+
+export async function getButtonIntro(key: string): Promise<string | null> {
+  return (await getButtonIntroEntry(key))?.text ?? null;
 }
 
 export async function getAllButtonIntros() {
@@ -90,26 +93,36 @@ export async function getAllButtonIntros() {
   return new Map<string, string | null>(entries);
 }
 
-/** متن عیناً ذخیره می‌شود (بدون trim یا تغییر قالب)؛ مقدار خالی یعنی بازگشت به پاسخ پیش‌فرض. */
-export async function setButtonIntro(key: string, text: string | null) {
+/** متن و entities (بولد، نقل‌قول و ...) عیناً ذخیره می‌شوند؛ مقدار null یعنی بازگشت به پاسخ پیش‌فرض. */
+export async function setButtonIntro(
+  key: string,
+  text: string | null,
+  entities?: MessageEntity[]
+) {
   if (!isButtonIntroKey(key)) return;
   if (text === null) {
     await getDb().delete(cache).where(eq(cache.key, buttonIntroKey(key)));
     runtimeCache.set(buttonIntroKey(key), { value: null, expiresAt: Date.now() + CACHE_MS });
     return;
   }
-  await setSetting(buttonIntroKey(key), text);
+  const value: StoredButtonIntro =
+    entities && entities.length > 0 ? { text, entities } : text;
+  await setSetting(buttonIntroKey(key), value);
 }
 
-/** اگر ادمین متنی برای این دکمه تنظیم کرده باشد، عیناً فرستاده می‌شود و true برمی‌گردد. */
+/** اگر ادمین متنی برای این دکمه تنظیم کرده باشد، عیناً با همان قالب‌بندی (entities) فرستاده می‌شود و true برمی‌گردد. */
 export async function sendButtonIntro(
-  ctx: { reply: (text: string, extra?: never) => Promise<unknown> },
+  ctx: { reply: (text: string, other?: { entities?: MessageEntity[] }) => Promise<unknown> },
   key: string
 ) {
   if (!isButtonIntroKey(key)) return false;
-  const text = await getButtonIntro(key);
-  if (!text) return false;
-  await ctx.reply(text);
+  const entry = await getButtonIntroEntry(key);
+  if (!entry) return false;
+  if (entry.entities?.length) {
+    await ctx.reply(entry.text, { entities: entry.entities });
+  } else {
+    await ctx.reply(entry.text);
+  }
   return true;
 }
 
