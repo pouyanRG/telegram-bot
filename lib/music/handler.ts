@@ -71,15 +71,15 @@ const escapeHtml = (value: string) =>
 
 function musicGuideText() {
   return [
-   "🎵یکی از اینا رو بفرست موزیک رو پیدا کنم!!",
+    "🎵یکی از اینا رو بفرست موزیک رو پیدا کنم!!",
 
-  "<blockquote>1⃣لینک اسپاتیفای آهنگ<blockquote>",
-  "<blockquote>2⃣لینک ساندکلود آهنگ<blockquote>",
-  "<blockquote>3⃣لینک یوتوب موزیک <blockquote>",
-  "<blockquote>4⃣اسم موزیک + خواننده<blockquote>",
-  "<blockquote>5⃣یه قسمت از متن موزیک<blockquote>",
-  "<blockquote>6⃣ یافت موزیک از ویس<blockquote>",
-  "<blockquote>7⃣یافتن موزیک از ويدئو<blockquote>",
+    "<blockquote>1⃣لینک اسپاتیفای آهنگ</blockquote>",
+    "<blockquote>2⃣لینک ساندکلود آهنگ</blockquote>",
+    "<blockquote>3⃣لینک یوتوب موزیک</blockquote>",
+    "<blockquote>4⃣اسم موزیک + خواننده</blockquote>",
+    "<blockquote>5⃣یه قسمت از متن موزیک</blockquote>",
+    "<blockquote>6⃣ یافت موزیک از ویس</blockquote>",
+    "<blockquote>7⃣یافتن موزیک از ويدئو</blockquote>",
   ].join("\n");
 }
 
