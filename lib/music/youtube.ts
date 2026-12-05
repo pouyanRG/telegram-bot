@@ -1,8 +1,8 @@
 import { YouTube, type Video } from "youtube-sr";
 import {
   buildTrackCacheKey,
+  classifyUserInput,
   cleanMediaTitle,
-  isLikelyLyrics,
   isLikelyPersianTrack,
   isPersianText,
   isSafeHttpUrl,
@@ -12,6 +12,13 @@ import {
 } from "./types";
 
 const YT_SEARCH_TIMEOUT_MS = 9_000;
+/** حداقل امتیاز برای پذیرش کاندیدای یوتیوب به‌عنوان ترک قطعی (W-01) */
+const YT_MIN_ACCEPT_SCORE = 20;
+/**
+ * تشخیص کلمات کلیدیِ «آهنگ» در کوئری با الگوی یونیکد-ایمن (بدون تکیه بر \b که برای فارسی کار نمی‌کند).
+ */
+const SONG_WORD_RE =
+  /(?:^|[\s,.\-–—])(?:song|music|lyrics|آهنگ|موزیک|ترانه|اهنگ)(?:$|[\s,.\-–—])/i;
 const MAX_SONG_DURATION_MS = 15 * 60 * 1000; // 15 minutes
 const MIN_SONG_DURATION_MS = 20 * 1000; // 20 seconds
 
@@ -36,12 +43,15 @@ export function setYoutubeSearchForTests(fn: YoutubeSearchFn | null) {
   _searchOverride = fn;
 }
 
-function scoreCandidate(video: YoutubeVideoLike, queryNorm: string): number {
-  if (!video.id || !video.title) return -10_000;
-  if (video.live) return -10_000;
+function scoreCandidate(
+  video: YoutubeVideoLike,
+  queryNorm: string
+): { score: number; matchedTokens: number } {
+  if (!video.id || !video.title) return { score: -10_000, matchedTokens: 0 };
+  if (video.live) return { score: -10_000, matchedTokens: 0 };
 
   const durationMs = typeof video.duration === "number" ? video.duration : 0;
-  if (durationMs > MAX_SONG_DURATION_MS) return -5_000;
+  if (durationMs > MAX_SONG_DURATION_MS) return { score: -5_000, matchedTokens: 0 };
 
   let score = 0;
   const titleLower = normalizeMusicText(video.title).toLowerCase();
@@ -62,7 +72,7 @@ function scoreCandidate(video: YoutubeVideoLike, queryNorm: string): number {
   else if (titleLower.includes("official music video") || titleLower.includes("official video")) score += 20;
   else if (titleLower.includes("lyric") || titleLower.includes("audio")) score += 10;
 
-  // Penalize unwanted variants unless the user specifically asked for them
+  // Penalize unwanted variants unless the user specifically asked for them (EN + FA equivalents)
   const penalizeIfNotRequested = [
     "reaction",
     "tutorial",
@@ -74,6 +84,10 @@ function scoreCandidate(video: YoutubeVideoLike, queryNorm: string): number {
     "nightcore",
     "cover",
     "remix",
+    "کاور",
+    "ریمیکس",
+    "اجرای زنده",
+    "پیانو",
   ];
   for (const term of penalizeIfNotRequested) {
     if (titleLower.includes(term) && !queryLower.includes(term)) {
@@ -88,13 +102,27 @@ function scoreCandidate(video: YoutubeVideoLike, queryNorm: string): number {
     if (titleLower.includes(tok) || channelLower.includes(tok)) matched++;
   }
   if (queryTokens.length > 0) {
-    score += Math.round((matched / queryTokens.length) * 35);
+    // وزن تطابق کوئری با عنوان/کانال بالا است تا ویدیوی صرفاً رسمیِ نامرتبط برنده نشود (W-01)
+    score += Math.round((matched / queryTokens.length) * 65);
   }
 
-  return score;
+  return { score, matchedTokens: matched };
 }
 
-export async function searchYoutubeTrack(rawQuery: string): Promise<IdentifiedTrack | null> {
+function combineSignals(
+  external?: AbortSignal,
+  timeoutMs: number = YT_SEARCH_TIMEOUT_MS
+): AbortSignal {
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  if (!external) return timeoutSignal;
+  const anyFn = (AbortSignal as unknown as { any?: (signals: AbortSignal[]) => AbortSignal }).any;
+  return typeof anyFn === "function" ? anyFn([timeoutSignal, external]) : timeoutSignal;
+}
+
+export async function searchYoutubeTrack(
+  rawQuery: string,
+  options?: { signal?: AbortSignal }
+): Promise<IdentifiedTrack | null> {
   const cleaned = normalizeMusicText(rawQuery);
   if (!cleaned) return null;
 
@@ -117,8 +145,10 @@ export async function searchYoutubeTrack(rawQuery: string): Promise<IdentifiedTr
       }) as Promise<YoutubeVideoLike[]>;
     });
 
+  // طبقه‌بندی روی متن خام (حفظ ZWNJ/خط جدید) — فقط برای ورودی شعری پسوند song اضافه می‌شود
+  const classification = classifyUserInput(rawQuery);
   const queryForSearch =
-    isLikelyLyrics(cleaned) && !/\b(?:song|music|lyrics|آهنگ|موزیک)\b/i.test(cleaned)
+    classification.kind === "lyrics" && !SONG_WORD_RE.test(cleaned)
       ? `${cleaned} song`
       : cleaned;
 
@@ -128,7 +158,7 @@ export async function searchYoutubeTrack(rawQuery: string): Promise<IdentifiedTr
       type: "video",
       limit: 6,
       safeSearch: false,
-      requestOptions: { signal: AbortSignal.timeout(YT_SEARCH_TIMEOUT_MS) },
+      requestOptions: { signal: combineSignals(options?.signal) },
     });
   } catch (err) {
     console.warn("youtube-sr search error:", err instanceof Error ? err.message : "unknown");
@@ -142,7 +172,7 @@ export async function searchYoutubeTrack(rawQuery: string): Promise<IdentifiedTr
         type: "video",
         limit: 6,
         safeSearch: false,
-        requestOptions: { signal: AbortSignal.timeout(YT_SEARCH_TIMEOUT_MS) },
+        requestOptions: { signal: combineSignals(options?.signal) },
       });
     } catch {
       videos = [];
@@ -153,16 +183,29 @@ export async function searchYoutubeTrack(rawQuery: string): Promise<IdentifiedTr
 
   let bestVideo: YoutubeVideoLike | null = null;
   let bestScore = -9_999;
+  let bestMatchedTokens = 0;
 
   for (const video of videos) {
-    const s = scoreCandidate(video, cleaned);
-    if (s > bestScore) {
-      bestScore = s;
+    const { score, matchedTokens } = scoreCandidate(video, cleaned);
+    if (score > bestScore) {
+      bestScore = score;
+      bestMatchedTokens = matchedTokens;
       bestVideo = video;
     }
   }
 
-  if (!bestVideo || !bestVideo.id || bestScore <= -1_000) return null;
+  // آستانهٔ اطمینان: کاندیدای کم‌امتیاز به‌عنوان ترک قطعی پذیرفته نمی‌شود تا
+  // مسیرهای دیگر (LRCLIB/فارسی/کاتالوگ) فرصت بررسی داشته باشند (W-01).
+  // امتیاز مدت‌زمان معتبر (+۴۰) به‌تنهایی از آستانه رد می‌شود، پس تطابق صفر توکن
+  // با کوئری یعنی ویدیو نامرتبط است هرچقدر هم «تمیز» آپلود شده باشد.
+  if (
+    !bestVideo ||
+    !bestVideo.id ||
+    bestScore < YT_MIN_ACCEPT_SCORE ||
+    bestMatchedTokens === 0
+  ) {
+    return null;
+  }
 
   const musicMeta = Array.isArray(bestVideo.music) && bestVideo.music[0] ? bestVideo.music[0] : null;
   const parsed = parseArtistAndTitle(bestVideo.title ?? cleaned, bestVideo.channel?.name);

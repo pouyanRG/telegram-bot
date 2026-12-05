@@ -41,7 +41,10 @@ import { searchYoutubeTrack } from "./youtube";
 
 const HTML = { parse_mode: "HTML" as const };
 const STREAM_FALLBACK_TIMEOUT_MS = 25_000;
-const LOCK_TTL_SEC = 45;
+// قفل هم‌زمانی کاربر باید کل بدترین مسیر را پوشش دهد: resolve با deadline‏ ۲۸ ثانیه
+// + در صورت file_id کهنه، retryFresh با deadline تازه + تحویل فایل (I-02)
+const LOCK_TTL_SEC = 90;
+const MAX_MUSIC_TEXT_CHARS = 2000;
 const MAX_HLS_SEGMENTS = 240;
 /** سقف دانلود کاور برای پیام تصویر (کپشن بولد) */
 const MAX_COVER_BYTES = 2 * 1024 * 1024;
@@ -1051,7 +1054,22 @@ async function deliverMusicResolution(
   replyToId: number,
   retryFresh?: () => Promise<MusicResolution>
 ): Promise<{ ok: boolean; errorText?: string; youtubeUrl?: string }> {
+  if (resolution.kind === "unsupported_playlist") {
+    return {
+      ok: false,
+      errorText:
+        "🎵 این لینک پلی‌لیست/آلبومه و من فقط تک‌آهنگ دانلود می‌کنم.\nلینک مستقیم خودِ آهنگ رو بفرست، یا اسم خواننده و آهنگ رو بنویس.",
+    };
+  }
+
   if (resolution.kind === "not-found") {
+    if (resolution.reason === "timeout") {
+      return {
+        ok: false,
+        errorText:
+          "⏱ جستجو این بار طول کشید و کامل نشد.\nیه بار دیگه امتحان کن؛ اگه باز هم نشد، اسم خواننده + آهنگ رو دقیق بنویس.",
+      };
+    }
     if (resolution.reason === "shazam_no_match") {
       return {
         ok: false,
@@ -1117,7 +1135,7 @@ async function deliverMusicResolution(
   }
 
   // resolution.kind === "sourced"
-  const { mp3, fallbacks, rawQuery } = resolution;
+  const { mp3, fallbacks, rawQuery, allowLyricAlias } = resolution;
   let track = resolution.track;
   const candidateQueue: SourcedMp3[] = [mp3, ...(fallbacks ?? [])];
   let lazyFallbacksLoaded = Boolean(fallbacks && fallbacks.length > 0);
@@ -1141,6 +1159,7 @@ async function deliverMusicResolution(
   let sent = null;
   let deliveredSource: SourcedMp3 = mp3;
   let idx = 0;
+  let lastTooLargeError: UserError | null = null;
 
   while (idx < candidateQueue.length) {
     const current = candidateQueue[idx++];
@@ -1163,7 +1182,15 @@ async function deliverMusicResolution(
       deliveredSource = current;
       break;
     } catch (err) {
-      if (err instanceof UserError) throw err;
+      if (err instanceof UserError && !(err.message.includes("۵۰") || err.message.includes("50"))) {
+        throw err;
+      }
+      // فایل بزرگ‌تر از سقف تلگرام (>۵۰MB) این نامزد را رد می‌کند، نه کل تحویل را؛
+      // نامزدهای بعدی (و fallbackهای تنبل) شانس دارند فایل کوچک‌تری بدهند
+      const isTooLarge =
+        err instanceof UserError &&
+        (err.message.includes("۵۰") || err.message.includes("50"));
+      if (isTooLarge) lastTooLargeError = err;
       if (
         err instanceof GrammyError &&
         (err.error_code === 401 || err.error_code === 403 || err.error_code === 429)
@@ -1217,9 +1244,12 @@ async function deliverMusicResolution(
   }
 
   if (!sent) {
-    // هیچ منبعی فایل صوتی نداد؛ پیام کاور تنها می‌ماند، پس با پیام خطای کامل جایگزین می‌شود
-    if (ctx.chat && coverMessage && !coverMessage.coverFileId) {
+    // هیچ منبعی فایل صوتی نداد؛ پیام کاور تنها می‌ماند و یتیم می‌شود، پس حتماً حذفش می‌کنیم
+    if (ctx.chat && coverMessage) {
       await ctx.api.deleteMessage(ctx.chat.id, coverMessage.messageId).catch(() => {});
+    }
+    if (lastTooLargeError) {
+      return { ok: false, errorText: lastTooLargeError.message };
     }
     return formatMp3NotFoundOutcome(track);
   }
@@ -1242,7 +1272,8 @@ async function deliverMusicResolution(
         coverFileId: coverMessage.coverFileId ?? null,
         releaseDate: replyMeta.releaseDate ?? deliveredSource.releaseDate ?? null,
       },
-      rawQuery
+      rawQuery,
+      { allowLyricAlias: Boolean(allowLyricAlias) }
     );
   }
 
@@ -1330,8 +1361,8 @@ export async function handleMusicText(ctx: Context): Promise<void> {
   }
 
   const query = msg.text.trim();
-  if (query.length < 2 || query.length > 600) {
-    await ctx.reply("🎵 اسم آهنگ، اسم خواننده، لینک یا یه تیکه از شعر رو بفرست (۲ تا ۶۰۰ نویسه).", {
+  if (query.length < 2 || query.length > MAX_MUSIC_TEXT_CHARS) {
+    await ctx.reply("🎵 اسم آهنگ، اسم خواننده، لینک یا یه تیکه از شعر رو بفرست (۲ تا ۲۰۰۰ نویسه).", {
       reply_parameters: { message_id: msg.message_id },
     });
     return;

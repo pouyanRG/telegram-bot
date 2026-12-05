@@ -1,7 +1,7 @@
 import * as cheerio from "cheerio";
 import {
+  classifyUserInput,
   cleanMediaTitle,
-  isLikelyLyrics,
   isPersianText,
   isSafeHttpUrl,
   normalizeMusicText,
@@ -139,7 +139,12 @@ function scoreSearchPost(title: string, href: string, query: string): number {
       score += 30;
     }
   }
-  if (tokens.length > 0 && matched === 0) return -100;
+  if (tokens.length > 0 && matched === 0) {
+    // برای کوئری شعری: کلمات شعر در عنوان پست نیستند ولی در متن کامل پست (که جستجوی
+    // وردپرس سایت ایندکس می‌کند) هستند؛ پس نبودِ match عنوانی نباید پست را رد کند.
+    // امتیاز ۰ یعنی «نامطمئن» — کاندیدا می‌ماند و در انتخاب نهایی با بقیه مقایسه می‌شود.
+    return classifyUserInput(query).kind === "lyrics" ? 0 : -100;
+  }
   if (tokens.length >= 2 && matched < Math.min(2, Math.ceil(tokens.length * 0.5))) {
     score -= 15;
   }
@@ -233,7 +238,11 @@ export function parseMusicFaSearchHtml(
   return candidates.sort((a, b) => b.score - a.score).slice(0, 5);
 }
 
-export function parseMusicFaPostHtml(html: string, postUrl: string): SourcedMp3 | null {
+export function parseMusicFaPostHtml(
+  html: string,
+  postUrl: string,
+  matchScore?: number
+): SourcedMp3 | null {
   const $ = cheerio.load(html);
   const links: { url: string; label: string; score: number }[] = [];
   const seen = new Set<string>();
@@ -361,6 +370,7 @@ export function parseMusicFaPostHtml(html: string, postUrl: string): SourcedMp3 
     coverUrl,
     coverThumbUrl: toSmallCoverUrl(coverUrl),
     releaseDate: metaReleaseDate,
+    ...(matchScore !== undefined ? { matchScore } : {}),
   };
 }
 
@@ -416,20 +426,22 @@ export async function searchSingleSiteWpRest(
       const renderedContent = item.post.content?.rendered ?? "";
       if (renderedContent.includes(".mp3") || renderedContent.includes(".m4a")) {
         const syntheticHtml = `<html><body><h1>${item.rawTitle}</h1><article>${renderedContent}</article></body></html>`;
-        const directHit = parseMusicFaPostHtml(syntheticHtml, item.link);
+        const directHit = parseMusicFaPostHtml(syntheticHtml, item.link, item.score);
         if (directHit) {
           return {
             ...directHit,
+            matchScore: directHit.matchScore ?? item.score,
             releaseDate: directHit.releaseDate ?? itemReleaseDate ?? wpReleaseDate,
           };
         }
       }
       const postPage = await fetchHtml(item.link);
       if (postPage) {
-        const parsed = parseMusicFaPostHtml(postPage.html, postPage.finalUrl);
+        const parsed = parseMusicFaPostHtml(postPage.html, postPage.finalUrl, item.score);
         if (parsed) {
           return {
             ...parsed,
+            matchScore: parsed.matchScore ?? item.score,
             releaseDate: parsed.releaseDate ?? itemReleaseDate ?? wpReleaseDate,
           };
         }
@@ -450,7 +462,7 @@ async function searchSinglePersianSite(baseUrl: string, query: string): Promise<
     for (const candidate of candidates.slice(0, 2)) {
       const postPage = await fetchHtml(candidate.url);
       if (!postPage) continue;
-      const parsed = parseMusicFaPostHtml(postPage.html, postPage.finalUrl);
+      const parsed = parseMusicFaPostHtml(postPage.html, postPage.finalUrl, candidate.score);
       if (parsed) return parsed;
     }
   }
@@ -488,7 +500,7 @@ export function buildPersianSearchQueries(params: {
     pushUnique(`${persianAlias} ${title}`);
   }
 
-  if (raw && isPersianText(raw) && !isLikelyLyrics(raw)) {
+  if (raw && isPersianText(raw) && classifyUserInput(raw).kind !== "lyrics") {
     pushUnique(raw);
   }
 
@@ -500,7 +512,7 @@ export function buildPersianSearchQueries(params: {
     pushUnique(title);
   }
 
-  if (raw && !isLikelyLyrics(raw)) {
+  if (raw && classifyUserInput(raw).kind !== "lyrics") {
     pushUnique(raw);
   }
 
@@ -516,6 +528,19 @@ export async function searchPersianMp3(
   ];
   if (queries.length === 0) return null;
 
+  // انتخاب بهترین هیت بین همهٔ کوئری‌ها/امواج/سایت‌ها بر اساس امتیاز تطابق عنوانی پست
+  // (به‌جای First-Hit-Wins). در تساوی امتیاز، هیت زودتر (ترتیب کوئری/موج/سایت) برنده است.
+  let best: SourcedMp3 | null = null;
+  let bestScore = -Infinity;
+  const consider = (hit: SourcedMp3 | null) => {
+    if (!hit) return;
+    const score = hit.matchScore ?? 0;
+    if (score > bestScore) {
+      best = hit;
+      bestScore = score;
+    }
+  };
+
   // Deterministic sequential path when test mock is injected
   if (_fetchOverride) {
     const testBases = [
@@ -526,11 +551,10 @@ export async function searchPersianMp3(
     const uniqueTestBases = [...new Set(testBases)];
     for (const q of queries) {
       for (const baseUrl of uniqueTestBases) {
-        const hit = await searchSinglePersianSite(baseUrl, q);
-        if (hit) return hit;
+        consider(await searchSinglePersianSite(baseUrl, q));
       }
     }
-    return null;
+    return best;
   }
 
   const customUrls = getCustomBaseUrls();
@@ -545,12 +569,10 @@ export async function searchPersianMp3(
         wave.map((baseUrl) => searchSinglePersianSite(baseUrl, q))
       );
       for (const r of results) {
-        if (r.status === "fulfilled" && r.value) {
-          return r.value;
-        }
+        if (r.status === "fulfilled") consider(r.value);
       }
     }
   }
 
-  return null;
+  return best;
 }

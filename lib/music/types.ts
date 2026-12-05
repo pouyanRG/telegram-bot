@@ -20,7 +20,8 @@ export type MusicAudioExtension = "mp3" | "m4a" | "mp4" | "ogg" | "webm";
 export type ParsedMusicLink =
   | { kind: "youtube"; url: string; originalUrl: string; videoId: string }
   | { kind: "spotify"; url: string; originalUrl: string; trackId?: string }
-  | { kind: "soundcloud"; url: string; originalUrl: string; isShortLink: boolean };
+  | { kind: "soundcloud"; url: string; originalUrl: string; isShortLink: boolean }
+  | { kind: "unsupported_playlist"; url: string; originalUrl: string; provider: string };
 
 export interface IdentifiedTrack {
   title: string;
@@ -53,6 +54,8 @@ export interface SourcedMp3 {
   requestHeaders?: Record<string, string>;
   fileExtension?: MusicAudioExtension;
   preferStreamUpload?: boolean;
+  /** امتیاز تطابق پست فارسی (برای انتخاب بهترین هیت بین سایت‌ها؛ در کش ذخیره نمی‌شود) */
+  matchScore?: number;
 }
 
 export interface CachedMusicEntry {
@@ -364,20 +367,93 @@ export function isLikelyInstrumental(text: string): boolean {
   return INSTRUMENTAL_RE.test(normalizeMusicText(text));
 }
 
-export function isLikelyLyrics(text: string): boolean {
-  const cleaned = normalizeMusicText(text);
-  if (cleaned.includes("\n")) return true;
-  const words = cleaned.split(/\s+/).filter(Boolean);
-  if (words.length >= 6) return true;
-  return cleaned.length >= 36 && !/[-–—]/.test(cleaned);
-}
-
 const NOISE_PATTERNS: RegExp[] = [
   /\[[^\]]*(?:official|music\s*video|lyric|lyrics|audio|hd|4k|hq|320|128|mp3|visualizer|live|remix\s*video)[^\]]*\]/gi,
   /\([^)]*(?:official|music\s*video|lyric|lyrics|audio|hd|4k|hq|320|128|mp3|visualizer|video\s*clip)[^)]*\)/gi,
   /(?:دانلود\s+آهنگ\s*(?:جدید)?|موزیک\s+ویدیو\s*(?:رسمی)?|با\s+کیفیت\s*(?:عالی|320|128)|کیفیت\s*(?:320|128)|متن\s+آهنگ|پخش\s+آنلاین)/gi,
   /\b(?:official\s+(?:music\s+)?video|official\s+audio|lyric\s+video|audio\s+only|full\s+hd|4k\s+remaster)\b/gi,
 ];
+
+/**
+ * حذف نویزهای جستجو از متن خام کاربر، بدون نرمال‌سازی مخرب (ZWNJ و خط جدید حفظ می‌شوند
+ * تا شمارش کلمات و تشخیص چندخطیِ طبقه‌بند دقیق باشد).
+ * نمونه‌ها: «دانلود آهنگ»، «با کیفیت ۳۲۰»، Official Video، (Lyrics)، [Official Audio]
+ */
+function stripSearchNoise(text: string): string {
+  let out = text;
+  for (const re of NOISE_PATTERNS) {
+    out = out.replace(re, " ");
+  }
+  out = out.replace(
+    /(?:دانلود\s+آهنگ(?:\s+جدید)?|دانلود\s+موزیک|آهنگ\s+جدید|موزیک\s+ویدیو(?:\s+رسمی)?|متن\s+(?:آهنگ|ترانه)|با\s+کیفیت\s*(?:عالی|320|128|۳۲۰|۱۲۸)?|کیفیت\s*(?:320|128|۳۲۰|۱۲۸)|پخش\s+آنلاین)/gi,
+    " "
+  );
+  out = out.replace(
+    /\b(?:official\s+(?:music\s+)?video|official\s+audio|official\s+visualizer|lyric\s+video|lyrics?|visualizer|audio\s+only|full\s+hd|4k\s+remaster)\b/gi,
+    " "
+  );
+  out = out.replace(/[\[\](){}]+/g, " ");
+  return out;
+}
+
+export type UserInputKind = "exact_artist_title" | "search_phrase" | "lyrics" | "instrumental";
+
+export interface UserInputClassification {
+  rawQuery: string;
+  /** متن پاک‌شده از نویز جستجو و نرمال‌شده — مناسب ارسال به موتورهای صوتی */
+  cleanQuery: string;
+  kind: UserInputKind;
+  isPersian: boolean;
+  hasNewlines: boolean;
+  /** شمارش کلمات بدون شکستن نیم‌فاصله؛ توکن‌های صرفاً نشانه‌ای (مثل «-») شمرده نمی‌شوند */
+  wordCount: number;
+}
+
+/**
+ * طبقه‌بند واحد ورودی متنی کاربر — جایگزین هر دو تعریف قبلیِ شعر.
+ * روی متن خام (قبل از normalizeMusicText مخرب) اجرا می‌شود تا `\n` و ZWNJ باقی بمانند.
+ *
+ * اولویت: instrumental ← الگوی «Artist - Title» (حتی با >۶ کلمه) ← lyrics ← search_phrase
+ * lyrics یعنی: چندخطی واقعی با حداقل ۳ کلمه، یا متن تکیِ حداقل ۶ کلمه‌ای (پس از حذف نویز).
+ */
+export function classifyUserInput(rawText: string): UserInputClassification {
+  const raw = rawText ?? "";
+  const hasNewlines = /\n/.test(raw);
+  const stripped = stripSearchNoise(raw);
+
+  const cleanQuery = normalizeMusicText(stripped)
+    .replace(/\s*([-–—])\s*/g, " $1 ")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  const wordCount = stripped
+    .split(/\s+/)
+    .map((t) => t.trim())
+    .filter((t) => /[\p{L}\p{N}]/u.test(t)).length;
+
+  const isPersian = isPersianText(raw) || isLikelyPersianTrack(undefined, undefined, raw);
+
+  // الگوی «Artist - Title» (یا برعکس) روی خط اول متنِ پاک‌شده: خط تیره با فاصله دو طرف
+  const firstLine = stripped.split(/\n/)[0]?.trim() ?? "";
+  const dashMatch = /^(.{2,80}?)\s+[-–—]\s+(.{2,120})$/.exec(firstLine);
+  const hasArtistTitlePattern =
+    !!dashMatch &&
+    /[\p{L}\p{N}]/u.test(dashMatch[1]) &&
+    /[\p{L}\p{N}]/u.test(dashMatch[2]);
+
+  let kind: UserInputKind;
+  if (isLikelyInstrumental(raw)) {
+    kind = "instrumental";
+  } else if (hasArtistTitlePattern) {
+    kind = "exact_artist_title";
+  } else if ((hasNewlines && wordCount >= 3) || wordCount >= 6) {
+    kind = "lyrics";
+  } else {
+    kind = "search_phrase";
+  }
+
+  return { rawQuery: raw, cleanQuery, kind, isPersian, hasNewlines, wordCount };
+}
 
 export function cleanMediaTitle(rawTitle: string): string {
   let out = normalizeMusicText(rawTitle);
@@ -431,6 +507,9 @@ export function parseArtistAndTitle(
 
 function keySlug(value: string): string {
   return normalizeMusicText(value)
+    // یکپارچه‌سازی ارقام فارسی/عربی با ارقام لاتین برای ثبات کلید کش (۱۲۳ == 123)
+    .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06f0))
+    .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660))
     .toLowerCase()
     .replace(/[^\p{L}\p{N}\s]+/gu, " ")
     .replace(/\s+/g, " ")
@@ -448,7 +527,12 @@ export function buildTrackCacheKey(
     return `track:${cleanArtist} - ${cleanTitle}`;
   }
   if (cleanTitle) {
-    return `track:${cleanTitle}`;
+    // هرگز کلید فقط-عنوان تولید نشود: آهنگ‌های همنامِ خوانندگان مختلف روی هم نیفتند.
+    // خواننده نامشخص است پس هویت با youtubeId یا هشِ (artist:title) از هم تفکیک می‌شود.
+    const suffix =
+      youtubeId ||
+      createHash("sha256").update(`${artist}:${title}`).digest("hex").slice(0, 24);
+    return `track:unknown - ${cleanTitle}:${suffix}`;
   }
   if (youtubeId) {
     return `yt:${youtubeId}`;
@@ -610,7 +694,19 @@ export function parseMusicLink(input: string): ParsedMusicLink | null {
     host.endsWith(".youtube.com")
   ) {
     const videoId = extractYoutubeVideoId(rawUrl);
-    if (!videoId) return null;
+    if (!videoId) {
+      // پلی‌لیست یوتیوب (list= بدون v=) یا مسیر /playlist — قطعهٔ تکی نیست
+      const isPlaylistPath = parsed.pathname.split("/").filter(Boolean).includes("playlist");
+      if (parsed.searchParams.has("list") || isPlaylistPath) {
+        return {
+          kind: "unsupported_playlist",
+          url: rawUrl,
+          originalUrl: rawUrl,
+          provider: "youtube",
+        };
+      }
+      return null;
+    }
     return {
       kind: "youtube",
       url: `https://www.youtube.com/watch?v=${videoId}`,
@@ -622,7 +718,19 @@ export function parseMusicLink(input: string): ParsedMusicLink | null {
   // 2) Spotify (open.spotify.com/track/..., /intl-xx/track/..., spotify.link/..., spoti.fi/...)
   if (host === "open.spotify.com") {
     const trackMatch = parsed.pathname.match(/^\/(?:intl-[a-z0-9-]+\/)?track\/([A-Za-z0-9]{22})(?:\/|$)/i);
-    if (!trackMatch) return null;
+    if (!trackMatch) {
+      // آلبوم/پلی‌لیست اسپاتیفای قطعهٔ تکی نیست
+      const segs = parsed.pathname.split("/").filter(Boolean).map((s) => s.toLowerCase());
+      if (segs.includes("album") || segs.includes("playlist")) {
+        return {
+          kind: "unsupported_playlist",
+          url: rawUrl,
+          originalUrl: rawUrl,
+          provider: "spotify",
+        };
+      }
+      return null;
+    }
     const trackId = trackMatch[1];
     return {
       kind: "spotify",
@@ -666,6 +774,15 @@ export function parseMusicLink(input: string): ParsedMusicLink | null {
       "people",
       "tags",
     ]);
+    // ست ساندکلود (/user/sets/...) قطعهٔ تکی نیست
+    if (segs.length >= 2 && segs[1].toLowerCase() === "sets") {
+      return {
+        kind: "unsupported_playlist",
+        url: rawUrl,
+        originalUrl: rawUrl,
+        provider: "soundcloud",
+      };
+    }
     if (
       segs.length >= 2 &&
       !nonTrackRoots.has(segs[0].toLowerCase()) &&
