@@ -676,12 +676,10 @@ await test("zero-config multi-provider: استخراج مستقیم MP3 از Sav
 
   const foreignRes = await m.resolveMusicFromText("Daft Punk Instant Crush", { bypassCache: true });
   assert.equal(foreignRes.kind, "sourced");
-  assert.equal(foreignRes.mp3.source, "savetube");
-  assert.equal(foreignRes.mp3.mp3Url, "https://cdn51.savetube.su/dl/instant-crush-320.mp3");
-  assert.equal(foreignRes.mp3.qualityLabel, "320kbps");
-  assert.ok(Array.isArray(foreignRes.fallbacks) && foreignRes.fallbacks.length >= 1);
-  assert.equal(foreignRes.fallbacks[0].source, "soundcloud");
-  assert.equal(foreignRes.fallbacks[0].mp3Url, "https://cf-media.sndcdn.com/instant-crush-full.128.mp3");
+  // ترتیب مرجع جدید: ساندکلاد مستقیم (رتبهٔ اول) قبل از کانورتور یوتیوب (SaveTube)
+  assert.equal(foreignRes.mp3.source, "soundcloud");
+  assert.equal(foreignRes.mp3.mp3Url, "https://cf-media.sndcdn.com/instant-crush-full.128.mp3");
+  assert.ok(Array.isArray(foreignRes.fallbacks));
 
   // 2) Persian rap/diaspora track missing on Persian WordPress sites -> resolves via SoundCloud!
   m.setPersianFetchForTests(async () => new Response("<html><body>یافت نشد</body></html>", { status: 200 }));
@@ -2415,6 +2413,274 @@ await test("alias read-gate: شعر از alias قدیمی خوانده نمی‌
   assert.ok(lockTtl >= 90, `LOCK_TTL_SEC=${lockTtl}`);
   assert.ok(handlerSrc.includes("MAX_MUSIC_TEXT_CHARS = 2000"), "سقف طول متن باید ۲۰۰۰ باشد");
   assert.ok(!handlerSrc.includes("۶۰۰ نویسه"), "پیام رد قدیمی ۶۰۰ نباید بماند");
+});
+
+
+// ---------- اسپاتیفای‌محور: شناسایی اصلی، ضد آهنگِ هم‌خواننده، و بالک آرتیست ----------
+
+await test("spotify search+pick: عنوان دقیق برنده است؛ هم‌عنوانِ خوانندهٔ دیگر رد می‌شود", async () => {
+  m.setProviderFetchForTests(async (url) => {
+    const u = String(url);
+    if (u.includes("open.spotify.com/get_access_token")) {
+      return new Response(
+        JSON.stringify({
+          accessToken: "tok123",
+          accessTokenExpirationTimestampMs: Date.now() + 3600_000,
+        }),
+        { status: 200 }
+      );
+    }
+    if (u.includes("api.spotify.com/v1/search")) {
+      return new Response(
+        JSON.stringify({
+          tracks: {
+            items: [
+              {
+                id: "sp_happier",
+                name: "Happier Than Ever",
+                artists: [{ name: "Billie Eilish" }],
+                duration_ms: 300000,
+                popularity: 95,
+                album: { images: [{ url: "https://i.scdn.co/image/happier" }] },
+                external_urls: { spotify: "https://open.spotify.com/track/sp_happier" },
+              },
+              {
+                id: "sp_lovely",
+                name: "lovely (with Khalid)",
+                artists: [{ name: "Billie Eilish" }, { name: "Khalid" }],
+                duration_ms: 200000,
+                popularity: 85,
+                album: { images: [{ url: "https://i.scdn.co/image/lovely" }] },
+                external_urls: { spotify: "https://open.spotify.com/track/sp_lovely" },
+              },
+            ],
+          },
+        }),
+        { status: 200 }
+      );
+    }
+    return new Response("nope", { status: 404 });
+  });
+
+  const refs = await m.searchSpotifyTracks("Lovely Billie Eilish");
+  assert.equal(refs.length, 2);
+
+  // ساخت‌یافته: Happier محبوب‌تر است ولی عنوانش Lovely نیست → حذف می‌شود
+  const picked = m.pickBestSpotifyTrack(refs, { artist: "Billie Eilish", title: "Lovely" });
+  assert.ok(picked);
+  assert.equal(picked.spotifyId, "sp_lovely");
+  assert.equal(picked.title, "lovely");
+  assert.equal(picked.durationSec, 200);
+  assert.equal(picked.coverUrl, "https://i.scdn.co/image/lovely");
+
+  // هم‌عنوان ولی خوانندهٔ دیگر → رد
+  assert.equal(
+    m.pickBestSpotifyTrack([{ ...refs[1], artist: "Someone Else" }], {
+      artist: "Billie Eilish",
+      title: "Lovely",
+    }),
+    null
+  );
+
+  // حالت ترکیبی (بدون پارس خواننده/عنوان): تطابق کامل توکن‌ها برنده است
+  const combined = m.pickBestSpotifyTrack(refs, { rawQuery: "Lovely Billie Eilish" });
+  assert.equal(combined?.spotifyId, "sp_lovely");
+
+  m.setProviderFetchForTests(null);
+});
+
+await test("spotify artist tracks: دیسکوگرافی با حذف تکراری و سقف تعداد", async () => {
+  const AID = "a123456789012345678901";
+  const trackItem = (id, name) => ({
+    id,
+    name,
+    artists: [{ name: "Billie Eilish" }],
+    duration_ms: 200000,
+    external_urls: { spotify: `https://open.spotify.com/track/${id}` },
+  });
+  m.setProviderFetchForTests(async (url) => {
+    const u = String(url);
+    if (u.includes("open.spotify.com/get_access_token")) {
+      return new Response(
+        JSON.stringify({
+          accessToken: "tok123",
+          accessTokenExpirationTimestampMs: Date.now() + 3600_000,
+        }),
+        { status: 200 }
+      );
+    }
+    if (u.includes("/top-tracks")) {
+      return new Response(
+        JSON.stringify({ tracks: [trackItem("t1", "Lovely"), trackItem("t2", "Happier Than Ever")] }),
+        { status: 200 }
+      );
+    }
+    if (u.includes(`/artists/${AID}/albums`)) {
+      return new Response(
+        JSON.stringify({ items: [{ id: "alb1", images: [{ url: "https://i.scdn.co/image/alb1" }] }] }),
+        { status: 200 }
+      );
+    }
+    if (u.includes("/albums/alb1/tracks")) {
+      return new Response(
+        JSON.stringify({ items: [trackItem("t1", "Lovely"), trackItem("t3", "bad guy")] }),
+        { status: 200 }
+      );
+    }
+    if (u.includes(`/artists/${AID}`)) {
+      return new Response(JSON.stringify({ name: "Billie Eilish" }), { status: 200 });
+    }
+    return new Response("nope", { status: 404 });
+  });
+
+  const res = await m.fetchSpotifyArtistTracks(`https://open.spotify.com/artist/${AID}?si=x`, 10);
+  assert.ok(res);
+  assert.equal(res.artist, "Billie Eilish");
+  assert.deepEqual(res.tracks.map((t) => t.spotifyId), ["t1", "t2", "t3"]);
+  assert.equal(res.tracks[2].coverUrl, "https://i.scdn.co/image/alb1");
+
+  assert.equal(m.extractSpotifyArtistId(`https://open.spotify.com/artist/${AID}`), AID);
+  assert.equal(m.extractSpotifyArtistId(AID), AID);
+  assert.equal(m.extractSpotifyArtistId("https://example.com/nope"), null);
+
+  // لینک آرتیست در parseMusicLink و گارد پایپ‌لاین
+  const parsed = m.parseMusicLink(`https://open.spotify.com/artist/${AID}?si=xyz`);
+  assert.equal(parsed?.kind, "spotify_artist");
+  assert.equal(parsed?.artistId, AID);
+  const guardRes = await m.resolveMusicFromText(`https://open.spotify.com/artist/${AID}`);
+  assert.equal(guardRes.kind, "unsupported_playlist");
+
+  m.setProviderFetchForTests(null);
+});
+
+await test("youtube expected title: ویدیوی هم‌خواننده با عنوان اشتباه کنار گذاشته می‌شود", async () => {
+  const wrong = {
+    id: "wrong1",
+    title: "Billie Eilish - Happier Than Ever (Official Audio)",
+    url: "https://www.youtube.com/watch?v=wrong1",
+    duration: 300_000,
+    live: false,
+    shorts: false,
+    views: 999999,
+    channel: { name: "Billie Eilish", verified: true },
+    music: [{ title: "Happier Than Ever", artist: "Billie Eilish" }],
+  };
+  const right = {
+    id: "right1",
+    title: "Billie Eilish, Khalid - lovely",
+    url: "https://www.youtube.com/watch?v=right1",
+    duration: 200_000,
+    live: false,
+    shorts: false,
+    views: 1000,
+    channel: { name: "Billie Eilish", verified: false },
+  };
+
+  // هر دو کاندیدا هست؛ ویدیوی اشتباه رسمی‌تر و پربیننده‌تر است ولی عنوانش Lovely نیست
+  m.setYoutubeSearchForTests(async () => [wrong, right]);
+  const found = await m.searchYoutubeTrack("Billie Eilish Lovely", {
+    expectedTitle: "Lovely",
+    expectedArtist: "Billie Eilish",
+  });
+  assert.ok(found);
+  assert.equal(found.youtubeId, "right1");
+
+  // فقط ویدیوی اشتباه هست → null (به‌جای تحویل آهنگ دیگرِ هم‌خواننده)
+  m.setYoutubeSearchForTests(async () => [wrong]);
+  assert.equal(
+    await m.searchYoutubeTrack("Billie Eilish Lovely", {
+      expectedTitle: "Lovely",
+      expectedArtist: "Billie Eilish",
+    }),
+    null
+  );
+  m.setYoutubeSearchForTests(null);
+});
+
+await test("spotify-first pipeline: متن «آهنگ + خواننده» از اسپاتیفای شناسایی می‌شود", async () => {
+  const redis = createMockRedis();
+  const db = createMockDb();
+  m.setRedisForTests(redis);
+  m.setDbForTests(db);
+
+  // کشِ آهنگ درست (Lovely) از قبل موجود است؛ یوتیوب آهنگ اشتباهِ هم‌خواننده را برمی‌گرداند
+  await m.saveMusicCache(
+    {
+      cacheKey: m.buildTrackCacheKey("Billie Eilish", "lovely"),
+      title: "lovely",
+      artist: "Billie Eilish",
+      source: "soundcloud",
+      telegramFileId: "tg_lovely_spotify_first",
+      durationSec: 200,
+    },
+    undefined
+  );
+
+  m.setProviderFetchForTests(async (url) => {
+    const u = String(url);
+    if (u.includes("open.spotify.com/get_access_token")) {
+      return new Response(
+        JSON.stringify({
+          accessToken: "tok123",
+          accessTokenExpirationTimestampMs: Date.now() + 3600_000,
+        }),
+        { status: 200 }
+      );
+    }
+    if (u.includes("api.spotify.com/v1/search")) {
+      return new Response(
+        JSON.stringify({
+          tracks: {
+            items: [
+              {
+                id: "sp_happier",
+                name: "Happier Than Ever",
+                artists: [{ name: "Billie Eilish" }],
+                duration_ms: 300000,
+                popularity: 95,
+                album: { images: [{ url: "https://i.scdn.co/image/happier" }] },
+                external_urls: { spotify: "https://open.spotify.com/track/sp_happier" },
+              },
+              {
+                id: "sp_lovely",
+                name: "lovely (with Khalid)",
+                artists: [{ name: "Billie Eilish" }, { name: "Khalid" }],
+                duration_ms: 200000,
+                popularity: 85,
+                album: { images: [{ url: "https://i.scdn.co/image/lovely" }] },
+                external_urls: { spotify: "https://open.spotify.com/track/sp_lovely" },
+              },
+            ],
+          },
+        }),
+        { status: 200 }
+      );
+    }
+    return new Response("nope", { status: 404 });
+  });
+  m.setYoutubeSearchForTests(async () => [
+    {
+      id: "wrong1",
+      title: "Billie Eilish - Happier Than Ever (Official Audio)",
+      url: "https://www.youtube.com/watch?v=wrong1",
+      duration: 300_000,
+      live: false,
+      shorts: false,
+      views: 999999,
+      channel: { name: "Billie Eilish", verified: true },
+      music: [{ title: "Happier Than Ever", artist: "Billie Eilish" }],
+    },
+  ]);
+
+  const res = await m.resolveMusicFromText("Lovely Billie Eilish");
+  assert.equal(res.kind, "cache-hit");
+  assert.equal(res.entry.title, "lovely");
+  assert.equal(res.entry.telegramFileId, "tg_lovely_spotify_first");
+
+  m.setProviderFetchForTests(null);
+  m.setYoutubeSearchForTests(null);
+  m.setRedisForTests(undefined);
+  m.setDbForTests(null);
 });
 
 

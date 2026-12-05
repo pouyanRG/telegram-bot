@@ -45,13 +45,20 @@ export function setYoutubeSearchForTests(fn: YoutubeSearchFn | null) {
 
 function scoreCandidate(
   video: YoutubeVideoLike,
-  queryNorm: string
-): { score: number; matchedTokens: number } {
-  if (!video.id || !video.title) return { score: -10_000, matchedTokens: 0 };
-  if (video.live) return { score: -10_000, matchedTokens: 0 };
+  queryNorm: string,
+  expected?: { titleTokens: string[]; artistTokens: string[] }
+): {
+  score: number;
+  matchedTokens: number;
+  titleMatchedTokens: number;
+  expectedTitleMatched: number;
+} {
+  const none = { score: 0, matchedTokens: 0, titleMatchedTokens: 0, expectedTitleMatched: 0 };
+  if (!video.id || !video.title) return { ...none, score: -10_000 };
+  if (video.live) return { ...none, score: -10_000 };
 
   const durationMs = typeof video.duration === "number" ? video.duration : 0;
-  if (durationMs > MAX_SONG_DURATION_MS) return { score: -5_000, matchedTokens: 0 };
+  if (durationMs > MAX_SONG_DURATION_MS) return { ...none, score: -5_000 };
 
   let score = 0;
   const titleLower = normalizeMusicText(video.title).toLowerCase();
@@ -95,18 +102,33 @@ function scoreCandidate(
     }
   }
 
-  // Token overlap bonus
+  // Token overlap bonus — تفکیک تطابق عنوان از کانال تا ویدیوی هم‌خواننده با عنوان اشتباه
+  // صرفاً با توکن‌های کانال برنده نشود (گزارش کاربر: «Lovely» بیلی ایلیش ← آهنگ دیگر او)
   const queryTokens = queryLower.split(/\s+/).filter((t) => t.length >= 2);
   let matched = 0;
+  let titleMatched = 0;
   for (const tok of queryTokens) {
-    if (titleLower.includes(tok) || channelLower.includes(tok)) matched++;
+    const inTitle = titleLower.includes(tok);
+    if (inTitle) titleMatched++;
+    if (inTitle || channelLower.includes(tok)) matched++;
   }
-  if (queryTokens.length > 0) {
+
+  let expectedTitleMatched = 0;
+  if (expected && expected.titleTokens.length > 0) {
+    expectedTitleMatched = expected.titleTokens.filter((t) => titleLower.includes(t)).length;
+    const expArtistMatched = expected.artistTokens.filter(
+      (t) => titleLower.includes(t) || channelLower.includes(t)
+    ).length;
+    score += Math.round((expectedTitleMatched / expected.titleTokens.length) * 80);
+    if (expected.artistTokens.length > 0) {
+      score += Math.round((expArtistMatched / expected.artistTokens.length) * 20);
+    }
+  } else if (queryTokens.length > 0) {
     // وزن تطابق کوئری با عنوان/کانال بالا است تا ویدیوی صرفاً رسمیِ نامرتبط برنده نشود (W-01)
     score += Math.round((matched / queryTokens.length) * 65);
   }
 
-  return { score, matchedTokens: matched };
+  return { score, matchedTokens: matched, titleMatchedTokens: titleMatched, expectedTitleMatched };
 }
 
 function combineSignals(
@@ -121,7 +143,12 @@ function combineSignals(
 
 export async function searchYoutubeTrack(
   rawQuery: string,
-  options?: { signal?: AbortSignal }
+  options?: {
+    signal?: AbortSignal;
+    /** عنوان قطعی ترک (وقتی از اسپاتیفای/شازم/لینک معلوم است) — تطابق عنوان الزامی می‌شود */
+    expectedTitle?: string;
+    expectedArtist?: string;
+  }
 ): Promise<IdentifiedTrack | null> {
   const cleaned = normalizeMusicText(rawQuery);
   if (!cleaned) return null;
@@ -181,15 +208,44 @@ export async function searchYoutubeTrack(
 
   if (!videos || videos.length === 0) return null;
 
+  const expected =
+    options?.expectedTitle && normalizeMusicText(options.expectedTitle).trim()
+      ? {
+          titleTokens: normalizeMusicText(options.expectedTitle)
+            .toLowerCase()
+            .split(/\s+/)
+            .filter((t) => t.length >= 2),
+          artistTokens: normalizeMusicText(options.expectedArtist || "")
+            .toLowerCase()
+            .split(/\s+/)
+            .filter((t) => t.length >= 2),
+        }
+      : undefined;
+  const expectedTitleRequired =
+    expected && expected.titleTokens.length > 0
+      ? expected.titleTokens.length <= 2
+        ? 1
+        : Math.ceil(expected.titleTokens.length / 2)
+      : 0;
+
   let bestVideo: YoutubeVideoLike | null = null;
   let bestScore = -9_999;
   let bestMatchedTokens = 0;
+  let bestExpectedTitleMatched = 0;
 
   for (const video of videos) {
-    const { score, matchedTokens } = scoreCandidate(video, cleaned);
+    const { score, matchedTokens, expectedTitleMatched } = scoreCandidate(
+      video,
+      cleaned,
+      expected
+    );
+    // با عنوان قطعی معلوم، کاندیدای بدون تطابق عنوان اصلاً وارد رقابت نمی‌شود
+    // (حتی اگر با امتیازهای ظاهری مثل رسمی/تاپیک برنده شود)
+    if (expectedTitleRequired > 0 && expectedTitleMatched < expectedTitleRequired) continue;
     if (score > bestScore) {
       bestScore = score;
       bestMatchedTokens = matchedTokens;
+      bestExpectedTitleMatched = expectedTitleMatched;
       bestVideo = video;
     }
   }
@@ -202,7 +258,8 @@ export async function searchYoutubeTrack(
     !bestVideo ||
     !bestVideo.id ||
     bestScore < YT_MIN_ACCEPT_SCORE ||
-    bestMatchedTokens === 0
+    bestMatchedTokens === 0 ||
+    bestExpectedTitleMatched < expectedTitleRequired
   ) {
     return null;
   }
