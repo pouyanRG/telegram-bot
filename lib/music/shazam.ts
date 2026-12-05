@@ -185,6 +185,33 @@ async function recognizeWav(
   return null;
 }
 
+/**
+ * فال‌بک متادیتا (N-12): اگر Shazam در هر سه پنجره بی‌نتیجه بود ولی نام فایل
+ * (مثلاً «Artist - Title.mp3» که کاربر/تلگرام داده) الگوی خواننده - عنوان داشت،
+ * همان را به‌عنوان ترک برگردان تا پایپ‌لاین جستجوی متنی ادامه دهد.
+ * فقط وقتی الگوی خط‌تیرهٔ صریح باشد؛ نام‌های عمومی مثل voice.ogg نادیده گرفته می‌شوند.
+ */
+function trackFromFilenameHint(filenameHint?: string): IdentifiedTrack | null {
+  if (!filenameHint) return null;
+  let base = basename(filenameHint);
+  base = base.replace(/\.[a-z0-9]{1,8}$/i, "").replace(/[_]+/g, " ").trim();
+  if (!base) return null;
+  const cleaned = cleanMediaTitle(base);
+  const dashMatch = /^(.{2,60}?)\s+[-–—]\s+(.{2,100})$/.exec(cleaned);
+  if (!dashMatch) return null;
+  const artist = cleanMediaTitle(dashMatch[1]);
+  const title = cleanMediaTitle(dashMatch[2]);
+  if (!artist || !title) return null;
+  return {
+    title,
+    artist,
+    cacheKey: buildTrackCacheKey(artist, title),
+    isPersian:
+      isPersianText(title) || isPersianText(artist) || isLikelyPersianTrack(artist, title),
+    identifiedBy: "query",
+  };
+}
+
 export async function identifyWithShazam(
   mediaBuffer: Buffer,
   options?: { durationSec?: number; filenameHint?: string }
@@ -211,7 +238,7 @@ export async function identifyWithShazam(
         SHAZAM_API_TIMEOUT_MS,
         "shazam.recognise(raw)"
       ).catch(() => null);
-      return mapShazamResult(rawRes);
+      return mapShazamResult(rawRes) ?? trackFromFilenameHint(options?.filenameHint);
     }
 
     // Window 1: first 12 seconds -> 16kHz mono 16-bit WAV (~384 KB)
@@ -276,15 +303,17 @@ export async function identifyWithShazam(
 
         if (existsSync(wav3)) {
           const thirdHit = await recognizeWav(shazam, wav3);
-          return mapShazamResult(thirdHit);
+          const mappedThird = mapShazamResult(thirdHit);
+          if (mappedThird) return mappedThird;
         }
       }
     }
 
-    return null;
+    // هر سه پنجره بی‌نتیجه: فال‌بک به الگوی «Artist - Title» در نام فایل
+    return trackFromFilenameHint(options?.filenameHint);
   } catch (err) {
     console.error("shazam identification error:", err instanceof Error ? err.message : "unknown");
-    return null;
+    return trackFromFilenameHint(options?.filenameHint);
   } finally {
     if (tempDir) {
       await rm(tempDir, { recursive: true, force: true }).catch(() => {});

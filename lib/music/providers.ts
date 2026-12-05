@@ -2,10 +2,10 @@ import { createDecipheriv } from "node:crypto";
 import { getRedis } from "../rateLimit";
 import {
   buildTrackCacheKey,
+  classifyUserInput,
   cleanMediaTitle,
   cleanTrackQuery,
   extractYoutubeVideoId,
-  isLikelyLyrics,
   isLikelyPersianTrack,
   isPersianText,
   isSafeHttpUrl,
@@ -451,6 +451,26 @@ function pickSoundCloudReleaseDate(item: SoundCloudTrackItem): string | undefine
   );
 }
 
+/**
+ * آیا نام خوانندهٔ هدف با متن کاندیدا از طریق نگاشت لاتین↔فارسی هم‌ارز است؟
+ * (مثلاً هدف «شایع» و کاندیدای لاتینِ «Shayea») — برای الزام تطابق خواننده بدون جریمهٔ ناعادلانه.
+ */
+function isAliasEquivalentArtist(targetArtistClean: string, candidateTextLower: string): boolean {
+  if (!targetArtistClean) return false;
+  const targetNorm = normalizeMusicText(targetArtistClean).toLowerCase();
+  // خوانندهٔ هدف لاتین است و معادل فارسی‌اش در کاندیدا آمده
+  const targetFa = resolvePersianArtistAlias(targetArtistClean);
+  if (targetFa && candidateTextLower.includes(normalizeMusicText(targetFa).toLowerCase())) {
+    return true;
+  }
+  // کاندیدا لاتین است و معادل فارسیِ خوانندهٔ داخل آن با هدف برابر است
+  const candidateFa = resolvePersianArtistAlias(candidateTextLower);
+  if (candidateFa && normalizeMusicText(candidateFa).toLowerCase() === targetNorm) {
+    return true;
+  }
+  return false;
+}
+
 function scoreSoundCloudCandidate(
   item: SoundCloudTrackItem,
   targetArtist: string,
@@ -492,13 +512,25 @@ function scoreSoundCloudCandidate(
 
   let matchedRaw = 0;
   const rawTokens =
-    rawQuery && !isLikelyLyrics(rawQuery) ? extractTokens(cleanTrackQuery("", rawQuery) || rawQuery) : [];
+    rawQuery && classifyUserInput(rawQuery).kind !== "lyrics"
+      ? extractTokens(cleanTrackQuery("", rawQuery) || rawQuery)
+      : [];
   for (const tok of rawTokens) {
     if (candidateText.includes(tok)) matchedRaw++;
   }
 
-  // Accept if at least title OR raw query matches (no strict artist/duration rejection)
+  // Accept if at least title OR raw query matches
   if (matchedTitle === 0 && matchedRaw === 0) return -5_000;
+
+  // الزام تطابق خواننده (W-03): اگر خوانندهٔ هدف معلوم است، کاندیدای بدون هیچ تطابق
+  // خواننده‌ای (و بدون هم‌ارزی لاتین/فارسی) رد می‌شود تا همنامِ خوانندهٔ دیگر نیاید.
+  if (
+    artistTokens.length > 0 &&
+    matchedArtist === 0 &&
+    !isAliasEquivalentArtist(cleanArtistStr, candidateText)
+  ) {
+    return -5_000;
+  }
 
   let score = matchedTitle * 30 + matchedArtist * 20 + matchedRaw * 15;
   if (titleTokens.length > 0 && matchedTitle === titleTokens.length) score += 35;
@@ -634,7 +666,11 @@ export async function searchSoundCloudMp3(
     const pq = cleanTrackQuery(persianAlias, track.title);
     if (pq && !queries.includes(pq)) queries.push(pq);
   }
-  if (rawQuery && !isLikelyLyrics(rawQuery) && !/^https?:\/\//i.test(rawQuery.trim())) {
+  if (
+    rawQuery &&
+    classifyUserInput(rawQuery).kind !== "lyrics" &&
+    !/^https?:\/\//i.test(rawQuery.trim())
+  ) {
     const rq = cleanTrackQuery("", rawQuery) || normalizeMusicText(rawQuery);
     if (rq && !queries.includes(rq)) queries.push(rq);
   }
@@ -917,6 +953,14 @@ function scoreSaavnCandidate(
   let matchedArtist = 0;
   for (const tok of artistTokens) {
     if (sArtists.includes(tok) || sTitle.includes(tok)) matchedArtist++;
+  }
+
+  // الزام تطابق خواننده (W-03): همنامِ خوانندهٔ دیگر رد می‌شود (با احتساب هم‌ارزی لاتین/فارسی)
+  if (artistTokens.length > 0 && matchedArtist === 0) {
+    const cleanArtistStr =
+      targetArtist && targetArtist !== "Unknown Artist" ? cleanTrackQuery(targetArtist, "") : "";
+    const haystack = normalizeMusicText(`${sArtists} ${sTitle}`).toLowerCase();
+    if (!isAliasEquivalentArtist(cleanArtistStr, haystack)) return -1_000;
   }
 
   let score = matchedTitle * 30 + matchedArtist * 20;
@@ -1606,6 +1650,69 @@ export async function fetchYoutubeOembed(videoId: string): Promise<{
   }
 }
 
+/**
+ * فال‌بک متادیتای ویدیوی یوتیوب وقتی oEmbed رسمی شکست می‌خورد (W-09):
+ * اول oEmbed جایگزین (noembed)، بعد تگ‌های og صفحهٔ ویدیو.
+ * هرگز با videoId به‌عنوان کوئری متنی سرچ نمی‌شود.
+ */
+export async function fetchYoutubePageMeta(videoId: string): Promise<{
+  title: string;
+  artist: string;
+  thumbnailUrl?: string;
+} | null> {
+  if (!videoId) return null;
+  const doFetch = getFetch();
+  const watchUrl = `https://www.youtube.com/watch?v=${videoId}`;
+
+  // 1) oEmbed جایگزین (noembed)
+  try {
+    const res = await doFetch(`https://noembed.com/embed?url=${encodeURIComponent(watchUrl)}`, {
+      headers: { Accept: "application/json", "User-Agent": BROWSER_UA },
+      signal: AbortSignal.timeout(4_500),
+    });
+    if (res.ok) {
+      const json = (await res.json().catch(() => null)) as {
+        title?: string;
+        author_name?: string;
+        thumbnail_url?: string;
+      } | null;
+      if (json?.title) {
+        const parsed = parseArtistAndTitle(json.title, json.author_name);
+        return {
+          title: parsed.title,
+          artist: parsed.artist,
+          thumbnailUrl: isSafeHttpUrl(json.thumbnail_url) ? json.thumbnail_url : undefined,
+        };
+      }
+    }
+  } catch {
+    // Fall through to page meta tags
+  }
+
+  // 2) تگ‌های Open Graph صفحهٔ ویدیو
+  try {
+    const res = await doFetch(watchUrl, {
+      headers: { Accept: "text/html", "User-Agent": BROWSER_UA },
+      signal: AbortSignal.timeout(4_500),
+    });
+    if (!res.ok) return null;
+    const html = await res.text();
+    const ogTitle = extractMetaTag(html, "og:title");
+    if (!ogTitle) return null;
+    const cleaned = ogTitle.replace(/\s*-\s*YouTube\s*$/i, "").trim();
+    if (!cleaned) return null;
+    const parsed = parseArtistAndTitle(cleaned, undefined);
+    const ogImage = extractMetaTag(html, "og:image");
+    return {
+      title: parsed.title,
+      artist: parsed.artist,
+      thumbnailUrl: isSafeHttpUrl(ogImage ?? undefined) ? ogImage! : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
 function extractMetaTag(html: string, nameOrProp: string): string | null {
   const escaped = nameOrProp.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const patterns = [
@@ -2108,7 +2215,7 @@ async function enrichFromItunes(query: string, target: EnrichTarget): Promise<Mu
       releaseDate: normalizeReleaseDate(item.releaseDate),
       coverUrl,
       coverThumbUrl,
-      matched: titleRatio >= 0.6 || (titleRatio >= 0.4 && artistRatio >= 0.5),
+      matched: titleRatio >= 0.7 && artistRatio >= 0.6,
     };
   } catch (err) {
     console.warn("itunes enrich error:", err instanceof Error ? err.message : "unknown");
@@ -2183,7 +2290,7 @@ async function enrichFromDeezer(query: string, target: EnrichTarget): Promise<Mu
       releaseDate,
       coverUrl,
       coverThumbUrl,
-      matched: titleRatio >= 0.6 || (titleRatio >= 0.4 && artistRatio >= 0.5),
+      matched: titleRatio >= 0.7 && artistRatio >= 0.6,
     };
   } catch (err) {
     console.warn("deezer enrich error:", err instanceof Error ? err.message : "unknown");
@@ -2202,7 +2309,12 @@ function buildEnrichQuery(target: EnrichTarget, rawQuery?: string): string {
     if (aliasQuery) return aliasQuery;
   }
   const raw = rawQuery ? cleanTrackQuery("", rawQuery) : "";
-  if (raw && !isPersianText(raw) && !isLikelyLyrics(rawQuery ?? "")) return raw;
+  if (
+    raw &&
+    !isPersianText(raw) &&
+    classifyUserInput(rawQuery ?? "").kind !== "lyrics"
+  )
+    return raw;
   return primary || cleanTrackQuery(target.artist, "") || target.title;
 }
 
@@ -2240,6 +2352,93 @@ export async function enrichTrackMetadata(
     return { ...loose, artist: undefined, title: undefined, matched: false };
   }
   return null;
+}
+
+// ============================================================================
+// ۵.۹) LRCLIB — شناسایی قطعه از روی متن شعر (W-02/N-01)
+// ============================================================================
+
+type LrclibItem = {
+  trackName?: string;
+  artistName?: string;
+  albumName?: string;
+  duration?: number;
+  instrumental?: boolean;
+};
+
+/**
+ * جستجوی قطعهٔ شعری در LRCLIB (`GET https://lrclib.net/api/search?q=...`).
+ * سرور LRCLIB روی متن شعر ایندکس دارد؛ برای کوئری صرفاً شعری ترتیب نتایج سرور
+ * معیار اصلی است و هم‌پوشانی عنوان/خواننده با کوئری فقط tie-breaker است
+ * (برای کوئری‌های مخلوطِ «خواننده + شعر» مثل Adele... ترتیب را اصلاح می‌کند).
+ */
+export async function resolveTrackFromLyricsLrclib(
+  lyricsQuery: string
+): Promise<IdentifiedTrack | null> {
+  // شعر کامل کاربر می‌تواند تا ۲۰۰۰ نویسه باشد؛ برای جستجوی LRCLIB قطعهٔ اول کافی است
+  const q = normalizeMusicText(lyricsQuery).slice(0, 600);
+  if (q.length < 2) return null;
+
+  const doFetch = getFetch();
+  const url = `https://lrclib.net/api/search?q=${encodeURIComponent(q)}`;
+  let json: unknown;
+  try {
+    const res = await doFetch(url, {
+      headers: {
+        Accept: "application/json",
+        "User-Agent": "TelegramMusicBot/1.0 (+https://lrclib.net)",
+      },
+      signal: AbortSignal.timeout(PROVIDER_TIMEOUT_MS),
+    });
+    if (!res.ok) return null;
+    json = await res.json().catch(() => null);
+  } catch {
+    return null;
+  }
+  if (!json) return null;
+
+  const items: LrclibItem[] = Array.isArray(json)
+    ? (json as LrclibItem[])
+    : Array.isArray((json as { data?: unknown }).data)
+      ? ((json as { data: LrclibItem[] }).data as LrclibItem[])
+      : [];
+
+  const queryTokens = extractTokens(q);
+  let best: { item: LrclibItem; score: number; index: number } | null = null;
+  items.forEach((item, index) => {
+    if (!item || typeof item !== "object") return;
+    if (item.instrumental === true) return;
+    const trackName = typeof item.trackName === "string" ? item.trackName.trim() : "";
+    if (!trackName) return;
+    const haystack = normalizeMusicText(
+      `${trackName} ${typeof item.artistName === "string" ? item.artistName : ""}`
+    ).toLowerCase();
+    let matched = 0;
+    for (const tok of queryTokens) {
+      if (haystack.includes(tok)) matched++;
+    }
+    const score = matched * 100 - index;
+    if (!best || score > best.score) best = { item, score, index };
+  });
+  if (!best) return null;
+
+  const item = (best as { item: LrclibItem }).item;
+  const title = cleanMediaTitle(item.trackName ?? "") || normalizeMusicText(item.trackName ?? "");
+  const artistRaw = typeof item.artistName === "string" ? item.artistName.trim() : "";
+  const artist = (artistRaw ? cleanMediaTitle(artistRaw) : "") || "Unknown Artist";
+  if (!title) return null;
+
+  return {
+    title,
+    artist,
+    cacheKey: buildTrackCacheKey(artist, title),
+    isPersian: isPersianText(title) || isPersianText(artist) || isLikelyPersianTrack(artist, title, q),
+    durationSec:
+      typeof item.duration === "number" && item.duration > 0
+        ? Math.round(item.duration)
+        : undefined,
+    identifiedBy: "query",
+  };
 }
 
 // ============================================================================

@@ -239,8 +239,8 @@ await test("types: نرمال‌سازی فارسی، تشخیص بی‌کلام
   assert.equal(m.isPersianText("Coldplay"), false);
   assert.equal(m.isLikelyInstrumental("آهنگ بی کلام پیانو"), true);
   assert.equal(m.isLikelyInstrumental("Hans Zimmer Time"), false);
-  assert.equal(m.isLikelyLyrics("وقتی که دلت تنگ شده و بارون میباره تو شب"), true);
-  assert.equal(m.isLikelyLyrics("شادمهر عقیلی - تقدیر"), false);
+  assert.equal(m.classifyUserInput("وقتی که دلت تنگ شده و بارون میباره تو شب").kind, "lyrics");
+  assert.equal(m.classifyUserInput("شادمهر عقیلی - تقدیر").kind, "exact_artist_title");
 
   const parsed = m.parseArtistAndTitle(
     "Shadmehr Aghili - Taghdir (Official Music Video) | شادمهر عقیلی - تقدیر"
@@ -788,13 +788,15 @@ await test("types & links: cleanTrackQuery و تشخیص لینک‌های یو�
   assert.equal(spShort?.kind, "spotify");
   assert.equal(spShort?.trackId, undefined);
 
-  // SoundCloud (track URL & shortlink; sets/system routes ignored)
+  // SoundCloud (track URL & shortlink; sets → unsupported_playlist)
   const scTrack = m.parseMusicLink("https://m.soundcloud.com/daft-punk-official/instant-crush?utm_source=x");
   assert.equal(scTrack?.kind, "soundcloud");
   assert.equal(scTrack?.url, "https://soundcloud.com/daft-punk-official/instant-crush");
   const scShort = m.parseMusicLink("https://on.soundcloud.com/xyz999");
   assert.equal(scShort?.kind, "soundcloud");
-  assert.equal(m.parseMusicLink("https://soundcloud.com/user/sets/my-playlist"), null);
+  const scSets = m.parseMusicLink("https://soundcloud.com/user/sets/my-playlist");
+  assert.equal(scSets?.kind, "unsupported_playlist");
+  assert.equal(scSets?.provider, "soundcloud");
   assert.equal(m.parseMusicLink("https://soundcloud.com/discover"), null);
   assert.equal(m.parseMusicLink("https://example.com/music"), null);
 });
@@ -2043,6 +2045,378 @@ await test("کش: ذخیرهٔ releaseDate و coverFileId در Redis و کنار
   m.setRedisForTests(undefined);
   m.setDbForTests(null);
 });
+
+// ---------- رگرسیون P0/P1/P2: ماتریس شکست بخش E گزارش MUSIC-AI-REPORT ----------
+
+await test("classifyUserInput: ماتریس تشخیص شعر/خواننده+آهنگ روی متن خام", async () => {
+  // چندخطی واقعی با ≥۳ کلمه = شعر (حتی با کمتر از ۶ کلمه)
+  const multi = m.classifyUserInput("دلت تنگ شده\nبارون میباره");
+  assert.equal(multi.kind, "lyrics");
+  assert.equal(multi.hasNewlines, true);
+  assert.equal(multi.isPersian, true);
+
+  // تک‌خطی ۵ کلمه‌ای دیگر شعر نیست (رفع اختلاف دو تعریف قدیمی: Ludwig van Beethoven)
+  assert.equal(m.classifyUserInput("Ludwig van Beethoven Moonlight Sonata").kind, "search_phrase");
+
+  // الگوی Artist - Title حتی با بیش از ۶ کلمه، شعر محسوب نمی‌شود
+  const dash = m.classifyUserInput("Ludwig van Beethoven - Moonlight Sonata Piano Sonata No 14");
+  assert.equal(dash.kind, "exact_artist_title");
+
+  // حذف نویز جستجو: «دانلود آهنگ» و «کیفیت ۳۲۰» نباید وارد کوئری شوند
+  const noisy = m.classifyUserInput("دانلود آهنگ محسن چاوشی کوه کیفیت ۳۲۰");
+  assert.equal(noisy.cleanQuery, "محسن چاوشی کوه");
+  assert.equal(noisy.kind, "search_phrase");
+
+  const noisyEn = m.classifyUserInput("Ed Sheeran Shape of You Official Video");
+  assert.equal(noisyEn.kind, "search_phrase");
+  assert.ok(!noisyEn.cleanQuery.toLowerCase().includes("official"), noisyEn.cleanQuery);
+
+  // نیم‌فاصله کلمه را نمی‌شکند: «می‌خوام برم خونه‌ی من» = ۴ کلمه، نه ۶
+  const zwnj = m.classifyUserInput("می\u200cخوام برم خونه\u200cی من");
+  assert.equal(zwnj.wordCount, 4);
+  assert.equal(zwnj.kind, "search_phrase");
+
+  // بی‌کلام بالاترین اولویت را دارد
+  assert.equal(m.classifyUserInput("آهنگ بی کلام پیانو").kind, "instrumental");
+
+  // پرچم فارسی
+  assert.equal(m.classifyUserInput("Mohsen Chavoshi Kooh").isPersian, true);
+  assert.equal(m.classifyUserInput("Daft Punk Instant Crush").isPersian, false);
+});
+
+await test("buildTrackCacheKey: هرگز کلید فقط-عنوان + یکپارچگی ارقام فارسی", async () => {
+  const unknownA = m.buildTrackCacheKey("Unknown Artist", "Kooh");
+  const unknownB = m.buildTrackCacheKey("", "Kooh");
+  const unknownC = m.buildTrackCacheKey("Some Singer", "Kooh", "vid12345678");
+  assert.notEqual(unknownA, "track:kooh");
+  assert.ok(unknownA.startsWith("track:unknown - kooh:"), unknownA);
+  assert.notEqual(unknownA, unknownB);
+  assert.notEqual(unknownA, unknownC);
+  // با youtubeId، هویت دقیق ویدیو وارد کلید می‌شود
+  assert.ok(m.buildTrackCacheKey("", "Kooh", "vid12345678").endsWith(":vid12345678"));
+  // ارقام فارسی و لاتین یک کلید می‌سازند
+  assert.equal(
+    m.buildTrackCacheKey("گروه", "آهنگ ۳۲۰"),
+    m.buildTrackCacheKey("گروه", "آهنگ 320")
+  );
+});
+
+await test("parseMusicLink + pipeline: پلی‌لیست/آلبوم/sets لینک پشتیبانی‌نشده است", async () => {
+  const ytPl = m.parseMusicLink("https://www.youtube.com/playlist?list=PL123abc");
+  assert.equal(ytPl?.kind, "unsupported_playlist");
+  assert.equal(ytPl?.provider, "youtube");
+
+  const spAlbum = m.parseMusicLink("https://open.spotify.com/album/4aLy5aMf22eQatbdiVwlLQ");
+  assert.equal(spAlbum?.kind, "unsupported_playlist");
+  assert.equal(spAlbum?.provider, "spotify");
+
+  const spPlaylist = m.parseMusicLink("https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M");
+  assert.equal(spPlaylist?.kind, "unsupported_playlist");
+
+  // ویدیوی یوتیوب همراه با لیست همچنان تک‌آهنگ است (تست قبلی همین را پوشش می‌دهد)
+  const res = await m.resolveMusicFromText("https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M");
+  assert.equal(res.kind, "unsupported_playlist");
+  assert.equal(res.provider, "spotify");
+});
+
+await test("youtube threshold: کاندیدای نامرتبط رد می‌شود (bestScore >= 20) + پسوند song یونیکد-ایمن", async () => {
+  m.setYoutubeSearchForTests(async () => [
+    {
+      id: "unrel1",
+      title: "Cooking Tutorial Pasta Making Basics",
+      url: "https://www.youtube.com/watch?v=unrel1",
+      duration: 0,
+      live: false,
+      shorts: false,
+      views: 10,
+      channel: { name: "Chef", verified: false },
+    },
+  ]);
+  assert.equal(await m.searchYoutubeTrack("Mohsen Chavoshi Kooh"), null);
+
+  // امتیاز مدت‌زمان معتبر (+۴۰) به‌تنهایی از آستانهٔ ۲۰ رد می‌شود؛ با صفر تطابق توکن نباید پذیرفته شود
+  m.setYoutubeSearchForTests(async () => [
+    {
+      id: "unrel2",
+      title: "Random Vlog Episode",
+      url: "https://www.youtube.com/watch?v=unrel2",
+      duration: 240_000,
+      live: false,
+      shorts: false,
+      views: 5,
+      channel: { name: "Vlogger", verified: false },
+    },
+  ]);
+  assert.equal(await m.searchYoutubeTrack("Mohsen Chavoshi Kooh"), null);
+
+  m.setYoutubeSearchForTests(async () => [
+    {
+      id: "exact1",
+      title: "Mohsen Chavoshi - Kooh (Official Audio)",
+      url: "https://www.youtube.com/watch?v=exact1",
+      duration: 240_000,
+      live: false,
+      shorts: false,
+      views: 10,
+      channel: { name: "Mohsen Chavoshi", verified: true },
+      music: [{ title: "Kooh", artist: "Mohsen Chavoshi" }],
+    },
+  ]);
+  const exact = await m.searchYoutubeTrack("Mohsen Chavoshi Kooh");
+  assert.ok(exact);
+  assert.equal(exact.youtubeId, "exact1");
+
+  // پسوند song فقط برای شعر؛ و اگر متن از قبل «آهنگ» داشته باشد اضافه نمی‌شود (regex یونیکد-ایمن، بدون \b)
+  // (توجه: وقتی سرچ با پسوند خالی برگردد، یک fallback با کوئری پاک هم صدا زده می‌شود)
+  let seenQueries = [];
+  m.setYoutubeSearchForTests(async (q) => {
+    seenQueries.push(q);
+    return [];
+  });
+  await m.searchYoutubeTrack("وقتی که دلت تنگ شده بارون میباره");
+  assert.ok(seenQueries[0].endsWith(" song"), seenQueries[0]);
+  seenQueries = [];
+  await m.searchYoutubeTrack("این آهنگ وقتی که دلت تنگ شده بارون میباره");
+  assert.equal(seenQueries.length, 1);
+  assert.ok(!seenQueries[0].endsWith(" song"), seenQueries[0]);
+  m.setYoutubeSearchForTests(null);
+});
+
+await test("LRCLIB: شناسایی ترک از روی شعر، رد instrumental", async () => {
+  m.setProviderFetchForTests(async (url) => {
+    assert.ok(String(url).includes("lrclib.net/api/search"), String(url));
+    return new Response(
+      JSON.stringify([
+        { trackName: "Kooh Karaoke", artistName: "Someone", duration: 200, instrumental: true },
+        { trackName: "Kooh", artistName: "Mohsen Chavoshi", duration: 231, instrumental: false },
+      ]),
+      { status: 200 }
+    );
+  });
+  const track = await m.resolveTrackFromLyricsLrclib("kooh mohsen chavoshi");
+  assert.ok(track);
+  assert.equal(track.title, "Kooh");
+  assert.equal(track.artist, "Mohsen Chavoshi");
+  assert.equal(track.durationSec, 231);
+
+  m.setProviderFetchForTests(async () => new Response("[]", { status: 200 }));
+  assert.equal(await m.resolveTrackFromLyricsLrclib("kooh mohsen chavoshi"), null);
+
+  m.setProviderFetchForTests(async () => new Response("err", { status: 500 }));
+  assert.equal(await m.resolveTrackFromLyricsLrclib("kooh mohsen chavoshi"), null);
+  m.setProviderFetchForTests(null);
+});
+
+await test("persian best-hit: بهترین پست برنده است، نه اولین هیت (no first-hit-wins)", async () => {
+  const searchRemix = `<html><body>
+    <article><h2><a href="/music/kooh-remix/" title="دانلود آهنگ محسن چاوشی کوه ریمیکس">دانلود آهنگ محسن چاوشی کوه ریمیکس</a></h2></article>
+  </body></html>`;
+  const searchExact = `<html><body>
+    <article><h2><a href="/music/kooh/" title="دانلود آهنگ محسن چاوشی کوه">دانلود آهنگ محسن چاوشی کوه</a></h2></article>
+  </body></html>`;
+  const postRemix = `<html><head>
+      <meta property="og:title" content="دانلود آهنگ محسن چاوشی - کوه ریمیکس با کیفیت 320" />
+    </head><body><h1>محسن چاوشی - کوه ریمیکس</h1>
+      <a href="https://dl.music-fa.com/kooh-remix-320.mp3">دانلود با کیفیت 320</a>
+    </body></html>`;
+  const postExact = `<html><head>
+      <meta property="og:title" content="دانلود آهنگ محسن چاوشی - کوه با کیفیت 320" />
+    </head><body><h1>محسن چاوشی - کوه</h1>
+      <a href="https://dl.musics-fa.com/kooh-320.mp3">دانلود با کیفیت 320</a>
+    </body></html>`;
+
+  m.setPersianFetchForTests(async (url) => {
+    const u = String(url);
+    if (u.includes("musics-fa.com") && u.includes("?s=")) return new Response(searchExact, { status: 200 });
+    if (u.includes("music-fa.com") && u.includes("?s=")) return new Response(searchRemix, { status: 200 });
+    if (u.includes("/music/kooh-remix/")) return new Response(postRemix, { status: 200 });
+    if (u.includes("/music/kooh/")) return new Response(postExact, { status: 200 });
+    if (u.includes("/wp-json/")) {
+      return new Response("[]", { status: 200, headers: { "content-type": "application/json" } });
+    }
+    return new Response("not found", { status: 404 });
+  });
+
+  const hit = await m.searchPersianMp3("محسن چاوشی کوه");
+  assert.ok(hit);
+  assert.equal(hit.mp3Url, "https://dl.musics-fa.com/kooh-320.mp3");
+  assert.ok((hit.matchScore ?? 0) > 110, `matchScore=${hit.matchScore}`);
+  m.setPersianFetchForTests(null);
+});
+
+await test("shazam fallback: نام فایل «Artist - Title» وقتی شناسایی صوتی شکست می‌خورد", async () => {
+  m.setShazamFactoryForTests(() => ({
+    recognise: async () => ({}),
+  }));
+  const hit = await m.identifyWithShazam(Buffer.from("fake audio bytes"), {
+    durationSec: 5,
+    filenameHint: "Mohsen Chavoshi - Kooh.mp3",
+  });
+  assert.ok(hit);
+  assert.equal(hit.artist, "Mohsen Chavoshi");
+  assert.equal(hit.title, "Kooh");
+
+  const noHint = await m.identifyWithShazam(Buffer.from("fake audio bytes"), {
+    durationSec: 5,
+    filenameHint: "kooh.mp3",
+  });
+  assert.equal(noHint, null);
+  m.setShazamFactoryForTests(null);
+});
+
+await test("cache alias guard: برای ورودی شعری alias ثبت نمی‌شود مگر با allowLyricAlias", async () => {
+  const redis = createMockRedis();
+  const db = createMockDb();
+  m.setRedisForTests(redis);
+  m.setDbForTests(db);
+
+  const entry = {
+    cacheKey: m.buildTrackCacheKey("Mohsen Chavoshi", "Kooh"),
+    title: "Kooh",
+    artist: "Mohsen Chavoshi",
+    source: "persian",
+    telegramFileId: "tg_kooh_alias_test",
+    durationSec: 231,
+  };
+  const lyric = "وقتی که دلت تنگ شده و بارون میباره تو شب";
+
+  await m.saveMusicCache(entry, lyric);
+  assert.equal(await m.lookupMusicByQueryAlias(lyric), null);
+
+  await m.saveMusicCache(entry, lyric, { allowLyricAlias: true });
+  const hit = await m.lookupMusicByQueryAlias(lyric);
+  assert.ok(hit);
+  assert.equal(hit.telegramFileId, "tg_kooh_alias_test");
+
+  // کوئری معمولی خواننده+آهنگ همیشه alias می‌گیرد
+  await m.saveMusicCache(entry, "Mohsen Chavoshi Kooh");
+  assert.ok(await m.lookupMusicByQueryAlias("Mohsen Chavoshi Kooh"));
+
+  m.setRedisForTests(undefined);
+  m.setDbForTests(null);
+});
+
+await test("enrich strict: بازنویسی نام فقط با titleRatio>=0.7 و artistRatio>=0.6", async () => {
+  globalThis.__allowEnrichFetch = true;
+  m.setProviderFetchForTests(async (url) => {
+    if (url.startsWith("https://itunes.apple.com/search")) {
+      return new Response(
+        JSON.stringify({
+          resultCount: 1,
+          results: [
+            {
+              artistName: "Ed Sheeran",
+              trackName: "Shape of You",
+              releaseDate: "2017-01-06T00:00:00Z",
+              artworkUrl100: "https://mzstatic.example/100x100bb.jpg",
+              trackTimeMillis: 234_000,
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    }
+    return new Response("nope", { status: 404 });
+  });
+
+  // عنوان کاندیدا فقط ۳ از ۵ توکن عنوان کاربر را دارد (۰٫۶ < ۰٫۷)؛ قبلاً با قاعدهٔ سست matched می‌شد و نام بازنویسی می‌شد
+  const meta = await m.enrichTrackMetadata({
+    artist: "Ed Sheeran",
+    title: "Shape of You Darling Tonight",
+    durationSec: 234,
+  });
+  assert.ok(meta);
+  assert.equal(meta.matched, false);
+  assert.equal(meta.title, undefined);
+  assert.equal(meta.artist, undefined);
+
+  const track = {
+    title: "Shape of You Darling Tonight",
+    artist: "Ed Sheeran",
+    cacheKey: m.buildTrackCacheKey("Ed Sheeran", "Shape of You Darling Tonight"),
+    identifiedBy: "query",
+  };
+  const applied = m.applyMetadataEnrichment(track, meta);
+  assert.equal(applied.title, "Shape of You Darling Tonight");
+  assert.equal(applied.artist, "Ed Sheeran");
+
+  m.setProviderFetchForTests(null);
+  globalThis.__allowEnrichFetch = false;
+});
+
+await test("deadline: کل resolve سقف ۲۸ ثانیه دارد و با timeout برمی‌گردد", async () => {
+  assert.equal(m.MUSIC_RESOLVE_DEADLINE_MS, 28_000);
+  const redis = createMockRedis();
+  const db = createMockDb();
+  m.setRedisForTests(redis);
+  m.setDbForTests(db);
+  m.setYoutubeSearchForTests(() => new Promise(() => {}));
+
+  const res = await m.resolveMusicFromText("Some Artist Some Title", { deadlineMs: 60 });
+  assert.equal(res.kind, "not-found");
+  assert.equal(res.reason, "timeout");
+
+  m.setYoutubeSearchForTests(null);
+  m.setRedisForTests(undefined);
+  m.setDbForTests(null);
+});
+
+
+await test("alias read-gate: شعر از alias قدیمی خوانده نمی‌شود؛ قفل و سقف طول متن در هندلر", async () => {
+  const redis = createMockRedis();
+  const db = createMockDb();
+  m.setRedisForTests(redis);
+  m.setDbForTests(db);
+
+  const entry = {
+    cacheKey: m.buildTrackCacheKey("Mohsen Chavoshi", "Kooh"),
+    title: "Kooh",
+    artist: "Mohsen Chavoshi",
+    source: "persian",
+    telegramFileId: "tg_kooh_readgate_test",
+    durationSec: 231,
+  };
+  const lyric = "وقتی که دلت تنگ شده و بارون میباره تو شب";
+
+  // alias شعری (حتی با allowLyricAlias در ذخیره) در پایپ‌لاین خوانده نمی‌شود:
+  // LRCLIB ترک دیگری را برمی‌گرداند و هیچ منبعی صوت ندارد، پس نتیجه not-found است نه cache-hit
+  await m.saveMusicCache(entry, lyric, { allowLyricAlias: true });
+  assert.ok(await m.lookupMusicByQueryAlias(lyric), "alias در لایهٔ کش ذخیره شده است");
+
+  m.setProviderFetchForTests(async (url) => {
+    if (String(url).includes("lrclib.net/api/search")) {
+      return new Response(
+        JSON.stringify([{ trackName: "Different", artistName: "Someone Else", duration: 180, instrumental: false }]),
+        { status: 200 }
+      );
+    }
+    return new Response("nope", { status: 404 });
+  });
+  m.setPersianFetchForTests(async () => new Response("<html><body>یافت نشد</body></html>", { status: 200 }));
+  m.setYoutubeSearchForTests(async () => []);
+
+  const lyricRes = await m.resolveMusicFromText(lyric);
+  assert.equal(lyricRes.kind, "not-found");
+
+  // alias غیرشعری همچنان در پایپ‌لاین خوانده می‌شود (cache-hit فوری، بدون شبکه)
+  await m.saveMusicCache(entry, "Mohsen Chavoshi Kooh");
+  const phraseRes = await m.resolveMusicFromText("Mohsen Chavoshi Kooh");
+  assert.equal(phraseRes.kind, "cache-hit");
+
+  m.setProviderFetchForTests(null);
+  m.setPersianFetchForTests(null);
+  m.setYoutubeSearchForTests(null);
+  m.setRedisForTests(undefined);
+  m.setDbForTests(null);
+
+  // گاردهای هندلر: TTL قفل باید مسیر retryFresh را پوشش دهد؛ سقف متن ۲۰۰۰ نویسه است
+  const handlerSrc = await readFile(join(root, "lib/music/handler.ts"), "utf8");
+  const lockTtl = Number(/const LOCK_TTL_SEC = (\d+)/.exec(handlerSrc)?.[1] ?? 0);
+  assert.ok(lockTtl >= 90, `LOCK_TTL_SEC=${lockTtl}`);
+  assert.ok(handlerSrc.includes("MAX_MUSIC_TEXT_CHARS = 2000"), "سقف طول متن باید ۲۰۰۰ باشد");
+  assert.ok(!handlerSrc.includes("۶۰۰ نویسه"), "پیام رد قدیمی ۶۰۰ نباید بماند");
+});
+
 
 } finally {
   rmSync(dir, { recursive: true, force: true });

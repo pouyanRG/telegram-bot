@@ -3,7 +3,18 @@ import { eq, or, sql } from "drizzle-orm";
 import { getDb } from "../db";
 import { getRedis } from "../rateLimit";
 import { cache, musicCache } from "../schema";
-import { buildQueryHashKey, type CachedMusicEntry } from "./types";
+import { buildQueryHashKey, classifyUserInput, type CachedMusicEntry } from "./types";
+
+/**
+ * آیا برای این rawQuery باید alias کش ثبت شود؟ (W-07)
+ * برای ورودی شعری ثبت نمی‌شود — مگر شناسایی از LRCLIB (allowLyricAlias) آمده باشد —
+ * چون یک شناسایی اشتباهِ شعری نباید برای همان قطعه قفل شود.
+ */
+function shouldSaveQueryAlias(rawQuery?: string, allowLyricAlias?: boolean): boolean {
+  if (!rawQuery?.trim()) return false;
+  if (allowLyricAlias) return true;
+  return classifyUserInput(rawQuery).kind !== "lyrics";
+}
 
 const REDIS_TRACK_TTL_SEC = 60 * 60 * 24 * 30; // 30 days
 const REDIS_QUERY_TTL_SEC = 60 * 60 * 24 * 7; // 7 days
@@ -111,7 +122,11 @@ async function saveTrackMeta(cacheKey: string, meta: MusicTrackMeta): Promise<vo
   }
 }
 
-async function warmRedis(entry: CachedMusicEntry, rawQuery?: string) {
+async function warmRedis(
+  entry: CachedMusicEntry,
+  rawQuery?: string,
+  allowLyricAlias?: boolean
+) {
   const redis = getRedis();
   if (!redis) return;
   const payload = JSON.stringify(entry);
@@ -122,8 +137,8 @@ async function warmRedis(entry: CachedMusicEntry, rawQuery?: string) {
     if (entry.youtubeId) {
       ops.push(redis.set(ytRedisKey(entry.youtubeId), payload, { ex: REDIS_TRACK_TTL_SEC }));
     }
-    if (rawQuery?.trim()) {
-      ops.push(redis.set(queryRedisKey(rawQuery), entry.cacheKey, { ex: REDIS_QUERY_TTL_SEC }));
+    if (shouldSaveQueryAlias(rawQuery, allowLyricAlias)) {
+      ops.push(redis.set(queryRedisKey(rawQuery!), entry.cacheKey, { ex: REDIS_QUERY_TTL_SEC }));
     }
     await Promise.all(ops);
   } catch (err) {
@@ -253,7 +268,8 @@ export async function recordMusicCacheHit(cacheKey: string) {
 
 export async function saveMusicCache(
   entry: CachedMusicEntry,
-  rawQuery?: string
+  rawQuery?: string,
+  options?: { allowLyricAlias?: boolean }
 ): Promise<void> {
   if (!entry.cacheKey || !entry.telegramFileId) return;
 
@@ -298,9 +314,9 @@ export async function saveMusicCache(
     coverThumbUrl: entry.coverThumbUrl ?? null,
   });
 
-  if (rawQuery?.trim()) {
+  if (shouldSaveQueryAlias(rawQuery, options?.allowLyricAlias)) {
     try {
-      const aliasKey = queryDbAliasKey(rawQuery);
+      const aliasKey = queryDbAliasKey(rawQuery!);
       const data = { cacheKey: entry.cacheKey };
       await getDb()
         .insert(cache)
@@ -314,7 +330,7 @@ export async function saveMusicCache(
     }
   }
 
-  await warmRedis(entry, rawQuery);
+  await warmRedis(entry, rawQuery, options?.allowLyricAlias);
 }
 
 export async function invalidateMusicCache(
