@@ -20,6 +20,7 @@ export type MusicAudioExtension = "mp3" | "m4a" | "mp4" | "ogg" | "webm";
 export type ParsedMusicLink =
   | { kind: "youtube"; url: string; originalUrl: string; videoId: string }
   | { kind: "spotify"; url: string; originalUrl: string; trackId?: string }
+  | { kind: "spotify_artist"; url: string; originalUrl: string; artistId: string }
   | { kind: "soundcloud"; url: string; originalUrl: string; isShortLink: boolean }
   | { kind: "unsupported_playlist"; url: string; originalUrl: string; provider: string };
 
@@ -37,7 +38,7 @@ export interface IdentifiedTrack {
   coverFileId?: string;
   /** تاریخ انتشار به فرمت YYYY-MM-DD (یا فقط سال) — از iTunes/Deezer/Spotify/SoundCloud/JioSaavn/Shazam */
   releaseDate?: string;
-  identifiedBy: "shazam" | "youtube" | "query";
+  identifiedBy: "shazam" | "youtube" | "query" | "spotify";
 }
 
 export interface SourcedMp3 {
@@ -715,8 +716,17 @@ export function parseMusicLink(input: string): ParsedMusicLink | null {
     };
   }
 
-  // 2) Spotify (open.spotify.com/track/..., /intl-xx/track/..., spotify.link/..., spoti.fi/...)
+  // 2) Spotify (open.spotify.com/track/..., /intl-xx/track/..., /artist/..., spotify.link/..., spoti.fi/...)
   if (host === "open.spotify.com") {
+    const artistMatch = parsed.pathname.match(/^\/(?:intl-[a-z0-9-]+\/)?artist\/([A-Za-z0-9]{22})(?:\/|$)/i);
+    if (artistMatch) {
+      return {
+        kind: "spotify_artist",
+        url: `https://open.spotify.com/artist/${artistMatch[1]}`,
+        originalUrl: rawUrl,
+        artistId: artistMatch[1],
+      };
+    }
     const trackMatch = parsed.pathname.match(/^\/(?:intl-[a-z0-9-]+\/)?track\/([A-Za-z0-9]{22})(?:\/|$)/i);
     if (!trackMatch) {
       // آلبوم/پلی‌لیست اسپاتیفای قطعهٔ تکی نیست

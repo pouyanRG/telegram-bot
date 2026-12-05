@@ -2441,9 +2441,273 @@ export async function resolveTrackFromLyricsLrclib(
   };
 }
 
+
+// ============================================================================
+// ۵.۱۰) Spotify Web API — مرجع اصلی شناسایی ترک و دیسکوگرافی آرتیست (توکن ناشناس وب‌پلیر)
+// ============================================================================
+
+export interface SpotifyTrackRef {
+  spotifyId: string;
+  title: string;
+  artist: string;
+  durationSec?: number;
+  coverUrl?: string;
+  spotifyUrl: string;
+  popularity?: number;
+}
+
+let _spotifyToken: string | null = null;
+let _spotifyTokenExpiresAt = 0;
+
+async function getSpotifyAccessToken(doFetch: FetchLike): Promise<string | null> {
+  if (_spotifyToken && Date.now() < _spotifyTokenExpiresAt - 60_000) return _spotifyToken;
+  try {
+    const res = await doFetch("https://open.spotify.com/get_access_token", {
+      headers: { "User-Agent": BROWSER_UA, Accept: "application/json" },
+      signal: AbortSignal.timeout(5_000),
+    });
+    if (!res.ok) return null;
+    const json = (await res.json().catch(() => null)) as {
+      accessToken?: string;
+      accessTokenExpirationTimestampMs?: number;
+    } | null;
+    if (!json?.accessToken) return null;
+    _spotifyToken = json.accessToken;
+    _spotifyTokenExpiresAt =
+      typeof json.accessTokenExpirationTimestampMs === "number" &&
+      json.accessTokenExpirationTimestampMs > 0
+        ? json.accessTokenExpirationTimestampMs
+        : Date.now() + 30 * 60 * 1000;
+    return _spotifyToken;
+  } catch {
+    return null;
+  }
+}
+
+interface SpotifyApiTrackItem {
+  id?: string;
+  name?: string;
+  duration_ms?: number;
+  popularity?: number;
+  artists?: { name?: string }[];
+  album?: { images?: { url?: string }[] };
+  external_urls?: { spotify?: string };
+}
+
+function mapSpotifyTrackItem(
+  item: SpotifyApiTrackItem,
+  fallbackCoverUrl?: string
+): SpotifyTrackRef | null {
+  const id = typeof item.id === "string" ? item.id : "";
+  // جدا کردن پسوندهای نسخه‌ای اسپاتیفای تا عنوان با جستجوی کاربر یکی شود:
+  // "lovely (with Khalid)" ← "lovely" ، "Song - Remastered 2011" ← "Song"
+  // (قبل از cleanMediaTitle انجام می‌شود چون آن پرانتزها را حذف می‌کند)
+  const rawTitle = typeof item.name === "string" ? item.name : "";
+  const preStripped = rawTitle
+    .replace(/\s*\((?:with|feat\.?|ft\.?)\s+[^)]*\)\s*$/gi, "")
+    .replace(/\s+-\s*remaster(?:ed)?(?:\s+\d{4})?\s*$/i, "");
+  const title = cleanMediaTitle(preStripped);
+  if (!id || !title) return null;
+  // فقط خوانندهٔ اصلی در کلید کش و کپشن می‌نشیند تا با مسیرهای دیگر (یوتیوب/ساندکلاد) یکی شود
+  const artist = cleanMediaTitle(
+    typeof item.artists?.[0]?.name === "string" ? item.artists[0].name : ""
+  );
+  const coverUrl = item.album?.images?.[0]?.url || fallbackCoverUrl;
+  const spotifyUrl = item.external_urls?.spotify;
+  return {
+    spotifyId: id,
+    title,
+    artist: artist || "Unknown Artist",
+    durationSec:
+      typeof item.duration_ms === "number" && item.duration_ms > 0
+        ? Math.round(item.duration_ms / 1000)
+        : undefined,
+    coverUrl: isSafeHttpUrl(coverUrl) ? coverUrl : undefined,
+    spotifyUrl: isSafeHttpUrl(spotifyUrl) ? spotifyUrl : `https://open.spotify.com/track/${id}`,
+    popularity: typeof item.popularity === "number" ? item.popularity : undefined,
+  };
+}
+
+/** جستجوی ترک در اسپاتیفای — مرجع اصلی شناسایی برای ورودی متنی */
+export async function searchSpotifyTracks(
+  query: string,
+  limit = 6
+): Promise<SpotifyTrackRef[]> {
+  const q = normalizeMusicText(query).trim();
+  if (q.length < 2) return [];
+  const doFetch = getFetch();
+  const token = await getSpotifyAccessToken(doFetch);
+  if (!token) return [];
+  try {
+    const url = `https://api.spotify.com/v1/search?q=${encodeURIComponent(q)}&type=track&limit=${Math.min(Math.max(limit, 1), 20)}`;
+    const res = await doFetch(url, {
+      headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
+      signal: AbortSignal.timeout(6_000),
+    });
+    if (!res.ok) return [];
+    const json = (await res.json().catch(() => null)) as {
+      tracks?: { items?: SpotifyApiTrackItem[] };
+    } | null;
+    const items = Array.isArray(json?.tracks?.items) ? json.tracks.items : [];
+    return items
+      .map((it) => mapSpotifyTrackItem(it))
+      .filter((v): v is SpotifyTrackRef => Boolean(v));
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * انتخاب بهترین نتیجهٔ اسپاتیفای با تطابق سخت‌گیرانهٔ عنوان (و خواننده اگر معلوم است).
+ * هدف: آهنگِ هم‌خواننده ولی اشتباه هرگز به‌جای ترک درخواستی انتخاب نشود.
+ */
+export function pickBestSpotifyTrack(
+  candidates: SpotifyTrackRef[],
+  expected: { artist?: string; title?: string; rawQuery?: string }
+): SpotifyTrackRef | null {
+  if (!candidates.length) return null;
+  const expectedArtist = (expected.artist || "").trim();
+  const structured = Boolean(
+    expectedArtist && expected.title && expectedArtist !== "Unknown Artist"
+  );
+  const titleTokens = structured ? extractTokens(expected.title || "") : [];
+  const artistTokens = structured ? extractTokens(expectedArtist) : [];
+  const combinedTokens = structured
+    ? []
+    : extractTokens(expected.rawQuery || expected.title || "");
+
+  let best: { ref: SpotifyTrackRef; score: number } | null = null;
+  for (const ref of candidates) {
+    const titleHay = normalizeMusicText(ref.title).toLowerCase();
+    const artistHay = normalizeMusicText(ref.artist).toLowerCase();
+    let score: number;
+    if (structured) {
+      const titleMatched = titleTokens.filter((t) => titleHay.includes(t)).length;
+      const titleRatio = titleTokens.length ? titleMatched / titleTokens.length : 0;
+      let artistRatio = artistTokens.length
+        ? artistTokens.filter((t) => artistHay.includes(t) || titleHay.includes(t)).length /
+          artistTokens.length
+        : 1;
+      if (
+        artistTokens.length &&
+        artistRatio < 0.5 &&
+        isAliasEquivalentArtist(expectedArtist, artistHay)
+      ) {
+        artistRatio = 1;
+      }
+      if (titleTokens.length > 0 && titleMatched === 0) continue;
+      if (titleTokens.length >= 2 && titleRatio < 0.5) continue;
+      if (artistTokens.length > 0 && artistRatio < 0.5) continue;
+      score = titleRatio * 100 + artistRatio * 30;
+    } else {
+      if (!combinedTokens.length) continue;
+      const hay = `${titleHay} ${artistHay}`;
+      const matched = combinedTokens.filter((t) => hay.includes(t)).length;
+      const ratio = matched / combinedTokens.length;
+      if (combinedTokens.length >= 2 && ratio < 0.6) continue;
+      if (combinedTokens.length === 1 && matched === 0) continue;
+      score = ratio * 100;
+    }
+    score += Math.min(ref.popularity ?? 0, 100) / 1000;
+    if (!best || score > best.score) best = { ref, score };
+  }
+  return best?.ref ?? null;
+}
+
+export function extractSpotifyArtistId(urlOrId: string): string | null {
+  const raw = (urlOrId || "").trim();
+  if (/^[A-Za-z0-9]{22}$/.test(raw)) return raw;
+  const m = raw.match(/open\.spotify\.com\/(?:intl-[a-z0-9-]+\/)?artist\/([A-Za-z0-9]{22})/i);
+  return m ? m[1] : null;
+}
+
+/** دیسکوگرافی آرتیست از اسپاتیفای (top tracks + تکمیل از آلبوم‌ها) با حذف تکراری و سقف تعداد */
+export async function fetchSpotifyArtistTracks(
+  artistIdOrUrl: string,
+  maxTracks = 10
+): Promise<{ artist: string; tracks: SpotifyTrackRef[] } | null> {
+  const artistId = extractSpotifyArtistId(artistIdOrUrl);
+  if (!artistId) return null;
+  const doFetch = getFetch();
+  const token = await getSpotifyAccessToken(doFetch);
+  if (!token) return null;
+  const headers = { Authorization: `Bearer ${token}`, Accept: "application/json" };
+  const seen = new Map<string, SpotifyTrackRef>();
+  const addItems = (items: unknown, fallbackCoverUrl?: string) => {
+    if (!Array.isArray(items)) return;
+    for (const raw of items as SpotifyApiTrackItem[]) {
+      const ref = mapSpotifyTrackItem(raw, fallbackCoverUrl);
+      if (ref && !seen.has(ref.spotifyId)) seen.set(ref.spotifyId, ref);
+    }
+  };
+
+  let artistName = "Unknown Artist";
+  try {
+    const artistRes = await doFetch(`https://api.spotify.com/v1/artists/${artistId}`, {
+      headers,
+      signal: AbortSignal.timeout(5_000),
+    });
+    if (artistRes.ok) {
+      const aj = (await artistRes.json().catch(() => null)) as { name?: string } | null;
+      const nm = cleanMediaTitle(typeof aj?.name === "string" ? aj.name : "");
+      if (nm) artistName = nm;
+    }
+
+    const topRes = await doFetch(
+      `https://api.spotify.com/v1/artists/${artistId}/top-tracks?market=US`,
+      { headers, signal: AbortSignal.timeout(6_000) }
+    );
+    if (topRes.ok) {
+      const tj = (await topRes.json().catch(() => null)) as { tracks?: unknown } | null;
+      addItems(tj?.tracks);
+    }
+
+    if (seen.size < maxTracks) {
+      const albRes = await doFetch(
+        `https://api.spotify.com/v1/artists/${artistId}/albums?include_groups=album,single&limit=10&market=US`,
+        { headers, signal: AbortSignal.timeout(6_000) }
+      );
+      if (albRes.ok) {
+        const aj = (await albRes.json().catch(() => null)) as {
+          items?: { id?: string; images?: { url?: string }[] }[];
+        } | null;
+        for (const album of aj?.items ?? []) {
+          if (seen.size >= maxTracks) break;
+          if (!album?.id) continue;
+          const trRes = await doFetch(
+            `https://api.spotify.com/v1/albums/${album.id}/tracks?limit=50`,
+            { headers, signal: AbortSignal.timeout(6_000) }
+          );
+          if (!trRes.ok) continue;
+          const tj = (await trRes.json().catch(() => null)) as { items?: unknown } | null;
+          addItems(tj?.items, album.images?.[0]?.url);
+        }
+      }
+    }
+  } catch {
+    return seen.size
+      ? { artist: artistName, tracks: [...seen.values()].slice(0, maxTracks) }
+      : null;
+  }
+  if (!seen.size) return null;
+  return { artist: artistName, tracks: [...seen.values()].slice(0, maxTracks) };
+}
+
 // ============================================================================
 // ۶) Orchestrator: Multi-Provider Audio Waterfall + Direct Catalog Fallback
 // ============================================================================
+
+/** رتبهٔ منابع صدا طبق ترتیب مرجع: ساندکلاد/کاتالوگ مستقیم ← کانورتورهای یوتیوب */
+function multiProviderRank(c: SourcedMp3): number {
+  if (c.source === "soundcloud" && !c.preferStreamUpload) return 100;
+  if (c.source === "jiosaavn" && c.qualityLabel === "320kbps") return 95;
+  if (c.source === "jiosaavn") return 88;
+  if (c.source === "soundcloud") return 84;
+  if (c.source === "savetube") return 80;
+  if (c.source === "cnvmp3") return 78;
+  if (c.source === "piped") return 70;
+  return 50;
+}
 
 export async function resolveMultiProviderAudio(
   track: IdentifiedTrack,
@@ -2461,28 +2725,45 @@ export async function resolveMultiProviderAudio(
   primaryTasks.push(searchSoundCloudMp3(track, rawQuery));
   primaryTasks.push(searchJioSaavnMp3(track, rawQuery));
 
-  const settled = await Promise.allSettled(primaryTasks);
+  // مسابقهٔ سرعت: هیت ساندکلاد مستقیم (رتبهٔ ۱۰۰) بلافاصله برمی‌گردد؛ وگرنه حداکثر
+  // ۸ ثانیه برای جمع‌شدن کاندیداهای سریع صبر می‌کنیم تا fallbackها کامل باشند.
+  // قبلاً allSettled یعنی انتظار برای کندترین سرویس (SaveTube تا ~۴۰ ثانیه) — علت اصلی کندی تحویل بود.
   const candidates: SourcedMp3[] = [];
-  for (const r of settled) {
-    if (r.status === "fulfilled" && r.value) {
-      candidates.push(r.value);
-    }
-  }
-
-  // Rank: direct MP3 converters/streams first, then 320kbps JioSaavn M4A, then HLS/Piped M4A
-  candidates.sort((a, b) => {
-    const rank = (c: SourcedMp3) => {
-      if (c.source === "savetube") return 100;
-      if (c.source === "cnvmp3") return 98;
-      if (c.source === "soundcloud" && !c.preferStreamUpload) return 95;
-      if (c.source === "jiosaavn" && c.qualityLabel === "320kbps") return 90;
-      if (c.source === "jiosaavn") return 82;
-      if (c.source === "soundcloud") return 76;
-      if (c.source === "piped") return 70;
-      return 50;
+  await new Promise<void>((resolve) => {
+    let remaining = primaryTasks.length;
+    let done = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const finish = () => {
+      if (!done) {
+        done = true;
+        if (timer) clearTimeout(timer);
+        resolve();
+      }
     };
-    return rank(b) - rank(a);
+    if (remaining === 0) {
+      finish();
+      return;
+    }
+    timer = setTimeout(() => {
+      if (candidates.length > 0) finish();
+    }, 8_000);
+    for (const task of primaryTasks) {
+      task
+        .then((v) => {
+          if (v) {
+            candidates.push(v);
+            if (multiProviderRank(v) >= 100) finish();
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          remaining -= 1;
+          if (remaining <= 0) finish();
+        });
+    }
   });
+
+  candidates.sort((a, b) => multiProviderRank(b) - multiProviderRank(a));
 
   if (candidates.length === 0 && track.youtubeUrl) {
     const videoId = extractYoutubeVideoId(track.youtubeUrl);
@@ -2506,6 +2787,23 @@ export async function resolveMultiProviderAudio(
   };
 }
 
+/** صدای مستقیم از کاتالوگ‌ها (ساندکلاد اول، بعد جیوساون) بدون نیاز به یوتیوب */
+export async function resolveDirectCatalogAudio(
+  track: IdentifiedTrack,
+  rawQuery?: string
+): Promise<{ primary: SourcedMp3; fallbacks: SourcedMp3[] } | null> {
+  const settled = await Promise.allSettled([
+    searchSoundCloudMp3(track, rawQuery),
+    searchJioSaavnMp3(track, rawQuery),
+  ]);
+  const hits = settled
+    .filter((r): r is PromiseFulfilledResult<SourcedMp3 | null> => r.status === "fulfilled")
+    .map((r) => r.value)
+    .filter((v): v is SourcedMp3 => Boolean(v));
+  if (!hits.length) return null;
+  return { primary: hits[0], fallbacks: hits.slice(1) };
+}
+
 /**
  * Fallback برای حالتی که youtube-sr موقتاً در دسترس نباشد (مثلاً محدودیت نرخ یوتیوب روی سرور)،
  * تا همچنان آهنگ از طریق SoundCloud یا JioSaavn شناسایی و ارسال شود.
@@ -2525,18 +2823,10 @@ export async function searchDirectCatalogFallback(
     identifiedBy: "query",
   };
 
-  const settled = await Promise.allSettled([
-    searchSoundCloudMp3(probeTrack, clean),
-    searchJioSaavnMp3(probeTrack, clean),
-  ]);
+  const catalogHit = await resolveDirectCatalogAudio(probeTrack, clean);
+  if (!catalogHit) return null;
 
-  const hits = settled
-    .filter((r): r is PromiseFulfilledResult<SourcedMp3 | null> => r.status === "fulfilled")
-    .map((r) => r.value)
-    .filter((v): v is SourcedMp3 => Boolean(v));
-
-  if (hits.length === 0) return null;
-
+  const hits = [catalogHit.primary, ...catalogHit.fallbacks];
   const best = hits[0];
   const finalArtist = best.artist || parsed.artist;
   const finalTitle = best.title || parsed.title;

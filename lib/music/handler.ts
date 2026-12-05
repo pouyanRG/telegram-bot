@@ -17,23 +17,31 @@ import { getRedis } from "../rateLimit";
 import { downloadTelegramFile } from "../telegramFile";
 import {
   invalidateMusicCache,
+  lookupMusicCache,
   recordMusicCacheHit,
   saveMusicCache,
 } from "./cache";
 import {
   resolveMusicFromMedia,
   resolveMusicFromText,
+  sourceMp3ForTrack,
   type MusicResolution,
 } from "./pipeline";
 import {
   fetchSecondaryYoutubeMp3,
+  fetchSpotifyArtistTracks,
   resolveMultiProviderAudio,
 } from "./providers";
 import {
+  buildTrackCacheKey,
   formatReleaseDateLabel,
+  isLikelyPersianTrack,
+  isPersianText,
   isSafeHttpUrl,
   MAX_MUSIC_INPUT_BYTES,
   MAX_TELEGRAM_AUDIO_URL_BYTES,
+  parseMusicLink,
+  type IdentifiedTrack,
   type MusicAudioExtension,
   type SourcedMp3,
 } from "./types";
@@ -116,6 +124,37 @@ async function releaseMusicLock(userId: number) {
   const redis = getRedis();
   if (redis) {
     await redis.del(`music:lock:${userId}`).catch(() => {});
+  }
+}
+
+// قفل عملیات بالک ادمین (دانلود دسته‌ای آرتیست) — طولانی‌تر از قفل جستجوی معمولی
+const BULK_LOCK_TTL_SEC = 600;
+const localBulkLocks = new Set<number>();
+
+async function acquireBulkLock(userId: number): Promise<boolean> {
+  const redis = getRedis();
+  if (redis) {
+    try {
+      const res = await redis.set(`music:bulk:${userId}`, "1", {
+        nx: true,
+        ex: BULK_LOCK_TTL_SEC,
+      });
+      if (res === "OK") return true;
+      if (res === null) return false;
+    } catch {
+      // Fail-open to local lock if Redis temporarily fails
+    }
+  }
+  if (localBulkLocks.has(userId)) return false;
+  localBulkLocks.add(userId);
+  return true;
+}
+
+async function releaseBulkLock(userId: number) {
+  localBulkLocks.delete(userId);
+  const redis = getRedis();
+  if (redis) {
+    await redis.del(`music:bulk:${userId}`).catch(() => {});
   }
 }
 
@@ -1207,7 +1246,8 @@ async function deliverMusicResolution(
         lazyFallbacksLoaded = true;
         if (!track.youtubeUrl) {
           const ytMatch = await searchYoutubeTrack(
-            `${track.artist !== "Unknown Artist" ? track.artist : ""} ${track.title}`.trim()
+            `${track.artist !== "Unknown Artist" ? track.artist : ""} ${track.title}`.trim(),
+            { expectedTitle: track.title, expectedArtist: track.artist }
           ).catch(() => null);
           if (ytMatch) {
             track = {
@@ -1350,6 +1390,160 @@ async function ensureMusicEnabled(ctx: Context): Promise<boolean> {
   return false;
 }
 
+
+/**
+ * بالک ادمین: لینک آرتیست اسپاتیفای → دانلود یکی‌یکی آهنگ‌ها و ذخیره روی تلگرام.
+ * هر فایل به چت ادمین ارسال می‌شود تا روی سرور تلگرام ذخیره شود، file_id در کش
+ * ثبت و پیام بلافاصله حذف می‌شود؛ کاربران بعدی همان آهنگ را فوری از کش می‌گیرند.
+ */
+async function handleSpotifyArtistBulk(
+  ctx: Context,
+  artistId: string,
+  replyToId: number
+): Promise<void> {
+  const userId = ctx.from?.id;
+  if (!userId || !ctx.chat) return;
+
+  if (!(await acquireBulkLock(userId))) {
+    await ctx
+      .reply("⏳ یک عملیات بالک دیگر در حال اجراست؛ صبر کن تموم بشه.", {
+        reply_parameters: { message_id: replyToId },
+      })
+      .catch(() => {});
+    return;
+  }
+
+  const statusMsg = await ctx
+    .reply("🎧 دارم آهنگ‌های آرتیست رو از اسپاتیفای می‌گیرم…", {
+      reply_parameters: { message_id: replyToId },
+    })
+    .catch(() => null);
+
+  const editStatus = async (text: string) => {
+    if (statusMsg && ctx.chat) {
+      await ctx.api
+        .editMessageText(ctx.chat.id, statusMsg.message_id, text, { ...HTML })
+        .catch(() => {});
+    }
+  };
+
+  try {
+    const fetched = await fetchSpotifyArtistTracks(artistId, 10).catch(() => null);
+    if (!fetched || !fetched.tracks.length) {
+      await editStatus("❌ آهنگی از این آرتیست پیدا نشد.");
+      return;
+    }
+
+    const { artist, tracks } = fetched;
+    let cachedCount = 0;
+    let skipped = 0;
+    let failed = 0;
+    await editStatus(
+      `🎧 بالک <b>${escapeHtml(artist)}</b>: ۰/${tracks.length} — در حال دانلود…`
+    );
+
+    for (let i = 0; i < tracks.length; i++) {
+      const ref = tracks[i];
+      try {
+        const cacheKey = buildTrackCacheKey(ref.artist, ref.title);
+        const existing = await lookupMusicCache({ cacheKey }).catch(() => null);
+        if (existing) {
+          skipped++;
+        } else {
+          const track: IdentifiedTrack = {
+            title: ref.title,
+            artist: ref.artist,
+            cacheKey,
+            isPersian:
+              isPersianText(`${ref.artist} ${ref.title}`) ||
+              isLikelyPersianTrack(ref.artist, ref.title),
+            durationSec: ref.durationSec,
+            coverUrl: ref.coverUrl,
+            identifiedBy: "spotify",
+          };
+          const sourced = await sourceMp3ForTrack(track, {
+            rawQuery: `${ref.artist} - ${ref.title}`,
+          }).catch(() => null);
+
+          let delivered: SourcedMp3 | null = null;
+          let telegramFileId: string | null = null;
+          let sentDuration: number | undefined;
+          if (sourced) {
+            const meta: MusicReplyMeta = {
+              title: sourced.track.title,
+              artist: sourced.track.artist,
+              releaseDate: sourced.track.releaseDate ?? null,
+              durationSec: sourced.track.durationSec ?? sourced.mp3.durationSec,
+              coverUrl: sourced.track.coverUrl ?? sourced.mp3.coverUrl ?? null,
+              coverThumbUrl: sourced.track.coverThumbUrl ?? sourced.mp3.coverThumbUrl ?? null,
+            };
+            const cover = await resolveCoverAssets(meta, sourced.mp3.coverUrl).catch(
+              () => ({}) as CoverAssets
+            );
+            const queue = [sourced.mp3, ...(sourced.fallbacks ?? [])].slice(0, 3);
+            for (const candidate of queue) {
+              try {
+                const sent = await sendSingleAudioCandidate(ctx, candidate, meta, cover);
+                const fid = sent.audio?.file_id;
+                if (fid) {
+                  telegramFileId = fid;
+                  delivered = candidate;
+                  sentDuration = sent.audio?.duration;
+                  // پیام فایل در چت ادمین می‌ماند فقط تا ذخیره روی تلگرام؛ بعد حذفش می‌کنیم
+                  await ctx.api.deleteMessage(ctx.chat.id, sent.message_id).catch(() => {});
+                  break;
+                }
+              } catch {
+                // نامزد بعدی را امتحان می‌کنیم
+              }
+            }
+          }
+
+          if (sourced && delivered && telegramFileId) {
+            await saveMusicCache(
+              {
+                cacheKey: sourced.track.cacheKey,
+                title: sourced.track.title,
+                artist: sourced.track.artist,
+                source: delivered.source,
+                youtubeId: sourced.track.youtubeId ?? null,
+                youtubeUrl: sourced.track.youtubeUrl ?? null,
+                mp3Url: delivered.mp3Url,
+                telegramFileId,
+                durationSec:
+                  sentDuration ?? sourced.track.durationSec ?? delivered.durationSec ?? null,
+                coverUrl: sourced.track.coverUrl ?? delivered.coverUrl ?? null,
+                coverThumbUrl: sourced.track.coverThumbUrl ?? delivered.coverThumbUrl ?? null,
+                coverFileId: null,
+                releaseDate: sourced.track.releaseDate ?? delivered.releaseDate ?? null,
+              },
+              undefined
+            ).catch(() => {});
+            cachedCount++;
+          } else {
+            failed++;
+          }
+        }
+      } catch {
+        failed++;
+      }
+
+      await editStatus(
+        `🎧 بالک <b>${escapeHtml(artist)}</b>: ${i + 1}/${tracks.length}\n` +
+          `✅ کش‌شده: ${cachedCount} · ⏭ از قبل: ${skipped} · ❌ ناموفق: ${failed}\n` +
+          `آخرین: ${escapeHtml(ref.title)}`
+      );
+    }
+
+    await editStatus(
+      `✅ بالک <b>${escapeHtml(artist)}</b> تمام شد (${tracks.length} آهنگ):\n` +
+        `✅ کش‌شده: ${cachedCount} · ⏭ از قبل موجود: ${skipped} · ❌ ناموفق: ${failed}`
+    );
+  } finally {
+    await releaseBulkLock(userId);
+  }
+}
+
 export async function handleMusicText(ctx: Context): Promise<void> {
   const msg = ctx.message;
   const userId = ctx.from?.id;
@@ -1365,6 +1559,20 @@ export async function handleMusicText(ctx: Context): Promise<void> {
     await ctx.reply("🎵 اسم آهنگ، اسم خواننده، لینک یا یه تیکه از شعر رو بفرست (۲ تا ۲۰۰۰ نویسه).", {
       reply_parameters: { message_id: msg.message_id },
     });
+    return;
+  }
+
+  // لینک آرتیست اسپاتیفای: ادمین ← بالک دانلود و کش روی تلگرام؛ کاربر عادی ← راهنما
+  const parsedLink = parseMusicLink(query);
+  if (parsedLink?.kind === "spotify_artist") {
+    if (await isAdminUser(userId)) {
+      await handleSpotifyArtistBulk(ctx, parsedLink.artistId, msg.message_id);
+    } else {
+      await ctx.reply(
+        "🎵 این لینک صفحهٔ یک آرتیسته.\nاسم آهنگ و خواننده رو بفرست تا پیداش کنم.",
+        { reply_parameters: { message_id: msg.message_id } }
+      );
+    }
     return;
   }
 
