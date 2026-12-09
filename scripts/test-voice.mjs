@@ -15,7 +15,7 @@ try {
   delete process.env.UPSTASH_REDIS_REST_URL;
   delete process.env.UPSTASH_REDIS_REST_TOKEN;
   let calls = [];
-  for (const text of ['سلام دنیا', 'This is English.', 'سلام hello', '']) {
+  for (const text of ['سلام دنیا', 'This is English.', 'سلام hello', 'كتاب عربي', '']) {
     calls = [];
     globalThis.fetch = async (url, opts) => { calls.push({url, opts}); return response(text); };
     const m = metric(); const result = await transcribeAudio(Buffer.from('audio'), 'audio/ogg', 1000, m);
@@ -32,7 +32,19 @@ try {
   m = metric(); assert.equal((await transcribeAudio(Buffer.alloc(1),'audio/ogg',100,m)).text, 'ok'); assert.equal(calls.length, 2); assert.notEqual(calls[0][1].headers['x-goog-api-key'], calls[1][1].headers['x-goog-api-key']); console.log(`429: ${calls.length} attempts, ${m.gemini_response_ms}ms`);
   calls = []; globalThis.fetch = async (...args) => {calls.push(args); throw new DOMException('timeout','TimeoutError');};
   m = metric(); await assert.rejects(transcribeAudio(Buffer.alloc(1),'audio/ogg',100,m), {name:'TimeoutError'}); assert.equal(calls.length,1); console.log(`timeout: ${calls.length} attempt, ${m.gemini_response_ms}ms`);
-  calls = []; globalThis.fetch = async (...args) => {calls.push(args); return new Response(null,{status:400});};
-  await assert.rejects(transcribeAudio(Buffer.alloc(1),'audio/ogg',100,metric()), /gemini http 400/); assert.equal(calls.length,1);
+  for (const status of [400,404,503]) {
+    process.env.GEMINI_API_KEYS = `status-${status}-a,status-${status}-b,status-${status}-c`;
+    calls = []; globalThis.fetch = async (...args) => {calls.push(args); return new Response(null,{status});};
+    await assert.rejects(transcribeAudio(Buffer.alloc(1),'audio/ogg',100,metric()), new RegExp(`gemini http ${status}`));
+    assert.equal(calls.length, status === 503 ? 3 : 1);
+  }
+  process.env.GEMINI_API_KEYS = 'limit-a,limit-b,limit-c,limit-d';
+  calls = []; globalThis.fetch = async (...args) => {calls.push(args); return new Response(null,{status:429});};
+  m = metric(); await assert.rejects(transcribeAudio(Buffer.alloc(1),'audio/ogg',100,m));
+  assert.equal(calls.length,3); assert.deepEqual(calls.map(c=>c[1].headers['x-goog-api-key']),['limit-a','limit-b','limit-c']);
+  process.env.GEMINI_API_KEYS = 'network-a';
+  calls = []; globalThis.fetch = async (...args) => {calls.push(args); throw new Error('network failure');};
+  await assert.rejects(transcribeAudio(Buffer.alloc(1),'audio/ogg',100,metric())); assert.equal(calls.length,3);
+  console.log('400/404 no retry; 503/network capped at three; 429 rotates keys in order');
   console.log('Voice Gemini mock tests passed');
 } finally { await unlink(output).catch(() => {}); }

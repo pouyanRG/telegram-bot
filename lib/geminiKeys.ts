@@ -77,6 +77,7 @@ export async function geminiFetch(
   const keys = geminiKeys();
   if (!keys.length || !model) throw new Error("Gemini configuration missing");
   const live = await filterLiveKeys(keys);
+  // Local cooldown is not an HTTP response; leave the status metric unset.
   if (!live.length) return new Response(null, { status: 429 });
   const payload = JSON.stringify(body);
   const start = Date.now();
@@ -85,12 +86,17 @@ export async function geminiFetch(
   let lastResponse: Response | undefined;
   let lastError: unknown;
   const cooled = new Set<string>();
+  let nextKeyIndex = 0;
   // At most three requests regardless of the number of configured keys.
   for (let attempt = 0; attempt < 3; attempt++) {
-    const available = live.filter((key) => !cooled.has(key));
-    if (!available.length || Date.now() >= deadline) break;
-    const key = available[attempt % available.length];
-    if (metrics) metrics.gemini_attempt_count++;
+    if (cooled.size === live.length || Date.now() >= deadline) break;
+    while (cooled.has(live[nextKeyIndex])) nextKeyIndex = (nextKeyIndex + 1) % live.length;
+    const key = live[nextKeyIndex];
+    nextKeyIndex = (nextKeyIndex + 1) % live.length;
+    if (metrics) {
+      metrics.gemini_attempt_count++;
+      metrics.gemini_http_status = undefined;
+    }
     try {
       const res = await fetch(url, {
         method: "POST",
@@ -101,6 +107,9 @@ export async function geminiFetch(
       if (metrics) metrics.gemini_http_status = res.status;
       lastResponse = res;
       lastError = undefined;
+      if (res.status === 429 || TRANSIENT_STATUSES.has(res.status)) {
+        console.warn(JSON.stringify({ event: "gemini_attempt_failed", model, attempt: attempt + 1, status: res.status }));
+      }
       if (res.status === 429) {
         cooled.add(key);
         await markCooldown(key);
@@ -108,6 +117,7 @@ export async function geminiFetch(
         return res;
       }
     } catch (err) {
+      console.warn(JSON.stringify({ event: "gemini_attempt_failed", model, attempt: attempt + 1, error: err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError") ? "timeout" : "network" }));
       lastError = err;
       lastResponse = undefined;
       // A timed-out attempt should fail promptly rather than consume the webhook budget.
