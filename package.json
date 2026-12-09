@@ -13,7 +13,9 @@
     "test:music": "node scripts/test-music-engine.mjs",
     "commands:set": "node --env-file=.env.local scripts/set-commands.mjs",
     "commands:set:proxy": "cross-env HTTP_PROXY=http://127.0.0.1:10808 HTTPS_PROXY=http://127.0.0.1:10808 NO_PROXY= node --use-env-proxy --env-file=.env.local scripts/set-commands.mjs",
-    "test:voice": "node scripts/test-voice.mjs && node scripts/test-voice-pipeline.mjs"
+    "test:voice": "node scripts/test-voice.mjs && node scripts/test-voice-pipeline.mjs",
+    "test:media": "node scripts/test-media-convert.mjs",
+    "bench:media": "node scripts/bench-media.mjs"
   },
   "dependencies": {
     "@upstash/ratelimit": "^2.2.0",
@@ -37,5 +39,8 @@
     "cross-env": "^10.1.0",
     "drizzle-kit": "^0.28.0",
     "typescript": "^5.6.0"
+  },
+  "optionalDependencies": {
+    "@ffprobe-installer/ffprobe": "^2.1.2"
   }
 }

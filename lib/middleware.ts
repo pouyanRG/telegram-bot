@@ -11,6 +11,7 @@ import {
   setCtxUserState,
 } from "./ctxCache";
 import { reapAllStaleJobs } from "./jobs";
+import { reapStaleMediaJobs } from "./videoNotePipeline";
 import { BTN } from "./menu";
 import { getMode } from "./mode";
 import { bans, processedUpdates, users } from "./schema";
@@ -37,6 +38,8 @@ async function housekeeping() {
   const db = getDb();
   await expireStaleBans().catch((e) => console.error("housekeeping expireStaleBans error:", e));
   await reapAllStaleJobs().catch((e) => console.error("housekeeping reapAllStaleJobs error:", e));
+  // قفل‌های تبدیل رسانه که تابع وسط کار رها کرده‌است
+  await reapStaleMediaJobs().catch((e) => console.error("housekeeping reapStaleMediaJobs error:", e));
   const steps = [
     sql`delete from processed_updates where created_at < now() - interval '2 days'`,
     sql`delete from cache
@@ -61,6 +64,8 @@ async function housekeeping() {
     sql`delete from quotas where day < to_char(now() - interval '30 days', 'YYYY-MM-DD')`,
     sql`delete from voice_jobs
         where status <> 'processing' and created_at < now() - interval '30 days'`,
+    sql`delete from media_jobs
+        where status <> 'processing' and created_at < now() - interval '7 days'`,
     sql`delete from operational_errors
         where last_seen_at < now() - interval '30 days'`,
   ];

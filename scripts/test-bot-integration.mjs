@@ -484,13 +484,22 @@ export const removeWatchlistCoin = async ()=>{};
 export const setPendingPriceAlert = async ()=>{};
 export const toggleWatchlist = async ()=>false;`,
   "lib/mediaConvert": `export function registerMediaConvert(_bot){}`,
+  // مسیر Video Note در تست اختصاصی scripts/test-media-convert.mjs پوشش داده می‌شود
+  "lib/videoNotePipeline": `export const claimMediaJob=async()=>true;
+export const releaseMediaJob=async()=>{};
+export const reapStaleMediaJobs=async()=>{};
+export const runVideoNotePipeline=async()=>({ok:false,reason:"user",message:"x",elapsedMs:0});
+export const STATUS={received:()=>"",probed:()=>"",converting:()=>"",retrying:()=>"",sending:()=>"",done:()=>"",expired:()=>""};
+export const GENERIC_FAILURE="";
+export const MEDIA_BUDGET={totalMs:48000,downloadMs:12000,probeMs:8000,deliverReserveMs:6000,leaseMs:90000};`,
+  "lib/mediaStatus": `export class MediaStatus{constructor(){this.id=undefined}async start(){this.id=1}update(){return Promise.resolve()}finish(){return Promise.resolve()}}`,
   "lib/adminObservability": `export const buildAdminExport = async ()=>({ rows: [] });
 export const collectHealthChecks = async ()=>({ checks: [], runtime: { uptimeSeconds: 0, checkedAt: "now", version: "test" } });`,
 };
 
 const TABLE_NAMES = [
   "users","admins","cache","processed_updates","bans","quotas","feedback","operational_errors",
-  "admin_audit_logs","voice_jobs","news_items","news_reads","news_favorites","news_user_settings",
+  "admin_audit_logs","voice_jobs","media_jobs","news_items","news_reads","news_favorites","news_user_settings",
   "news_category_draft","news_selection","price_alerts","watchlist","processedUpdates","music_cache",
 ];
 

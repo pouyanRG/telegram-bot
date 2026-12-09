@@ -28,6 +28,14 @@ if (!g.__dep0169Filtered) {
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
+/**
+ * عمر تابع Vercel.
+ * بودجهٔ داخلی پردازش رسانه (MEDIA_BUDGET.totalMs) کمتر از این عدد است و
+ * همچنین تایم‌اوت webhookCallback کمتر از آن؛ پس هر سه لایه هم‌ترازند:
+ *   Vercel (60s) > webhookCallback (55s) > پردازش رسانه (48s) > تحویل (حاشیهٔ ۶s)
+ * افزایش تنها همین عدد کافی نیست: پلن Vercel سقف دارد و پردازش‌ها باید
+ * با بودجهٔ داخلی و قفل ضدتکرار مدیریت شوند.
+ */
 export const maxDuration = 60;
 
 // آپدیت‌های تلگرام کوچک‌اند؛ بدنه‌ی خیلی بزرگ قطعاً جعلی است
@@ -44,6 +52,11 @@ const ALLOWED_UPDATES = ["message", "callback_query"];
 // (ضد تکرار آپدیت‌ها در lib/middleware.ts هست، پس در هر دو حالت ایمن است.)
 const ACK_FIRST = process.env.WEBHOOK_ACK_FIRST === "1";
 
+// تایم‌اوت پردازش داخل پاسخ: فقط ۵۵ ثانیه از ۶۰ ثانیهٔ عمر تابع؛ ۵ ثانیه برای
+// پاسخ‌دادن به تلگرام و نوشتن لاگ باقی می‌ماند. بودجهٔ داخلی رسانه (۴۸ ثانیه)
+// از این عدد هم کمتر است تا FFmpeg هرگز از پنجرهٔ تابع بیرون نزند.
+const HANDLER_TIMEOUT_MS = Number(process.env.WEBHOOK_HANDLER_TIMEOUT_MS) || 55_000;
+
 // ---------- ابزارها ----------
 
 function secretOk(req: Request, secret: string) {
@@ -57,7 +70,7 @@ let _handler: ((req: Request) => Promise<Response>) | null = null;
 function classicHandler() {
   return (_handler ??= webhookCallback(getBot(), "std/http", {
     secretToken: process.env.WEBHOOK_SECRET,
-    timeoutMilliseconds: 55_000,
+    timeoutMilliseconds: HANDLER_TIMEOUT_MS,
     // اگر پردازش طولانی شد، 200 بده تا تلگرام آپدیت را تکرار نکند
     onTimeout: "return",
   }));
