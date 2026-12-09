@@ -347,6 +347,14 @@ export function resolvePersianArtistAlias(text: string): string | null {
   return null;
 }
 
+/** Reverse only known, exact artist aliases; never guess transliterations. */
+export function resolveLatinArtistAlias(text: string): string | null {
+  const cleaned = cleanLatinLookup(text);
+  if (!cleaned || !isPersianText(cleaned)) return null;
+  const match = PERSIAN_ARTIST_LATIN_MAP.find(([, persian]) => cleanLatinLookup(persian) === cleaned);
+  return match?.[0] ?? null;
+}
+
 export function isLikelyPersianTrack(
   artist?: string | null,
   title?: string | null,
@@ -415,14 +423,17 @@ export interface UserInputClassification {
  * روی متن خام (قبل از normalizeMusicText مخرب) اجرا می‌شود تا `\n` و ZWNJ باقی بمانند.
  *
  * اولویت: instrumental ← الگوی «Artist - Title» (حتی با >۶ کلمه) ← lyrics ← search_phrase
- * lyrics یعنی: چندخطی واقعی با حداقل ۳ کلمه، یا متن تکیِ حداقل ۶ کلمه‌ای (پس از حذف نویز).
+ * lyrics یعنی متن چندخطی یا درخواست صریح شعر؛ جملهٔ تک‌خطی مبهم تلقی می‌شود.
  */
 export function classifyUserInput(rawText: string): UserInputClassification {
   const raw = rawText ?? "";
   const hasNewlines = /\n/.test(raw);
   const stripped = stripSearchNoise(raw);
+  // Explicit Persian "song TITLE by ARTIST" has the reverse order of dash queries.
+  const persianBy = /^\s*(?:آهنگ|اهنگ|موزیک|ترانه)\s+(.+?)\s+از\s+(.+?)\s*$/i.exec(raw);
+  const explicitLyrics = /(?:متن\s+(?:آهنگ|ترانه)|شعر\s+آهنگ|\blyrics?\b)/i.test(raw);
 
-  const cleanQuery = normalizeMusicText(stripped)
+  const cleanQuery = normalizeMusicText(persianBy ? `${persianBy[2]} - ${persianBy[1]}` : stripped.replace(/^(?:آهنگ|اهنگ|موزیک|ترانه|song|music)\s+/i, ""))
     .replace(/\s*([-–—])\s*/g, " $1 ")
     .replace(/\s+/g, " ")
     .trim();
@@ -445,9 +456,9 @@ export function classifyUserInput(rawText: string): UserInputClassification {
   let kind: UserInputKind;
   if (isLikelyInstrumental(raw)) {
     kind = "instrumental";
-  } else if (hasArtistTitlePattern) {
+  } else if (persianBy || hasArtistTitlePattern) {
     kind = "exact_artist_title";
-  } else if ((hasNewlines && wordCount >= 3) || wordCount >= 6) {
+  } else if ((hasNewlines || explicitLyrics) && wordCount >= 3) {
     kind = "lyrics";
   } else {
     kind = "search_phrase";

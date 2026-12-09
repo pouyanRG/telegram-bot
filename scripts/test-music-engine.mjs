@@ -239,7 +239,7 @@ await test("types: نرمال‌سازی فارسی، تشخیص بی‌کلام
   assert.equal(m.isPersianText("Coldplay"), false);
   assert.equal(m.isLikelyInstrumental("آهنگ بی کلام پیانو"), true);
   assert.equal(m.isLikelyInstrumental("Hans Zimmer Time"), false);
-  assert.equal(m.classifyUserInput("وقتی که دلت تنگ شده و بارون میباره تو شب").kind, "lyrics");
+  assert.equal(m.classifyUserInput("وقتی که دلت تنگ شده و بارون میباره تو شب").kind, "search_phrase");
   assert.equal(m.classifyUserInput("شادمهر عقیلی - تقدیر").kind, "exact_artist_title");
 
   const parsed = m.parseArtistAndTitle(
@@ -2171,7 +2171,7 @@ await test("youtube threshold: کاندیدای نامرتبط رد می‌شو�
     seenQueries.push(q);
     return [];
   });
-  await m.searchYoutubeTrack("وقتی که دلت تنگ شده بارون میباره");
+  await m.searchYoutubeTrack("وقتی که دلت تنگ شده\nبارون میباره");
   assert.ok(seenQueries[0].endsWith(" song"), seenQueries[0]);
   seenQueries = [];
   await m.searchYoutubeTrack("این آهنگ وقتی که دلت تنگ شده بارون میباره");
@@ -2186,7 +2186,7 @@ await test("LRCLIB: شناسایی ترک از روی شعر، رد instrumental
     return new Response(
       JSON.stringify([
         { trackName: "Kooh Karaoke", artistName: "Someone", duration: 200, instrumental: true },
-        { trackName: "Kooh", artistName: "Mohsen Chavoshi", duration: 231, instrumental: false },
+        { trackName: "Kooh", artistName: "Mohsen Chavoshi", duration: 231, instrumental: false, plainLyrics: "kooh mohsen chavoshi" },
       ]),
       { status: 200 }
     );
@@ -2197,6 +2197,11 @@ await test("LRCLIB: شناسایی ترک از روی شعر، رد instrumental
   assert.equal(track.artist, "Mohsen Chavoshi");
   assert.equal(track.durationSec, 231);
 
+  m.setProviderFetchForTests(async () => new Response(JSON.stringify([
+    { trackName: "Wrong", artistName: "Artist", plainLyrics: "different words only here" },
+    { trackName: "Unknown", artistName: "Artist" },
+  ]), { status: 200 }));
+  assert.equal(await m.resolveTrackFromLyricsLrclib("kooh mohsen chavoshi"), null);
   m.setProviderFetchForTests(async () => new Response("[]", { status: 200 }));
   assert.equal(await m.resolveTrackFromLyricsLrclib("kooh mohsen chavoshi"), null);
 
@@ -2276,7 +2281,7 @@ await test("cache alias guard: برای ورودی شعری alias ثبت نمی�
     telegramFileId: "tg_kooh_alias_test",
     durationSec: 231,
   };
-  const lyric = "وقتی که دلت تنگ شده و بارون میباره تو شب";
+  const lyric = "وقتی که دلت تنگ شده\nو بارون میباره تو شب";
 
   await m.saveMusicCache(entry, lyric);
   assert.equal(await m.lookupMusicByQueryAlias(lyric), null);
@@ -2374,7 +2379,7 @@ await test("alias read-gate: شعر از alias قدیمی خوانده نمی‌
     telegramFileId: "tg_kooh_readgate_test",
     durationSec: 231,
   };
-  const lyric = "وقتی که دلت تنگ شده و بارون میباره تو شب";
+  const lyric = "وقتی که دلت تنگ شده\nو بارون میباره تو شب";
 
   // alias شعری (حتی با allowLyricAlias در ذخیره) در پایپ‌لاین خوانده نمی‌شود:
   // LRCLIB ترک دیگری را برمی‌گرداند و هیچ منبعی صوت ندارد، پس نتیجه not-found است نه cache-hit
@@ -2465,6 +2470,15 @@ await test("spotify search+pick: عنوان دقیق برنده است؛ هم‌
   const refs = await m.searchSpotifyTracks("Lovely Billie Eilish");
   assert.equal(refs.length, 2);
 
+  assert.equal(m.classifyUserInput("آهنگ Lovely از Billie Eilish").kind, "exact_artist_title");
+  assert.deepEqual(m.parseArtistAndTitle(m.classifyUserInput("آهنگ Lovely از Billie Eilish").cleanQuery), { artist: "Billie Eilish", title: "Lovely" });
+  assert.equal(m.classifyUserInput("آهنگ Happier Than Ever").cleanQuery, "Happier Than Ever");
+  assert.equal(m.resolveLatinArtistAlias("محسن چاوشی"), "mohsen chavoshi");
+  assert.equal(m.resolveLatinArtistAlias("هنرمند ناشناخته"), null);
+  assert.equal(m.pickBestSpotifyTrack([{ ...refs[1], title: "Lovely Day" }], { artist: "Billie Eilish", title: "Lovely" }), null);
+  assert.equal(m.pickBestSpotifyTrack([{ ...refs[1], title: "Love" }], { artist: "Billie Eilish", title: "Lovely" }), null);
+  assert.equal(m.classifyUserInput("این یک جمله معمولی با چند کلمه است").kind, "search_phrase");
+  assert.equal(m.classifyUserInput("دلت تنگ شده\nبارون میباره").kind, "lyrics");
   // ساخت‌یافته: Happier محبوب‌تر است ولی عنوانش Lovely نیست → حذف می‌شود
   const picked = m.pickBestSpotifyTrack(refs, { artist: "Billie Eilish", title: "Lovely" });
   assert.ok(picked);
@@ -2485,6 +2499,7 @@ await test("spotify search+pick: عنوان دقیق برنده است؛ هم‌
   // حالت ترکیبی (بدون پارس خواننده/عنوان): تطابق کامل توکن‌ها برنده است
   const combined = m.pickBestSpotifyTrack(refs, { rawQuery: "Lovely Billie Eilish" });
   assert.equal(combined?.spotifyId, "sp_lovely");
+  assert.equal(m.pickBestSpotifyTrack([refs[0]], { rawQuery: "Lovely Billie Eilish" }), null);
 
   m.setProviderFetchForTests(null);
 });
@@ -2676,6 +2691,11 @@ await test("spotify-first pipeline: متن «آهنگ + خواننده» از ا
   assert.equal(res.kind, "cache-hit");
   assert.equal(res.entry.title, "lovely");
   assert.equal(res.entry.telegramFileId, "tg_lovely_spotify_first");
+
+  // A specific title cannot fall back to another hit by the same artist.
+  m.setProviderFetchForTests(async () => new Response("nope", { status: 404 }));
+  const miss = await m.resolveMusicFromText("Billie Eilish - Lovely", { bypassCache: true });
+  assert.equal(miss.kind, "not-found");
 
   m.setProviderFetchForTests(null);
   m.setYoutubeSearchForTests(null);
