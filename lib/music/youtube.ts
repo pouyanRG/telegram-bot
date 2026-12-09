@@ -1,4 +1,5 @@
 import { YouTube, type Video } from "youtube-sr";
+import { pickBestSpotifyTrack } from "./providers";
 import {
   buildTrackCacheKey,
   classifyUserInput,
@@ -234,6 +235,12 @@ export async function searchYoutubeTrack(
   let bestExpectedTitleMatched = 0;
 
   for (const video of videos) {
+    if (options?.expectedTitle && options.expectedArtist && options.expectedArtist !== "Unknown Artist") {
+      const meta = video.music?.[0];
+      const parsed = parseArtistAndTitle(video.title || "", video.channel?.name);
+      const candidate = { spotifyId: "youtube", spotifyUrl: "", title: meta?.title || parsed.title, artist: meta?.artist || parsed.artist };
+      if (!pickBestSpotifyTrack([candidate], { title: options.expectedTitle, artist: options.expectedArtist })) continue;
+    }
     const { score, matchedTokens, expectedTitleMatched } = scoreCandidate(
       video,
       cleaned,

@@ -12,7 +12,8 @@
     "test:bot": "node scripts/test-bot-integration.mjs",
     "test:music": "node scripts/test-music-engine.mjs",
     "commands:set": "node --env-file=.env.local scripts/set-commands.mjs",
-    "commands:set:proxy": "cross-env HTTP_PROXY=http://127.0.0.1:10808 HTTPS_PROXY=http://127.0.0.1:10808 NO_PROXY= node --use-env-proxy --env-file=.env.local scripts/set-commands.mjs"
+    "commands:set:proxy": "cross-env HTTP_PROXY=http://127.0.0.1:10808 HTTPS_PROXY=http://127.0.0.1:10808 NO_PROXY= node --use-env-proxy --env-file=.env.local scripts/set-commands.mjs",
+    "test:voice": "node scripts/test-voice.mjs && node scripts/test-voice-pipeline.mjs"
   },
   "dependencies": {
     "@upstash/ratelimit": "^2.2.0",

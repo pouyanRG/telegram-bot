@@ -29,6 +29,7 @@ import {
   normalizeMusicText,
   parseArtistAndTitle,
   parseMusicLink,
+  resolveLatinArtistAlias,
   type CachedMusicEntry,
   type IdentifiedTrack,
   type ParsedMusicLink,
@@ -57,6 +58,14 @@ export type MusicResolution =
       reason: "shazam_no_match" | "track_not_found" | "mp3_not_found" | "timeout";
       track?: IdentifiedTrack;
     };
+
+/** Apply the same artist/title gate to cache and fallback candidates. */
+function matchesRequestedTrack(candidate: { artist?: string | null; title?: string | null }, expected: { artist: string; title: string }): boolean {
+  if (!candidate.artist || !candidate.title || candidate.artist === "Unknown Artist") return false;
+  return !!pickBestSpotifyTrack([{
+    spotifyId: "candidate", spotifyUrl: "", artist: candidate.artist, title: candidate.title,
+  }], expected);
+}
 
 /** سقف زمانی کل فرآیند resolve (I-01)؛ با AbortController + race اعمال می‌شود */
 export const MUSIC_RESOLVE_DEADLINE_MS = 28_000;
@@ -114,7 +123,7 @@ export function applyMetadataEnrichment(
     out.coverThumbUrl = enrichment.coverThumbUrl;
   }
 
-  if (enrichment.matched) {
+  if (enrichment.matched && track.identifiedBy !== "spotify") {
     const nextArtist =
       enrichment.artist && enrichment.artist !== "Unknown Artist" ? enrichment.artist : undefined;
     const nextTitle =
@@ -252,14 +261,14 @@ export async function sourceMp3ForTrack(
 
     if (persianQueries.length > 0) {
       const persianHit = await searchPersianMp3(persianQueries);
-      if (persianHit) {
+      if (persianHit && matchesRequestedTrack(persianHit, { artist: track.artist, title: track.title })) {
         return {
           mp3: persianHit,
           track: {
             ...track,
             isPersian: true,
-            title: persianHit.title || track.title,
-            artist: persianHit.artist || track.artist,
+            title: track.title,
+            artist: track.artist,
             coverUrl: track.coverUrl || persianHit.coverUrl,
             coverThumbUrl: track.coverThumbUrl ?? persianHit.coverThumbUrl,
             releaseDate: track.releaseDate ?? persianHit.releaseDate,
@@ -532,17 +541,23 @@ async function resolveMusicFromTextInternal(
   const instrumental =
     classification.kind === "instrumental" || isLikelyInstrumental(query);
   const lyrics = classification.kind === "lyrics";
+  const parsedQuery = parseArtistAndTitle(query);
+  const requested = parsedQuery.artist !== "Unknown Artist" ? parsedQuery : null;
+  const expectedRequest = requested ? {
+    artist: resolveLatinArtistAlias(requested.artist) || requested.artist,
+    title: requested.title,
+  } : null;
 
   // Fast pre-check: Query alias & exact track key in Redis/Supabase.
   // خواندن alias برای ورودی شعری هم بسته است تا aliasهای مسمومِ ذخیره‌شده قبل از
   // گاردِ ذخیره (W-07) بازیابی نشوند؛ شعر از LRCLIB + کلید ترک شناسایی می‌شود.
   if (!bypassCache && !lyrics) {
     const aliasHit = await lookupMusicByQueryAlias(query);
-    if (aliasHit) return { kind: "cache-hit", entry: aliasHit, rawQuery: query };
+    if (aliasHit && (!expectedRequest || matchesRequestedTrack(aliasHit, expectedRequest))) return { kind: "cache-hit", entry: aliasHit, rawQuery: query };
 
     const quickKey = buildTrackCacheKey("", query);
     const quickHit = await lookupMusicCache({ cacheKey: quickKey, rawQuery: query });
-    if (quickHit) return { kind: "cache-hit", entry: quickHit, rawQuery: query };
+    if (quickHit && (!expectedRequest || matchesRequestedTrack(quickHit, expectedRequest))) return { kind: "cache-hit", entry: quickHit, rawQuery: query };
   }
 
   // گام ۰ (شعر): شناسایی قطعی از LRCLIB روی متن شعر، قبل از حدس یوتیوب
@@ -575,20 +590,23 @@ async function resolveMusicFromTextInternal(
           allowLyricAlias: true,
         };
       }
-      // LRCLIB ترک را شناخت ولی صوتی پیدا نشد؛ ادامه با شناسایی یوتیوب شانس بیشتری می‌دهد
+      return { kind: "not-found", reason: "mp3_not_found", track: lrTrack };
     }
+    return { kind: "not-found", reason: "track_not_found" };
   }
 
   // گام ۱ (متن غیرشعری): شناسایی از اسپاتیفای — مرجع اصلی متادیتا طبق ترتیب کاربر.
   // عنوان و خوانندهٔ دقیق از اسپاتیفای می‌آید تا آهنگ اشتباهِ هم‌خواننده انتخاب نشود.
   if (!lyrics) {
-    const parsedQuery = parseArtistAndTitle(query);
-    const spExpected =
-      parsedQuery.artist && parsedQuery.artist !== "Unknown Artist"
-        ? { artist: parsedQuery.artist, title: parsedQuery.title }
-        : { rawQuery: query };
+    const spExpected = expectedRequest || { rawQuery: query };
     const spCandidates = await searchSpotifyTracks(query).catch(() => []);
-    const spBest = pickBestSpotifyTrack(spCandidates, spExpected);
+    let spBest = pickBestSpotifyTrack(spCandidates, spExpected);
+    const artistAlias = requested ? resolveLatinArtistAlias(requested.artist) : resolveLatinArtistAlias(query);
+    if (!spBest && artistAlias) {
+      const aliasQuery = requested ? `${artistAlias} ${requested.title}` : artistAlias;
+      const aliasExpected = expectedRequest || { rawQuery: aliasQuery };
+      spBest = pickBestSpotifyTrack(await searchSpotifyTracks(aliasQuery).catch(() => []), aliasExpected);
+    }
     if (spBest) {
       const spTrack: IdentifiedTrack = {
         title: spBest.title,
@@ -629,18 +647,18 @@ async function resolveMusicFromTextInternal(
           rawQuery: query,
         };
       }
-      // اسپاتیفای ترک را شناخت ولی صدایی پیدا نشد؛ ادامه با یوتیوب/کاتالوگ شانس می‌دهد
+      return { kind: "not-found", reason: "mp3_not_found", track: spTrack };
     }
   }
 
   // Step 1: Identify canonical track via youtube-sr (با آستانهٔ اطمینان؛ نتیجهٔ ضعیف null است)
-  const track = await searchYoutubeTrack(query, { signal });
+  const track = await searchYoutubeTrack(query, { signal, expectedTitle: requested?.title, expectedArtist: expectedRequest?.artist });
 
   // Fallback when youtube-sr returns nothing (e.g. niche track or YouTube rate-limit)
   if (!track) {
     // ترتیب مرجع: کاتالوگ ساندکلاد/جیوساون قبل از سایت‌های ایرانی
     const catalogHit = await searchDirectCatalogFallback(query);
-    if (catalogHit) {
+    if (catalogHit && (!expectedRequest || matchesRequestedTrack(catalogHit.track, expectedRequest))) {
       if (!bypassCache) {
         const cached = await lookupMusicCache({
           cacheKey: catalogHit.track.cacheKey,
@@ -663,7 +681,7 @@ async function resolveMusicFromTextInternal(
     // جستجوی مستقیم فارسی فقط وقتی کاتالوگ و یوتیوب نتیجه ندادند (آخرین مرجع)
     if (persianQuery && !instrumental) {
       const directPersian = await searchPersianMp3(query);
-      if (directPersian) {
+      if (directPersian && (!expectedRequest || matchesRequestedTrack(directPersian, expectedRequest))) {
         const artist = directPersian.artist || "Unknown Artist";
         const title = directPersian.title || query;
         const directTrack: IdentifiedTrack = {

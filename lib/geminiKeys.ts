@@ -6,10 +6,6 @@ const COOLDOWN_MS = 10 * 60 * 1000; // کلیدی که 429 داد، ۱۰ دقی�
 const COOLDOWN_SEC = Math.floor(COOLDOWN_MS / 1000);
 
 const TRANSIENT_STATUSES = new Set([500, 502, 503, 504]);
-const FALLBACK_TRIGGER_STATUSES = new Set([404, 429, 500, 502, 503, 504]);
-const FALLBACK_MODELS = ["gemini-2.0-flash", "gemini-1.5-flash"];
-const RETRY_BACKOFF_MS = [1200, 2500];
-
 function redisCooldownKey(key: string) {
   const hash = createHash("sha256").update(key).digest("hex").slice(0, 16);
   return `gemini:cooldown:${hash}`;
@@ -47,7 +43,7 @@ async function filterLiveKeys(keys: string[]): Promise<string[]> {
     }
     return live;
   } catch (e) {
-    console.warn("geminiKeys redis read failed:", e instanceof Error ? e.message : "unknown");
+    console.warn("geminiKeys redis read failed");
     return localLive;
   }
 }
@@ -59,133 +55,77 @@ async function markCooldown(key: string) {
   try {
     await redis.set(redisCooldownKey(key), 1, { ex: COOLDOWN_SEC });
   } catch (e) {
-    console.warn("geminiKeys redis write failed:", e instanceof Error ? e.message : "unknown");
+    console.warn("geminiKeys redis write failed");
   }
 }
 
-function sleep(ms: number, signal: AbortSignal) {
-  return new Promise<void>((resolve, reject) => {
-    if (signal.aborted) return reject(signal.reason);
-    const timer = setTimeout(() => {
-      signal.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    const onAbort = () => {
-      clearTimeout(timer);
-      reject(signal.reason);
-    };
-    signal.addEventListener("abort", onAbort, { once: true });
-  });
-}
+export type GeminiMetrics = {
+  gemini_model: string;
+  gemini_http_status?: number;
+  gemini_attempt_count: number;
+  gemini_response_ms: number;
+  gemini_fallback_used: boolean;
+};
 
-function isAbortError(err: unknown) {
-  return (
-    err instanceof Error &&
-    (err.name === "AbortError" || err.name === "TimeoutError")
-  );
-}
-
-/**
- * درخواست به Gemini با:
- * 1) چرخش کلید روی 429 (با Cooldown مشترک در Redis)
- * 2) Retry با Backoff کوتاه (1200ms, 2500ms) روی خطاهای موقت سرور (500/502/503/504 و خطای شبکه)
- * 3) Model Fallback خودکار به gemini-2.0-flash و gemini-1.5-flash روی 503/429/404/5xx
- */
+/** Bounded retries, no unverified model fallback, and no key material in logs. */
 export async function geminiFetch(
   model: string | undefined,
   body: unknown,
-  timeoutMs: number
+  timeoutMs: number,
+  metrics?: GeminiMetrics
 ): Promise<Response> {
   const keys = geminiKeys();
-  if (keys.length === 0 || !model) {
-    throw new Error("GEMINI_API_KEYS and GEMINI_MODEL must be set");
-  }
-
+  if (!keys.length || !model) throw new Error("Gemini configuration missing");
+  const live = await filterLiveKeys(keys);
+  // Local cooldown is not an HTTP response; leave the status metric unset.
+  if (!live.length) return new Response(null, { status: 429 });
   const payload = JSON.stringify(body);
-  const signal = AbortSignal.timeout(timeoutMs); // یک ددلاین برای کل تلاش‌ها
-
-  const models = [...new Set([model, ...FALLBACK_MODELS])];
-  let lastRes: Response | null = null;
-  let lastErr: unknown = null;
-
-  for (let mIdx = 0; mIdx < models.length; mIdx++) {
-    const currentModel = models[mIdx];
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(currentModel)}:generateContent`;
-
-    const live = await filterLiveKeys(keys);
-    const order = live.length ? live : keys;
-
-    for (let attempt = 0; attempt <= RETRY_BACKOFF_MS.length; attempt++) {
-      let sawTransient = false;
-
-      for (let kIdx = 0; kIdx < order.length; kIdx++) {
-        // در هر retry کلید شروع را شیفت بده تا کلید بعدی امتحان شود
-        const key = order[(kIdx + attempt) % order.length];
-        try {
-          const res = await fetch(url, {
-            method: "POST",
-            headers: { "Content-Type": "application/json", "x-goog-api-key": key },
-            body: payload,
-            signal,
-          });
-
-          if (res.status === 429) {
-            await markCooldown(key);
-            console.warn(`gemini 429 on ${currentModel} key …${key.slice(-4)}, trying next`);
-            lastRes = res;
-            continue;
-          }
-
-          if (TRANSIENT_STATUSES.has(res.status)) {
-            console.warn(`gemini ${res.status} on ${currentModel} key …${key.slice(-4)}`);
-            lastRes = res;
-            sawTransient = true;
-            // اگر کلید دیگری هست همین دور امتحان کن، وگرنه برو سراغ backoff
-            if (order.length > 1 && kIdx < order.length - 1) continue;
-            break;
-          }
-
-          if (res.status === 404) {
-            console.warn(`gemini 404 on ${currentModel}, will try fallback model`);
-            lastRes = res;
-            sawTransient = false;
-            break;
-          }
-
-          return res;
-        } catch (err) {
-          if (isAbortError(err) || signal.aborted) throw err;
-          console.warn(
-            `gemini fetch error on ${currentModel}:`,
-            err instanceof Error ? err.message : "unknown"
-          );
-          lastErr = err;
-          sawTransient = true;
-          if (order.length > 1 && kIdx < order.length - 1) continue;
-          break;
-        }
-      }
-
-      // اگر خطای موقت بود و هنوز retry مانده، backoff بزن
-      if (sawTransient && attempt < RETRY_BACKOFF_MS.length && !signal.aborted) {
-        await sleep(RETRY_BACKOFF_MS[attempt], signal);
-        continue;
-      }
-      break;
+  const start = Date.now();
+  const deadline = start + timeoutMs;
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+  let lastResponse: Response | undefined;
+  let lastError: unknown;
+  const cooled = new Set<string>();
+  let nextKeyIndex = 0;
+  // At most three requests regardless of the number of configured keys.
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (cooled.size === live.length || Date.now() >= deadline) break;
+    while (cooled.has(live[nextKeyIndex])) nextKeyIndex = (nextKeyIndex + 1) % live.length;
+    const key = live[nextKeyIndex];
+    nextKeyIndex = (nextKeyIndex + 1) % live.length;
+    if (metrics) {
+      metrics.gemini_attempt_count++;
+      metrics.gemini_http_status = undefined;
     }
-
-    // اگر این مدل نتیجه نداد و مدل پشتیبان هست، برو سراغ مدل بعدی
-    const shouldFallback =
-      mIdx < models.length - 1 &&
-      !signal.aborted &&
-      (lastRes === null || FALLBACK_TRIGGER_STATUSES.has(lastRes.status));
-    if (shouldFallback) {
-      console.warn(`gemini falling back from ${currentModel} to ${models[mIdx + 1]}`);
-      continue;
+    try {
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-goog-api-key": key },
+        body: payload,
+        signal: AbortSignal.timeout(Math.min(18_000, Math.max(1, deadline - Date.now()))),
+      });
+      if (metrics) metrics.gemini_http_status = res.status;
+      lastResponse = res;
+      lastError = undefined;
+      if (res.status === 429 || TRANSIENT_STATUSES.has(res.status)) {
+        console.warn(JSON.stringify({ event: "gemini_attempt_failed", model, attempt: attempt + 1, status: res.status }));
+      }
+      if (res.status === 429) {
+        cooled.add(key);
+        await markCooldown(key);
+      } else if (!TRANSIENT_STATUSES.has(res.status)) {
+        return res;
+      }
+    } catch (err) {
+      console.warn(JSON.stringify({ event: "gemini_attempt_failed", model, attempt: attempt + 1, error: err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError") ? "timeout" : "network" }));
+      lastError = err;
+      lastResponse = undefined;
+      // A timed-out attempt should fail promptly rather than consume the webhook budget.
+      if (err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError")) break;
+    } finally {
+      if (metrics) metrics.gemini_response_ms = Date.now() - start;
     }
-    break;
   }
-
-  if (lastRes) return lastRes;
-  throw lastErr instanceof Error ? lastErr : new Error("gemini request failed");
+  if (lastResponse) return lastResponse;
+  throw lastError instanceof Error ? lastError : new Error("gemini request failed");
 }

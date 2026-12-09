@@ -519,8 +519,10 @@ function scoreSoundCloudCandidate(
     if (candidateText.includes(tok)) matchedRaw++;
   }
 
-  // Accept if at least title OR raw query matches
-  if (matchedTitle === 0 && matchedRaw === 0) return -5_000;
+  // A matching artist/raw query must never substitute for the requested title.
+  const titleWords = extractTokens(item.title);
+  const exactTitleMatches = titleTokens.filter((t) => titleWords.includes(t)).length;
+  if (titleTokens.length && exactTitleMatches / titleTokens.length < 0.8) return -5_000;
 
   // الزام تطابق خواننده (W-03): اگر خوانندهٔ هدف معلوم است، کاندیدای بدون هیچ تطابق
   // خواننده‌ای (و بدون هم‌ارزی لاتین/فارسی) رد می‌شود تا همنامِ خوانندهٔ دیگر نیاید.
@@ -948,7 +950,10 @@ function scoreSaavnCandidate(
   for (const tok of titleTokens) {
     if (sTitle.includes(tok)) matchedTitle++;
   }
-  if (titleTokens.length > 0 && matchedTitle === 0) return -1_000;
+  const candidateTitleTokens = extractTokens(sTitle);
+  const exactTitleMatches = titleTokens.filter((t) => candidateTitleTokens.includes(t)).length;
+  if (titleTokens.length && exactTitleMatches / titleTokens.length < 0.8) return -1_000;
+  if (titleTokens.length === 1 && candidateTitleTokens.length > 1) return -1_000;
 
   let matchedArtist = 0;
   for (const tok of artistTokens) {
@@ -2364,6 +2369,8 @@ type LrclibItem = {
   albumName?: string;
   duration?: number;
   instrumental?: boolean;
+  plainLyrics?: string | null;
+  syncedLyrics?: string | null;
 };
 
 /**
@@ -2410,14 +2417,18 @@ export async function resolveTrackFromLyricsLrclib(
     if (item.instrumental === true) return;
     const trackName = typeof item.trackName === "string" ? item.trackName.trim() : "";
     if (!trackName) return;
-    const haystack = normalizeMusicText(
-      `${trackName} ${typeof item.artistName === "string" ? item.artistName : ""}`
-    ).toLowerCase();
-    let matched = 0;
-    for (const tok of queryTokens) {
-      if (haystack.includes(tok)) matched++;
-    }
-    const score = matched * 100 - index;
+    // LRCLIB search can return metadata matches; verify the user's words against
+    // the actual lyrics instead of trusting the first search result.
+    const lyricText = item.plainLyrics || item.syncedLyrics || "";
+    const orderedLyrics = extractTokens(lyricText.replace(/\[\d{1,2}:\d{2}(?:\.\d+)?\]/g, " "));
+    const lyricTokens = new Set(orderedLyrics);
+    if (queryTokens.length < 3 || !lyricTokens.size) return;
+    const matched = queryTokens.filter((tok) => lyricTokens.has(tok)).length;
+    const ordered = ` ${orderedLyrics.join(" ")} `;
+    const hasPhrase = queryTokens.some((_, i) => i + 3 <= queryTokens.length &&
+      ordered.includes(` ${queryTokens.slice(i, i + 3).join(" ")} `));
+    if (!hasPhrase || matched / queryTokens.length < 0.8) return;
+    const score = matched / queryTokens.length * 1000 - index;
     if (!best || score > best.score) best = { item, score, index };
   });
   if (!best) return null;
@@ -2582,10 +2593,11 @@ export function pickBestSpotifyTrack(
     const artistHay = normalizeMusicText(ref.artist).toLowerCase();
     let score: number;
     if (structured) {
-      const titleMatched = titleTokens.filter((t) => titleHay.includes(t)).length;
+      const actualTitleTokens = extractTokens(ref.title);
+      const titleMatched = titleTokens.filter((t) => actualTitleTokens.includes(t)).length;
       const titleRatio = titleTokens.length ? titleMatched / titleTokens.length : 0;
       let artistRatio = artistTokens.length
-        ? artistTokens.filter((t) => artistHay.includes(t) || titleHay.includes(t)).length /
+        ? artistTokens.filter((t) => extractTokens(ref.artist).includes(t)).length /
           artistTokens.length
         : 1;
       if (
@@ -2596,15 +2608,16 @@ export function pickBestSpotifyTrack(
         artistRatio = 1;
       }
       if (titleTokens.length > 0 && titleMatched === 0) continue;
-      if (titleTokens.length >= 2 && titleRatio < 0.5) continue;
-      if (artistTokens.length > 0 && artistRatio < 0.5) continue;
+      if (titleTokens.length >= 2 && titleRatio < 0.8) continue;
+      if (titleTokens.length === 1 && actualTitleTokens.length > 1) continue;
+      if (artistTokens.length > 0 && artistRatio < 0.8) continue;
       score = titleRatio * 100 + artistRatio * 30;
     } else {
       if (!combinedTokens.length) continue;
-      const hay = `${titleHay} ${artistHay}`;
-      const matched = combinedTokens.filter((t) => hay.includes(t)).length;
+      const candidateTokens = new Set([...extractTokens(ref.title), ...extractTokens(ref.artist)]);
+      const matched = combinedTokens.filter((t) => candidateTokens.has(t)).length;
       const ratio = matched / combinedTokens.length;
-      if (combinedTokens.length >= 2 && ratio < 0.6) continue;
+      if (combinedTokens.length >= 2 && ratio < 1) continue;
       if (combinedTokens.length === 1 && matched === 0) continue;
       score = ratio * 100;
     }

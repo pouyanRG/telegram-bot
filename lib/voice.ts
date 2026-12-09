@@ -15,7 +15,8 @@ import { failJob, finishJob, isJobProcessing, reapStaleJobs, startJob } from "./
 import { downloadTelegramFile } from "./telegramFile";
 import { oggOpusDurationSec } from "./ogg";
 import { withThinking } from "./admins";
-import { proofreadText, transcribeAudio } from "./gemini";
+import { TRANSCRIBE_MODEL, transcribeAudio } from "./gemini";
+import type { GeminiMetrics } from "./geminiKeys";
 import { isVoiceMode } from "./mode";
 import { logOperationalError } from "./operationalErrors";
 import { getRedis } from "./rateLimit";
@@ -49,7 +50,7 @@ async function getCachedVoiceResult(fileUniqueId: string): Promise<CachedVoiceRe
       const hit = await redis.get<CachedVoiceResult>(key);
       if (hit && typeof hit.text === "string" && hit.text.length > 0) return hit;
     } catch (e) {
-      console.warn("voice cache redis read failed:", e instanceof Error ? e.message : "unknown");
+      console.warn("voice cache redis read failed");
     }
   }
 
@@ -64,7 +65,7 @@ async function getCachedVoiceResult(fileUniqueId: string): Promise<CachedVoiceRe
       return { text: data.text, billedSec: Number(data.billedSec) || 0 };
     }
   } catch (e) {
-    console.warn("voice cache db read failed:", e instanceof Error ? e.message : "unknown");
+    console.warn("voice cache db read failed");
   }
   return null;
 }
@@ -77,7 +78,7 @@ async function setCachedVoiceResult(fileUniqueId: string, value: CachedVoiceResu
       .values({ key, data: value })
       .onConflictDoUpdate({ target: cache.key, set: { data: value, updatedAt: new Date() } });
   } catch (e) {
-    console.warn("voice cache db write failed:", e instanceof Error ? e.message : "unknown");
+    console.warn("voice cache db write failed");
   }
 
   const redis = getRedis();
@@ -85,7 +86,7 @@ async function setCachedVoiceResult(fileUniqueId: string, value: CachedVoiceResu
     try {
       await redis.set(key, value, { ex: VOICE_CACHE_TTL_SEC });
     } catch (e) {
-      console.warn("voice cache redis write failed:", e instanceof Error ? e.message : "unknown");
+      console.warn("voice cache redis write failed");
     }
   }
 }
@@ -234,154 +235,199 @@ export async function voiceGuide(ctx: Context) {
 
 export async function handleVoice(ctx: Context) {
   const startedAt = Date.now();
-  const msg = ctx.message;
-  const from = ctx.from;
-  if (!msg || !from) return;
-  const media = extractVoiceMedia(msg);
-  if (!media) return;
-
-  const userId = from.id;
-  const reply = (text: string) =>
-    ctx.reply(text, { reply_parameters: { message_id: msg.message_id } });
-
-  // ۰) فقط وقتی کاربر بخش «ویس به متن» را از منو باز کرده فعال است
-  if (!(await isVoiceMode(userId))) {
-    // برای ویدیومسیج در خارج از حالت ویس، مزاحم کاربر نشو
-    if ("video_note" in msg && msg.video_note) return;
-    return void (await reply(NOT_ACTIVE));
-  }
-
-  // ۱) فیلترهای ارزان، قبل از هر کار پرهزینه
-  if (media.duration > VOICE.maxSeconds) return void (await reply(TOO_LONG));
-  if (!media.fileSize || media.fileSize > VOICE.maxBytes) {
-    return void (await reply("📦 حجم این فایل از حد مجاز (۶ مگابایت) بیشتره."));
-  }
-
-  // ۲) وضعیت کاربر
-  const user = await getUserState(userId);
-  if (!user || user.isBanned) return;
-  const limit = dailyLimit(user.isPro);
-
-  const declaredTier = pickVoiceTier(media.duration);
-  if (!declaredTier) return void (await reply(TOO_LONG));
-  if (declaredTier.pro && !user.isPro) return void (await reply(PRO_REQUIRED));
-
-  // ۲.۵) کش نتیجه بر اساس file_unique_id (بدون هزینه Gemini و توکن)
-  const cached = await getCachedVoiceResult(media.fileUniqueId);
-  if (cached) {
-    for (const part of chunk(cached.text)) {
-      await sendWithRetry(() =>
-        ctx.reply(part, {
-          reply_parameters: { message_id: msg.message_id },
-          link_preview_options: { is_disabled: true },
-        })
-      );
-    }
-    return;
-  }
-
-  // ۳) گرفتن slot (ضد تکرار وبهوک و ضد ویس موازی)
-  await reapStaleJobs(userId);
-  const job = await startJob({
-    userId,
-    chatId: ctx.chat!.id,
-    messageId: msg.message_id,
-    fileUniqueId: media.fileUniqueId,
-    declaredSec: media.duration,
-  });
-  if (job.status === "duplicate") return; // تلگرام دوباره ارسال کرده
-  if (job.status === "busy") {
-    return void (await reply("⏳ ویس قبلیت هنوز داره پردازش می‌شه.\nچند لحظه صبر کن."));
-  }
-
+  const metrics: GeminiMetrics & { telegram_get_file_ms?: number; telegram_download_ms?: number } & Record<string, string | number | boolean | undefined> = {
+    gemini_model: TRANSCRIBE_MODEL, gemini_attempt_count: 0,
+    gemini_response_ms: 0, gemini_fallback_used: false,
+  };
+  let stage = "precheck";
+  let success = false;
+  const measure = async <T>(name: string, fn: () => Promise<T>): Promise<T> => {
+    stage = name;
+    const start = Date.now();
+    try { return await fn(); } finally { metrics[name + "_ms"] = Date.now() - start; }
+  };
   try {
-    await ctx.replyWithChatAction("typing");
+    const msg = ctx.message;
+    const from = ctx.from;
+    if (!msg || !from) return;
+    const media = extractVoiceMedia(msg);
+    if (!media) return;
 
-    // ۴) دانلود، تبدیل در صورت نیاز و تأیید مدت واقعی
-    const rawAudio = await downloadTelegramFile(ctx.api, media.fileId, VOICE.maxBytes);
-    let audio: Buffer = rawAudio;
-    let realSec = media.isNativeOggVoice ? oggOpusDurationSec(audio) : null;
-    if (realSec === null) {
-      audio = await convertToOggOpus(rawAudio);
-      realSec = oggOpusDurationSec(audio);
-    }
-    if (realSec === null) throw new UserError("🤔 این فایل یه صدای معتبر نیست.");
+    metrics.audio_duration_sec = media.duration;
+    metrics.audio_size_bytes = media.fileSize;
+    metrics.audio_mime_type = "voice" in msg && msg.voice ? msg.voice.mime_type : "audio" in msg && msg.audio ? msg.audio.mime_type : undefined;
+    metrics.audio_conversion_required = false;
+    metrics.audio_conversion_ms = 0;
 
-    const billedSec = Math.ceil(Math.max(media.duration, realSec));
-    const tier = pickVoiceTier(billedSec);
-    if (!tier) throw new UserError(TOO_LONG);
-    if (tier.pro && !user.isPro) throw new UserError(PRO_REQUIRED);
+    const userId = from.id;
+    const reply = (text: string) =>
+      ctx.reply(text, { reply_parameters: { message_id: msg.message_id } });
 
-    // ۵) کسر اتمیک توکن (شامل چک مسدودی)
-    const charge = await chargeJob({ jobId: job.id, userId, cost: tier.cost, limit });
-    if (!charge) {
-      const left = Math.max(limit - (await getUsedToday(userId)), 0);
-      throw new UserError(
-        [
-          `⏳ توکن این ویس ${tier.cost} تاست و تو ${left} تا داری.`,
-          "",
-          `🎟 ریست توکن‌ها: ${formatResetIn()} دیگه`,
-        ].join("\n")
-      );
+    // ۰) فقط وقتی کاربر بخش «ویس به متن» را از منو باز کرده فعال است
+    if (!(await measure("voice_precheck", () => isVoiceMode(userId)))) {
+      // برای ویدیومسیج در خارج از حالت ویس، مزاحم کاربر نشو
+      if ("video_note" in msg && msg.video_note) return;
+      return void (await reply(NOT_ACTIVE));
     }
 
-    // ۶) Gemini: مرحله‌ی اول استخراج متن، مرحله‌ی دوم ویرایش نگارشی با بودجه زمانی پویا
-    const maxOut = Math.min(8192, 400 + billedSec * 25);
-    const { text: rawText, promptTokens, truncated } = await withThinking(ctx, async () => {
-      const r = await transcribeAudio(audio, "audio/ogg", maxOut);
-      if (!r.text) return r;
-      const elapsedMs = Date.now() - startedAt;
-      if (elapsedMs > 35_000 || r.text.length < 30) {
-        return r;
+    // ۱) فیلترهای ارزان، قبل از هر کار پرهزینه
+    if (media.duration > VOICE.maxSeconds) return void (await reply(TOO_LONG));
+    if (!media.fileSize || media.fileSize > VOICE.maxBytes) {
+      return void (await reply("📦 حجم این فایل از حد مجاز (۶ مگابایت) بیشتره."));
+    }
+
+    // ۲) وضعیت کاربر
+    const user = await measure("voice_user_state", () => getUserState(userId));
+    if (!user || user.isBanned) return;
+    const limit = dailyLimit(user.isPro);
+
+    const declaredTier = pickVoiceTier(media.duration);
+    if (!declaredTier) return void (await reply(TOO_LONG));
+    if (declaredTier.pro && !user.isPro) return void (await reply(PRO_REQUIRED));
+
+    // ۲.۵) کش نتیجه بر اساس file_unique_id (بدون هزینه Gemini و توکن)
+    const cached = await measure("voice_cache_lookup", () => getCachedVoiceResult(media.fileUniqueId));
+    if (cached) {
+      stage = "telegram_send";
+      const sendStart = Date.now();
+      for (const part of chunk(cached.text)) {
+        await sendWithRetry(() =>
+          ctx.reply(part, {
+            reply_parameters: { message_id: msg.message_id },
+            link_preview_options: { is_disabled: true },
+          })
+        );
       }
-      const proofreadTimeout = Math.min(15_000, Math.max(5_000, 50_000 - elapsedMs));
-      return { ...r, text: await proofreadText(r.text, proofreadTimeout) };
+      metrics.telegram_send_ms = Date.now() - sendStart;
+      success = true;
+      return;
+    }
+
+    // ۳) گرفتن slot (ضد تکرار وبهوک و ضد ویس موازی)
+    stage = "voice_job_start";
+    const jobStart = Date.now();
+    await reapStaleJobs(userId);
+    const job = await startJob({
+      userId,
+      chatId: ctx.chat!.id,
+      messageId: msg.message_id,
+      fileUniqueId: media.fileUniqueId,
+      declaredSec: media.duration,
     });
-    if (!rawText) throw new UserError("🔇 صدایی که بشه فهمید پیدا نشد.\nتوکن برگشت، دوباره بفرست.");
-
-    const finalText = truncated
-      ? `${rawText}\n\n⚠️ به دلیل طولانی بودن گفتار، انتهای متن بریده شده است.`
-      : rawText;
-
-    // نشانه‌ی دوم: Gemini حدود ۳۲ توکن در ثانیه برای صدا حساب می‌کند
-    if (promptTokens && promptTokens / 32 > Math.max(billedSec * 1.5, billedSec + 15)) {
-      console.warn("voice-duration-mismatch", { userId, billedSec, promptTokens });
+    metrics.voice_job_start_ms = Date.now() - jobStart;
+    if (job.status === "duplicate") return; // تلگرام دوباره ارسال کرده
+    if (job.status === "busy") {
+      return void (await reply("⏳ ویس قبلیت هنوز داره پردازش می‌شه.\nچند لحظه صبر کن."));
     }
 
-    // ۷) بررسی اینکه job وسط کار reap نشده باشد
-    if (!(await isJobProcessing(job.id))) {
-      throw new UserError("⚠️ پردازش طولانی شد و لغو شد.\nتوکن برگشت؛ دوباره بفرست.");
-    }
+    try {
+      await ctx.replyWithChatAction("typing");
 
-    // ۸) ارسال نتیجه با Retry؛ اگر تحویل کامل شکست بخورد، در catch توکن رفاند می‌شود
-    for (const part of chunk(finalText)) {
-      await sendWithRetry(() =>
-        ctx.reply(part, {
-          reply_parameters: { message_id: msg.message_id },
-          link_preview_options: { is_disabled: true },
-        })
+      // ۴) دانلود، تبدیل در صورت نیاز و تأیید مدت واقعی
+      stage = "telegram_download";
+      const rawAudio = await downloadTelegramFile(ctx.api, media.fileId, VOICE.maxBytes, 10_000, metrics, (name) => { stage = name; });
+      metrics.audio_size_bytes = rawAudio.length;
+      let audio: Buffer = rawAudio;
+      let realSec = media.isNativeOggVoice ? oggOpusDurationSec(audio) : null;
+      if (realSec === null) {
+        metrics.audio_conversion_required = true;
+        audio = await measure("audio_conversion", () => convertToOggOpus(rawAudio));
+        realSec = oggOpusDurationSec(audio);
+      }
+      if (realSec === null) throw new UserError("🤔 این فایل یه صدای معتبر نیست.");
+
+      const billedSec = Math.ceil(Math.max(media.duration, realSec));
+      const tier = pickVoiceTier(billedSec);
+      if (!tier) throw new UserError(TOO_LONG);
+      if (tier.pro && !user.isPro) throw new UserError(PRO_REQUIRED);
+
+      // ۵) کسر اتمیک توکن (شامل چک مسدودی)
+      const charge = await measure("token_charge", () => chargeJob({ jobId: job.id, userId, cost: tier.cost, limit }));
+      if (!charge) {
+        const left = Math.max(limit - (await getUsedToday(userId)), 0);
+        throw new UserError(
+          [
+            `⏳ توکن این ویس ${tier.cost} تاست و تو ${left} تا داری.`,
+            "",
+            `🎟 ریست توکن‌ها: ${formatResetIn()} دیگه`,
+          ].join("\n")
+        );
+      }
+
+      // One transcription request in the normal path; no second LLM proofreading call.
+      const maxOut = Math.min(8192, 400 + billedSec * 25);
+      const { text: rawText, promptTokens, truncated } = await measure("gemini_request", () =>
+        withThinking(ctx, () => transcribeAudio(audio, "audio/ogg", maxOut, metrics))
       );
-    }
+      metrics.gemini_output_chars = rawText.length;
+      metrics.gemini_prompt_tokens = promptTokens;
+      if (!rawText) throw new UserError("🔇 صدایی که بشه فهمید پیدا نشد.\nتوکن برگشت، دوباره بفرست.");
 
-    // ۹) تثبیت job و ذخیره در کش (پس از تحویل موفق به کاربر)
-    await finishJob(job.id, billedSec);
-    await setCachedVoiceResult(media.fileUniqueId, { text: finalText, billedSec });
+      const finalText = truncated
+        ? `${rawText}\n\n⚠️ به دلیل طولانی بودن گفتار، انتهای متن بریده شده است.`
+        : rawText;
 
-    await ctx
-      .reply(
-        `🎙 ${billedSec} ثانیه • ${tier.cost} توکن • امروز ${Math.max(limit - charge.used, 0)} توکن دیگه داری`
-      )
-      .catch(() => {});
-  } catch (e) {
-    await failJob(job.id).catch((err) => console.error("failJob error:", err));
-    if (e instanceof UserError) {
-      await reply(e.message).catch(() => {});
-    } else {
-      console.error("voice error:", e instanceof Error ? e.message : "unknown");
-      await logOperationalError("voice.handle", e);
-      await reply("😕 یه مشکلی پیش اومد؛ اگه توکنی کسر شده بود برگشت.\nچند لحظه دیگه دوباره امتحان کن.").catch(
-        () => {}
-      );
+      // نشانه‌ی دوم: Gemini حدود ۳۲ توکن در ثانیه برای صدا حساب می‌کند
+      if (promptTokens && promptTokens / 32 > Math.max(billedSec * 1.5, billedSec + 15)) {
+        console.warn("voice-duration-mismatch", { billedSec, promptTokens });
+      }
+
+      // ۷) بررسی اینکه job وسط کار reap نشده باشد
+      if (!(await isJobProcessing(job.id))) {
+        throw new UserError("⚠️ پردازش طولانی شد و لغو شد.\nتوکن برگشت؛ دوباره بفرست.");
+      }
+
+      // ۸) ارسال نتیجه با Retry؛ اگر تحویل کامل شکست بخورد، در catch توکن رفاند می‌شود
+      stage = "telegram_send";
+      const sendStart = Date.now();
+      for (const part of chunk(finalText)) {
+        await sendWithRetry(() =>
+          ctx.reply(part, {
+            reply_parameters: { message_id: msg.message_id },
+            link_preview_options: { is_disabled: true },
+          })
+        );
+      }
+
+      metrics.telegram_send_ms = Date.now() - sendStart;
+      // ۹) تثبیت job و ذخیره در کش (پس از تحویل موفق به کاربر)
+      stage = "voice_job_finish";
+      if (!(await finishJob(job.id, billedSec))) {
+        throw new UserError("⚠️ پردازش لغو شد. لطفاً وضعیت توکن را بررسی کن.");
+      }
+      await measure("cache_write", () => setCachedVoiceResult(media.fileUniqueId, { text: finalText, billedSec }));
+      success = true;
+
+      await ctx
+        .reply(
+          `🎙 ${billedSec} ثانیه • ${tier.cost} توکن • امروز ${Math.max(limit - charge.used, 0)} توکن دیگه داری`
+        )
+        .catch(() => {});
+    } catch (e) {
+      let refundFailed = false;
+      await failJob(job.id).catch(() => {
+        refundFailed = true;
+        console.error(JSON.stringify({ event: "voice_refund_failed", stage }));
+      });
+      if (refundFailed) {
+        await logOperationalError("voice.refund", new Error(`voice refund failed stage=${stage}`));
+        await reply("⚠️ پردازش ناموفق بود و وضعیت بازگشت توکن تأیید نشد. لطفاً بعداً بررسی کن یا با پشتیبانی تماس بگیر.").catch(() => {});
+      } else if (e instanceof UserError) {
+        await reply(e.message).catch(() => {});
+      } else {
+        console.error(JSON.stringify({ event: "voice_pipeline_error", stage }));
+        await logOperationalError("voice.handle", new Error(`voice stage=${stage} status=${metrics.gemini_http_status ?? "none"}`));
+        await reply("😕 یه مشکلی پیش اومد؛ اگه توکنی کسر شده بود برگشت.\nچند لحظه دیگه دوباره امتحان کن.").catch(
+          () => {}
+        );
+      }
     }
+  } catch {
+    // Errors before a job exists must not leak request URLs or tokens to the bot-level logger.
+    console.error(JSON.stringify({ event: "voice_pipeline_error", stage }));
+    await logOperationalError("voice.handle", new Error(`voice stage=${stage}`));
+  } finally {
+    console.info(JSON.stringify({ event: "voice_pipeline_completed", update_id: ctx.update.update_id,
+      ...metrics, voice_total_ms: Date.now() - startedAt, stage, success }));
   }
 }
