@@ -5,9 +5,14 @@ export async function downloadTelegramFile(
   api: Api,
   fileId: string,
   maxBytes: number,
-  timeoutMs = 10_000
+  timeoutMs = 10_000,
+  timings?: { telegram_get_file_ms?: number; telegram_download_ms?: number }
 ) {
-  const file = await api.getFile(fileId);
+  let started = Date.now();
+  let file;
+  try { file = await api.getFile(fileId); } finally { if (timings) timings.telegram_get_file_ms = Date.now() - started; }
+  started = Date.now();
+  try {
   if (!file.file_path) throw new Error("telegram: no file_path");
   if ((file.file_size ?? Infinity) > maxBytes) {
     throw new UserError("📦 این فایل از حد مجاز بزرگ‌تره.");
@@ -38,4 +43,5 @@ export async function downloadTelegramFile(
     chunks.push(value);
   }
   return Buffer.concat(chunks);
+  } finally { if (timings) timings.telegram_download_ms = Date.now() - started; }
 }

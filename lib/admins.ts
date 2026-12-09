@@ -507,7 +507,7 @@ export async function withThinking<T>(ctx: Context, fn: () => Promise<T>): Promi
     if (!sent) sent = await ctx.reply(FALLBACK_THINKING);
     thinkingMsgId = sent.message_id;
   } catch (e) {
-    console.error("thinking message error:", e); // خطای اینجا نباید کار اصلی را خراب کند
+    console.error("thinking message error"); // خطای اینجا نباید کار اصلی را خراب کند
   }
   try {
     return await fn();
