@@ -1,3 +1,4 @@
+import { raceProviderResults } from "./race";
 import * as cheerio from "cheerio";
 import {
   classifyUserInput,
@@ -66,15 +67,15 @@ function getCustomBaseUrls(): string[] {
 }
 
 async function fetchHtml(
-  url: string
+  url: string, signal?: AbortSignal
 ): Promise<{ html: string; finalUrl: string } | null> {
-  if (!isSafeHttpUrl(url)) return null;
+  if (!isSafeHttpUrl(url) || signal?.aborted) return null;
   const doFetch: FetchLike = _fetchOverride ?? ((u, init) => fetch(u, init));
   try {
     const res = await doFetch(url, {
       headers: DEFAULT_HEADERS,
       redirect: "follow",
-      signal: AbortSignal.timeout(PERSIAN_SCRAPE_TIMEOUT_MS),
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(PERSIAN_SCRAPE_TIMEOUT_MS)]) : AbortSignal.timeout(PERSIAN_SCRAPE_TIMEOUT_MS),
     });
     if (!res.ok) return null;
     const html = await res.text();
@@ -384,8 +385,10 @@ type WpRestPost = {
 
 export async function searchSingleSiteWpRest(
   baseUrl: string,
-  query: string
+  query: string,
+  signal?: AbortSignal
 ): Promise<SourcedMp3 | null> {
+  if (signal?.aborted) return null;
   const apiUrl = `${baseUrl}/wp-json/wp/v2/posts?search=${encodeURIComponent(query)}&per_page=5&_fields=link,date,modified,title,content`;
   if (!isSafeHttpUrl(apiUrl)) return null;
 
@@ -397,7 +400,7 @@ export async function searchSingleSiteWpRest(
         Accept: "application/json",
       },
       redirect: "follow",
-      signal: AbortSignal.timeout(5_000),
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(5_000)]) : AbortSignal.timeout(5_000),
     });
     if (!res.ok) return null;
     const contentType = (res.headers.get("content-type") ?? "").toLowerCase();
@@ -435,7 +438,7 @@ export async function searchSingleSiteWpRest(
           };
         }
       }
-      const postPage = await fetchHtml(item.link);
+      const postPage = await fetchHtml(item.link, signal);
       if (postPage) {
         const parsed = parseMusicFaPostHtml(postPage.html, postPage.finalUrl, item.score);
         if (parsed) {
@@ -453,21 +456,21 @@ export async function searchSingleSiteWpRest(
   return null;
 }
 
-async function searchSinglePersianSite(baseUrl: string, query: string): Promise<SourcedMp3 | null> {
+async function searchSinglePersianSite(baseUrl: string, query: string, signal?: AbortSignal): Promise<SourcedMp3 | null> {
   const searchUrl = `${baseUrl}/?s=${encodeURIComponent(query)}`;
-  const searchPage = await fetchHtml(searchUrl);
+  const searchPage = await fetchHtml(searchUrl, signal);
 
   if (searchPage) {
     const candidates = parseMusicFaSearchHtml(searchPage.html, searchPage.finalUrl, query);
     for (const candidate of candidates.slice(0, 2)) {
-      const postPage = await fetchHtml(candidate.url);
+      const postPage = await fetchHtml(candidate.url, signal);
       if (!postPage) continue;
       const parsed = parseMusicFaPostHtml(postPage.html, postPage.finalUrl, candidate.score);
       if (parsed) return parsed;
     }
   }
 
-  const wpHit = await searchSingleSiteWpRest(baseUrl, query);
+  const wpHit = await searchSingleSiteWpRest(baseUrl, query, signal);
   if (wpHit) return wpHit;
 
   return null;
@@ -519,60 +522,25 @@ export function buildPersianSearchQueries(params: {
   return queries.slice(0, 3);
 }
 
-export async function searchPersianMp3(
-  queryOrQueries: string | string[]
-): Promise<SourcedMp3 | null> {
+/** Parallel site/query searches; late results remain available as fallbacks. */
+export async function searchPersianMp3Results(
+  queryOrQueries: string | string[],
+  options?: { signal?: AbortSignal; accept?: (hit: SourcedMp3) => boolean }
+): Promise<{ first: SourcedMp3; pending: Promise<SourcedMp3[]>; stream: AsyncIterable<SourcedMp3> } | null> {
   const rawList = Array.isArray(queryOrQueries) ? queryOrQueries : [queryOrQueries];
-  const queries = [
-    ...new Set(rawList.map((q) => normalizeMusicText(q)).filter((q) => q.length >= 2)),
-  ];
-  if (queries.length === 0) return null;
+  const queries = [...new Set(rawList.map((q) => normalizeMusicText(q)).filter((q) => q.length >= 2))];
+  const custom = getCustomBaseUrls();
+  const bases = _fetchOverride
+    ? [...new Set([...custom, "https://music-fa.com", "https://musics-fa.com"])]
+    : [...new Set([...custom, ...PERSIAN_SITE_WAVES.flat()])];
+  const budgetSignal = options?.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(12_000)]) : AbortSignal.timeout(12_000);
+  const tasks = queries.flatMap((q) => bases.map(async (base) => {
+    const hit = await searchSinglePersianSite(base, q, budgetSignal);
+    return hit && (!options?.accept || options.accept(hit)) ? hit : null;
+  }));
+  return raceProviderResults(tasks, 12_000, options?.signal, { graceMs: 100, rank: (hit) => hit.matchScore ?? 0 });
+}
 
-  // انتخاب بهترین هیت بین همهٔ کوئری‌ها/امواج/سایت‌ها بر اساس امتیاز تطابق عنوانی پست
-  // (به‌جای First-Hit-Wins). در تساوی امتیاز، هیت زودتر (ترتیب کوئری/موج/سایت) برنده است.
-  let best: SourcedMp3 | null = null;
-  let bestScore = -Infinity;
-  const consider = (hit: SourcedMp3 | null) => {
-    if (!hit) return;
-    const score = hit.matchScore ?? 0;
-    if (score > bestScore) {
-      best = hit;
-      bestScore = score;
-    }
-  };
-
-  // Deterministic sequential path when test mock is injected
-  if (_fetchOverride) {
-    const testBases = [
-      ...getCustomBaseUrls(),
-      "https://music-fa.com",
-      "https://musics-fa.com",
-    ];
-    const uniqueTestBases = [...new Set(testBases)];
-    for (const q of queries) {
-      for (const baseUrl of uniqueTestBases) {
-        consider(await searchSinglePersianSite(baseUrl, q));
-      }
-    }
-    return best;
-  }
-
-  const customUrls = getCustomBaseUrls();
-  const waves: string[][] = customUrls.length
-    ? [customUrls, ...PERSIAN_SITE_WAVES.map((w) => w.filter((u) => !customUrls.includes(u)))]
-    : PERSIAN_SITE_WAVES.map((w) => [...w]);
-
-  for (const q of queries) {
-    for (const wave of waves) {
-      if (wave.length === 0) continue;
-      const results = await Promise.allSettled(
-        wave.map((baseUrl) => searchSinglePersianSite(baseUrl, q))
-      );
-      for (const r of results) {
-        if (r.status === "fulfilled") consider(r.value);
-      }
-    }
-  }
-
-  return best;
+export async function searchPersianMp3(queryOrQueries: string | string[]): Promise<SourcedMp3 | null> {
+  return (await searchPersianMp3Results(queryOrQueries))?.first ?? null;
 }

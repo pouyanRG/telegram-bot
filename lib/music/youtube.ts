@@ -5,6 +5,7 @@ import {
   classifyUserInput,
   cleanMediaTitle,
   isLikelyPersianTrack,
+  isLikelyInstrumental,
   isPersianText,
   isSafeHttpUrl,
   normalizeMusicText,
@@ -229,12 +230,23 @@ export async function searchYoutubeTrack(
         : Math.ceil(expected.titleTokens.length / 2)
       : 0;
 
+  const matchingStarted = Date.now();
   let bestVideo: YoutubeVideoLike | null = null;
   let bestScore = -9_999;
   let bestMatchedTokens = 0;
   let bestExpectedTitleMatched = 0;
 
+  const parsedRequest = parseArtistAndTitle(cleaned);
+  const expectedTitle = options?.expectedTitle || (parsedRequest.artist !== "Unknown Artist" ? parsedRequest.title : undefined);
+  const expectedArtist = options?.expectedArtist || (parsedRequest.artist !== "Unknown Artist" ? parsedRequest.artist : undefined);
   for (const video of videos) {
+    if (isLikelyInstrumental(`${video.title ?? ""} ${video.music?.[0]?.title ?? ""}`) && !isLikelyInstrumental(cleaned)) continue;
+    if (expectedTitle && expectedArtist && expectedArtist !== "Unknown Artist") {
+      const meta = video.music?.[0];
+      const parsed = parseArtistAndTitle(video.title || "", video.channel?.name);
+      const candidate = { spotifyId: "youtube", spotifyUrl: "", title: meta?.title || parsed.title, artist: meta?.artist || parsed.artist };
+      if (!pickBestSpotifyTrack([candidate], { title: expectedTitle, artist: expectedArtist })) continue;
+    }
     if (options?.expectedTitle && options.expectedArtist && options.expectedArtist !== "Unknown Artist") {
       const meta = video.music?.[0];
       const parsed = parseArtistAndTitle(video.title || "", video.channel?.name);
@@ -248,7 +260,7 @@ export async function searchYoutubeTrack(
     );
     // با عنوان قطعی معلوم، کاندیدای بدون تطابق عنوان اصلاً وارد رقابت نمی‌شود
     // (حتی اگر با امتیازهای ظاهری مثل رسمی/تاپیک برنده شود)
-    if (expectedTitleRequired > 0 && expectedTitleMatched < expectedTitleRequired) continue;
+    if (expectedTitleRequired > 0 && expectedTitleMatched < expectedTitleRequired && !expectedArtist) continue;
     if (score > bestScore) {
       bestScore = score;
       bestMatchedTokens = matchedTokens;
@@ -256,6 +268,8 @@ export async function searchYoutubeTrack(
       bestVideo = video;
     }
   }
+
+  console.info(`music stage=youtube_matching duration_ms=${Date.now() - matchingStarted} candidates=${videos.length}`);
 
   // آستانهٔ اطمینان: کاندیدای کم‌امتیاز به‌عنوان ترک قطعی پذیرفته نمی‌شود تا
   // مسیرهای دیگر (LRCLIB/فارسی/کاتالوگ) فرصت بررسی داشته باشند (W-01).
@@ -266,7 +280,7 @@ export async function searchYoutubeTrack(
     !bestVideo.id ||
     bestScore < YT_MIN_ACCEPT_SCORE ||
     bestMatchedTokens === 0 ||
-    bestExpectedTitleMatched < expectedTitleRequired
+    (bestExpectedTitleMatched < expectedTitleRequired && !expectedArtist)
   ) {
     return null;
   }

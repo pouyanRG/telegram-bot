@@ -194,12 +194,12 @@ export function toSmallCoverUrl(url?: string | null): string | undefined {
 }
 
 export function normalizeMusicText(input: string): string {
-  return input
-    .replace(/ي/g, "ی")
+  return input.normalize("NFKC")
+    .replace(/[يى]/g, "ی")
     .replace(/ك/g, "ک")
     .replace(/ة/g, "ه")
     .replace(/[\u064B-\u065F\u0670]/g, "")
-    .replace(/\u200c+/g, " ")
+    .replace(/[\u200b-\u200d\ufeff]+/g, " ")
     .replace(/\s+/g, " ")
     .trim();
 }

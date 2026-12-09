@@ -79,7 +79,7 @@ function extractCobaltAudioUrl(payload: CobaltApiResponse, endpoint: string): st
   }
 }
 
-export async function fetchCobaltMp3(youtubeUrl: string): Promise<SourcedMp3 | null> {
+export async function fetchCobaltMp3(youtubeUrl: string, signal?: AbortSignal): Promise<SourcedMp3 | null> {
   if (!isSafeHttpUrl(youtubeUrl)) return null;
 
   const doFetch: FetchLike = _fetchOverride ?? ((u, init) => fetch(u, init));
@@ -87,6 +87,7 @@ export async function fetchCobaltMp3(youtubeUrl: string): Promise<SourcedMp3 | n
   const hasCustomEndpoints = getConfiguredCobaltEndpoints().length > 0;
 
   for (const endpoint of getCobaltEndpoints()) {
+    if (signal?.aborted) return null;
     const isUnauthDefault =
       !_fetchOverride &&
       !apiKey &&
@@ -119,7 +120,7 @@ export async function fetchCobaltMp3(youtubeUrl: string): Promise<SourcedMp3 | n
         method: "POST",
         headers,
         body: JSON.stringify(bodyPayload),
-        signal: AbortSignal.timeout(timeoutMs),
+        signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs),
       });
 
       if (!res.ok) {

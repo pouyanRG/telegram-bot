@@ -22,13 +22,14 @@ import {
   saveMusicCache,
 } from "./cache";
 import {
+  MUSIC_RESOLVE_DEADLINE_MS,
   resolveMusicFromMedia,
   resolveMusicFromText,
   sourceMp3ForTrack,
   type MusicResolution,
 } from "./pipeline";
 import {
-  fetchSecondaryYoutubeMp3,
+  pickBestSpotifyTrack,
   fetchSpotifyArtistTracks,
   resolveMultiProviderAudio,
 } from "./providers";
@@ -36,6 +37,7 @@ import {
   buildTrackCacheKey,
   formatReleaseDateLabel,
   isLikelyPersianTrack,
+  isLikelyInstrumental,
   isPersianText,
   isSafeHttpUrl,
   MAX_MUSIC_INPUT_BYTES,
@@ -46,6 +48,7 @@ import {
   type SourcedMp3,
 } from "./types";
 import { searchYoutubeTrack } from "./youtube";
+import { nextBeforeAbort } from "./race";
 
 const HTML = { parse_mode: "HTML" as const };
 const STREAM_FALLBACK_TIMEOUT_MS = 25_000;
@@ -1087,7 +1090,7 @@ function formatMp3NotFoundOutcome(track: {
   };
 }
 
-async function deliverMusicResolution(
+export async function deliverMusicResolution(
   ctx: Context,
   resolution: MusicResolution,
   replyToId: number,
@@ -1175,10 +1178,16 @@ async function deliverMusicResolution(
 
   // resolution.kind === "sourced"
   const { mp3, fallbacks, rawQuery, allowLyricAlias } = resolution;
+  const pendingSources: Promise<SourcedMp3[]>[] = !resolution.fallbackStream && resolution.pendingFallbacks ? [resolution.pendingFallbacks] : [];
+  const fallbackStreams: AsyncIterator<SourcedMp3>[] = resolution.fallbackStream ? [resolution.fallbackStream[Symbol.asyncIterator]()] : [];
+  const deliveryController = new AbortController();
+  // The fallback budget cannot extend the original resolve deadline.
+  const remaining = Math.min(15_000, (resolution.fallbackDeadlineAt ?? Date.now() + 15_000) - Date.now());
+  const fallbackSignal = AbortSignal.any([deliveryController.signal, remaining <= 0 ? AbortSignal.abort() : AbortSignal.timeout(remaining)]);
+  try {
   let track = resolution.track;
   const candidateQueue: SourcedMp3[] = [mp3, ...(fallbacks ?? [])];
   let lazyFallbacksLoaded = Boolean(fallbacks && fallbacks.length > 0);
-  let secondaryYoutubeLoaded = false;
 
   let replyMeta: MusicReplyMeta = {
     title: track.title,
@@ -1200,9 +1209,33 @@ async function deliverMusicResolution(
   let idx = 0;
   let lastTooLargeError: UserError | null = null;
 
-  while (idx < candidateQueue.length) {
+  while (idx < candidateQueue.length || pendingSources.length || fallbackStreams.length) {
+    if (idx >= candidateQueue.length && fallbackStreams.length) {
+      if (fallbackSignal.aborted) break;
+      const next = await nextBeforeAbort(fallbackStreams[0], fallbackSignal);
+      if (next.done) fallbackStreams.shift();
+      else if (!candidateQueue.some((c) => c.mp3Url === next.value.mp3Url)) candidateQueue.push(next.value);
+      continue;
+    }
+    if (idx >= candidateQueue.length) {
+      const pending = pendingSources.shift()!;
+      const next = await nextBeforeAbort({ next: async () => ({ done: false as const, value: await pending.catch(() => []) }) }, fallbackSignal);
+      if (next.done) break;
+      const more = next.value;
+      for (const item of more) if (!candidateQueue.some((c) => c.mp3Url === item.mp3Url)) candidateQueue.push(item);
+      continue;
+    }
     const current = candidateQueue[idx++];
+    const deliveryStart = Date.now();
     try {
+      if (isLikelyInstrumental(current.title || "") && !isLikelyInstrumental(`${rawQuery ?? ""} ${track.title}`)) {
+        throw new Error("Unexpected instrumental audio metadata");
+      }
+      if (current.title && current.artist && track.artist !== "Unknown Artist" && !pickBestSpotifyTrack(
+        [{ spotifyId: "audio", spotifyUrl: "", title: current.title, artist: current.artist }],
+        { title: track.title, artist: track.artist }
+      )) throw new Error("Audio metadata does not match track");
+      console.info(`music stage=audio_metadata_validation duration_ms=${Date.now() - deliveryStart}`);
       if (!sharedCover.full && !sharedCover.thumb && current.coverUrl && current.coverUrl !== replyMeta.coverUrl) {
         const extra = await resolveCoverAssets(
           { ...replyMeta, coverUrl: current.coverUrl, coverThumbUrl: current.coverThumbUrl },
@@ -1219,8 +1252,10 @@ async function deliverMusicResolution(
         coverMessage.messageId
       );
       deliveredSource = current;
+      console.info(`music stage=delivery source=${current.source} duration_ms=${Date.now() - deliveryStart} outcome=success`);
       break;
     } catch (err) {
+      console.info(`music stage=delivery source=${current.source} duration_ms=${Date.now() - deliveryStart} outcome=failed`);
       if (err instanceof UserError && !(err.message.includes("۵۰") || err.message.includes("50"))) {
         throw err;
       }
@@ -1241,13 +1276,36 @@ async function deliverMusicResolution(
         err instanceof Error ? err.message : "unknown"
       );
 
-      // If primary persian/cobalt/soundcloud link was dead, lazily load multi-provider & secondary YT fallbacks
-      if (!lazyFallbacksLoaded && idx >= candidateQueue.length) {
+      if (fallbackSignal.aborted) break;
+
+    // Consume a ready fallback immediately, independently of slower providers.
+      while (idx >= candidateQueue.length && fallbackStreams.length && !fallbackSignal.aborted) {
+        const stream = fallbackStreams[0];
+        const next = await nextBeforeAbort(stream, fallbackSignal);
+        if (next.done) fallbackStreams.shift();
+        else if (!candidateQueue.some((c) => c.mp3Url === next.value.mp3Url)) candidateQueue.push(next.value);
+      }
+
+      // Do not discard a pending fallback when it is not ready yet. Give other
+      // routes a chance first; the loop awaits the remaining budget afterwards.
+      if (idx >= candidateQueue.length && pendingSources.length) {
+        const pending = pendingSources.shift()!;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const more = await Promise.race([
+          pending.catch(() => []),
+          new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), 200); }),
+        ]).finally(() => { if (timer) clearTimeout(timer); });
+        if (more === null) pendingSources.push(pending);
+        else for (const item of more) if (!candidateQueue.some((c) => c.mp3Url === item.mp3Url)) candidateQueue.push(item);
+      }
+
+      // If the selected source failed, lazily load multi-provider fallbacks
+      if (!lazyFallbacksLoaded && idx >= candidateQueue.length && !fallbackSignal.aborted) {
         lazyFallbacksLoaded = true;
         if (!track.youtubeUrl) {
           const ytMatch = await searchYoutubeTrack(
             `${track.artist !== "Unknown Artist" ? track.artist : ""} ${track.title}`.trim(),
-            { expectedTitle: track.title, expectedArtist: track.artist }
+            { expectedTitle: track.title, expectedArtist: track.artist, signal: fallbackSignal }
           ).catch(() => null);
           if (ytMatch) {
             track = {
@@ -1259,8 +1317,10 @@ async function deliverMusicResolution(
             };
           }
         }
-        const extra = await resolveMultiProviderAudio(track, { rawQuery }).catch(() => null);
+        const extra = await resolveMultiProviderAudio(track, { rawQuery, signal: fallbackSignal }).catch(() => null);
         if (extra) {
+          if (extra.fallbackStream) fallbackStreams.push(extra.fallbackStream[Symbol.asyncIterator]());
+          else if (extra.pendingFallbacks) pendingSources.push(extra.pendingFallbacks);
           for (const item of [extra.primary, ...extra.fallbacks]) {
             if (!candidateQueue.some((c) => c.mp3Url === item.mp3Url)) {
               candidateQueue.push(item);
@@ -1269,17 +1329,7 @@ async function deliverMusicResolution(
         }
       }
 
-      if (!secondaryYoutubeLoaded && idx >= candidateQueue.length && track.youtubeUrl) {
-        secondaryYoutubeLoaded = true;
-        const secondaryHits = await fetchSecondaryYoutubeMp3(track.youtubeUrl, track.title).catch(
-          () => []
-        );
-        for (const item of secondaryHits) {
-          if (!candidateQueue.some((c) => c.mp3Url === item.mp3Url)) {
-            candidateQueue.push(item);
-          }
-        }
-      }
+
     }
   }
 
@@ -1318,6 +1368,11 @@ async function deliverMusicResolution(
   }
 
   return { ok: true };
+  } finally {
+    deliveryController.abort();
+    resolution.cancelPending?.();
+    for (const stream of fallbackStreams) void stream.return?.().catch(() => {});
+  }
 }
 
 async function runWithSearchStatus(
@@ -1461,6 +1516,7 @@ async function handleSpotifyArtistBulk(
             coverUrl: ref.coverUrl,
             identifiedBy: "spotify",
           };
+          const bulkDeadline = Date.now() + MUSIC_RESOLVE_DEADLINE_MS;
           const sourced = await sourceMp3ForTrack(track, {
             rawQuery: `${ref.artist} - ${ref.title}`,
           }).catch(() => null);
@@ -1469,6 +1525,7 @@ async function handleSpotifyArtistBulk(
           let telegramFileId: string | null = null;
           let sentDuration: number | undefined;
           if (sourced) {
+            try {
             const meta: MusicReplyMeta = {
               title: sourced.track.title,
               artist: sourced.track.artist,
@@ -1481,21 +1538,41 @@ async function handleSpotifyArtistBulk(
               () => ({}) as CoverAssets
             );
             const queue = [sourced.mp3, ...(sourced.fallbacks ?? [])].slice(0, 3);
-            for (const candidate of queue) {
+            const stream = sourced.fallbackStream?.[Symbol.asyncIterator]();
+            const budgetMs = Math.min(15_000, bulkDeadline - Date.now());
+            const budget = budgetMs <= 0 ? AbortSignal.abort() : AbortSignal.timeout(budgetMs);
+            let index = 0;
+            while (index < 3) {
+              if (index > 0 && budget.aborted) break;
+              if (index >= queue.length) {
+                if (!stream) break;
+                const next = await nextBeforeAbort(stream, budget);
+                if (next.done) break;
+                if (queue.some((item) => item.mp3Url === next.value.mp3Url)) continue;
+                queue.push(next.value);
+              }
+              const candidate = queue[index++];
               try {
+                if (isLikelyInstrumental(candidate.title || "") && !isLikelyInstrumental(sourced.track.title)) continue;
+                if (candidate.title && candidate.artist && sourced.track.artist !== "Unknown Artist" && !pickBestSpotifyTrack(
+                  [{ spotifyId: "audio", spotifyUrl: "", title: candidate.title, artist: candidate.artist }],
+                  { title: sourced.track.title, artist: sourced.track.artist }
+                )) continue;
                 const sent = await sendSingleAudioCandidate(ctx, candidate, meta, cover);
                 const fid = sent.audio?.file_id;
                 if (fid) {
                   telegramFileId = fid;
                   delivered = candidate;
                   sentDuration = sent.audio?.duration;
-                  // پیام فایل در چت ادمین می‌ماند فقط تا ذخیره روی تلگرام؛ بعد حذفش می‌کنیم
                   await ctx.api.deleteMessage(ctx.chat.id, sent.message_id).catch(() => {});
                   break;
                 }
               } catch {
                 // نامزد بعدی را امتحان می‌کنیم
               }
+            }
+            } finally {
+              sourced.cancelPending?.();
             }
           }
 

@@ -44,7 +44,8 @@ await writeFile(
     `export * from ${JSON.stringify(join(root, "lib/music/shazam"))};`,
     `export * from ${JSON.stringify(join(root, "lib/music/cache"))};`,
     `export * from ${JSON.stringify(join(root, "lib/music/pipeline"))};`,
-    `export { detectAudioContainerExt, hasValidAudioSignature, isBogusUpstreamPayload, fetchCoverBuffer, transcodeWebmToM4a, setHandlerFfmpegForTests, buildMusicCaptionHtml, detectId3v2TagSize, stripId3v2Tag, buildId3v2Tag, prepareAudioThumbnail, scaleCoverToJpeg, createId3RewrittenMp3Stream } from ${JSON.stringify(join(root, "lib/music/handler"))};`,
+    `export * from ${JSON.stringify(join(root, "lib/music/race"))};`,
+    `export { deliverMusicResolution, detectAudioContainerExt, hasValidAudioSignature, isBogusUpstreamPayload, fetchCoverBuffer, transcodeWebmToM4a, setHandlerFfmpegForTests, buildMusicCaptionHtml, detectId3v2TagSize, stripId3v2Tag, buildId3v2Tag, prepareAudioThumbnail, scaleCoverToJpeg, createId3RewrittenMp3Stream } from ${JSON.stringify(join(root, "lib/music/handler"))};`,
     `export { setDbForTests } from ${JSON.stringify(join(root, "lib/db"))};`,
     `export { setRedisForTests } from ${JSON.stringify(join(root, "lib/rateLimit"))};`,
     `export { Shazam } from "node-shazam";`,
@@ -676,10 +677,10 @@ await test("zero-config multi-provider: استخراج مستقیم MP3 از Sav
 
   const foreignRes = await m.resolveMusicFromText("Daft Punk Instant Crush", { bypassCache: true });
   assert.equal(foreignRes.kind, "sourced");
-  // ترتیب مرجع جدید: ساندکلاد مستقیم (رتبهٔ اول) قبل از کانورتور یوتیوب (SaveTube)
-  assert.equal(foreignRes.mp3.source, "soundcloud");
-  assert.equal(foreignRes.mp3.mp3Url, "https://cf-media.sndcdn.com/instant-crush-full.128.mp3");
-  assert.ok(Array.isArray(foreignRes.fallbacks));
+  // Faster validated source can win; the slower catalog hit remains a fallback.
+  const foreignAlternatives = await foreignRes.pendingFallbacks;
+  const foreignSources = [foreignRes.mp3, ...foreignRes.fallbacks, ...foreignAlternatives];
+  assert.ok(foreignSources.some((item) => item.source === "soundcloud" && item.mp3Url === "https://cf-media.sndcdn.com/instant-crush-full.128.mp3"));
 
   // 2) Persian rap/diaspora track missing on Persian WordPress sites -> resolves via SoundCloud!
   m.setPersianFetchForTests(async () => new Response("<html><body>یافت نشد</body></html>", { status: 200 }));
@@ -738,6 +739,7 @@ await test("zero-config multi-provider: استخراج مستقیم MP3 از Sav
   assert.equal(shayeaRes.kind, "sourced");
   assert.equal(shayeaRes.mp3.source, "soundcloud");
   assert.equal(shayeaRes.mp3.mp3Url, "https://cf-media.sndcdn.com/shayea-telo.mp3");
+  await shayeaRes.pendingFallbacks;
 
   m.setYoutubeSearchForTests(null);
   m.setPersianFetchForTests(null);
@@ -2701,6 +2703,281 @@ await test("spotify-first pipeline: متن «آهنگ + خواننده» از ا
   m.setYoutubeSearchForTests(null);
   m.setRedisForTests(undefined);
   m.setDbForTests(null);
+});
+
+await test("regression: independent title/artist, typo, partial title and instrumental", async () => {
+  const ref = (artist, title) => ({ spotifyId: title, spotifyUrl: "", artist, title });
+  const pick = (artist, title, candidates) => m.pickBestSpotifyTrack(candidates, {artist, title});
+  assert.equal(pick("Koorosh", "Ba Man Beraghs", [ref("Koorosh", "Befuckam")]), null);
+  assert.ok(pick("Koorosh", "Ba Man Beraghs", [ref("Koorosh, Saaren", "Ba Man Beraghs")]));
+  assert.equal(pick("Mohsen Chavoshi", "Saat Divari", [ref("Unknown Artist", "Unrelated")]), null);
+  assert.equal(pick("Leonard Cohen", "Hallelujah", [ref("Leonard Cohen", "Hallelujah Instrumental")]), null);
+  assert.ok(pick("Billie Eilish", "Lovley", [ref("Billie Eilish", "Lovely")]));
+  assert.ok(pick("Queen", "Rhapsody", [ref("Queen", "Bohemian Rhapsody")]));
+  assert.equal(pick("Billie Eilish", "Lovely", [ref("Billie Eilish", "Lovely Day")]), null);
+  assert.equal(m.normalizeMusicText("كـي\u200c  ي"), "کـی ی");
+});
+
+await test("regression: youtube rejects wrong title and instrumental even if official", async () => {
+  const video = (id, title, artist, song) => ({ id, title, duration: 240000, live: false, shorts: false, channel: { name: artist, verified: true }, music: [{artist, title: song}] });
+  try {
+    m.setYoutubeSearchForTests(async () => [video("bad", "Koorosh - Befuckam Official Audio", "Koorosh", "Befuckam")]);
+    assert.equal(await m.searchYoutubeTrack("Koorosh - Ba Man Beraghs"), null);
+    m.setYoutubeSearchForTests(async () => [video("bad", "Leonard Cohen - Hallelujah instrumental", "Leonard Cohen", "Hallelujah")]);
+    assert.equal(await m.searchYoutubeTrack("Leonard Cohen - Hallelujah"), null);
+  } finally { m.setYoutubeSearchForTests(null); }
+});
+
+await test("provider race: fast hit does not wait for a slower hit; late hit remains available", async () => {
+  const start = Date.now();
+  const fast = new Promise((resolve) => setTimeout(() => resolve("fast"), 10));
+  const slow = new Promise((resolve) => setTimeout(() => resolve("slow"), 500));
+  const result = await m.raceProviderResults([fast, slow], 1200);
+  assert.equal(result.first, "fast");
+  assert.ok(Date.now() - start < 400, "fast result waited for slow provider");
+  assert.deepEqual(await result.pending, ["slow"]);
+});
+
+await test("provider race: failures, deadline, and abort are bounded", async () => {
+  const never = new Promise(() => {});
+  const start = Date.now();
+  assert.equal(await m.raceProviderResults([Promise.reject(new Error("down")), never], 35), null);
+  assert.ok(Date.now() - start < 500);
+  const controller = new AbortController();
+  setTimeout(() => controller.abort(), 10);
+  assert.equal(await m.raceProviderResults([never], 5000, controller.signal), null);
+  const first = await m.raceProviderResults([Promise.resolve("ok"), never], 35);
+  assert.equal(first.first, "ok");
+  assert.deepEqual(await first.pending, []);
+});
+
+await test("provider race: short ranking grace does not discard delayed fallback", async () => {
+  const result = await m.raceProviderResults([
+    Promise.resolve({ score: 1 }),
+    new Promise((resolve) => setTimeout(() => resolve({ score: 2 }), 5)),
+    new Promise((resolve) => setTimeout(() => resolve({ score: 3 }), 65)),
+  ], 200, undefined, { graceMs: 20, rank: (x) => x.score });
+  assert.equal(result.first.score, 2);
+  assert.deepEqual((await result.pending).map((x) => x.score), [1, 3]);
+});
+
+await test("persian providers: a stalled site does not block a fast match and late match is retained", async () => {
+  const search = `<article><h2><a href="/kooh/">دانلود آهنگ محسن چاوشی کوه</a></h2></article>`;
+  const post = `<h1>محسن چاوشی - کوه</h1><a href="https://cdn.example.com/kooh-320.mp3">کیفیت 320</a>`;
+  try {
+    m.setPersianFetchForTests(async (url) => {
+      if (String(url).includes("musics-fa.com")) await new Promise((resolve) => setTimeout(resolve, 500));
+      return new Response(String(url).includes("?s=") ? search : post, { status: 200 });
+    });
+    const start = Date.now();
+    const result = await m.searchPersianMp3Results("محسن چاوشی کوه");
+    assert.ok(result?.first);
+    assert.ok(Date.now() - start < 400, "fast Persian site waited for slow site");
+    assert.ok((await result.pending).length >= 1);
+  } finally { m.setPersianFetchForTests(null); }
+});
+
+await test("provider race: wrong fast hit and thrown errors cannot beat a late valid hit", async () => {
+  const race = await m.raceProviderResults([
+    Promise.resolve({ title: "Befuckam" }),
+    Promise.reject(new Error("provider error")),
+    new Promise((resolve) => setTimeout(() => resolve({ title: "Ba Man Beraghs" }), 25)),
+  ], 200, undefined, { accept: (x) => x.title === "Ba Man Beraghs" });
+  assert.equal(race.first.title, "Ba Man Beraghs");
+  assert.deepEqual(await race.pending, []);
+});
+
+await test("provider race: cancellation during grace does not select stale result", async () => {
+  const controller = new AbortController();
+  const result = m.raceProviderResults([Promise.resolve("stale"), new Promise(() => {})], 500, controller.signal, { graceMs: 100 });
+  setTimeout(() => controller.abort(), 10);
+  assert.equal(await result, null);
+});
+
+await test("provider network: abort propagates to in-flight fetches", async () => {
+  const controller = new AbortController();
+  const observed = [];
+  try {
+    m.setProviderFetchForTests(async (_url, init) => {
+      observed.push(init.signal);
+      return await new Promise((resolve, reject) => {
+        if (init.signal.aborted) reject(new Error("aborted"));
+        else init.signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+      });
+    });
+    const track = { title: "Hallelujah", artist: "Leonard Cohen", isPersian: false, identifiedBy: "query", cacheKey: "test", youtubeUrl: "https://www.youtube.com/watch?v=dQw4w9WgXcQ" };
+    const pending = m.resolveMultiProviderAudio(track, { signal: controller.signal, skipCatalog: true });
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    controller.abort();
+    assert.equal(await pending, null);
+    assert.ok(observed.length > 0);
+    assert.ok(observed.every((signal) => signal.aborted));
+  } finally { m.setProviderFetchForTests(null); }
+});
+
+await test("persian race: wrong fast provider is rejected before correct slower provider", async () => {
+  try {
+    m.setPersianFetchForTests(async (url) => {
+      const u = String(url);
+      const correct = u.includes("musics-fa.com");
+      if (correct) await new Promise((resolve) => setTimeout(resolve, 30));
+      if (u.includes("?s=")) return new Response(`<article><h2><a href="/song/">دانلود آهنگ محسن چاوشی کوه</a></h2></article>`, { status: 200 });
+      return new Response(correct
+        ? `<h1>محسن چاوشی - کوه</h1><a href="https://dl.example.com/right.mp3">320</a>`
+        : `<h1>محسن چاوشی - نامرتبط</h1><a href="https://dl.example.com/wrong.mp3">320</a>`, { status: 200 });
+    });
+    const result = await m.searchPersianMp3Results("محسن چاوشی کوه", {
+      accept: (hit) => hit.title === "کوه" && hit.artist === "محسن چاوشی",
+    });
+    assert.ok(result?.first);
+    assert.equal(result.first.mp3Url, "https://dl.example.com/right.mp3");
+    assert.ok(!(await result.pending).some((hit) => hit.mp3Url.includes("wrong")));
+  } finally { m.setPersianFetchForTests(null); }
+});
+
+await test("source cancellation: completing delivery can abort remaining providers", async () => {
+  const observed = [];
+  try {
+    m.setCobaltFetchForTests(async () => new Response(JSON.stringify({ status: "redirect", url: "https://cdn.example.com/audio.mp3" }), { status: 200 }));
+    m.setProviderFetchForTests(async (_url, init) => {
+      observed.push(init.signal);
+      return await new Promise((resolve, reject) => {
+        if (init.signal.aborted) reject(new Error("aborted"));
+        else init.signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+      });
+    });
+    const track = { title: "Hallelujah", artist: "Leonard Cohen", isPersian: false, identifiedBy: "query", cacheKey: "test", youtubeUrl: "https://www.youtube.com/watch?v=dQw4w9WgXcQ" };
+    const result = await m.sourceMp3ForTrack(track, { preferPersian: false });
+    assert.equal(result?.mp3.source, "cobalt");
+    assert.ok(observed.length);
+    result.cancelPending();
+    assert.ok(observed.every((signal) => signal.aborted));
+    await result.pendingFallbacks;
+  } finally { m.setCobaltFetchForTests(null); m.setProviderFetchForTests(null); }
+});
+
+await test("fallback delivery: reject wrong audio, deliver fast fallback without waiting for stalled provider, abort rest", async () => {
+  const controller = new AbortController();
+  const primary = { source: "cobalt", mp3Url: "https://audio.example.com/primary.mp3" };
+  const wrong = { source: "persian", mp3Url: "https://audio.example.com/wrong.mp3", artist: "Koorosh", title: "Befuckam" };
+  const valid = { source: "persian", mp3Url: "https://audio.example.com/right.mp3", artist: "Koorosh, Saaren", title: "Ba Man Beraghs" };
+  const never = new Promise(() => {});
+  const race = await m.raceProviderResults([Promise.resolve(primary),
+    new Promise((resolve) => setTimeout(() => resolve(wrong), 10)),
+    new Promise((resolve) => setTimeout(() => resolve(valid), 35)), never], 1200, controller.signal);
+  const originalFetch = globalThis.fetch;
+  let fetchedWrong = false;
+  let fetchedValid = false;
+  try {
+    globalThis.fetch = async (input) => {
+      const url = String(input);
+      if (url.includes("wrong.mp3")) fetchedWrong = true;
+      if (url.includes("right.mp3")) { fetchedValid = true; return new Response(Buffer.from([0xff, 0xfb, 0x90, 0x64, 0, 0, 0, 0, 0, 0]), { status: 200, headers: { "content-type": "audio/mpeg" } }); }
+      return new Response("unavailable", { status: 503 });
+    };
+    const ctx = { chat: { id: 1 }, api: { deleteMessage: async () => {} }, reply: async () => ({ message_id: 10 }), replyWithAudio: async () => ({}) };
+    const started = Date.now();
+    const outcome = await m.deliverMusicResolution(ctx, { kind: "sourced", track: { title: "Ba Man Beraghs", artist: "Koorosh", cacheKey: "test", isPersian: true, identifiedBy: "query" }, mp3: primary, fallbackStream: race.stream, pendingFallbacks: race.pending, cancelPending: () => controller.abort() }, 1);
+    assert.equal(outcome.ok, true);
+    assert.ok(fetchedValid);
+    assert.equal(fetchedWrong, false);
+    assert.ok(Date.now() - started < 500, "delivery waited for the stalled provider");
+    assert.ok(controller.signal.aborted);
+  } finally { controller.abort(); globalThis.fetch = originalFetch; }
+});
+
+await test("fallback stream: multiple simultaneous results survive provider errors", async () => {
+  const controller = new AbortController();
+  const result = await m.raceProviderResults([Promise.resolve("main"), Promise.resolve("one"), Promise.reject(new Error("failed")), Promise.resolve("two"), new Promise(() => {})], 500, controller.signal);
+  const iterator = result.stream[Symbol.asyncIterator]();
+  const items = [(await iterator.next()).value, (await iterator.next()).value];
+  assert.deepEqual(new Set(items), new Set(["one", "two"]));
+  controller.abort();
+  assert.equal((await iterator.next()).done, true);
+});
+
+await test("fallback stream: slow result arrives before deadline; too-late result is discarded", async () => {
+  const result = await m.raceProviderResults([Promise.resolve("main"), new Promise((resolve) => setTimeout(() => resolve("slow"), 35)), new Promise((resolve) => setTimeout(() => resolve("too late"), 180))], 90);
+  const iterator = result.stream[Symbol.asyncIterator]();
+  assert.equal((await iterator.next()).value, "slow");
+  assert.equal((await iterator.next()).done, true);
+  assert.deepEqual(await result.pending, ["slow"]);
+});
+
+await test("fallback stream: nested streams are delivered without waiting for outer provider", async () => {
+  const controller = new AbortController();
+  const inner = await m.raceProviderResults([Promise.resolve("inner-main"), new Promise((resolve) => setTimeout(() => resolve("inner-fast"), 25)), new Promise(() => {})], 500, controller.signal);
+  const outer = await m.raceProviderResults([Promise.resolve({name: "first"}), new Promise(() => {})], 500, controller.signal);
+  const merged = m.mergeFallbackStreams(outer.stream, inner.stream, (branch) => ({ values: [branch.name] }));
+  const started = Date.now();
+  const iterator = merged[Symbol.asyncIterator]();
+  assert.equal((await iterator.next()).value, "inner-fast");
+  assert.ok(Date.now() - started < 300);
+  controller.abort();
+  assert.equal((await iterator.next()).done, true);
+});
+
+await test("source pipeline: nested fallback arrives before another provider times out", async () => {
+  try {
+    m.setCobaltFetchForTests(async () => new Response(JSON.stringify({status: "redirect", url: "https://cdn.example.com/primary.mp3"}), {status: 200}));
+    m.setProviderFetchForTests(async (url, init) => {
+      if (String(url).startsWith("https://pipedapi.kavin.rocks/streams/")) {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        return new Response(JSON.stringify({audioStreams: [{url: "https://cdn.example.com/fallback.m4a", mimeType: "audio/mp4", bitrate: 128000}]}), {status: 200});
+      }
+      return await new Promise((resolve, reject) => {
+        if (init.signal.aborted) reject(new Error("aborted"));
+        else init.signal.addEventListener("abort", () => reject(new Error("aborted")), {once: true});
+      });
+    });
+    const track = {title: "Hallelujah", artist: "Leonard Cohen", isPersian: false, identifiedBy: "query", cacheKey: "test", youtubeUrl: "https://www.youtube.com/watch?v=dQw4w9WgXcQ"};
+    const result = await m.sourceMp3ForTrack(track, {preferPersian: false});
+    assert.equal(result?.mp3.source, "cobalt");
+    const start = Date.now();
+    const item = await result.fallbackStream[Symbol.asyncIterator]().next();
+    assert.equal(item.value?.mp3Url, "https://cdn.example.com/fallback.m4a");
+    assert.ok(Date.now() - start < 500, "nested fallback waited for stalled provider");
+    result.cancelPending();
+    await result.pendingFallbacks;
+  } finally { m.setCobaltFetchForTests(null); m.setProviderFetchForTests(null); }
+});
+
+await test("fallback deadline: a stalled iterator cannot extend the fallback budget", async () => {
+  const controller = new AbortController();
+  const iterator = { next: () => new Promise(() => {}) };
+  const started = Date.now();
+  setTimeout(() => controller.abort(), 30);
+  const result = await m.nextBeforeAbort(iterator, controller.signal);
+  assert.equal(result.done, true);
+  assert.ok(Date.now() - started < 400);
+});
+
+await test("fallback stream: a failed nested branch does not block another ready branch", async () => {
+  async function* fail() { throw new Error("provider failed"); }
+  async function* outer() { yield {value: "second", stream: fail()}; }
+  async function* initial() { await new Promise((resolve) => setTimeout(resolve, 20)); yield "first-fallback"; }
+  const items = [];
+  for await (const item of m.mergeFallbackStreams(outer(), initial(), (branch) => ({values: [branch.value], stream: branch.stream}))) items.push(item);
+  assert.deepEqual(new Set(items), new Set(["second", "first-fallback"]));
+});
+
+await test("fallback delivery: the global deadline prevents a late fallback", async () => {
+  const oldFetch = globalThis.fetch;
+  const seen = [];
+  let aborted = false;
+  try {
+    globalThis.fetch = async (input) => { seen.push(String(input)); return new Response("unavailable", {status: 503}); };
+    const ctx = {chat: {id: 1}, api: {deleteMessage: async () => {}}, reply: async () => ({message_id: 10}), replyWithAudio: async () => ({})};
+    const outcome = await m.deliverMusicResolution(ctx, {
+      kind: "sourced", track: {title: "Lovely", artist: "Billie Eilish", cacheKey: "test", isPersian: false, identifiedBy: "query"},
+      mp3: {source: "cobalt", mp3Url: "https://audio.example.com/primary.mp3"},
+      fallbacks: [{source: "cobalt", mp3Url: "https://audio.example.com/fallback.mp3"}],
+      fallbackDeadlineAt: Date.now() - 1, cancelPending: () => { aborted = true; },
+    }, 1);
+    assert.equal(outcome.ok, false);
+    assert.equal(seen.some((url) => url.includes("fallback.mp3")), false);
+    assert.equal(aborted, true);
+  } finally { globalThis.fetch = oldFetch; }
 });
 
 

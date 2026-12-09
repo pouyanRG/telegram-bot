@@ -1,9 +1,10 @@
+import { mergeFallbackStreams, raceProviderResults } from "./race";
 import {
   lookupMusicByQueryAlias,
   lookupMusicCache,
 } from "./cache";
 import { fetchCobaltMp3, isCobaltConfiguredOrMocked } from "./cobalt";
-import { buildPersianSearchQueries, searchPersianMp3 } from "./persian";
+import { buildPersianSearchQueries, searchPersianMp3Results } from "./persian";
 import {
   enrichTrackMetadata,
   fetchYoutubeOembed,
@@ -44,6 +45,10 @@ export type MusicResolution =
       track: IdentifiedTrack;
       mp3: SourcedMp3;
       fallbacks?: SourcedMp3[];
+      pendingFallbacks?: Promise<SourcedMp3[]>;
+      fallbackStream?: AsyncIterable<SourcedMp3>;
+      cancelPending?: () => void;
+      fallbackDeadlineAt?: number;
       rawQuery?: string;
       /** شناسایی از LRCLIB آمده؛ ثبت alias برای کوئری شعری مجاز است (W-07) */
       allowLyricAlias?: boolean;
@@ -67,6 +72,13 @@ function matchesRequestedTrack(candidate: { artist?: string | null; title?: stri
   }], expected);
 }
 
+/** Stage timings contain no user query or URL. */
+async function timed<T>(stage: string, task: () => Promise<T>): Promise<T> {
+  const start = Date.now();
+  try { return await task(); }
+  finally { console.info(`music stage=${stage} duration_ms=${Date.now() - start}`); }
+}
+
 /** سقف زمانی کل فرآیند resolve (I-01)؛ با AbortController + race اعمال می‌شود */
 export const MUSIC_RESOLVE_DEADLINE_MS = 28_000;
 
@@ -79,6 +91,7 @@ function withDeadline<T>(
   let timer: ReturnType<typeof setTimeout> | undefined;
   const deadlinePromise = new Promise<T>((resolve) => {
     timer = setTimeout(() => {
+      console.warn(`music stage=resolve deadline_ms=${deadlineMs} timeout=true`);
       controller.abort();
       resolve(fallback());
     }, deadlineMs);
@@ -160,125 +173,74 @@ function startMetadataEnrichment(
 
 export async function sourceMp3ForTrack(
   track: IdentifiedTrack,
-  options: {
-    rawQuery?: string;
-    preferPersian?: boolean;
-    instrumental?: boolean;
-    signal?: AbortSignal;
-  }
-): Promise<{ mp3: SourcedMp3; fallbacks?: SourcedMp3[]; track: IdentifiedTrack } | null> {
+  options: { rawQuery?: string; preferPersian?: boolean; instrumental?: boolean; signal?: AbortSignal }
+): Promise<{ mp3: SourcedMp3; fallbacks?: SourcedMp3[]; pendingFallbacks?: Promise<SourcedMp3[]>; fallbackStream?: AsyncIterable<SourcedMp3>; cancelPending?: () => void; track: IdentifiedTrack } | null> {
   const { rawQuery, instrumental = false } = options;
-  const preferPersian =
-    options.preferPersian ??
+  const controller = new AbortController();
+  const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15_000), ...(options.signal ? [options.signal] : [])]);
+  const preferPersian = options.preferPersian ??
     (track.isPersian || isLikelyPersianTrack(track.artist, track.title, rawQuery));
+  type Candidate = { mp3: SourcedMp3; track: IdentifiedTrack; pending?: Promise<SourcedMp3[]>; stream?: AsyncIterable<SourcedMp3>; fallbacks?: SourcedMp3[] };
+  const tasks: Promise<Candidate | null>[] = [];
 
-  let resolvedTrack = track;
-
-  // گام ۱ (ترتیب مرجع): کاتالوگ مستقیم ساندکلاد/جیوساون — موازی با جستجوی یوتیوب.
-  // اگر youtubeUrl نداریم هر دو هم‌زمان اجرا می‌شوند و هیت کاتالوگ برنده است؛
-  // اگر youtubeUrl داریم، resolveMultiProviderAudio خودش ساندکلاد را اول می‌آورد.
-  if (!resolvedTrack.youtubeUrl) {
-    const ytQuery =
-      cleanTrackQuery(track.artist, track.title) ||
-      `${track.artist !== "Unknown Artist" ? track.artist : ""} ${track.title}`.trim();
-    const [catalogHit, ytTrack] = await Promise.all([
-      resolveDirectCatalogAudio(track, rawQuery).catch(() => null),
-      ytQuery
-        ? searchYoutubeTrack(ytQuery, {
-            signal: options.signal,
-            expectedTitle: track.title,
-            expectedArtist: track.artist,
-          }).catch(() => null)
-        : Promise.resolve(null),
-    ]);
-    if (catalogHit) {
-      return {
-        mp3: catalogHit.primary,
-        fallbacks: catalogHit.fallbacks,
-        track: {
-          ...track,
-          durationSec: track.durationSec ?? catalogHit.primary.durationSec,
-          coverUrl: track.coverUrl ?? catalogHit.primary.coverUrl,
-          coverThumbUrl: track.coverThumbUrl ?? catalogHit.primary.coverThumbUrl,
-          releaseDate: track.releaseDate ?? catalogHit.primary.releaseDate,
-        },
-      };
-    }
-    if (ytTrack) {
-      resolvedTrack = {
-        ...track,
-        youtubeId: ytTrack.youtubeId,
-        youtubeUrl: ytTrack.youtubeUrl,
-        durationSec: track.durationSec ?? ytTrack.durationSec,
-        coverUrl: track.coverUrl ?? ytTrack.coverUrl,
-      };
-    }
+  // The catalog, YouTube route, and Persian sites do not block each other.
+  if (!track.youtubeUrl) {
+    tasks.push(timed("audio_catalog", async () => {
+      const hit = await resolveDirectCatalogAudio(track, rawQuery, signal);
+      return hit ? { mp3: hit.primary, track, fallbacks: hit.fallbacks, pending: hit.pendingFallbacks, stream: hit.fallbackStream } : null;
+    }).catch(() => null));
   }
-
-  // گام ۲: Cobalt اختصاصی (وقتی COBALT_API_URL / COBALT_API_KEY تنظیم شده یا موک تست)
-  if (resolvedTrack.youtubeUrl && isCobaltConfiguredOrMocked()) {
-    const cobaltHit = await fetchCobaltMp3(resolvedTrack.youtubeUrl);
-    if (cobaltHit) {
-      return {
-        mp3: cobaltHit,
-        track: {
-          ...resolvedTrack,
-          durationSec: resolvedTrack.durationSec ?? cobaltHit.durationSec,
-          coverUrl: resolvedTrack.coverUrl ?? cobaltHit.coverUrl,
-          coverThumbUrl: resolvedTrack.coverThumbUrl ?? cobaltHit.coverThumbUrl,
-          releaseDate: resolvedTrack.releaseDate ?? cobaltHit.releaseDate,
-        },
-      };
+  tasks.push(timed("audio_youtube_route", async () => {
+    let resolvedTrack = track;
+    if (!resolvedTrack.youtubeUrl) {
+      const query = cleanTrackQuery(track.artist, track.title);
+      const yt = query ? await timed("audio_youtube_search", () => searchYoutubeTrack(query, {
+        signal, expectedTitle: track.title, expectedArtist: track.artist,
+      })).catch(() => null) : null;
+      if (!yt?.youtubeUrl) return null;
+      resolvedTrack = { ...track, youtubeId: yt.youtubeId, youtubeUrl: yt.youtubeUrl,
+        durationSec: track.durationSec ?? yt.durationSec, coverUrl: track.coverUrl ?? yt.coverUrl };
     }
-  }
-
-  // گام ۳: موتور چندمنبعی با مسابقهٔ سرعت (ساندکلاد/جیوساون اول، بعد کانورتورهای یوتیوب)
-  const multiHit = await resolveMultiProviderAudio(resolvedTrack, {
-    rawQuery,
-    instrumental,
-  });
-  if (multiHit) {
-    return {
-      mp3: multiHit.primary,
-      fallbacks: multiHit.fallbacks,
-      track: {
-        ...resolvedTrack,
-        durationSec: resolvedTrack.durationSec ?? multiHit.primary.durationSec,
-        coverUrl: resolvedTrack.coverUrl ?? multiHit.primary.coverUrl,
-        coverThumbUrl: resolvedTrack.coverThumbUrl ?? multiHit.primary.coverThumbUrl,
-        releaseDate: resolvedTrack.releaseDate ?? multiHit.primary.releaseDate,
-      },
-    };
-  }
-
-  // گام ۴ (آخرین مرجع): سایت‌های ایرانی با MP3 مستقیم 320kbps
+    const youtubeUrl = resolvedTrack.youtubeUrl!;
+    const branches: Promise<import("./providers").ProviderAudioResult | null>[] = [
+      timed("audio_multi", () => resolveMultiProviderAudio(resolvedTrack, {
+        rawQuery, instrumental, signal, skipCatalog: !track.youtubeUrl,
+      })).catch(() => null),
+    ];
+    if (isCobaltConfiguredOrMocked()) {
+      branches.push(timed("audio_cobalt", async () => {
+        const hit = await fetchCobaltMp3(youtubeUrl, signal).catch(() => null);
+        return hit ? { primary: hit, fallbacks: [] } : null;
+      }));
+    }
+    const result = await raceProviderResults(branches, 12_000, signal);
+    if (!result) return null;
+    return { mp3: result.first.primary, track: resolvedTrack, fallbacks: result.first.fallbacks,
+      stream: mergeFallbackStreams(result.stream, result.first.fallbackStream, (hit) => ({ values: [hit.primary, ...hit.fallbacks], stream: hit.fallbackStream })),
+      pending: Promise.all([result.first.pendingFallbacks ?? Promise.resolve([]), result.pending]).then(async ([nested, rest]) => [
+        ...nested, ...(await Promise.all(rest.map(async (hit) => [hit.primary, ...hit.fallbacks, ...(await hit.pendingFallbacks ?? [])]))).flat(),
+      ]) };
+  }).catch(() => null));
   if (preferPersian && !instrumental) {
-    const persianQueries = buildPersianSearchQueries({
-      artist: track.artist,
-      title: track.title,
-      rawQuery,
-    });
-
-    if (persianQueries.length > 0) {
-      const persianHit = await searchPersianMp3(persianQueries);
-      if (persianHit && matchesRequestedTrack(persianHit, { artist: track.artist, title: track.title })) {
-        return {
-          mp3: persianHit,
-          track: {
-            ...track,
-            isPersian: true,
-            title: track.title,
-            artist: track.artist,
-            coverUrl: track.coverUrl || persianHit.coverUrl,
-            coverThumbUrl: track.coverThumbUrl ?? persianHit.coverThumbUrl,
-            releaseDate: track.releaseDate ?? persianHit.releaseDate,
-          },
-        };
-      }
-    }
+    const queries = buildPersianSearchQueries({ artist: track.artist, title: track.title, rawQuery });
+    if (queries.length) tasks.push(timed("audio_persian", async () => {
+      const result = await searchPersianMp3Results(queries, { signal,
+        accept: (hit) => matchesRequestedTrack(hit, { artist: track.artist, title: track.title }) });
+      return result ? { mp3: result.first, track: { ...track, isPersian: true }, pending: result.pending, stream: result.stream } : null;
+    }).catch(() => null));
   }
-
-  return null;
+  const result = await raceProviderResults(tasks, 15_000, signal);
+  if (!result) { controller.abort(); return null; }
+  const chosen = result.first;
+  const pendingFallbacks = Promise.all([chosen.pending ?? Promise.resolve([]), result.pending]).then(async ([nested, rest]) => [
+    ...nested, ...(await Promise.all(rest.map(async (hit) => [hit.mp3, ...(hit.fallbacks ?? []), ...(await hit.pending ?? [])]))).flat(),
+  ]);
+  const fallbackStream = mergeFallbackStreams(result.stream, chosen.stream, (hit) => ({ values: [hit.mp3, ...(hit.fallbacks ?? [])], stream: hit.stream }));
+  return { mp3: chosen.mp3, fallbacks: chosen.fallbacks, pendingFallbacks, fallbackStream, cancelPending: () => controller.abort(),
+    track: { ...chosen.track, durationSec: chosen.track.durationSec ?? chosen.mp3.durationSec,
+      coverUrl: chosen.track.coverUrl ?? chosen.mp3.coverUrl,
+      coverThumbUrl: chosen.track.coverThumbUrl ?? chosen.mp3.coverThumbUrl,
+      releaseDate: chosen.track.releaseDate ?? chosen.mp3.releaseDate } };
 }
 
 async function resolveMusicFromLink(
@@ -362,6 +324,9 @@ async function resolveMusicFromLink(
       track: applyMetadataEnrichment(sourced.track, await settleEnrichmentBriefly(enrichPromise)),
       mp3: sourced.mp3,
       fallbacks: sourced.fallbacks,
+      pendingFallbacks: sourced.pendingFallbacks,
+      fallbackStream: sourced.fallbackStream,
+      cancelPending: sourced.cancelPending,
       rawQuery: link.url,
     };
   }
@@ -434,6 +399,9 @@ async function resolveMusicFromLink(
       track: applyMetadataEnrichment(sourced.track, await settleEnrichmentBriefly(enrichPromise)),
       mp3: sourced.mp3,
       fallbacks: sourced.fallbacks,
+      pendingFallbacks: sourced.pendingFallbacks,
+      fallbackStream: sourced.fallbackStream,
+      cancelPending: sourced.cancelPending,
       rawQuery: link.url,
     };
   }
@@ -494,6 +462,9 @@ async function resolveMusicFromLink(
     track: applyMetadataEnrichment(sourced.track, await settleEnrichmentBriefly(scEnrichPromise)),
     mp3: sourced.mp3,
     fallbacks: sourced.fallbacks,
+    pendingFallbacks: sourced.pendingFallbacks,
+    fallbackStream: sourced.fallbackStream,
+    cancelPending: sourced.cancelPending,
     rawQuery: cacheAlias,
   };
 }
@@ -502,11 +473,14 @@ export async function resolveMusicFromText(
   rawQuery: string,
   options?: { bypassCache?: boolean; deadlineMs?: number }
 ): Promise<MusicResolution> {
-  return withDeadline(
-    (signal) => resolveMusicFromTextInternal(rawQuery, options, signal),
-    options?.deadlineMs ?? MUSIC_RESOLVE_DEADLINE_MS,
+  const deadlineMs = options?.deadlineMs ?? MUSIC_RESOLVE_DEADLINE_MS;
+  const deadlineAt = Date.now() + deadlineMs;
+  const result = await withDeadline(
+    (signal) => timed("resolve_text", () => resolveMusicFromTextInternal(rawQuery, options, signal)),
+    deadlineMs,
     () => ({ kind: "not-found", reason: "timeout" }) as MusicResolution
   );
+  return result.kind === "sourced" ? { ...result, fallbackDeadlineAt: deadlineAt } : result;
 }
 
 async function resolveMusicFromTextInternal(
@@ -586,6 +560,9 @@ async function resolveMusicFromTextInternal(
           track: applyMetadataEnrichment(sourced.track, await settleEnrichmentBriefly(enrichPromise)),
           mp3: sourced.mp3,
           fallbacks: sourced.fallbacks,
+          pendingFallbacks: sourced.pendingFallbacks,
+          fallbackStream: sourced.fallbackStream,
+          cancelPending: sourced.cancelPending,
           rawQuery: query,
           allowLyricAlias: true,
         };
@@ -599,7 +576,7 @@ async function resolveMusicFromTextInternal(
   // عنوان و خوانندهٔ دقیق از اسپاتیفای می‌آید تا آهنگ اشتباهِ هم‌خواننده انتخاب نشود.
   if (!lyrics) {
     const spExpected = expectedRequest || { rawQuery: query };
-    const spCandidates = await searchSpotifyTracks(query).catch(() => []);
+    const spCandidates = await timed("search_spotify", () => searchSpotifyTracks(query)).catch(() => []);
     let spBest = pickBestSpotifyTrack(spCandidates, spExpected);
     const artistAlias = requested ? resolveLatinArtistAlias(requested.artist) : resolveLatinArtistAlias(query);
     if (!spBest && artistAlias) {
@@ -644,72 +621,65 @@ async function resolveMusicFromTextInternal(
           ),
           mp3: sourced.mp3,
           fallbacks: sourced.fallbacks,
+          pendingFallbacks: sourced.pendingFallbacks,
+          fallbackStream: sourced.fallbackStream,
+          cancelPending: sourced.cancelPending,
           rawQuery: query,
         };
       }
-      return { kind: "not-found", reason: "mp3_not_found", track: spTrack };
+      // A catalog identification does not make the other search providers redundant.
     }
   }
 
   // Step 1: Identify canonical track via youtube-sr (با آستانهٔ اطمینان؛ نتیجهٔ ضعیف null است)
-  const track = await searchYoutubeTrack(query, { signal, expectedTitle: requested?.title, expectedArtist: expectedRequest?.artist });
+  const track = await timed("search_youtube", () => searchYoutubeTrack(query, { signal, expectedTitle: requested?.title, expectedArtist: expectedRequest?.artist })).catch(() => null);
 
   // Fallback when youtube-sr returns nothing (e.g. niche track or YouTube rate-limit)
   if (!track) {
-    // ترتیب مرجع: کاتالوگ ساندکلاد/جیوساون قبل از سایت‌های ایرانی
-    const catalogHit = await searchDirectCatalogFallback(query);
-    if (catalogHit && (!expectedRequest || matchesRequestedTrack(catalogHit.track, expectedRequest))) {
-      if (!bypassCache) {
-        const cached = await lookupMusicCache({
-          cacheKey: catalogHit.track.cacheKey,
-          rawQuery: query,
-        });
-        if (cached) return { kind: "cache-hit", entry: cached, rawQuery: query };
-      }
-      const catalogEnrichment = await settleEnrichmentBriefly(
-        startMetadataEnrichment(catalogHit.track, query)
-      );
-      return {
-        kind: "sourced",
-        track: applyMetadataEnrichment(catalogHit.track, catalogEnrichment),
-        mp3: catalogHit.mp3,
-        fallbacks: catalogHit.fallbacks,
-        rawQuery: query,
-      };
-    }
-
-    // جستجوی مستقیم فارسی فقط وقتی کاتالوگ و یوتیوب نتیجه ندادند (آخرین مرجع)
+    const directController = new AbortController();
+    const directSignal = AbortSignal.any([directController.signal, AbortSignal.timeout(15_000), ...(signal ? [signal] : [])]);
+    type DirectHit = { track: IdentifiedTrack; mp3: SourcedMp3; fallbacks?: SourcedMp3[]; pendingFallbacks?: Promise<SourcedMp3[]>; fallbackStream?: AsyncIterable<SourcedMp3> };
+    const directTasks: Promise<DirectHit | null>[] = [
+      timed("search_catalog", async () => {
+        const hit = await searchDirectCatalogFallback(query, directSignal);
+        if (!hit) return null;
+        const valid = expectedRequest ? matchesRequestedTrack(hit.track, expectedRequest)
+          : !!pickBestSpotifyTrack([{ spotifyId: "catalog", spotifyUrl: "", artist: hit.track.artist, title: hit.track.title }], { rawQuery: query });
+        return valid ? hit : null;
+      }).catch(() => null),
+    ];
     if (persianQuery && !instrumental) {
-      const directPersian = await searchPersianMp3(query);
-      if (directPersian && (!expectedRequest || matchesRequestedTrack(directPersian, expectedRequest))) {
-        const artist = directPersian.artist || "Unknown Artist";
-        const title = directPersian.title || query;
-        const directTrack: IdentifiedTrack = {
-          title,
-          artist,
-          cacheKey: buildTrackCacheKey(artist, title),
-          isPersian: true,
-          coverUrl: directPersian.coverUrl,
-          identifiedBy: "query",
-        };
-
-        if (!bypassCache) {
-          const cached = await lookupMusicCache({ cacheKey: directTrack.cacheKey, rawQuery: query });
-          if (cached) return { kind: "cache-hit", entry: cached, rawQuery: query };
-        }
-
-        const directEnrichment = await settleEnrichmentBriefly(
-          startMetadataEnrichment(directTrack, query)
-        );
-        return {
-          kind: "sourced",
-          track: applyMetadataEnrichment(directTrack, directEnrichment),
-          mp3: directPersian,
-          rawQuery: query,
-        };
+      directTasks.push(timed("search_persian", async () => {
+        const result = await searchPersianMp3Results(query, { signal: directSignal, accept: (candidate) => {
+          if (!candidate.artist || candidate.artist === "Unknown Artist" || !candidate.title) return false;
+          return expectedRequest ? matchesRequestedTrack(candidate, expectedRequest)
+            : !!pickBestSpotifyTrack([{ spotifyId: "persian", spotifyUrl: "", artist: candidate.artist, title: candidate.title }], { rawQuery: query });
+        } });
+        const hit = result?.first;
+        if (!hit?.title || !hit.artist) return null;
+        return { mp3: hit, pendingFallbacks: result?.pending, fallbackStream: result?.stream, track: { title: hit.title, artist: hit.artist,
+          cacheKey: buildTrackCacheKey(hit.artist, hit.title), isPersian: true,
+          coverUrl: hit.coverUrl, identifiedBy: "query" as const } };
+      }).catch(() => null));
+    }
+    const direct = await raceProviderResults(directTasks, 15_000, directSignal);
+    if (direct) {
+      const hit = direct.first;
+      if (!bypassCache) {
+        const cached = await lookupMusicCache({ cacheKey: hit.track.cacheKey, rawQuery: query });
+        if (cached) { directController.abort(); return { kind: "cache-hit", entry: cached, rawQuery: query }; }
       }
+      const enrichment = await settleEnrichmentBriefly(startMetadataEnrichment(hit.track, query));
+      const pendingFallbacks = Promise.all([hit.pendingFallbacks ?? Promise.resolve([]), direct.pending]).then(async ([nested, rest]) => [
+        ...nested, ...(await Promise.all(rest.filter((item) => matchesRequestedTrack(item.track, hit.track)).map(async (item) => [item.mp3, ...(item.fallbacks ?? []), ...(await item.pendingFallbacks ?? [])]))).flat(),
+      ]);
+      const fallbackStream = mergeFallbackStreams(direct.stream, hit.fallbackStream, (item) =>
+        matchesRequestedTrack(item.track, hit.track) ? { values: [item.mp3, ...(item.fallbacks ?? [])], stream: item.fallbackStream } : null);
+      return { kind: "sourced", track: applyMetadataEnrichment(hit.track, enrichment), mp3: hit.mp3,
+        fallbacks: hit.fallbacks, pendingFallbacks, fallbackStream, cancelPending: () => directController.abort(), rawQuery: query };
     }
 
+    directController.abort();
     return { kind: "not-found", reason: "track_not_found" };
   }
 
@@ -753,7 +723,7 @@ async function resolveMusicFromTextInternal(
     sourced.track = { ...sourced.track, cacheKey: refinedKey };
     if (!bypassCache) {
       const refinedHit = await lookupMusicCache({ cacheKey: refinedKey, rawQuery: query });
-      if (refinedHit) return { kind: "cache-hit", entry: refinedHit, rawQuery: query };
+      if (refinedHit) { sourced.cancelPending?.(); return { kind: "cache-hit", entry: refinedHit, rawQuery: query }; }
     }
   }
 
@@ -762,6 +732,9 @@ async function resolveMusicFromTextInternal(
     track: sourced.track,
     mp3: sourced.mp3,
     fallbacks: sourced.fallbacks,
+    pendingFallbacks: sourced.pendingFallbacks,
+    fallbackStream: sourced.fallbackStream,
+    cancelPending: sourced.cancelPending,
     rawQuery: query,
   };
 }
@@ -770,11 +743,13 @@ export async function resolveMusicFromMedia(
   mediaBuffer: Buffer,
   options?: { durationSec?: number; filenameHint?: string; bypassCache?: boolean }
 ): Promise<MusicResolution> {
-  return withDeadline(
+  const deadlineAt = Date.now() + MUSIC_RESOLVE_DEADLINE_MS;
+  const result = await withDeadline(
     (signal) => resolveMusicFromMediaInternal(mediaBuffer, options, signal),
     MUSIC_RESOLVE_DEADLINE_MS,
     () => ({ kind: "not-found", reason: "timeout" }) as MusicResolution
   );
+  return result.kind === "sourced" ? { ...result, fallbackDeadlineAt: deadlineAt } : result;
 }
 
 async function resolveMusicFromMediaInternal(
@@ -849,5 +824,8 @@ async function resolveMusicFromMediaInternal(
     track: applyMetadataEnrichment(sourced.track, await settleEnrichmentBriefly(enrichPromise)),
     mp3: sourced.mp3,
     fallbacks: sourced.fallbacks,
+    pendingFallbacks: sourced.pendingFallbacks,
+    fallbackStream: sourced.fallbackStream,
+    cancelPending: sourced.cancelPending,
   };
 }
