@@ -1,5 +1,10 @@
 // پیامی که عیناً به کاربر نشان داده می‌شود (متن امن و کنترل‌شده)
-export class UserError extends Error {}
+export class UserError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "UserError";
+  }
+}
 
 export function isUniqueViolation(e: unknown) {
   const x = e as { code?: string; cause?: { code?: string } };

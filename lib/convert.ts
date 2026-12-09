@@ -52,23 +52,6 @@ async function fileSize(path: string) {
   return (await stat(path)).size;
 }
 
-function videoNoteArgs(inputPath: string, outputPath: string, durationLimit = 60) {
-  return [
-    "-i", inputPath,
-    "-t", String(durationLimit),
-    "-vf", "scale=640:640:force_original_aspect_ratio=increase,crop=640:640,setsar=1,fps=30",
-    "-an",
-    "-c:v", "libx264",
-    "-preset", "veryfast",
-    "-crf", "20",
-    "-pix_fmt", "yuv420p",
-    "-movflags", "+faststart",
-    "-threads", "1",
-    "-f", "mp4",
-    outputPath,
-  ];
-}
-
 async function createPhotoSticker(inputPath: string, outputPath: string) {
   for (const quality of [78, 65, 52, 40, 28, 18]) {
     await runFfmpeg([
@@ -146,7 +129,10 @@ export async function convertMedia(
       outputPath,
     ]);
   } else if (kind === "video-note") {
-    await runFfmpeg(videoNoteArgs(inputPath, outputPath));
+    // مسیر ویدیو مسیج در lib/videoNote.ts است (صدا، چرخش، بودجهٔ زمانی، سقف حجم).
+    // این تابع فقط برای تبدیل‌های دیگر است؛ اگر روزی کسی مسیر قدیمی را برگرداند،
+    // این خطا مانع از خروجی بدون صدا می‌شود.
+    throw new Error("video-note conversion is handled by lib/videoNote.ts");
   } else if (kind === "video-voice") {
     await runFfmpeg([
       "-i", inputPath,

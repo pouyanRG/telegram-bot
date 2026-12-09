@@ -1,8 +1,11 @@
 import type { Api } from "grammy";
 import { UserError } from "./errors";
 
+/** تنها بخشی از Api که برای دانلود لازم است (امکان تست بدون تلگرام) */
+export type FileApi = Pick<Api, "getFile">;
+
 export async function downloadTelegramFile(
-  api: Api,
+  api: FileApi,
   fileId: string,
   maxBytes: number,
   timeoutMs = 10_000,

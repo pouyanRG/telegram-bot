@@ -164,6 +164,29 @@ export const processedUpdates = pgTable(
   })
 );
 
+// لاک و تاریخچهٔ کارهای تبدیل رسانه (ضد تکرار وبهوک + پایش)
+export const mediaJobs = pgTable(
+  "media_jobs",
+  {
+    id: serial("id").primaryKey(),
+    userId: bigint("user_id", { mode: "number" }).notNull(),
+    chatId: bigint("chat_id", { mode: "number" }).notNull(),
+    messageId: integer("message_id").notNull(),
+    kind: text("kind").notNull(),
+    status: text("status").default("processing").notNull(),
+    durationMs: integer("duration_ms"),
+    createdAt: ts("created_at").defaultNow().notNull(),
+    finishedAt: ts("finished_at"),
+    // قفل را در این لحظه باید رهاشده فرض کرد (تابع قطع شده باشد)
+    expiresAt: ts("expires_at").notNull(),
+  },
+  (t) => ({
+    // هر پیام فقط یک بار پردازش می‌شود
+    uniqMsg: uniqueIndex("media_jobs_chat_msg_uq").on(t.chatId, t.messageId),
+    byStatus: index("media_jobs_status_idx").on(t.status, t.expiresAt),
+  })
+);
+
 // کش فایل‌های صوتی تلگرام (file_id) برای ارسال زیر نیم‌ثانیه در درخواست‌های بعدی
 export const musicCache = pgTable(
   "music_cache",

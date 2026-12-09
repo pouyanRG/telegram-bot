@@ -20,6 +20,16 @@ import {
   MAX_STICKER_BYTES,
   type ConversionKind,
 } from "./convert";
+import { MediaStatus } from "./mediaStatus";
+import {
+  claimMediaJob,
+  GENERIC_FAILURE,
+  releaseMediaJob,
+  runVideoNotePipeline,
+  STATUS,
+} from "./videoNotePipeline";
+import { logMediaTiming } from "./mediaTiming";
+import { VIDEO_NOTE } from "./videoNote";
 
 const MAX_INPUT_BYTES = 20 * 1024 * 1024;
 const CONVERSION_TTL_MS = 10 * 60 * 1000;
@@ -179,9 +189,7 @@ function outputName(kind: ConversionKind) {
 
 async function deliver(ctx: Context, path: string, kind: ConversionKind) {
   const file = new InputFile(path, outputName(kind));
-  if (kind === "video-note") {
-    await ctx.replyWithVideoNote(file, { length: 640 });
-  } else if (kind === "video-voice") {
+  if (kind === "video-voice") {
     await ctx.replyWithVoice(file);
   } else if (kind === "video-animation" || kind === "photo-animation" || kind === "sticker-animation") {
     await ctx.replyWithAnimation(file);
@@ -323,6 +331,112 @@ async function processConversion(ctx: Context, state: ConversionState) {
   }
 }
 
+type VideoNoteRequest = {
+  fileId: string;
+  chatId: number;
+  messageId: number;
+  userId: number;
+  /** پیام ویدیوی کاربر؛ پیام وضعیت به همان پاسخ می‌دهد */
+  replyToMessageId?: number;
+};
+
+/**
+ * مسیر ویدیو مسیج:
+ * - یک پیام وضعیت ساخته می‌شود و همهٔ مراحل همان را ویرایش می‌کنند
+ * - پردازش با بودجهٔ زمانی مشخص انجام می‌شود (نه با timeout سرگردان)
+ * - قفل پایدار ضدتکرار روی همان پیام
+ */
+async function processVideoNote(ctx: Context, request: VideoNoteRequest) {
+  const startedAt = Date.now();
+  const status = new MediaStatus(
+    {
+      send: async (text) => {
+        const message = await ctx.reply(
+          text,
+          request.replyToMessageId
+            ? { reply_parameters: { message_id: request.replyToMessageId, allow_sending_without_reply: true } }
+            : undefined
+        );
+        return message.message_id;
+      },
+      edit: async (messageId, text) => {
+        // از chatId درخواست استفاده می‌کنیم، نه ctx.chat که ممکن است بازنشانی شده باشد
+        await ctx.api.editMessageText(request.chatId, messageId, text);
+      },
+    },
+    STATUS.received()
+  );
+
+  // قفل اصل کار؛ وبهوک تکراری نباید دو بار تبدیل کند
+  const claimed = await claimMediaJob({
+    chatId: request.chatId,
+    messageId: request.messageId,
+    userId: request.userId,
+    kind: "video-note",
+  });
+  if (!claimed) {
+    await ctx.reply("⏳ همین فایل همین حالا در حال پردازشه؛ لطفاً صبر کن.");
+    return;
+  }
+
+  await status.start();
+  let succeeded = false;
+  try {
+    const result = await runVideoNotePipeline(
+      {
+        fileId: request.fileId,
+        chatId: request.chatId,
+        messageId: request.messageId,
+        userId: request.userId,
+      },
+      {
+        api: ctx.api,
+        status: {
+          update: (text) => status.update(text),
+          finish: (text) => status.finish(text),
+        },
+        onRetry: (attempt) => status.update(STATUS.retrying(attempt)),
+        send: async ({ filePath, thumbnail, lengthSec }) => {
+          // منوی اصلی روی همان پیام ویدیو مسیج می‌نشیند تا پیام اضافه‌ای لازم نباشد
+          await ctx.replyWithVideoNote(new InputFile(filePath, "video-note.mp4"), {
+            length: VIDEO_NOTE.size,
+            duration: lengthSec,
+            thumbnail: thumbnail ? new InputFile(thumbnail, "thumb.jpg") : undefined,
+            reply_markup: mainMenu(),
+          });
+        },
+      }
+    );
+
+    logMediaTiming({ kind: "video-note", ok: result.ok, totalMs: Date.now() - startedAt, ...result.timing, bytes: result.ok ? result.bytes : undefined, reason: result.ok ? undefined : result.reason });
+    if (!result.ok) {
+      if (result.reason === "user" || result.reason === "budget" || result.reason === "telegram") {
+        // پیام‌ها امن و کنترل‌شده‌اند (UserError / متن مخصوص Bot API)
+        await status.finish(result.message);
+        return;
+      }
+      console.error("video note conversion failed:", result.message, result.reason);
+      await logOperationalError("media.video_note", new Error(result.message));
+      await status.finish(GENERIC_FAILURE);
+      return;
+    }
+
+    succeeded = true;
+    await status.finish(STATUS.done(result.bytes));
+  } catch (error) {
+    console.error("video note handler error:", error instanceof Error ? error.message : "unknown");
+    await logOperationalError("media.video_note", error);
+    await status.finish(GENERIC_FAILURE);
+  } finally {
+    await releaseMediaJob({
+      chatId: request.chatId,
+      messageId: request.messageId,
+      status: succeeded ? "done" : "failed",
+      durationMs: Date.now() - startedAt,
+    });
+  }
+}
+
 function userFacingError(error: unknown) {
   if (error instanceof UserError) return error.message;
   if (error instanceof GrammyError) {
@@ -456,22 +570,44 @@ export function registerMediaConvert(bot: Bot) {
 
   bot.callbackQuery(/^c:(\w+)$/, async (ctx) => {
     const token = ctx.match[1];
-    const preview = await getConversion(token, ctx.from.id);
+    const userId = ctx.from.id;
+    // پیام دکمه‌ها را قبل از هر await برمی‌داریم (Context ممکن است بعد از پاسخ دست‌کاری شود)
+    const sourceMessage = ctx.callbackQuery?.message;
+    const sourceChat = sourceMessage && "chat" in sourceMessage ? sourceMessage.chat.id : undefined;
+
+    // پاسخ فوری به Callback Query: تلگرام نباید منتظر دانلود/تبدیل بماند
+    await ctx.answerCallbackQuery({ text: "⏳ شروع شد…" }).catch(() => {});
+
+    const preview = await getConversion(token, userId);
     if (!preview) {
-      await ctx.answerCallbackQuery({ text: "⌛️ این گزینه مهلتش تموم شده.", show_alert: true });
+      await ctx
+        .editMessageText("⌛️ این گزینه مهلتش تموم شده؛ ویدیو رو دوباره بفرست.")
+        .catch(() => {});
       return;
     }
     if (preview.pack && !preview.packName) {
-      await ctx.answerCallbackQuery();
       await showPackPicker(ctx, token, preview);
       return;
     }
-    const state = await takeConversion(token, ctx.from.id);
+    const state = await takeConversion(token, userId);
     if (!state) {
-      await ctx.answerCallbackQuery({ text: "⌛️ این گزینه مهلتش تموم شده.", show_alert: true });
+      await ctx.editMessageText("⌛️ این گزینه مهلتش تموم شده؛ ویدیو رو دوباره بفرست.").catch(() => {});
       return;
     }
-    await ctx.answerCallbackQuery({ text: "🎬 در حال تبدیل…" });
+
+    if (state.kind === "video-note" && sourceMessage && sourceChat !== undefined) {
+      // دکمه‌ها دیگر لازم نیستند؛ پیام وضعیت جای آن‌ها را می‌گیرد
+      await ctx.editMessageReplyMarkup({ reply_markup: undefined }).catch(() => {});
+      await processVideoNote(ctx, {
+        fileId: state.fileId,
+        chatId: sourceChat,
+        messageId: sourceMessage.message_id,
+        userId,
+        replyToMessageId: sourceMessage.message_id,
+      });
+      return;
+    }
+
     await processConversion(ctx, state);
   });
 
@@ -496,7 +632,7 @@ export function registerMediaConvert(bot: Bot) {
       return;
     }
     state.packName = selected?.name;
-    await ctx.answerCallbackQuery({ text: "🎬 در حال تبدیل…" });
+    await ctx.answerCallbackQuery({ text: "⏳ شروع شد…" }).catch(() => {});
     await processConversion(ctx, state);
   });
 
