@@ -9,7 +9,7 @@ meta:
   scope: lib/music/* + entry routing in lib/bot.ts, lib/mode.ts, lib/middleware.ts (cache housekeeping only)
   companion: MUSIC-SEARCH-REPORT.md   # deep-dive on lyrics-vs-title classification only; this file is the full-system superset
   language_of_code_comments: fa/en mix
-  runtime: Next.js API route webhook (serverless) + grammY; ffmpeg-static optional; Upstash Redis optional; Postgres via Drizzle
+  runtime: Next.js API route webhook (serverless) + grammY; FFmpeg/FFprobe vendor binaries via platform installers; Upstash Redis optional; Postgres via Drizzle
   evidence: static code audit with line refs; pure-function claims verified by executing replicas on Node (normalize/lyrics/cacheKey/parseArtistAndTitle/regex \b)
 ```
 

@@ -27,6 +27,8 @@ export type MediaInfo = {
   audioCodec: string | null;
   audioChannels: number | null;
   audioSampleRate: number | null;
+  /** نرخ بیت گزارش‌شده برای استریم صوت؛ ادعای کیفیت ادراکی نیست */
+  audioBitRate: number | null;
   /** فایل تک‌فریمی (عکس/استیکر ثابت) */
   isImage: boolean;
   probeSource: "ffprobe" | "ffmpeg-header";
@@ -155,6 +157,7 @@ function fromFfprobe(path: string, sizeBytes: number, raw: unknown, probeMs: num
     audioCodec: audio?.codec_name ?? null,
     audioChannels: audio?.channels ?? null,
     audioSampleRate: audio?.sample_rate === undefined ? null : Number(audio.sample_rate),
+    audioBitRate: num(audio?.bit_rate),
     isImage: image,
     probeSource: "ffprobe",
     probeMs,
@@ -226,6 +229,7 @@ function fromFfmpegHeader(path: string, sizeBytes: number, stderr: string, probe
     audioCodec,
     audioChannels,
     audioSampleRate,
+    audioBitRate: null,
     isImage: !durationSec && Boolean(videoLine) && IMAGE_CODECS.has(videoCodec ?? ""),
     probeSource: "ffmpeg-header",
     probeMs,

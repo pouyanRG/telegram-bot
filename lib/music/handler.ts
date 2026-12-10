@@ -1,11 +1,11 @@
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Readable } from "node:stream";
 import type { ReadableStream as WebReadableStream } from "node:stream/web";
-import ffmpegPath from "ffmpeg-static";
+import { ffmpegBinary as getFfmpegBinary } from "../ffmpeg";
 import { Bot, GrammyError, InlineKeyboard, InputFile, type Context } from "grammy";
 import { isFeatureEnabled, sendButtonIntro } from "../adminControls";
 import { isAdminUser } from "../admins";
@@ -15,6 +15,7 @@ import { clearMode, getMode, setMusicMode } from "../mode";
 import { logOperationalError } from "../operationalErrors";
 import { getRedis } from "../rateLimit";
 import { downloadTelegramFile } from "../telegramFile";
+import { probeMedia } from "../mediaProbe";
 import {
   invalidateMusicCache,
   lookupMusicCache,
@@ -43,6 +44,7 @@ import {
   parseMusicLink,
   type IdentifiedTrack,
   type MusicAudioExtension,
+  type MusicAudioEvidence,
   type SourcedMp3,
 } from "./types";
 import { searchYoutubeTrack } from "./youtube";
@@ -680,8 +682,12 @@ export async function prepareAudioThumbnail(
 
 function resolveHandlerFfmpegBinary(): string | null {
   if (_transcodeFfmpegOverride) return "__test_ffmpeg__";
-  if (ffmpegPath && existsSync(ffmpegPath)) return ffmpegPath;
-  return null;
+  try {
+    const binary = getFfmpegBinary();
+    return existsSync(binary) ? binary : null;
+  } catch {
+    return null;
+  }
 }
 
 function runHandlerFfmpeg(binary: string, args: string[]): Promise<void> {
@@ -830,14 +836,22 @@ async function sendMusicAudioMessage(
   audio: string | InputFile,
   meta: MusicReplyMeta,
   thumb?: Buffer,
-  replyToMessageId?: number
+  replyToMessageId?: number,
+  deliveryType: "audio" | "document" = "audio"
 ) {
+  const reply = replyToMessageId ? { reply_parameters: { message_id: replyToMessageId } } : {};
+  if (deliveryType === "document") {
+    return await ctx.replyWithDocument(audio, {
+      ...reply,
+      caption: "این نسخه با فرمت اصلی برای حفظ فایل ارسال شده؛ ممکن است در بخش Music Player نمایش داده نشود.",
+    });
+  }
   return await ctx.replyWithAudio(audio, {
     title: meta.title.slice(0, 64),
     performer: meta.artist !== "Unknown Artist" ? meta.artist.slice(0, 64) : undefined,
     duration: meta.durationSec,
     thumbnail: thumb && thumb.length > 0 ? new InputFile(thumb, "cover.jpg") : undefined,
-    reply_parameters: replyToMessageId ? { message_id: replyToMessageId } : undefined,
+    ...reply,
   });
 }
 
@@ -930,128 +944,143 @@ export async function* createId3RewrittenMp3Stream(
  * طبق مستندات تلگرام، ارسال با URL خام «thumbnail» را نادیده می‌گیرد و تگ‌های
  * تبلیغاتی MP3 مبدأ باقی می‌ماند؛ بنابراین بار اول همیشه بافر/استریم سرور آپلود می‌شود.
  */
+type PreparedMusicUpload = {
+  file: InputFile;
+  deliveryType: "audio" | "document";
+  evidence?: MusicAudioEvidence;
+};
+
+async function collectAudioResponse(response: Response): Promise<Buffer> {
+  if (!response.ok || !response.body) throw new Error(`Stream fetch failed (${response.status})`);
+  const declared = Number(response.headers.get("content-length") ?? 0);
+  if (declared > MAX_TELEGRAM_AUDIO_URL_BYTES) {
+    throw new UserError("📦 حجم فایل صوتی از ۵۰ مگابایت تلگرام بیشتره.");
+  }
+  const reader = response.body.getReader();
+  const chunks: Buffer[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value?.byteLength) continue;
+      total += value.byteLength;
+      if (total > MAX_TELEGRAM_AUDIO_URL_BYTES) {
+        await reader.cancel().catch(() => {});
+        throw new UserError("📦 حجم فایل صوتی از ۵۰ مگابایت تلگرام بیشتره.");
+      }
+      chunks.push(Buffer.from(value));
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks, total);
+}
+
+/** دریافت کامل و بررسی همان بایت‌هایی که به تلگرام آپلود می‌شوند؛ بدون encode مجدد. */
 async function prepareAudioUpload(
   candidate: SourcedMp3,
   meta: MusicReplyMeta,
-  cover: CoverAssets
-): Promise<InputFile> {
-  const mp3Url = candidate.mp3Url;
-  if (!isSafeHttpUrl(mp3Url)) {
-    throw new Error("Unsafe MP3 URL");
-  }
+  _cover: CoverAssets
+): Promise<PreparedMusicUpload> {
+  if (!isSafeHttpUrl(candidate.mp3Url)) throw new Error("Unsafe audio URL");
 
-  const bufferedToFile = async (buf: Buffer, ext: MusicAudioExtension): Promise<InputFile> => {
-    let finalBuf = buf;
-    let finalExt = ext;
-    if (finalExt === "webm") {
-      const m4a = await transcodeWebmToM4a(buf);
-      if (m4a) {
-        finalBuf = m4a;
-        finalExt = "m4a";
+  let bytes: Buffer;
+  let contentType = "audio/mpeg";
+  if (isHlsPlaylistUrl(candidate.mp3Url)) {
+    bytes = await assembleHlsMp3Buffer(candidate.mp3Url, candidate.requestHeaders);
+  } else {
+    const response = await fetch(candidate.mp3Url, {
+      redirect: "follow",
+      signal: AbortSignal.timeout(STREAM_FALLBACK_TIMEOUT_MS),
+      headers: { "User-Agent": DEFAULT_AUDIO_FETCH_UA, ...(candidate.requestHeaders ?? {}) },
+    });
+    contentType = (response.headers.get("content-type") ?? "").toLowerCase();
+    if (/mpegurl/.test(contentType)) {
+      const finalUrl = response.url && isSafeHttpUrl(response.url) ? response.url : candidate.mp3Url;
+      await response.body?.cancel().catch(() => {});
+      bytes = await assembleHlsMp3Buffer(finalUrl, candidate.requestHeaders);
+    } else {
+      if (contentType.includes("text/html") || contentType.includes("application/json")) {
+        await response.body?.cancel().catch(() => {});
+        throw new Error(`Upstream returned non-audio (${contentType})`);
       }
+      if (!response.ok || !response.body) throw new Error(`Stream fetch failed (${response.status})`);
+      const reader = response.body.getReader();
+      const first = await reader.read();
+      if (first.done || !first.value || isBogusUpstreamPayload(first.value, contentType)) {
+        await reader.cancel().catch(() => {});
+        throw new Error("Upstream returned empty or non-audio payload");
+      }
+      const rest = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(first.value!);
+          void (async () => {
+            try {
+              for (;;) {
+                const part = await reader.read();
+                if (part.done) break;
+                if (part.value) controller.enqueue(part.value);
+              }
+              controller.close();
+            } catch (error) { controller.error(error); }
+            finally { reader.releaseLock(); }
+          })();
+        },
+        cancel() { return reader.cancel(); },
+      });
+      bytes = await collectAudioResponse(new Response(rest, { headers: { "content-type": contentType } }));
     }
-    if (finalExt === "mp3") {
-      finalBuf = applyId3v2ToMp3Buffer(finalBuf, meta, cover.thumb);
-    }
-    return new InputFile(finalBuf, safeAudioFilename(meta.artist, meta.title, finalExt));
-  };
-
-  if (isHlsPlaylistUrl(mp3Url)) {
-    const hlsBuffer = await assembleHlsMp3Buffer(mp3Url, candidate.requestHeaders);
-    const hlsExt = detectAudioContainerExt(hlsBuffer, "audio/mpeg", candidate.fileExtension);
-    return await bufferedToFile(hlsBuffer, hlsExt);
   }
 
-  const headers: Record<string, string> = {
-    "User-Agent": DEFAULT_AUDIO_FETCH_UA,
-    ...(candidate.requestHeaders ?? {}),
-  };
-
-  const response = await fetch(mp3Url, {
-    redirect: "follow",
-    signal: AbortSignal.timeout(STREAM_FALLBACK_TIMEOUT_MS),
-    headers,
-  });
-  if (!response.ok || !response.body) {
-    throw new Error(`Stream fetch failed (${response.status})`);
+  if (!bytes.length || isBogusUpstreamPayload(bytes.subarray(0, 512), contentType)) {
+    throw new Error("Downloaded payload is empty or not audio");
   }
-
-  const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
-  if (
-    contentType.includes("application/vnd.apple.mpegurl") ||
-    contentType.includes("application/x-mpegurl")
-  ) {
-    const finalPlaylistUrl = response.url && isSafeHttpUrl(response.url) ? response.url : mp3Url;
-    await response.body.cancel().catch(() => {});
-    const hlsBuffer = await assembleHlsMp3Buffer(finalPlaylistUrl, candidate.requestHeaders);
-    const hlsExt = detectAudioContainerExt(hlsBuffer, "audio/mpeg", candidate.fileExtension);
-    return await bufferedToFile(hlsBuffer, hlsExt);
-  }
-  if (contentType.includes("text/html") || contentType.includes("application/json")) {
-    throw new Error(`Upstream returned non-audio (${contentType})`);
-  }
-
-  const contentLength = Number(response.headers.get("content-length") ?? 0);
-  if (contentLength > MAX_TELEGRAM_AUDIO_URL_BYTES) {
+  if (bytes.length > MAX_TELEGRAM_AUDIO_URL_BYTES) {
     throw new UserError("📦 حجم فایل صوتی از ۵۰ مگابایت تلگرام بیشتره.");
   }
-
-  const webStream = response.body as unknown as WebReadableStream<Uint8Array>;
-  const reader = webStream.getReader();
-  const firstRead = await reader.read();
-
-  if (firstRead.done || !firstRead.value || isBogusUpstreamPayload(firstRead.value, contentType)) {
-    await reader.cancel().catch(() => {});
-    throw new Error("Upstream returned empty or HTML/error payload instead of audio");
+  const ext = detectAudioContainerExt(bytes.subarray(0, 64), contentType, candidate.fileExtension);
+  const digest = createHash("sha256").update(bytes).digest("hex");
+  let evidence: MusicAudioEvidence | undefined;
+  let codec: string | null = null;
+  let tempDir: string | undefined;
+  try {
+    tempDir = await mkdtemp(join(tmpdir(), "music-audio-probe-"));
+    const inputPath = join(tempDir, `input.${ext}`);
+    await writeFile(inputPath, bytes, { flag: "wx" });
+    const info = await probeMedia(inputPath, { timeoutMs: 7_000 });
+    if (!info.hasAudio || !info.audioCodec) throw new Error("Probe found no audio stream");
+    codec = info.audioCodec.toLowerCase();
+    const streamRate = info.audioBitRate;
+    const estimatedRate = info.durationSec && info.durationSec > 0
+      ? Math.round(bytes.length * 8 / info.durationSec)
+      : null;
+    evidence = {
+      status: info.probeSource === "ffprobe" ? "probed" : "header-only",
+      codec,
+      container: info.containerFormat,
+      sampleRate: info.audioSampleRate,
+      channels: info.audioChannels,
+      durationSec: info.durationSec,
+      sizeBytes: bytes.length,
+      encodedBitRate: streamRate ?? estimatedRate,
+      bitRateMethod: streamRate ? "ffprobe-stream" : estimatedRate ? "container-average-estimate" : "unavailable",
+      probeSource: info.probeSource,
+      sha256: digest,
+      transformation: "direct",
+      checkedAt: new Date().toISOString(),
+    };
+  } catch (error) {
+    // Probe absence/failure does not block delivery, but the result is never marked verified/cached.
+    console.warn("music file probe unavailable:", error instanceof Error ? error.message : "unknown");
+  } finally {
+    if (tempDir) await rm(tempDir, { recursive: true, force: true }).catch(() => {});
   }
 
-  const firstChunk = firstRead.value;
-  const detectedExt = detectAudioContainerExt(firstChunk, contentType, candidate.fileExtension);
-
-  async function* restOfStream(): AsyncGenerator<Buffer> {
-    try {
-      yield Buffer.from(firstChunk);
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (value && value.byteLength > 0) yield Buffer.from(value);
-      }
-    } finally {
-      reader.releaseLock();
-    }
-  }
-
-  // وب‌ام/اوگ برای پخش بومی تلگرام بافر و ترنسکد می‌شود
-  if (detectedExt === "webm" || detectedExt === "ogg") {
-    const chunks: Buffer[] = [];
-    let totalBytes = 0;
-    try {
-      for await (const part of restOfStream()) {
-        totalBytes += part.length;
-        if (totalBytes > MAX_TELEGRAM_AUDIO_URL_BYTES) {
-          throw new UserError("📦 حجم فایل صوتی از ۵۰ مگابایت تلگرام بیشتره.");
-        }
-        chunks.push(part);
-      }
-    } finally {
-      await reader.cancel().catch(() => {});
-    }
-    return await bufferedToFile(Buffer.concat(chunks, totalBytes), detectedExt);
-  }
-
-  if (detectedExt === "mp3") {
-    const file = new InputFile(
-      Readable.from(createId3RewrittenMp3Stream(restOfStream(), meta, cover.thumb)),
-      safeAudioFilename(meta.artist, meta.title, "mp3")
-    );
-    return file;
-  }
-
-  const plainFile = new InputFile(
-    Readable.from(restOfStream()),
-    safeAudioFilename(meta.artist, meta.title, detectedExt)
-  );
-  return plainFile;
+  // Telegram Audio compatibility is based on the actual probed codec, not a provider label.
+  const deliveryType: "audio" | "document" = codec === "mp3" || (codec === "aac" && ext === "m4a") ? "audio" : "document";
+  const file = new InputFile(bytes, safeAudioFilename(meta.artist, meta.title, ext));
+  return { file, deliveryType, evidence };
 }
 
 async function sendSingleAudioCandidate(
@@ -1062,13 +1091,15 @@ async function sendSingleAudioCandidate(
   replyToMessageId?: number
 ) {
   const upload = await prepareAudioUpload(candidate, meta, cover);
-  return await sendMusicAudioMessage(
+  const sent = await sendMusicAudioMessage(
     ctx,
-    upload,
+    upload.file,
     { ...meta, durationSec: meta.durationSec ?? candidate.durationSec },
     cover.thumb,
-    replyToMessageId
+    replyToMessageId,
+    upload.deliveryType
   );
+  return { sent, deliveryType: upload.deliveryType, audioEvidence: upload.evidence };
 }
 
 function formatMp3NotFoundOutcome(track: {
@@ -1088,6 +1119,41 @@ function formatMp3NotFoundOutcome(track: {
 }
 
 async function deliverMusicResolution(
+  ctx: Context,
+  resolution: MusicResolution,
+  replyToId: number,
+  retryFresh?: () => Promise<MusicResolution>
+): Promise<{ ok: boolean; errorText?: string; youtubeUrl?: string }> {
+  const startedAt = Date.now();
+  const kind = resolution.kind === "cache-hit" ? "cache" : "cold";
+  const initialSource = resolution.kind === "sourced" ? resolution.mp3.source : undefined;
+  try {
+    const outcome = await deliverMusicResolutionInternal(ctx, resolution, replyToId, retryFresh);
+    console.info(JSON.stringify({
+      event: "music_delivery_timing",
+      kind,
+      ok: outcome.ok,
+      elapsedMs: Date.now() - startedAt,
+      source: initialSource,
+      deliveryType: resolution.kind === "cache-hit" ? resolution.entry.deliveryType : undefined,
+      at: new Date().toISOString(),
+    }));
+    return outcome;
+  } catch (error) {
+    console.info(JSON.stringify({
+      event: "music_delivery_timing",
+      kind,
+      ok: false,
+      elapsedMs: Date.now() - startedAt,
+      source: initialSource,
+      failed: true,
+      at: new Date().toISOString(),
+    }));
+    throw error;
+  }
+}
+
+async function deliverMusicResolutionInternal(
   ctx: Context,
   resolution: MusicResolution,
   replyToId: number,
@@ -1155,7 +1221,8 @@ async function deliverMusicResolution(
         entry.telegramFileId,
         meta,
         cover.thumb,
-        coverMessage.messageId
+        coverMessage.messageId,
+        entry.deliveryType ?? "audio"
       );
       await recordMusicCacheHit(entry.cacheKey);
       return { ok: true };
@@ -1195,7 +1262,9 @@ async function deliverMusicResolution(
   // پیام اول (کاور + کپشن بولد) پیش از آپلود صوت ارسال می‌شود
   let coverMessage = await sendMusicCoverMessage(ctx, replyMeta, replyToId, sharedCover);
 
-  let sent = null;
+  let sent: Awaited<ReturnType<typeof sendSingleAudioCandidate>>["sent"] | null = null;
+  let deliveredEvidence: MusicAudioEvidence | undefined;
+  let deliveredType: "audio" | "document" = "audio";
   let deliveredSource: SourcedMp3 = mp3;
   let idx = 0;
   let lastTooLargeError: UserError | null = null;
@@ -1211,13 +1280,16 @@ async function deliverMusicResolution(
         sharedCover.full = extra.full;
         sharedCover.thumb = extra.thumb;
       }
-      sent = await sendSingleAudioCandidate(
+      const result = await sendSingleAudioCandidate(
         ctx,
         current,
         { ...replyMeta, durationSec: track.durationSec ?? current.durationSec },
         sharedCover,
         coverMessage.messageId
       );
+      sent = result.sent;
+      deliveredEvidence = result.audioEvidence;
+      deliveredType = result.deliveryType;
       deliveredSource = current;
       break;
     } catch (err) {
@@ -1294,8 +1366,21 @@ async function deliverMusicResolution(
     return formatMp3NotFoundOutcome(track);
   }
 
-  const telegramFileId = sent.audio?.file_id;
-  if (telegramFileId) {
+  console.info(JSON.stringify({
+    event: "music_audio_upload_accepted",
+    provider: deliveredSource.source,
+    deliveryType: deliveredType,
+    telegramAccepted: true,
+    bytes: deliveredEvidence?.sizeBytes,
+    sha256: deliveredEvidence?.sha256,
+    probeStatus: deliveredEvidence?.status ?? "unverified",
+    at: new Date().toISOString(),
+  }));
+
+  const deliveredAudio = "audio" in sent ? sent.audio : undefined;
+  const deliveredDocument = "document" in sent ? sent.document : undefined;
+  const telegramFileId = deliveredAudio?.file_id ?? deliveredDocument?.file_id;
+  if (telegramFileId && deliveredEvidence?.status === "probed") {
     await saveMusicCache(
       {
         cacheKey: track.cacheKey,
@@ -1306,7 +1391,9 @@ async function deliverMusicResolution(
         youtubeUrl: track.youtubeUrl ?? null,
         mp3Url: deliveredSource.mp3Url,
         telegramFileId,
-        durationSec: sent.audio?.duration ?? track.durationSec ?? deliveredSource.durationSec ?? null,
+        durationSec: deliveredAudio?.duration ?? deliveredEvidence.durationSec ?? track.durationSec ?? deliveredSource.durationSec ?? null,
+        audioEvidence: deliveredEvidence,
+        deliveryType: deliveredType,
         coverUrl: track.coverUrl ?? deliveredSource.coverUrl ?? null,
         coverThumbUrl: track.coverThumbUrl ?? deliveredSource.coverThumbUrl ?? null,
         coverFileId: coverMessage.coverFileId ?? null,
@@ -1468,6 +1555,8 @@ async function handleSpotifyArtistBulk(
           let delivered: SourcedMp3 | null = null;
           let telegramFileId: string | null = null;
           let sentDuration: number | undefined;
+          let sentEvidence: MusicAudioEvidence | undefined;
+          let sentDeliveryType: "audio" | "document" = "audio";
           if (sourced) {
             const meta: MusicReplyMeta = {
               title: sourced.track.title,
@@ -1483,12 +1572,17 @@ async function handleSpotifyArtistBulk(
             const queue = [sourced.mp3, ...(sourced.fallbacks ?? [])].slice(0, 3);
             for (const candidate of queue) {
               try {
-                const sent = await sendSingleAudioCandidate(ctx, candidate, meta, cover);
-                const fid = sent.audio?.file_id;
+                const result = await sendSingleAudioCandidate(ctx, candidate, meta, cover);
+                const sent = result.sent;
+                const audioMessage = "audio" in sent ? sent.audio : undefined;
+                const documentMessage = "document" in sent ? sent.document : undefined;
+                const fid = audioMessage?.file_id ?? documentMessage?.file_id;
                 if (fid) {
                   telegramFileId = fid;
                   delivered = candidate;
-                  sentDuration = sent.audio?.duration;
+                  sentDuration = audioMessage?.duration ?? result.audioEvidence?.durationSec ?? undefined;
+                  sentEvidence = result.audioEvidence;
+                  sentDeliveryType = result.deliveryType;
                   // پیام فایل در چت ادمین می‌ماند فقط تا ذخیره روی تلگرام؛ بعد حذفش می‌کنیم
                   await ctx.api.deleteMessage(ctx.chat.id, sent.message_id).catch(() => {});
                   break;
@@ -1499,7 +1593,7 @@ async function handleSpotifyArtistBulk(
             }
           }
 
-          if (sourced && delivered && telegramFileId) {
+          if (sourced && delivered && telegramFileId && sentEvidence?.status === "probed") {
             await saveMusicCache(
               {
                 cacheKey: sourced.track.cacheKey,
@@ -1512,6 +1606,8 @@ async function handleSpotifyArtistBulk(
                 telegramFileId,
                 durationSec:
                   sentDuration ?? sourced.track.durationSec ?? delivered.durationSec ?? null,
+                audioEvidence: sentEvidence,
+                deliveryType: sentDeliveryType,
                 coverUrl: sourced.track.coverUrl ?? delivered.coverUrl ?? null,
                 coverThumbUrl: sourced.track.coverThumbUrl ?? delivered.coverThumbUrl ?? null,
                 coverFileId: null,

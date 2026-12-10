@@ -63,12 +63,12 @@ function resolveFfprobe() {
   const candidates = [
     process.env.FFPROBE_PATH,
     join(root, "node_modules", "@ffprobe-installer", `${process.platform}-${process.arch}`, "ffprobe"),
-    join(root, "node_modules", "ffmpeg-static", "ffprobe"),
+    join(root, "node_modules", "@ffprobe-installer", "linux-x64", "ffprobe"),
   ];
   return candidates.find((candidate) => candidate && existsSync(candidate)) ?? "";
 }
 const FFPROBE = resolveFfprobe();
-const FFMPEG = process.env.FFMPEG_BIN || join(root, "node_modules", "ffmpeg-static", "ffmpeg");
+const FFMPEG = process.env.FFMPEG_BIN || join(root, "node_modules", "@ffmpeg-installer", "linux-x64", "ffmpeg");
 const probeAvailable = existsSync(FFPROBE);
 const ffmpegAvailable = existsSync(FFMPEG);
 

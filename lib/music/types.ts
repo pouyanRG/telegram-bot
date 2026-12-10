@@ -59,6 +59,22 @@ export interface SourcedMp3 {
   matchScore?: number;
 }
 
+export interface MusicAudioEvidence {
+  status: "probed" | "header-only";
+  codec: string | null;
+  container: string | null;
+  sampleRate: number | null;
+  channels: number | null;
+  durationSec: number | null;
+  sizeBytes: number;
+  encodedBitRate: number | null;
+  bitRateMethod: "ffprobe-stream" | "container-average-estimate" | "unavailable";
+  probeSource: "ffprobe" | "ffmpeg-header";
+  sha256: string;
+  transformation: "direct";
+  checkedAt: string;
+}
+
 export interface CachedMusicEntry {
   cacheKey: string;
   title: string;
@@ -73,6 +89,9 @@ export interface CachedMusicEntry {
   coverThumbUrl?: string | null;
   coverFileId?: string | null;
   releaseDate?: string | null;
+  /** اطلاعات فنی فایلِ واقعاً دریافت‌شده؛ نبودن آن یعنی legacy/unverified */
+  audioEvidence?: MusicAudioEvidence;
+  deliveryType?: "audio" | "document";
 }
 
 /**

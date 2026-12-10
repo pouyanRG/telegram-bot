@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { stat } from "node:fs/promises";
-import ffmpegPath from "ffmpeg-static";
+import { ffmpegBinary as getFfmpegBinary } from "./ffmpeg";
 
 export type ConversionKind =
   | "video-note"
@@ -17,8 +17,7 @@ export const MAX_OUTPUT_BYTES = 10 * 1024 * 1024;
 const FFMPEG_TIMEOUT_MS = 240_000;
 
 function ffmpegBinary() {
-  if (!ffmpegPath) throw new Error("ffmpeg-static binary is not available on this platform");
-  return ffmpegPath;
+  return getFfmpegBinary();
 }
 
 function runFfmpeg(args: string[]) {

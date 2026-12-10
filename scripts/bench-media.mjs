@@ -29,7 +29,7 @@ if (!UNPINNED && process.env.MEDIA_BENCH_PINNED !== "1") {
   process.exit(result.status ?? 1);
 }
 const RUNS = Number(process.argv[process.argv.indexOf("--runs") + 1]) || 3;
-const FFMPEG = join(root, "node_modules", "ffmpeg-static", "ffmpeg");
+const FFMPEG = join(root, "node_modules", "@ffmpeg-installer", "linux-x64", "ffmpeg");
 const FFPROBE = join(root, "node_modules", "@ffprobe-installer", "linux-x64", "ffprobe");
 process.env.FFPROBE_PATH = FFPROBE;
 
@@ -42,7 +42,7 @@ const files = [
 ];
 
 const WORK = await mkdtemp(join(tmpdir(), "media-bench-"));
-// باندل داخل ریشهٔ پروژه ساخته می‌شود تا پکیج‌های خارجی (ffmpeg-static) پیدا شوند
+// باندل داخل ریشهٔ پروژه ساخته می‌شود تا پکیج‌های خارجی (FFmpeg installer) پیدا شوند
 const BUILD = join(root, ".arena-media-bench");
 await mkdir(BUILD, { recursive: true });
 const SAMPLES = join(WORK, "samples");

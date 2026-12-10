@@ -2710,18 +2710,6 @@ export async function fetchSpotifyArtistTracks(
 // ۶) Orchestrator: Multi-Provider Audio Waterfall + Direct Catalog Fallback
 // ============================================================================
 
-/** رتبهٔ منابع صدا طبق ترتیب مرجع: ساندکلاد/کاتالوگ مستقیم ← کانورتورهای یوتیوب */
-function multiProviderRank(c: SourcedMp3): number {
-  if (c.source === "soundcloud" && !c.preferStreamUpload) return 100;
-  if (c.source === "jiosaavn" && c.qualityLabel === "320kbps") return 95;
-  if (c.source === "jiosaavn") return 88;
-  if (c.source === "soundcloud") return 84;
-  if (c.source === "savetube") return 80;
-  if (c.source === "cnvmp3") return 78;
-  if (c.source === "piped") return 70;
-  return 50;
-}
-
 export async function resolveMultiProviderAudio(
   track: IdentifiedTrack,
   options?: { rawQuery?: string; instrumental?: boolean }
@@ -2738,10 +2726,10 @@ export async function resolveMultiProviderAudio(
   primaryTasks.push(searchSoundCloudMp3(track, rawQuery));
   primaryTasks.push(searchJioSaavnMp3(track, rawQuery));
 
-  // مسابقهٔ سرعت: هیت ساندکلاد مستقیم (رتبهٔ ۱۰۰) بلافاصله برمی‌گردد؛ وگرنه حداکثر
-  // ۸ ثانیه برای جمع‌شدن کاندیداهای سریع صبر می‌کنیم تا fallbackها کامل باشند.
-  // قبلاً allSettled یعنی انتظار برای کندترین سرویس (SaveTube تا ~۴۰ ثانیه) — علت اصلی کندی تحویل بود.
+  // Discovery remains parallel. A short, configurable grace period lets peers return,
+  // but provider labels/ranks never end the race or claim acoustic superiority.
   const candidates: SourcedMp3[] = [];
+  const discoveryGraceMs = Math.max(0, Math.min(8_000, Number(process.env.MUSIC_DISCOVERY_GRACE_MS) || 300));
   await new Promise<void>((resolve) => {
     let remaining = primaryTasks.length;
     let done = false;
@@ -2753,19 +2741,14 @@ export async function resolveMultiProviderAudio(
         resolve();
       }
     };
-    if (remaining === 0) {
-      finish();
-      return;
-    }
-    timer = setTimeout(() => {
-      if (candidates.length > 0) finish();
-    }, 8_000);
+    if (remaining === 0) return finish();
+    timer = setTimeout(() => { if (candidates.length > 0) finish(); }, discoveryGraceMs);
     for (const task of primaryTasks) {
       task
         .then((v) => {
           if (v) {
             candidates.push(v);
-            if (multiProviderRank(v) >= 100) finish();
+            if (candidates.length >= 2) finish();
           }
         })
         .catch(() => {})
@@ -2776,7 +2759,9 @@ export async function resolveMultiProviderAudio(
     }
   });
 
-  candidates.sort((a, b) => multiProviderRank(b) - multiProviderRank(a));
+  // Keep the shortlist small; match confidence (when available), then arrival time.
+  candidates.sort((a, b) => (b.matchScore ?? 0) - (a.matchScore ?? 0));
+  candidates.splice(3);
 
   if (candidates.length === 0 && track.youtubeUrl) {
     const videoId = extractYoutubeVideoId(track.youtubeUrl);

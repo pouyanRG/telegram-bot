@@ -3,7 +3,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { eq } from "drizzle-orm";
-import ffmpegPath from "ffmpeg-static";
+import { ffmpegBinary } from "./ffmpeg";
 import { type Context } from "grammy";
 import { VOICE, pickVoiceTier, formatResetIn } from "./config";
 import { getCtxUserState } from "./ctxCache";
@@ -92,8 +92,7 @@ async function setCachedVoiceResult(fileUniqueId: string, value: CachedVoiceResu
 }
 
 async function convertToOggOpus(input: Buffer): Promise<Buffer> {
-  const bin = ffmpegPath;
-  if (!bin) throw new Error("ffmpeg-static binary is not available on this platform");
+  const bin = ffmpegBinary();
   let dir: string | null = null;
   try {
     dir = await mkdtemp(join(tmpdir(), "voice-conv-"));

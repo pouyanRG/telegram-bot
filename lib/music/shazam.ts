@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, extname, join } from "node:path";
-import ffmpegPath from "ffmpeg-static";
+import { ffmpegBinary as getFfmpegBinary } from "../ffmpeg";
 import { Shazam, s16LEToSamplesArray, type ShazamRoot } from "node-shazam";
 import {
   buildTrackCacheKey,
@@ -44,8 +44,12 @@ export function setShazamFfmpegForTests(runner: FfmpegRunnerLike | null) {
 
 function resolveFfmpegBinary(): string | null {
   if (_ffmpegRunnerOverride) return "__test_ffmpeg__";
-  if (ffmpegPath && existsSync(ffmpegPath)) return ffmpegPath;
-  return null;
+  try {
+    const binary = getFfmpegBinary();
+    return existsSync(binary) ? binary : null;
+  } catch {
+    return null;
+  }
 }
 
 function runFfmpeg(binary: string, args: string[]): Promise<void> {

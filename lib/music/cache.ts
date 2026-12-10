@@ -3,7 +3,7 @@ import { eq, or, sql } from "drizzle-orm";
 import { getDb } from "../db";
 import { getRedis } from "../rateLimit";
 import { cache, musicCache } from "../schema";
-import { buildQueryHashKey, classifyUserInput, type CachedMusicEntry } from "./types";
+import { buildQueryHashKey, classifyUserInput, type CachedMusicEntry, type MusicAudioEvidence } from "./types";
 
 /**
  * آیا برای این rawQuery باید alias کش ثبت شود؟ (W-07)
@@ -35,6 +35,8 @@ type MusicTrackMeta = {
   releaseDate?: string | null;
   coverFileId?: string | null;
   coverThumbUrl?: string | null;
+  audioEvidence?: MusicAudioEvidence;
+  deliveryType?: "audio" | "document";
 };
 
 function coerceDateString(value: unknown): string | null {
@@ -52,7 +54,21 @@ function coerceMetaObject(value: unknown): MusicTrackMeta | null {
     coverFileId: coerceDateString(raw.coverFileId),
     coverThumbUrl: coerceDateString(raw.coverThumbUrl),
   };
-  if (!meta.releaseDate && !meta.coverFileId && !meta.coverThumbUrl) return null;
+  const evidence = raw.audioEvidence;
+  if (evidence && typeof evidence === "object") {
+    const e = evidence as Partial<MusicAudioEvidence>;
+    if (
+      (e.status === "probed" || e.status === "header-only") &&
+      typeof e.sizeBytes === "number" && typeof e.sha256 === "string" &&
+      typeof e.checkedAt === "string" && (e.transformation === "direct")
+    ) {
+      meta.audioEvidence = e as MusicAudioEvidence;
+    }
+  }
+  if (raw.deliveryType === "audio" || raw.deliveryType === "document") {
+    meta.deliveryType = raw.deliveryType;
+  }
+  if (!meta.releaseDate && !meta.coverFileId && !meta.coverThumbUrl && !meta.audioEvidence) return null;
   return meta;
 }
 
@@ -89,6 +105,8 @@ function parseCachedPayload(raw: unknown): CachedMusicEntry | null {
     coverThumbUrl: typeof candidate.coverThumbUrl === "string" ? candidate.coverThumbUrl : null,
     coverFileId: typeof candidate.coverFileId === "string" ? candidate.coverFileId : null,
     releaseDate: coerceDateString(candidate.releaseDate),
+    audioEvidence: coerceMetaObject(candidate)?.audioEvidence,
+    deliveryType: candidate.deliveryType === "document" ? "document" : candidate.deliveryType === "audio" ? "audio" : undefined,
   };
 }
 
@@ -198,11 +216,11 @@ export async function lookupMusicCache(params: {
     try {
       if (cacheKey) {
         const hit = parseCachedPayload(await redis.get(trackRedisKey(cacheKey)));
-        if (hit) return hit;
+        if (hit?.audioEvidence?.status === "probed" && hit.deliveryType) return hit;
       }
       if (youtubeId) {
         const hit = parseCachedPayload(await redis.get(ytRedisKey(youtubeId)));
-        if (hit) return hit;
+        if (hit?.audioEvidence?.status === "probed" && hit.deliveryType) return hit;
       }
     } catch (err) {
       console.warn("music redis lookup error:", err instanceof Error ? err.message : "unknown");
@@ -241,7 +259,12 @@ export async function lookupMusicCache(params: {
       coverThumbUrl: meta?.coverThumbUrl ?? null,
       coverFileId: meta?.coverFileId ?? null,
       releaseDate: meta?.releaseDate ?? null,
+      audioEvidence: meta?.audioEvidence,
+      deliveryType: meta?.deliveryType,
     };
+
+    // Historical file_id records have no evidence for the bytes delivered; treat them as legacy.
+    if (entry.audioEvidence?.status !== "probed" || !entry.deliveryType) return null;
 
     // Warm Upstash Redis for sub-second future hits
     await warmRedis(entry, rawQuery);
@@ -271,7 +294,8 @@ export async function saveMusicCache(
   rawQuery?: string,
   options?: { allowLyricAlias?: boolean }
 ): Promise<void> {
-  if (!entry.cacheKey || !entry.telegramFileId) return;
+  // Never promote historical/unprobed Telegram file IDs into the quality cache.
+  if (!entry.cacheKey || !entry.telegramFileId || entry.audioEvidence?.status !== "probed" || !entry.deliveryType) return;
 
   try {
     await getDb()
@@ -312,6 +336,8 @@ export async function saveMusicCache(
     releaseDate: entry.releaseDate ?? null,
     coverFileId: entry.coverFileId ?? null,
     coverThumbUrl: entry.coverThumbUrl ?? null,
+    audioEvidence: entry.audioEvidence,
+    deliveryType: entry.deliveryType,
   });
 
   if (shouldSaveQueryAlias(rawQuery, options?.allowLyricAlias)) {

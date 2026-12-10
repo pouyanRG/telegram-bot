@@ -1,6 +1,10 @@
 import { spawn } from "node:child_process";
+import { createRequire } from "node:module";
 import { dirname, isAbsolute, join } from "node:path";
-import ffmpegPath from "ffmpeg-static";
+import ffmpegInstaller from "@ffmpeg-installer/ffmpeg";
+
+const ffmpegPath = ffmpegInstaller.path;
+const requireFromProject = createRequire(import.meta.url);
 
 /**
  * لایهٔ مشترک اجرای FFmpeg و FFprobe.
@@ -56,7 +60,7 @@ export function setFfmpegBinariesForTests(bin: { ffmpeg?: string | null; ffprobe
 
 export function ffmpegBinary(): string {
   const bin = _ffmpegOverride !== undefined ? _ffmpegOverride : ffmpegPath;
-  if (!bin) throw new Error("ffmpeg-static binary is not available on this platform");
+  if (!bin) throw new Error("Packaged FFmpeg binary is not available on this platform");
   return bin;
 }
 
@@ -73,14 +77,10 @@ export function ffprobeBinary(): string | null {
   const fromEnv = process.env.FFPROBE_PATH?.trim();
   if (fromEnv && isAbsolute(fromEnv)) return fromEnv;
 
-  // مسیر بستهٔ @ffprobe-installer (اختیاری). از require سراسری Node استفاده می‌کنیم تا
-  // webpack باندلش نکند و نبود پکیج هم بی‌صدا نادیده گرفته شود.
+  // از require وابسته به package root استفاده می‌کنیم تا dependency در خروجی Vercel قابل resolve باشد.
   try {
-    const req = globalThis.require;
-    if (typeof req === "function") {
-      const installer = req("@ffprobe-installer/ffprobe") as { path?: string };
-      if (installer?.path && isAbsolute(installer.path)) return installer.path;
-    }
+    const installer = requireFromProject("@ffprobe-installer/ffprobe") as { path?: string };
+    if (installer?.path && isAbsolute(installer.path)) return installer.path;
   } catch {
     // نصب نشده؛ سراغ گزینهٔ بعدی می‌رویم
   }

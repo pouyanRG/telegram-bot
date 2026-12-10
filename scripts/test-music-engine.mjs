@@ -88,6 +88,18 @@ await writeFile(outFile, bundled.outputFiles[0].text, "utf8");
 let failures = 0;
 try {
 const m = await import("file://" + outFile);
+const TEST_AUDIO_EVIDENCE = {
+  status: "probed", codec: "mp3", container: "mp3", sampleRate: 44100, channels: 2,
+  durationSec: 180, sizeBytes: 4320000, encodedBitRate: 192000,
+  bitRateMethod: "ffprobe-stream", probeSource: "ffprobe", sha256: "a".repeat(64),
+  transformation: "direct", checkedAt: new Date().toISOString(),
+};
+async function saveVerifiedMusicCache(entry, ...args) {
+  return m.saveMusicCache({
+    ...entry, audioEvidence: entry.audioEvidence ?? TEST_AUDIO_EVIDENCE,
+    deliveryType: entry.deliveryType ?? "audio",
+  }, ...args);
+}
 async function test(name, fn) {
   try {
     await fn();
@@ -472,7 +484,7 @@ await test("cache & pipeline: کش دولایه Redis + Supabase، مسیر فا
   assert.equal(faRes.mp3.mp3Url, "https://dl.music-fa.com/taghdir-320.mp3");
 
   // Save file_id (Stage 4) and clear Redis to test Supabase -> Redis warm-up
-  await m.saveMusicCache(
+  await saveVerifiedMusicCache(
     {
       cacheKey: faRes.track.cacheKey,
       title: faRes.track.title,
@@ -676,10 +688,11 @@ await test("zero-config multi-provider: استخراج مستقیم MP3 از Sav
 
   const foreignRes = await m.resolveMusicFromText("Daft Punk Instant Crush", { bypassCache: true });
   assert.equal(foreignRes.kind, "sourced");
-  // ترتیب مرجع جدید: ساندکلاد مستقیم (رتبهٔ اول) قبل از کانورتور یوتیوب (SaveTube)
-  assert.equal(foreignRes.mp3.source, "soundcloud");
-  assert.equal(foreignRes.mp3.mp3Url, "https://cf-media.sndcdn.com/instant-crush-full.128.mp3");
-  assert.ok(Array.isArray(foreignRes.fallbacks));
+  // Provider labels/quality labels do not determine the final rank; the shortlisted candidates
+  // retain SoundCloud as a usable fallback even if a converter responds first.
+  const foreignCandidates = [foreignRes.mp3, ...(foreignRes.fallbacks ?? [])];
+  assert.ok(foreignCandidates.some((item) => item.source === "soundcloud"));
+  assert.ok(foreignCandidates.some((item) => item.source === "savetube"));
 
   // 2) Persian rap/diaspora track missing on Persian WordPress sites -> resolves via SoundCloud!
   m.setPersianFetchForTests(async () => new Response("<html><body>یافت نشد</body></html>", { status: 200 }));
@@ -1323,7 +1336,7 @@ await test("soundcloud client_id redis & db alias cache: کش توزیع‌شد�
   assert.equal(redis.store.get("music:sc:client_id"), "RefreshedClientId78901234");
 
   // 2) DB Query Alias Cache works even when Redis is completely disabled (null)
-  await m.saveMusicCache(
+  await saveVerifiedMusicCache(
     {
       cacheKey: "track:m83 - midnight city",
       title: "Midnight City",
@@ -1992,7 +2005,7 @@ await test("کش: ذخیرهٔ releaseDate و coverFileId در Redis و کنار
   m.setDbForTests(db);
 
   const cacheKey = "track:younes bayat - bia to migam";
-  await m.saveMusicCache(
+  await saveVerifiedMusicCache(
     {
       cacheKey,
       title: "Bia To Migam",
@@ -2039,6 +2052,13 @@ await test("کش: ذخیرهٔ releaseDate و coverFileId در Redis و کنار
   await m.invalidateMusicCache(cacheKey, null, "Younes Bayat Bia To Migam");
   assert.equal(db.rows.size, 0);
   assert.equal([...db.cacheRows.keys()].filter((k) => k.startsWith("music_meta:")).length, 0);
+
+  // Legacy file_id cache entries without evidence are intentionally not served as verified hits.
+  redis.store.set(`music:track:${cacheKey}`, JSON.stringify({
+    cacheKey, title: "Bia To Migam", artist: "Younes Bayat", source: "legacy",
+    telegramFileId: "tg_legacy_unverified", durationSec: 231,
+  }));
+  assert.equal(await m.lookupMusicCache({ cacheKey }), null);
 
   m.setRedisForTests(undefined);
   m.setDbForTests(null);
@@ -2283,16 +2303,16 @@ await test("cache alias guard: برای ورودی شعری alias ثبت نمی�
   };
   const lyric = "وقتی که دلت تنگ شده\nو بارون میباره تو شب";
 
-  await m.saveMusicCache(entry, lyric);
+  await saveVerifiedMusicCache(entry, lyric);
   assert.equal(await m.lookupMusicByQueryAlias(lyric), null);
 
-  await m.saveMusicCache(entry, lyric, { allowLyricAlias: true });
+  await saveVerifiedMusicCache(entry, lyric, { allowLyricAlias: true });
   const hit = await m.lookupMusicByQueryAlias(lyric);
   assert.ok(hit);
   assert.equal(hit.telegramFileId, "tg_kooh_alias_test");
 
   // کوئری معمولی خواننده+آهنگ همیشه alias می‌گیرد
-  await m.saveMusicCache(entry, "Mohsen Chavoshi Kooh");
+  await saveVerifiedMusicCache(entry, "Mohsen Chavoshi Kooh");
   assert.ok(await m.lookupMusicByQueryAlias("Mohsen Chavoshi Kooh"));
 
   m.setRedisForTests(undefined);
@@ -2383,7 +2403,7 @@ await test("alias read-gate: شعر از alias قدیمی خوانده نمی‌
 
   // alias شعری (حتی با allowLyricAlias در ذخیره) در پایپ‌لاین خوانده نمی‌شود:
   // LRCLIB ترک دیگری را برمی‌گرداند و هیچ منبعی صوت ندارد، پس نتیجه not-found است نه cache-hit
-  await m.saveMusicCache(entry, lyric, { allowLyricAlias: true });
+  await saveVerifiedMusicCache(entry, lyric, { allowLyricAlias: true });
   assert.ok(await m.lookupMusicByQueryAlias(lyric), "alias در لایهٔ کش ذخیره شده است");
 
   m.setProviderFetchForTests(async (url) => {
@@ -2402,7 +2422,7 @@ await test("alias read-gate: شعر از alias قدیمی خوانده نمی‌
   assert.equal(lyricRes.kind, "not-found");
 
   // alias غیرشعری همچنان در پایپ‌لاین خوانده می‌شود (cache-hit فوری، بدون شبکه)
-  await m.saveMusicCache(entry, "Mohsen Chavoshi Kooh");
+  await saveVerifiedMusicCache(entry, "Mohsen Chavoshi Kooh");
   const phraseRes = await m.resolveMusicFromText("Mohsen Chavoshi Kooh");
   assert.equal(phraseRes.kind, "cache-hit");
 
@@ -2619,7 +2639,7 @@ await test("spotify-first pipeline: متن «آهنگ + خواننده» از ا
   m.setDbForTests(db);
 
   // کشِ آهنگ درست (Lovely) از قبل موجود است؛ یوتیوب آهنگ اشتباهِ هم‌خواننده را برمی‌گرداند
-  await m.saveMusicCache(
+  await saveVerifiedMusicCache(
     {
       cacheKey: m.buildTrackCacheKey("Billie Eilish", "lovely"),
       title: "lovely",
