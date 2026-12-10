@@ -23,10 +23,10 @@
     "@upstash/ratelimit": "^2.2.0",
     "@upstash/redis": "^1.39.0",
     "cheerio": "^1.2.0",
-    "drizzle-orm": "^0.36.0",
+    "drizzle-orm": "^0.45.4",
     "fast-xml-parser": "^5.12.1",
     "grammy": "^1.30.0",
-    "next": "^15.0.0",
+    "next": "^15.5.29",
     "node-shazam": "^1.2.7",
     "postgres": "^3.4.0",
     "react": "^19.0.0",
@@ -43,6 +43,10 @@
   },
   "optionalDependencies": {
     "@ffprobe-installer/ffprobe": "^2.1.2"
+  },
+  "overrides": {
+    "cross-spawn": "7.1.1",
+    "postcss": "8.5.34"
   },
   "allowScripts": {
     "@ffmpeg-installer/linux-x64@4.1.0": true,
