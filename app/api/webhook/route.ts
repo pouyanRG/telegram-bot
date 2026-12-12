@@ -5,6 +5,7 @@ import type { Update } from "grammy/types";
 import { getBot } from "@/lib/bot";
 import { isAdmin } from "@/lib/adminAuth";
 import { maybeRunDueCryptoAlerts } from "@/lib/cryptoAlerts";
+import { shouldProcessInline } from "@/lib/webhookRouting";
 import { logOperationalError } from "@/lib/operationalErrors";
 
 // فیلتر ایمن هشدار DEP0169 (url.parse در پکیج‌های وابسته) تا لاگ خطای Vercel تمیز بماند
@@ -87,20 +88,28 @@ async function ackFirst(req: Request) {
     return new Response("Bad request", { status: 400 });
   }
 
-  after(async () => {
-    const t0 = Date.now();
+  const t0 = Date.now();
+  const processUpdate = async (where: "inline" | "after") => {
     try {
       const bot = getBot();
       await bot.init(); // فقط بار اول getMe می‌زند
       await bot.handleUpdate(update);
     } catch (e) {
-      console.error("webhook(after) error:", e instanceof Error ? e.message : "unknown");
-      await logOperationalError("webhook.after", e);
+      console.error(`webhook(${where}) error:`, e instanceof Error ? e.message : "unknown");
+      await logOperationalError(`webhook.${where}`, e);
     } finally {
-      console.log(`update ${update.update_id} done in ${Date.now() - t0}ms`);
+      console.log(`update ${update.update_id} ${where} done in ${Date.now() - t0}ms`);
     }
-  });
+  };
 
+  // دکمه‌ها و متن ساده در همان درخواست پردازش می‌شوند؛ اگر after() به هر
+  // دلیلی اجرا نشود، آپدیت بی‌صدا گم می‌شد و هیچ خطایی هم ثبت نمی‌شد.
+  if (shouldProcessInline(update)) {
+    await processUpdate("inline");
+    return new Response("ok");
+  }
+
+  after(() => processUpdate("after"));
   return new Response("ok");
 }
 
