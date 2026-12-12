@@ -8,7 +8,7 @@ import { getBot } from "@/lib/bot";
 import { isAdmin } from "@/lib/adminAuth";
 import { maybeRunDueCryptoAlerts } from "@/lib/cryptoAlerts";
 import { shouldProcessInline } from "@/lib/webhookRouting";
-import { charCodes, readTraces, traceUpdate } from "@/lib/updateTrace";
+import { charCodes, readEvents, readTraces, traceUpdate } from "@/lib/updateTrace";
 import { logOperationalError } from "@/lib/operationalErrors";
 
 // فیلتر ایمن هشدار DEP0169 (url.parse در پکیج‌های وابسته) تا لاگ خطای Vercel تمیز بماند
@@ -316,6 +316,7 @@ async function quickStatus() {
     secretConfigured: Boolean(WEBHOOK_SECRET),
     traceEnabled: process.env.TRACE_UPDATES === "1",
     recentUpdates: await readTraces(),
+    recentEvents: await readEvents(),
     now: new Date().toISOString(),
   });
 }
