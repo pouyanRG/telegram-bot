@@ -38,12 +38,37 @@ const KEY = "trace:last_updates";
 const EVENT_KEY = "trace:last_events";
 export const MAX_EVENTS = 80;
 
+const EVENT_TIMEOUT_MS = Number(process.env.TRACE_EVENT_TIMEOUT_MS) || 500;
+
 /**
  * ثبت یک رویداد مسیر (نه آپدیت) — برای دیدن اینکه دقیقاً کدام مرحله از
  * پنل اجرا شد و کدام شکست خورد. فقط با TRACE_UPDATES=1.
+ *
+ * سقف زمانی: این تابع روی مسیر حیاتی پنل `await` می‌شود. اگر دیتابیس
+ * کند/گیر کرده باشد، بدون این سقف خودِ عیب‌یابی علتِ سکوت می‌شود —
+ * دقیقاً همان چیزی که گزارش نشان می‌داد (profile و queries ثبت شدند
+ * ولی render هرگز ثبت نشد). با این سقف، تریس حداکثر نیم‌ثانیه صبر
+ * می‌کند و بقیهٔ کار در پس‌زمینه ادامه می‌یابد.
  */
 export async function traceEvent(name: string, detail?: string): Promise<void> {
   if (!ENABLED()) return;
+  const work = writeEvent(name, detail);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      work,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, EVENT_TIMEOUT_MS);
+      }),
+    ]);
+  } catch {
+    // عیب‌یابی هرگز نباید مسیر اصلی را بشکند
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function writeEvent(name: string, detail?: string): Promise<void> {
   try {
     const [row] = await getDb()
       .select({ data: cache.data })
