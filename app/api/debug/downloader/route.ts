@@ -1,5 +1,10 @@
 import { timingSafeEqual } from "node:crypto";
 import { parseDownloaderLink } from "@/lib/downloader/types";
+import {
+  fetchInstagramEmbed,
+  fetchInstagramGraphQL,
+  setDownloaderFetchForTests,
+} from "@/lib/downloader/providers";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -253,6 +258,38 @@ export async function GET(request: Request) {
     );
   }
 
+  // اجرای مسیر واقعی تولید با setDownloaderFetchForTests:
+  // همان کد، ولی fetch با origin مطلق اجرا می‌شود تا سقفِ ۳ ثانیه‌ای
+  // «پایان بیلد» در waitUntil را رد کند.
+  const origin = new URL(request.url).origin;
+  setDownloaderFetchForTests((input, init) =>
+    fetch(input.startsWith("http") ? input : origin + input, init)
+  );
+  let productionPath: Record<string, unknown> = {};
+  try {
+    const embedMedia = await fetchInstagramEmbed(shortcode);
+    productionPath.embed = embedMedia
+      ? {
+          ok: true,
+          provider: embedMedia.provider,
+          author: embedMedia.authorHandle,
+          caption: embedMedia.caption?.slice(0, 80),
+          duration: embedMedia.durationSec,
+          items: embedMedia.items.map((i) => ({
+            type: i.type,
+            host: new URL(i.url).host,
+            path: new URL(i.url).pathname.slice(0, 30),
+            width: i.width,
+            height: i.height,
+          })),
+          fallbacks: embedMedia.fallbacks.length,
+        }
+      : { ok: false };
+  } catch (err) {
+    productionPath.embed = { error: err instanceof Error ? err.message : "unknown" };
+  }
+  setDownloaderFetchForTests(null);
+
   const results = await Promise.all(probes.map(runProbe));
 
   return Response.json({
@@ -261,6 +298,7 @@ export async function GET(request: Request) {
     pageUrl: link.url,
     node: process.version,
     region: process.env.VERCEL_REGION ?? "local",
+    productionPath,
     verdict: results.map((r) => ({
       name: r.name,
       usable:
