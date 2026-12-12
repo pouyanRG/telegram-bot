@@ -20,7 +20,8 @@
     "test:admin": "node scripts/test-admin-access.mjs",
     "test:ig-embed": "node scripts/test-instagram-embed.mjs",
     "test:admin-render": "node scripts/test-admin-render.mjs",
-    "test:menu-routing": "node scripts/test-menu-routing.mjs"
+    "test:menu-routing": "node scripts/test-menu-routing.mjs",
+    "test:webhook-routing": "node scripts/test-webhook-routing.mjs"
   },
   "dependencies": {
     "@upstash/ratelimit": "^2.2.0",
