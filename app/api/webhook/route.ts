@@ -205,7 +205,47 @@ async function adminTool(req: Request, doSet: boolean) {
   });
 }
 
+/**
+ * بررسی سریع وبهوک با توکن کوئری، برای تشخیص از بیرون (بدون نشست ادمین).
+ * فقط خواندنی است و وضعیت وبهوک را برمی‌گرداند.
+ */
+async function quickStatus() {
+  const { BOT_TOKEN, WEBHOOK_SECRET, APP_URL } = process.env;
+  if (!BOT_TOKEN) return Response.json({ error: "BOT_TOKEN missing" }, { status: 500 });
+  const [info, me] = await Promise.all([
+    tg(BOT_TOKEN, "getWebhookInfo"),
+    tg(BOT_TOKEN, "getMe"),
+  ]);
+  const i = info.result ?? {};
+  const expected = `${(APP_URL ?? "").replace(/\/$/, "")}/api/webhook`;
+  const lastError = (i.last_error_message as string | undefined) ?? null;
+  return Response.json({
+    healthy: info.ok && !lastError,
+    mode: ACK_FIRST ? "ack-first" : "classic",
+    bot: me.ok ? { id: me.result?.id, username: me.result?.username } : null,
+    registeredUrl: i.url ?? null,
+    expectedUrl: expected || null,
+    urlMatches: expected ? i.url === expected : null,
+    pendingUpdates: i.pending_update_count ?? null,
+    allowedUpdates: i.allowed_updates ?? null,
+    lastError,
+    lastErrorAt:
+      typeof i.last_error_date === "number"
+        ? new Date(i.last_error_date * 1000).toISOString()
+        : null,
+    secretConfigured: Boolean(WEBHOOK_SECRET),
+    now: new Date().toISOString(),
+  });
+}
+
 export async function GET(req: Request) {
+  const probe = process.env.WEBHOOK_PROBE_TOKEN;
+  const supplied = new URL(req.url).searchParams.get("probe");
+  if (probe && supplied) {
+    const a = Buffer.from(supplied);
+    const b = Buffer.from(probe);
+    if (a.length === b.length && timingSafeEqual(a, b)) return quickStatus();
+  }
   return adminTool(req, false);
 }
 
