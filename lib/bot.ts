@@ -51,6 +51,8 @@ import { logOperationalError } from "./operationalErrors";
 import { BTN, cancelMenu, cryptoMenu, mainMenu } from "./menu";
 import { handleVoice, voiceGuide } from "./voice";
 import { handleMusicText, registerMusic } from "./music/handler";
+import { handleDownloaderText, registerDownloader } from "./downloader/handler";
+import { parseDownloaderLink as parseDownloaderLinkShared } from "./downloader/types";
 import { clearMode, getMode, setCryptoCalculatorMode, setMode, setVoiceMode } from "./mode";
 import { getCtxIsAdmin, getCtxMode, setCtxIsAdmin, setCtxMode } from "./ctxCache";
 import {
@@ -746,6 +748,7 @@ export function getBot() {
 
   registerAdminPanel(bot);
   registerMusic(bot, { beforeEnter: resetState });
+  registerDownloader(bot, { beforeEnter: resetState });
   registerMediaConvert(bot);
 
   // ================= ناوبری منو (ویرایش همان پیام) =================
@@ -1157,8 +1160,21 @@ export function getBot() {
   bot.on("message:text", async (ctx) => {
     const userId = ctx.from.id;
     const mode = await getMode(userId);
+    if (mode === "downloader") {
+      return void (await handleDownloaderText(ctx));
+    }
     if (mode === "music") {
+      // در حالت موزیک، لینک اینستا/تیک‌تاک به دانلودر می‌رود
+      if (parseDownloaderLinkShared(ctx.message.text.trim())) {
+        return void (await handleDownloaderText(ctx));
+      }
       return void (await handleMusicText(ctx));
+    }
+    // خارج از حالت‌ها: لینک اینستاگرام/تیک‌تاک مستقیم همان‌جا پردازش می‌شود
+    if (parseDownloaderLinkShared(ctx.message.text.trim())) {
+      if (await isFeatureEnabled("downloader")) {
+        return void (await handleDownloaderText(ctx));
+      }
     }
     if (mode === "crypto_calculator") {
       if (!(await isFeatureEnabled("coin")) && !(await isAdminUser(userId))) {

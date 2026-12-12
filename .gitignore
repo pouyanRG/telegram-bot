@@ -23,6 +23,8 @@ my-bot/
 # artifacts of test scripts
 .arena-bot-e2e-bundle.mjs
 .arena-music-test-bundle.mjs
+.arena-downloader-test-bundle.mjs
+.arena-downloader-ux-bundle.mjs
 
 # artifacts of media tests/bench
 .arena-media-test/

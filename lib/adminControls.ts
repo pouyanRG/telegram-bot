@@ -6,6 +6,7 @@ import { cache } from "./schema";
 export const MANAGED_FEATURES = [
   { key: "voice", label: "ویس به متن", emoji: "🎙" },
   { key: "music", label: "موزیک و شزم", emoji: "🎵" },
+  { key: "downloader", label: "دانلودر اینستا و تیک‌تاک", emoji: "📥" },
   { key: "coin", label: "رمزارزها و قیمت", emoji: "💰" },
   { key: "news", label: "اخبار روز", emoji: "📰" },
   { key: "media", label: "تبدیل رسانه", emoji: "🎨" },
@@ -50,6 +51,7 @@ async function setSetting(key: string, value: unknown, ttlMs = SETTINGS_CACHE_MS
 export const BUTTON_INTRO_BUTTONS = [
   { key: "voice", btn: "voice" },
   { key: "music", btn: "music" },
+  { key: "downloader", btn: "downloader" },
   { key: "news", btn: "news" },
   { key: "prices", btn: "prices" },
   { key: "media_video_note", btn: "mediaVideoNote" },

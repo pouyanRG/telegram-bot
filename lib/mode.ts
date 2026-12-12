@@ -13,6 +13,14 @@ export async function setMusicMode(userId: number) {
   await setMode(userId, "music");
 }
 
+export async function setDownloaderMode(userId: number) {
+  await setMode(userId, "downloader");
+}
+
+export async function isDownloaderMode(userId: number) {
+  return (await getMode(userId)) === "downloader";
+}
+
 export async function setMediaMode(userId: number, mode: "media_stickers" | "media_video_note") {
   await setMode(userId, mode);
 }
