@@ -241,6 +241,7 @@ async function updateFeature(ctx: Context): Promise<ManagedFeature | null> {
   const data = ctx.callbackQuery?.data;
   if (data === "menu:voice" || data?.startsWith("voice:")) return "voice";
   if (data === "menu:music" || data?.startsWith("music:")) return "music";
+  if (data === "menu:downloader" || data?.startsWith("downloader:")) return "downloader";
   if (
     data === "menu:prices" ||
     data?.startsWith("prices:") ||
@@ -264,13 +265,16 @@ async function updateFeature(ctx: Context): Promise<ManagedFeature | null> {
     if (text === BTN.cancel || text === BTN.menu) return null;
     if (text === BTN.voice) return "voice";
     if (text === BTN.music) return "music";
+    if (text === BTN.downloader) return "downloader";
     if (text === BTN.news) return "news";
     if (text === BTN.mediaStickers || text === BTN.mediaVideoNote) return "media";
     if (CRYPTO_MENU_TEXTS.has(text)) {
       return "coin";
     }
-    if (!text.startsWith("/") && ctx.from && (await loadCtxMode(ctx)) === "music") {
-      return "music";
+    if (!text.startsWith("/") && ctx.from) {
+      const ctxMode = await loadCtxMode(ctx);
+      if (ctxMode === "music") return "music";
+      if (ctxMode === "downloader") return "downloader";
     }
   }
 

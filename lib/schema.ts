@@ -211,3 +211,33 @@ export const musicCache = pgTable(
     byTrack: index("music_cache_track_idx").on(t.title, t.artist),
   })
 );
+
+// کش ویدیوهای اینستاگرام/تیک‌تاک (file_id تلگرام) — پست‌ها می‌توانند چندرسانه‌ای باشند
+export const downloaderCache = pgTable(
+  "downloader_cache",
+  {
+    cacheKey: text("cache_key").primaryKey(),
+    platform: text("platform").notNull(),
+    mediaId: text("media_id").notNull(),
+    author: text("author"),
+    caption: text("caption"),
+    durationSec: integer("duration_sec"),
+    coverUrl: text("cover_url"),
+    provider: text("provider"),
+    /** آرایه‌ای از {type,fileId,width,height} — کاروسل/اسلایدشو چند آیتم دارد */
+    items: jsonb("items").$type<DownloadedCacheItemRow[]>().notNull(),
+    hitCount: integer("hit_count").default(1).notNull(),
+    createdAt: ts("created_at").defaultNow().notNull(),
+    updatedAt: ts("updated_at").defaultNow().notNull(),
+  },
+  (t) => ({
+    byMediaId: index("downloader_cache_media_idx").on(t.platform, t.mediaId),
+  })
+);
+
+export type DownloadedCacheItemRow = {
+  type: "video" | "photo";
+  fileId: string;
+  width?: number;
+  height?: number;
+};

@@ -4,6 +4,7 @@ const DEFS = {
   prices: { emoji: "💰", text: "قیمت ارزها" },
   voice: { emoji: "🎙", text: "ویس ⟵ متن" },
   music: { emoji: "🎵", text: "موزیک یاب" },
+  downloader: { emoji: "📥", text: "دانلودر" },
   news: { emoji: "📰", text: "خبرهای امروز" },
   mediaStickers: { emoji: "🎨", text: "استیکر و گیف بساز" },
   mediaVideoNote: { emoji: "📽️", text: "ویدیو مسیج بساز" },
@@ -21,6 +22,7 @@ export const BTN = {
   prices: label("prices"),
   voice: label("voice"),
   music: label("music"),
+  downloader: label("downloader"),
   news: label("news"),
   mediaStickers: label("mediaStickers"),
   mediaVideoNote: label("mediaVideoNote"),
@@ -48,6 +50,7 @@ export const BTN = {
 export function mainMenu(_isAdmin = false) {
   const keyboard = [
     [BTN.voice, BTN.music],
+    [BTN.downloader],
     [BTN.news, BTN.prices],
     [BTN.mediaVideoNote, BTN.mediaStickers],
     [BTN.feedback, BTN.help],
@@ -63,6 +66,15 @@ export function mainMenu(_isAdmin = false) {
 
 /** منوی تک‌دکمه‌ای لغو برای بخش‌های حالت‌دار (ویس، موزیک، نظرات، استیکر، ویدیو مسیج) */
 export function cancelMenu(placeholder = "برای خروج، «✖️ لغو» رو بزن") {
+  return {
+    keyboard: [[BTN.cancel]],
+    resize_keyboard: true,
+    input_field_placeholder: placeholder,
+  };
+}
+
+/** منوی بخش دانلودر (اینستاگرام / تیک‌تاک) — فقط دکمهٔ لغو برای بازگشت */
+export function downloaderMenu(placeholder = "لینک اینستاگرام یا تیک‌تاک بفرست 📥") {
   return {
     keyboard: [[BTN.cancel]],
     resize_keyboard: true,
