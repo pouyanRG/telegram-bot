@@ -152,11 +152,17 @@ export function invalidateAdminCache(userId?: number) {
 
 export async function isAdminUser(id: number) {
   if (isOwner(id)) return true;
+  // مقدار منفی در کش نباید بچسبد: هر بار ست‌شدن OWNER_ID یا افزودن ادمین جدید
+  // تا ۲۰ ثانیه بی‌اثر می‌ماند و کاربر «فقط ادمین» می‌گیرد. رد شدن کش نمی‌شود.
   const cached = adminCheckCache.get(id);
   if (cached && cached.expiresAt > Date.now()) return cached.value;
   const [r] = await getDb().select({ userId: admins.userId }).from(admins).where(eq(admins.userId, id));
   const value = !!r;
-  adminCheckCache.set(id, { value, expiresAt: Date.now() + ADMIN_CACHE_MS });
+  if (value) {
+    adminCheckCache.set(id, { value, expiresAt: Date.now() + ADMIN_CACHE_MS });
+  } else {
+    adminCheckCache.delete(id);
+  }
   return value;
 }
 
