@@ -19,7 +19,7 @@ import {
   type NewsStory,
 } from "./news";
 import { Bot, GrammyError, InlineKeyboard, type Context } from "grammy";
-import { registerAdminPanel } from "./adminPanel";
+import { openAdminPanel, registerAdminPanel } from "./adminPanel";
 import { registerMediaConvert } from "./mediaConvert";
 import { SETTINGS, quotaExceededMessage } from "./config";
 import { consumeQuota, refundQuota } from "./quota";
@@ -1227,6 +1227,43 @@ export function getBot() {
     }
 
     const raw = ctx.message.text.trim();
+
+    // 🛟 تور نجات: هر دکمهٔ منو باید همین‌جا جواب بگیرد.
+    // اگر هندلرِ دکمه به هر دلیلی ثبت/اجرا نشود، این بلوک از سقوط به
+    // «برای دیدن بخش‌ها از دکمه‌های پایین صفحه استفاده کن» جلوگیری می‌کند.
+    // (باگ واقعی: دکمهٔ «⚙️ تنظیمات» بی‌صدا همین‌جا گم می‌شد)
+    const MENU_SAFETY: Record<string, (c: Context) => Promise<void>> = {
+      [BTN.settings]: openAdminPanel,
+      [BTN.prices]: async (c) => {
+        await resetState(c);
+        await c.reply("💰 <b>قیمت ارزها</b>\nاسم یا نماد ارز رو بفرست یا از دکمه‌ها استفاده کن:", {
+          ...HTML,
+          reply_markup: cryptoMenu(),
+        });
+      },
+      [BTN.help]: async (c) => {
+        await sendUserHelp(c);
+      },
+      [BTN.feedback]: async (c) => {
+        await resetState(c);
+        await c.reply("📮 <b>نظرت چیه؟</b>\nانتقاد یا پیشنهادت رو همین‌جا بنویس:", {
+          ...HTML,
+          reply_markup: cancelMenu("نظرت رو بنویس و بفرست ✍️"),
+        });
+      },
+      [BTN.news]: async (c) => {
+        await resetState(c);
+        await c.reply(newsHomeText(), { ...HTML, reply_markup: newsHomeKb() });
+      },
+      [BTN.menu]: async (c) => {
+        await showHome(c);
+      },
+    };
+    const safety = MENU_SAFETY[raw];
+    if (safety) {
+      return void (await safety(ctx));
+    }
+
     // نام فارسی شناخته‌شده به شناسه‌ی CoinGecko تبدیل می‌شود
     const query = FA_COINS[normalizeFa(raw)] ?? raw;
 

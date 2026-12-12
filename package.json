@@ -19,7 +19,8 @@
     "test:downloader": "node scripts/test-downloader.mjs && node scripts/test-downloader-ux.mjs",
     "test:admin": "node scripts/test-admin-access.mjs",
     "test:ig-embed": "node scripts/test-instagram-embed.mjs",
-    "test:admin-render": "node scripts/test-admin-render.mjs"
+    "test:admin-render": "node scripts/test-admin-render.mjs",
+    "test:menu-routing": "node scripts/test-menu-routing.mjs"
   },
   "dependencies": {
     "@upstash/ratelimit": "^2.2.0",

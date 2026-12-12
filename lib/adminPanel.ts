@@ -1213,6 +1213,17 @@ const NOT_ADMIN_HINT = (uid: number) => adminAccessDiagnosis(uid);
 
 // ---------- ثبت هندلرهای تلگرام ----------
 
+/**
+ * باز کردن پنل برای هر ورودی (دکمه یا دستور).
+ * چرا جدا شده: هندلر عمیق در bot.ts هنگام تنظیم نشدن OWNER_ID بی‌صدا رد می‌شد
+ * و کاربر فقط «به دکمه‌های پایین مراجعه کن» می‌گرفت.
+ */
+export async function openAdminPanel(ctx: Context): Promise<void> {
+  const uid = fromId(ctx);
+  await clearTransientAdminStates(uid);
+  await showSettings(ctx);
+}
+
 export function registerAdminPanel(bot: Bot) {
   // ورود به پنل ادمین فقط با دکمهٔ «⚙️ تنظیمات» (هیچ دستوری برای پنل وجود ندارد)
   bot.hears(BTN.settings, async (ctx) => {
