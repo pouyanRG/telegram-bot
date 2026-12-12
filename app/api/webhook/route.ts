@@ -6,6 +6,7 @@ import { getBot } from "@/lib/bot";
 import { isAdmin } from "@/lib/adminAuth";
 import { maybeRunDueCryptoAlerts } from "@/lib/cryptoAlerts";
 import { shouldProcessInline } from "@/lib/webhookRouting";
+import { charCodes, readTraces, traceUpdate } from "@/lib/updateTrace";
 import { logOperationalError } from "@/lib/operationalErrors";
 
 // فیلتر ایمن هشدار DEP0169 (url.parse در پکیج‌های وابسته) تا لاگ خطای Vercel تمیز بماند
@@ -91,11 +92,39 @@ async function ackFirst(req: Request) {
   const t0 = Date.now();
   const processUpdate = async (where: "inline" | "after") => {
     try {
+      // ثبت آپدیت برای عیب‌یابی (فقط با TRACE_UPDATES=1)
+      const msg = update.message;
+      const text = msg && "text" in msg && typeof msg.text === "string" ? msg.text : undefined;
+      void traceUpdate({
+        at: new Date().toISOString(),
+        updateId: update.update_id,
+        kind: update.callback_query
+          ? "callback"
+          : text
+            ? text.startsWith("/")
+              ? "command"
+              : "text"
+            : "other",
+        text,
+        textCodes: text ? charCodes(text) : undefined,
+        callbackData: update.callback_query?.data,
+        chatType: msg?.chat?.type,
+        fromId: update.callback_query?.from?.id ?? msg?.from?.id,
+        notes: [where],
+      });
+
       const bot = getBot();
       await bot.init(); // فقط بار اول getMe می‌زند
       await bot.handleUpdate(update);
     } catch (e) {
-      console.error(`webhook(${where}) error:`, e instanceof Error ? e.message : "unknown");
+      const detail = e instanceof Error ? `${e.name}: ${e.message}` : "unknown";
+      console.error(`webhook(${where}) error:`, detail);
+      void traceUpdate({
+        at: new Date().toISOString(),
+        updateId: update.update_id,
+        kind: "other",
+        notes: [`${where}-error: ${detail}`],
+      });
       await logOperationalError(`webhook.${where}`, e);
     } finally {
       console.log(`update ${update.update_id} ${where} done in ${Date.now() - t0}ms`);
@@ -243,6 +272,8 @@ async function quickStatus() {
         ? new Date(i.last_error_date * 1000).toISOString()
         : null,
     secretConfigured: Boolean(WEBHOOK_SECRET),
+    traceEnabled: process.env.TRACE_UPDATES === "1",
+    recentUpdates: await readTraces(),
     now: new Date().toISOString(),
   });
 }
