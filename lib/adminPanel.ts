@@ -1,3 +1,4 @@
+import { traceEvent } from "./updateTrace";
 import { and, count, desc, eq, gt, ilike, inArray, isNotNull, isNull, lt, or, sql } from "drizzle-orm";
 import { Bot, GrammyError, InlineKeyboard, InputFile, type Context } from "grammy";
 import { getDb } from "./db";
@@ -274,10 +275,12 @@ async function showSettings(ctx: Context) {
   const id = fromId(ctx);
   await clearTransientAdminStates(id);
   const profile = await getAdminProfile(id);
+  await traceEvent("settings:profile", `id=${id} isAdmin=${profile.isAdmin} perms=${profile.permissions.size}`);
   if (!profile.isAdmin) {
     await ctx.reply(NOT_ADMIN_HINT(id));
     return;
   }
+  await traceEvent("settings:queries", `id=${id}`);
 
   const db = getDb();
   const canStats = profile.permissions.has("dashboard") || profile.permissions.has("users_view");
@@ -341,7 +344,9 @@ async function showSettings(ctx: Context) {
     openErrors: openErrs,
   });
 
+  await traceEvent("settings:render", `id=${id} kb=${keyboard ? "yes" : "no"} len=${lines.join("\n").length}`);
   await render(ctx, lines.join("\n"), keyboard);
+  await traceEvent("settings:rendered", `id=${id}`);
 }
 
 // ---------- داشبورد و آمار ----------
@@ -1220,8 +1225,17 @@ const NOT_ADMIN_HINT = (uid: number) => adminAccessDiagnosis(uid);
  */
 export async function openAdminPanel(ctx: Context): Promise<void> {
   const uid = fromId(ctx);
-  await clearTransientAdminStates(uid);
-  await showSettings(ctx);
+  await traceEvent("open:start", `uid=${uid}`);
+  try {
+    await clearTransientAdminStates(uid);
+    await traceEvent("open:cleared", `uid=${uid}`);
+    await showSettings(ctx);
+    await traceEvent("open:done", `uid=${uid}`);
+  } catch (err) {
+    const detail = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
+    await traceEvent("open:FAILED", `uid=${uid} :: ${detail}`);
+    throw err;
+  }
 }
 
 export function registerAdminPanel(bot: Bot) {

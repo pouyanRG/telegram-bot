@@ -35,6 +35,47 @@ export function charCodes(value: string): number[] {
 }
 
 const KEY = "trace:last_updates";
+const EVENT_KEY = "trace:last_events";
+export const MAX_EVENTS = 80;
+
+/**
+ * ثبت یک رویداد مسیر (نه آپدیت) — برای دیدن اینکه دقیقاً کدام مرحله از
+ * پنل اجرا شد و کدام شکست خورد. فقط با TRACE_UPDATES=1.
+ */
+export async function traceEvent(name: string, detail?: string): Promise<void> {
+  if (!ENABLED()) return;
+  try {
+    const [row] = await getDb()
+      .select({ data: cache.data })
+      .from(cache)
+      .where(eq(cache.key, EVENT_KEY));
+    const previous = (row?.data as { value?: unknown[] } | undefined)?.value;
+    const list = Array.isArray(previous) ? previous : [];
+    const next = [{ at: new Date().toISOString(), name, detail }, ...list].slice(0, MAX_EVENTS);
+    await getDb()
+      .insert(cache)
+      .values({ key: EVENT_KEY, data: { value: next } })
+      .onConflictDoUpdate({
+        target: cache.key,
+        set: { data: { value: next }, updatedAt: new Date() },
+      });
+  } catch {
+    // عیب‌یابی هرگز نباید مسیر اصلی را بشکند
+  }
+}
+
+export async function readEvents(): Promise<unknown[]> {
+  try {
+    const [row] = await getDb()
+      .select({ data: cache.data })
+      .from(cache)
+      .where(eq(cache.key, EVENT_KEY));
+    const value = (row?.data as { value?: unknown[] } | undefined)?.value;
+    return Array.isArray(value) ? value : [];
+  } catch {
+    return [];
+  }
+}
 
 export async function readTraces(): Promise<TracedUpdate[]> {
   try {
