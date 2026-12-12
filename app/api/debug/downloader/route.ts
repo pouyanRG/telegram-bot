@@ -40,13 +40,32 @@ type Probe = {
 function inspect(body: string) {
   const hasShortcodeMedia = /"?(shortcode_media|xdt_shortcode_media)"?\s*:/.test(body);
   const hasContextJSON = /contextJSON/.test(body);
-  const hasVideoUrl = /"video_url"\s*:\s*\\{0,3}"/.test(body);
+  const hasVideoUrl = /video_url/.test(body);
   const hasEmbeddedMediaImage = /EmbeddedMediaImage/.test(body);
   const loginWall = /"?(login_required|LoginAndSignupPage|checkpoint)"?/i.test(body);
   const brokenNotice = /may be broken|isn't available|Unavailable/i.test(body);
   const ogImage = /property="og:image"\s+content="([^"]+)"/.exec(body)?.[1];
   const ogVideo = /property="og:video(?::secure_url)?"\s+content="([^"]+)"/.exec(body)?.[1];
   const bytes = body.length;
+
+  // تلاش برای استخراج contextJSON و گزارش ساختار آن (بدون افشای آدرس‌ها)
+  let ctx: Record<string, unknown> | null = null;
+  const ctxMatch =
+    body.match(/"contextJSON"\s*:\s*"((?:\\.|[^"\\])*)"/) ??
+    body.match(/"gql_data"\s*:\s*"((?:\\.|[^"\\])*)"/);
+  if (ctxMatch) {
+    try {
+      const unescaped = JSON.parse(`"${ctxMatch[1]}"`) as string;
+      ctx = JSON.parse(unescaped) as Record<string, unknown>;
+    } catch {
+      ctx = { parseError: true };
+    }
+  }
+  const gql = (ctx?.gql_data ?? ctx) as Record<string, unknown> | null | undefined;
+  const sm = (gql?.shortcode_media ?? gql?.xdt_shortcode_media) as
+    | Record<string, unknown>
+    | undefined;
+  const smKeys = sm ? Object.keys(sm).sort() : undefined;
   let apiType: string | undefined;
   let apiCode: string | undefined;
   let apiMessage: string | undefined;
@@ -76,6 +95,14 @@ function inspect(body: string) {
     apiType,
     apiCode,
     apiMessage,
+    ctxKeys: ctx ? Object.keys(ctx).sort() : undefined,
+    smKeys,
+    smIsVideo: sm?.is_video,
+    smProductType: sm?.product_type,
+    smVideoUrlScheme: typeof sm?.video_url === "string" ? (sm.video_url as string).split("?")[0].slice(0, 24) : undefined,
+    smVideoDuration: sm?.video_duration,
+    smHasSidecar: Boolean(sm?.edge_sidecar_to_children),
+    smOwner: (sm?.owner as Record<string, unknown> | undefined)?.username,
   };
 }
 
