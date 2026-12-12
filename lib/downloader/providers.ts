@@ -12,6 +12,13 @@ const BROWSER_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
 const MOBILE_UA =
   "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
+/**
+ * UA پیش‌نمایش لینک فیسبوک.
+ * اینستاگرام به IPهای دیتاسنتر (Vercel) با UA مرورگر، «دیوار لاگین» می‌دهد؛
+ * ولی این UA نسخهٔ سرور-رندرشدهٔ embed با contextJSON واقعی را می‌گیرد.
+ */
+const FACEBOOK_PREVIEW_UA =
+  "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)";
 
 type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
 let _fetchOverride: FetchLike | null = null;
@@ -385,45 +392,123 @@ function mapIgNode(node: IgMediaNode): DownloaderMediaItem | null {
   return url ? { type: "photo", url, width, height } : null;
 }
 
+/**
+ * استخراج gql_data از HTML اینستاگرام.
+ * مقدار contextJSON در HTML یک رشتهٔ JSON است که خودش ممکن است یک یا دو بار
+ * escape شده باشد (`"video_url"`، `\"video_url\"`، `\\\"video_url\\\"`).
+ * چون regex نمی‌تواند عمق escape را بشمارد، رشته با یک اسکنر دستی خوانده
+ * و سپس تا عمق لازم unescape می‌شود.
+ */
+export function extractInstagramGqlData(html: string): AnyJson | null {
+  const marker = html.match(/"(contextJSON|gql_data)"\s*:\s*/);
+  if (!marker || marker.index === undefined) return null;
+
+  let current: unknown = readJsonValue(html, marker.index + marker[0].length);
+  if (current === null) return null;
+
+  for (let depth = 0; depth < 4; depth++) {
+    if (current && typeof current === "object") {
+      const obj = current as AnyJson;
+      const candidate = (obj.gql_data ?? obj) as AnyJson;
+      if (candidate?.shortcode_media || candidate?.xdt_shortcode_media) return candidate;
+      return null;
+    }
+    if (typeof current !== "string") return null;
+
+    // یک لایه unescape؛ اگر نشد، شاید از قبل JSON خالص بوده
+    let next: unknown;
+    try {
+      next = JSON.parse(`"${current}"`);
+    } catch {
+      try {
+        next = JSON.parse(current);
+      } catch {
+        return null;
+      }
+    }
+    current = next;
+  }
+  return null;
+}
+
+/**
+ * خواندن مقدار JSON از موقعیت داده‌شده.
+ * رشته: تا `"` بستهٔ غیر-escape شده. آبجکت: تا بسته شدن آکولاد.
+ * در حالت رشته، escapeها عیناً حفظ می‌شوند تا سطح escape در مرحلهٔ بعد شمرده شود.
+ */
+function readJsonValue(source: string, start: number): string | null {
+  const first = source[start];
+
+  if (first === '"') {
+    let out = "";
+    for (let i = start + 1; i < source.length; i++) {
+      const ch = source[i];
+      if (ch === "\\") {
+        out += ch + (source[i + 1] ?? "");
+        i++;
+        continue;
+      }
+      if (ch === '"') return out;
+      out += ch;
+    }
+    return null;
+  }
+
+  if (first === "{") {
+    let depth = 0;
+    let inString = false;
+    for (let i = start; i < source.length; i++) {
+      const ch = source[i];
+      if (inString) {
+        if (ch === "\\") i++;
+        else if (ch === '"') inString = false;
+        continue;
+      }
+      if (ch === '"') inString = true;
+      else if (ch === "{") depth++;
+      else if (ch === "}") {
+        depth--;
+        if (depth === 0) return source.slice(start, i + 1);
+      }
+    }
+  }
+
+  return null;
+}
+
 export async function fetchInstagramEmbed(
   shortcode: string,
   signal?: AbortSignal
 ): Promise<ResolvedDownloaderMedia | null> {
-  let html = "";
-  try {
-    const res = await doFetch(
-      `https://www.instagram.com/p/${shortcode}/embed/captioned/`,
-      {
+  const url = `https://www.instagram.com/p/${shortcode}/embed/captioned/`;
+  // هر UA رفتار متفاوتی می‌گیرد؛ هر دو امتحان می‌شوند تا یکی contextJSON بدهد.
+  const userAgents = [BROWSER_UA, FACEBOOK_PREVIEW_UA];
+
+  for (const ua of userAgents) {
+    let html = "";
+    try {
+      const res = await doFetch(url, {
         headers: {
-          "User-Agent": BROWSER_UA,
+          "User-Agent": ua,
           Accept: "text/html",
           "Accept-Language": "en-US,en;q=0.9",
         },
         signal: signal ?? AbortSignal.timeout(7000),
-      }
-    );
-    if (!res.ok) return null;
-    html = await res.text();
-  } catch {
-    return null;
+      });
+      if (!res.ok) continue;
+      html = await res.text();
+    } catch {
+      continue;
+    }
+
+    const gqlData = extractInstagramGqlData(html);
+    if (!gqlData) continue;
+
+    const built = buildInstagramResult(shortcode, gqlData, "ig-embed", 75);
+    if (built) return built;
   }
 
-  // contextJSON داخل اسکریپت embed (JSON رشته‌ای تو در تو)
-  const ctxMatch =
-    html.match(/"contextJSON"\s*:\s*"((?:\\.|[^"\\])*)"/) ??
-    html.match(/"gql_data"\s*:\s*"((?:\\.|[^"\\])*)"/);
-  if (!ctxMatch) return null;
-
-  let gqlData: AnyJson | null = null;
-  try {
-    const unescaped = JSON.parse(`"${ctxMatch[1]}"`) as string;
-    const parsed = JSON.parse(unescaped) as AnyJson;
-    gqlData = (parsed?.gql_data ?? parsed) as AnyJson;
-  } catch {
-    return null;
-  }
-
-  return buildInstagramResult(shortcode, gqlData, "ig-embed", 75);
+  return null;
 }
 
 type AnyJson = Record<string, any>;
