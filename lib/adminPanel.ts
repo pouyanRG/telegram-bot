@@ -1046,7 +1046,7 @@ async function showFeedbackItem(ctx: Context, id: number) {
   } else {
     keyboard.text("↩️ بازگشایی", `admin:fb:reopen:${id}`);
   }
-  keyboard.row();
+  keyboard.row().text("🗑 حذف بازخورد", `admin:fb:delete:${id}`).row();
 
   if (viewer.permissions.has("users_view")) {
     keyboard.text("👤 مشاهده پروفایل کاربر", `admin:fb:user:${item.userId}:${id}`).row();
@@ -1069,6 +1069,37 @@ async function showFeedbackItem(ctx: Context, id: number) {
       `▫️ زمان ثبت: ${formatFaDateTime(item.createdAt)}`,
       "",
       `${escapeHtml(item.message).slice(0, 2800)}`,
+    ].join("\n"),
+    keyboard
+  );
+}
+
+async function showFeedbackDeleteConfirmation(ctx: Context, id: number) {
+  const [item] = await getDb()
+    .select({ id: feedback.id, message: feedback.message })
+    .from(feedback)
+    .where(eq(feedback.id, id));
+  if (!item) {
+    return void (await render(
+      ctx,
+      "⚠️ این بازخورد پیدا نشد یا قبلاً حذف شده است.",
+      new InlineKeyboard().text("📮 فهرست بازخوردها", "admin:feedback")
+    ));
+  }
+
+  const keyboard = new InlineKeyboard()
+    .text("🗑 حذف دائمی", `admin:fb:delete:confirm:${id}`)
+    .text("↩️ انصراف", `admin:feedback:item:${id}`);
+  await render(
+    ctx,
+    [
+      "🗑 <b>تأیید حذف بازخورد</b>",
+      "",
+      `آیا از حذف دائمی بازخورد <code>#${id}</code> مطمئنی؟`,
+      "",
+      `«${escapeHtml(item.message).slice(0, 500)}»`,
+      "",
+      "این عملیات قابل بازگشت نیست.",
     ].join("\n"),
     keyboard
   );
@@ -2439,6 +2470,42 @@ export function registerAdminPanel(bot: Bot) {
     if (!(await permitted(ctx, "feedback_manage"))) return;
     await ctx.answerCallbackQuery();
     await showFeedbackItem(ctx, Number(ctx.match[1]));
+  });
+
+  bot.callbackQuery(/^admin:fb:delete:(\d+)$/, async (ctx) => {
+    if (!(await permitted(ctx, "feedback_manage"))) return;
+    await ctx.answerCallbackQuery();
+    await showFeedbackDeleteConfirmation(ctx, Number(ctx.match[1]));
+  });
+
+  bot.callbackQuery(/^admin:fb:delete:confirm:(\d+)$/, async (ctx) => {
+    if (!(await permitted(ctx, "feedback_manage"))) return;
+    const id = Number(ctx.match[1]);
+    const [item] = await getDb()
+      .select({ id: feedback.id, userId: feedback.userId, status: feedback.status })
+      .from(feedback)
+      .where(eq(feedback.id, id));
+    if (!item) {
+      await ctx.answerCallbackQuery({ text: "این بازخورد قبلاً حذف شده است." });
+      await showFeedback(ctx, "pending", 0);
+      return;
+    }
+
+    const deleted = await getDb()
+      .delete(feedback)
+      .where(eq(feedback.id, id))
+      .returning({ id: feedback.id });
+    if (deleted.length) {
+      await recordAdminAction(ctx.from.id, "feedback.delete", null, {
+        feedbackId: id,
+        userId: item.userId,
+        status: item.status,
+      });
+    }
+    await ctx.answerCallbackQuery({
+      text: deleted.length ? "🗑 بازخورد حذف شد." : "این بازخورد قبلاً حذف شده است.",
+    });
+    await showFeedback(ctx, item.status === "resolved" ? "resolved" : "pending", 0);
   });
 
   bot.callbackQuery(/^admin:fb:user:(\d+):(\d+)$/, async (ctx) => {

@@ -48,12 +48,12 @@ export const BTN = {
  */
 export function mainMenu(isAdmin = false) {
   const keyboard = [
-    [BTN.voice, BTN.music],
     [BTN.downloader],
-    [BTN.news, BTN.prices],
-    [BTN.mediaVideoNote, BTN.mediaStickers],
-    [BTN.feedback, BTN.help],
+    [BTN.music],
+    [BTN.mediaStickers, BTN.mediaVideoNote, BTN.voice],
+    [BTN.prices, BTN.news],
     ...(isAdmin ? [[BTN.settings]] : []),
+    [BTN.feedback],
   ];
 
   return {

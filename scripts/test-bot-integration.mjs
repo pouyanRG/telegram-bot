@@ -965,20 +965,33 @@ async function test(name, fn) {
 
 console.log("\n--- تست واقعی ربات (دیتابیس حافظه‌ای + Bot API محلی) ---\n");
 
-await test("/start منوی عمومی را می‌فرستد و تنظیمات را از کاربر عادی مخفی می‌کند", async () => {
+await test("/start منو را با ترتیب درخواستی می‌فرستد و راهنما و تنظیمات را از کاربر عادی پنهان می‌کند", async () => {
   const s = sent(await run(msg(USER_ID, "/start")));
   assert.equal(s.length, 1, q(await run(msg(USER_ID, "/start"))).join("\n"));
-  const kb = JSON.stringify(kbOf(s[0]));
-  for (const label of ["ویس ⟵ متن", "🎧 دانلودر Spotify", "خبرهای امروز", "قیمت ارزها", "استیکر و گیف بساز", "ویدیو مسیج بساز", "نظرت چیه؟", "راهنما"]) {
-    assert.ok(kb.includes(label), "دکمهٔ " + label + " نیست");
-  }
+  const markup = kbOf(s[0]);
+  assert.deepEqual(markup?.keyboard, [
+    ["⚡️دانلودر  Insta & TikTok"],
+    ["🎧 دانلودر Spotify"],
+    ["🎨 استیکر و گیف بساز", "📽️ ویدیو مسیج بساز", "🎙 ویس ⟵ متن"],
+    ["💰 قیمت ارزها", "📰 خبرهای امروز"],
+    ["📮 نظرت چیه؟"],
+  ]);
+  const kb = JSON.stringify(markup);
+  assert.ok(!kb.includes("راهنما"), "راهنما نباید در منوی اصلی باشد");
   assert.ok(!kb.includes("تنظیمات"), "دکمهٔ ادمین تنظیمات نباید برای کاربر عادی نمایش داده شود");
 });
 
-await test("/start دکمهٔ تنظیمات را برای ادمین نمایش می‌دهد", async () => {
+await test("/start منوی ادمین را با تنظیمات و بازخورد در انتها می‌فرستد", async () => {
   const s = sent(await run(msg(OWNER_ID, "/start")));
   assert.equal(s.length, 1);
-  assert.ok(JSON.stringify(kbOf(s[0])).includes("تنظیمات"), "ادمین باید دکمهٔ ورود به پنل را ببیند");
+  assert.deepEqual(kbOf(s[0])?.keyboard, [
+    ["⚡️دانلودر  Insta & TikTok"],
+    ["🎧 دانلودر Spotify"],
+    ["🎨 استیکر و گیف بساز", "📽️ ویدیو مسیج بساز", "🎙 ویس ⟵ متن"],
+    ["💰 قیمت ارزها", "📰 خبرهای امروز"],
+    ["⚙️ تنظیمات"],
+    ["📮 نظرت چیه؟"],
+  ]);
 });
 
 // تلگرام متن پیام را با فاصله شروع نمی‌کند؛ بقیهٔ کاراکترها و فاصله‌های داخلی/پایانی باید حفظ شوند

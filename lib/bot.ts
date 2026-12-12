@@ -1241,9 +1241,6 @@ export function getBot() {
           reply_markup: cryptoMenu(),
         });
       },
-      [BTN.help]: async (c) => {
-        await sendUserHelp(c);
-      },
       [BTN.feedback]: async (c) => {
         await resetState(c);
         await c.reply("📮 <b>نظرت چیه؟</b>\nانتقاد یا پیشنهادت رو همین‌جا بنویس:", {
