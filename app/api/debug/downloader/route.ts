@@ -9,10 +9,10 @@ export const maxDuration = 60;
  * عیب‌یابی دانلودر از داخل خود Vercel.
  * هر منبع را جداگانه صدا می‌زند و کد وضعیت/دلیل شکست را برمی‌گرداند
  * تا معلوم شود مشکل از کد است یا از IP دیتاسنتر.
- * نیاز به هدر `Authorization: Bearer $CRON_SECRET` دارد.
+ * نیاز به هدر `Authorization: Bearer $DEBUG_PROBE_TOKEN` دارد.
  */
 function isAuthorized(request: Request) {
-  const secret = process.env.CRON_SECRET;
+  const secret = process.env.DEBUG_PROBE_TOKEN;
   if (!secret) return false;
   const expected = Buffer.from(`Bearer ${secret}`);
   const actual = Buffer.from(request.headers.get("authorization") ?? "");
@@ -104,8 +104,8 @@ async function runProbe(probe: Probe) {
 }
 
 export async function GET(request: Request) {
-  if (!process.env.CRON_SECRET) {
-    return Response.json({ error: "CRON_SECRET is not configured" }, { status: 500 });
+  if (!process.env.DEBUG_PROBE_TOKEN) {
+    return Response.json({ error: "DEBUG_PROBE_TOKEN is not configured" }, { status: 500 });
   }
   if (!isAuthorized(request)) return new Response("Unauthorized", { status: 401 });
 
