@@ -14,9 +14,12 @@ export const maxDuration = 60;
 function isAuthorized(request: Request) {
   const secret = process.env.DEBUG_PROBE_TOKEN;
   if (!secret) return false;
-  const expected = Buffer.from(`Bearer ${secret}`);
-  const actual = Buffer.from(request.headers.get("authorization") ?? "");
-  return actual.length === expected.length && timingSafeEqual(actual, expected);
+  const supplied =
+    new URL(request.url).searchParams.get("token") ??
+    (request.headers.get("authorization") ?? "").replace(/^Bearer\s+/i, "");
+  const a = Buffer.from(supplied);
+  const b = Buffer.from(secret);
+  return a.length === b.length && timingSafeEqual(a, b);
 }
 
 const BROWSER_UA =
