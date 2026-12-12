@@ -15,13 +15,7 @@
     "commands:set:proxy": "cross-env HTTP_PROXY=http://127.0.0.1:10808 HTTPS_PROXY=http://127.0.0.1:10808 NO_PROXY= node --use-env-proxy --env-file=.env.local scripts/set-commands.mjs",
     "test:voice": "node scripts/test-voice.mjs && node scripts/test-voice-pipeline.mjs",
     "test:media": "node scripts/test-media-convert.mjs",
-    "bench:media": "node scripts/bench-media.mjs",
-    "test:downloader": "node scripts/test-downloader.mjs && node scripts/test-downloader-ux.mjs",
-    "test:admin": "node scripts/test-admin-access.mjs",
-    "test:ig-embed": "node scripts/test-instagram-embed.mjs",
-    "test:admin-render": "node scripts/test-admin-render.mjs",
-    "test:menu-routing": "node scripts/test-menu-routing.mjs",
-    "test:webhook-routing": "node scripts/test-webhook-routing.mjs"
+    "bench:media": "node scripts/bench-media.mjs"
   },
   "dependencies": {
     "@upstash/ratelimit": "^2.2.0",

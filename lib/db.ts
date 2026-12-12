@@ -20,8 +20,20 @@ function createDb() {
   const client = postgres(databaseUrl, {
     max: poolSize(),
     prepare: false,
-    connect_timeout: 5, // اگر اتصال گیر کرد، بعد از ۵ ثانیه خطا بده
+    connect_timeout: 10, // اگر اتصال گیر کرد، بعد از ۱۰ ثانیه خطا بده
     idle_timeout: 20,
+    // چرا این‌ها لازم‌اند: بدون سقف زمانی، اگر سرور پاسخ ندهد (قفل، صف
+    // pooler، فریز شدنِ تابع سرورلس) آن promise هرگز settle نمی‌شود،
+    // Promise.all هرگز تمام نمی‌شود و کاربر سکوت مطلق می‌بیند — بدون
+    // هیچ خطایی در هیچ لاگی. این‌ها از طریق پارامترهای اتصال به سشن
+    // پستگرس فرستاده می‌شوند (پشتیبانی‌شده توسط postgres.js) و تضمین
+    // می‌کنند هر کوئری دیر یا زود با خطا برگردد.
+    connection: {
+      statement_timeout: 8000,
+      lock_timeout: 4000,
+      idle_in_transaction_session_timeout: 10000,
+      application_name: "telegram-bot",
+    },
   });
   return drizzle(client, { schema });
 }

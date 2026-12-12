@@ -277,6 +277,148 @@ await test("کیبورد پنل ساخته می‌شود", async () => {
   assert.ok(buttons.length > 0, "کیبورد خالی است");
 });
 
+await test("اگر یکی از کوئری‌ها خطا بدهد، پنل باز هم باز می‌شود", async () => {
+  // دیتابیس را طوری خراب می‌کنیم که شمارش کاربران خطا بدهد
+  const broken = {
+    ...dbMock,
+    select: (fields) => {
+      const q = dbMock.select(fields);
+      const isCount = fields && typeof fields === "object" && "value" in fields;
+      if (!isCount) return q;
+      // only the users count fails
+      const origThen = q.then?.bind(q);
+      void origThen;
+      return new Proxy(q, {
+        get(target, prop) {
+          if (prop === "then") {
+            return (_res, rej) => rej(new Error("simulated db failure"));
+          }
+          return Reflect.get(target, prop);
+        },
+      });
+    },
+  };
+  setDbForTests(broken);
+  clearAdminRuntimeCache?.();
+
+  const handler = handlers.hears.get(BTN.settings);
+  const { ctx, replies } = makeCtx(OWNER);
+  await handler(ctx);
+
+  setDbForTests(dbMock);
+  clearAdminRuntimeCache?.();
+
+  assert.ok(replies.length >= 1, "با وجود خطای کوئری هم باید پیام بدهد");
+  assert.ok(
+    !replies[0].text.includes("ادمین نیست"),
+    `نباید کاربر را غیرادمین بداند: ${replies[0].text.slice(0, 120)}`
+  );
+  assert.ok(
+    replies[0].text.includes("پنل مدیریت"),
+    `باید پنل را نشان دهد: ${replies[0].text.slice(0, 120)}`
+  );
+});
+
+
+await test("کوئری گیرکرده (هرگز settle نمی‌شود) پنل را قفل نمی‌کند", async () => {
+  // بدترین حالت: کوئری نه resolve می‌شود نه reject — مثل سرور پستگرسی که
+  // پاسخ نمی‌دهد. پیش از این اصلاح، Promise.all برای همیشه معلق می‌ماند
+  // و کاربر سکوت مطلق می‌دید (دقیقاً همان الگوی «profile و queries ثبت
+  // شدند ولی render هرگز»).
+  process.env.PANEL_QUERY_TIMEOUT_MS = "120";
+  const hang = () =>
+    new Proxy(
+      {},
+      {
+        get(_t, prop) {
+          if (prop === "then") return () => {}; // هرگز settle نمی‌شود
+          return () => hang();
+        },
+      }
+    );
+  setDbForTests({ ...dbMock, select: () => hang() });
+  clearAdminRuntimeCache?.();
+
+  const handler = handlers.hears.get(BTN.settings);
+  const { ctx, replies } = makeCtx(OWNER);
+  const t0 = Date.now();
+  await handler(ctx);
+  const elapsed = Date.now() - t0;
+
+  setDbForTests(dbMock);
+  clearAdminRuntimeCache?.();
+  delete process.env.PANEL_QUERY_TIMEOUT_MS;
+
+  assert.ok(elapsed < 3000, `پنل بیش از حد منتظر ماند: ${elapsed}ms`);
+  assert.ok(replies.length >= 1, "با کوئری گیرکرده هم باید پیام بدهد");
+});
+
+await test("خطای ارسال تلگرام (GrammyError) کاربر را بی‌جواب نمی‌گذارد", async () => {
+  const handler = handlers.hears.get(BTN.settings);
+  const { ctx, replies } = makeCtx(OWNER);
+  const realReply = ctx.reply;
+  let calls = 0;
+  ctx.reply = async (text, opts) => {
+    calls++;
+    if (calls === 1) {
+      // HTML نامعتبر / پیام ردشده
+      const err = new Error("Bad Request: can't parse entities");
+      err.name = "GrammyError";
+      throw err;
+    }
+    return realReply(text, opts);
+  };
+  await handler(ctx);
+  assert.ok(replies.length >= 1, "بعد از خطای تلگرام باید پیام جایگزین بفرستد");
+});
+
+await test("مسیر تنظیمات هرگز بی‌صدا شکست نمی‌خورد", async () => {
+  // خطای غیرمنتظره در همان ابتدای کار: باید پیام داده شود
+  const handler = handlers.hears.get(BTN.settings);
+  const { ctx, replies } = makeCtx(OWNER);
+  setDbForTests({
+    ...dbMock,
+    select: () => {
+      throw new Error("unexpected boom");
+    },
+  });
+  clearAdminRuntimeCache?.();
+  await handler(ctx);
+  setDbForTests(dbMock);
+  clearAdminRuntimeCache?.();
+  assert.ok(replies.length >= 1, `هیچ پیامی نفرستاد — سکوت مطلق`);
+});
+
+await test("feature ها با یک کوئری خوانده می‌شوند نه شش کوئری", async () => {
+  let cacheSelects = 0;
+  setDbForTests({
+    ...dbMock,
+    select: (fields) => {
+      const q = dbMock.select(fields);
+      const wrap = new Proxy(q, {
+        get(target, prop) {
+          if (prop === "from") {
+            return (t) => {
+              const name = t?.[Symbol.for("drizzle:Name")];
+              if (name === "cache") cacheSelects++;
+              return target.from(t);
+            };
+          }
+          return Reflect.get(target, prop);
+        },
+      });
+      return wrap;
+    },
+  });
+  clearAdminRuntimeCache?.();
+  const handler = handlers.hears.get(BTN.settings);
+  const { ctx } = makeCtx(OWNER);
+  await handler(ctx);
+  setDbForTests(dbMock);
+  clearAdminRuntimeCache?.();
+  assert.ok(cacheSelects <= 2, `تعداد کوئری cache زیاد است: ${cacheSelects}`);
+});
+
 console.log(
   failed === 0 ? "\n✅ همهٔ تست‌های رندر پنل موفق" : `\n${failed} تست ناموفق`
 );

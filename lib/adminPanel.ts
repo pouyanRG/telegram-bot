@@ -15,6 +15,7 @@ import {
   formatAuditAction,
   getAdminInput,
   getAdminProfile,
+  type AdminProfile,
   getAdminsWithPermission,
   getThinkingSticker,
   getUserQuotaSummary,
@@ -69,6 +70,7 @@ import {
 import { BTN, cancelMenu, mainMenu } from "./menu";
 import { clearMode, getMode } from "./mode";
 import { buildAdminExport, collectHealthChecks } from "./adminObservability";
+import { logOperationalError } from "./operationalErrors";
 
 const HTML = { parse_mode: "HTML" as const };
 const PAGE_SIZE = 8;
@@ -130,7 +132,26 @@ function remainingDaysFa(until: Date): string {
 
 async function render(ctx: Context, text: string, keyboard: InlineKeyboard) {
   if (!ctx.callbackQuery) {
-    await ctx.reply(text, { ...HTML, reply_markup: keyboard });
+    try {
+      await ctx.reply(text, { ...HTML, reply_markup: keyboard });
+    } catch (error) {
+      // HTML نامعتبر یا متن بیش از حد بلند/قدیمی: پیام ساده بفرست تا
+      // کاربر هرگز بی‌جواب نماند، و خطا را برای بررسی ثبت کن.
+      const detail = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+      console.error("adminPanel render(reply) failed:", detail);
+      await traceEvent("settings:reply-FAILED", detail);
+      await ctx
+        .reply("⚙️ <b>پنل مدیریت ربات</b>", {
+          ...HTML,
+          reply_markup: new InlineKeyboard()
+            .text("📊 داشبورد", "admin:dashboard")
+            .text("👥 کاربران", "admin:users:page:0")
+            .row()
+            .text("🔄 تلاش دوباره", "menu:settings")
+            .text("🏠 منوی اصلی", "menu:home"),
+        })
+        .catch(() => {});
+    }
     return;
   }
   try {
@@ -138,7 +159,7 @@ async function render(ctx: Context, text: string, keyboard: InlineKeyboard) {
   } catch (error) {
     if (error instanceof GrammyError && error.description.includes("message is not modified")) return;
     if (error instanceof GrammyError) {
-      await ctx.reply(text, { ...HTML, reply_markup: keyboard });
+      await ctx.reply(text, { ...HTML, reply_markup: keyboard }).catch(() => {});
       return;
     }
     throw error;
@@ -154,7 +175,12 @@ async function permitted(ctx: Context, permission: AdminPermission) {
 }
 
 async function clearTransientAdminStates(userId: number) {
-  await Promise.all([clearAdminInput(userId), takePendingSticker(userId)]).catch(() => {});
+  // این اولین await هنگام باز کردن پنل است؛ اگر دیتابیس گیر کند باید
+  // کنار گذاشته شود، نه اینکه کل پنل را مسدود کند.
+  await Promise.race([
+    Promise.all([clearAdminInput(userId), takePendingSticker(userId)]).catch(() => {}),
+    new Promise<void>((resolve) => setTimeout(resolve, 400)),
+  ]);
 }
 
 async function promptInput(
@@ -271,46 +297,127 @@ function settingsKeyboard(
   return kb.text("🔄 بروزرسانی پنل", "menu:settings").text("🏠 منوی اصلی", "menu:home");
 }
 
+/**
+ * اجرای یک کوئری پنل با محافظت کامل.
+ * چرا: اگر یکی از این کوئری‌ها شکست بخورد (تغییر ستون، قطع موقت، تایم‌اوت)
+ * کل Promise.all رد می‌شود و کاربر هیچ پیامی نمی‌گیرد — دقیقاً همان
+ * «دکمه کار نمی‌کند» که ساعت‌ها وقت گرفت.
+ *
+ * سقف زمانی محلی: اگر کوئری حتی با تنظیمات درایور هم معلق بماند
+ * (مثلاً تابع سرورلس در حال فریز شدن باشد)، این سقف تضمین می‌کند
+ * پنل باز شود و کاربر سکوت نبیند. مقدار محلی باید کم‌تر از
+ * INLINE_BUDGET_MS (۱۸۰۰ms) باشد تا پاسخ در همان درخواست برود.
+ */
+const PANEL_QUERY_TIMEOUT_MS = Number(process.env.PANEL_QUERY_TIMEOUT_MS) || 900;
+
+function withDeadline<T>(label: string, work: () => Promise<T>): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(`${label}: timeout after ${PANEL_QUERY_TIMEOUT_MS}ms`));
+    }, PANEL_QUERY_TIMEOUT_MS);
+    Promise.resolve()
+      .then(work)
+      .then(
+        (value) => {
+          clearTimeout(timer);
+          resolve(value);
+        },
+        (err) => {
+          clearTimeout(timer);
+          reject(err);
+        }
+      );
+  });
+}
+
+async function safePanelQuery<T>(label: string, fallback: T, work: () => Promise<T>): Promise<T> {
+  try {
+    return await withDeadline(label, work);
+  } catch (err) {
+    const detail = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
+    await traceEvent("settings:query-failed", `${label} :: ${detail}`);
+    console.error(`adminPanel ${label} failed:`, detail);
+    return fallback;
+  }
+}
+
 async function showSettings(ctx: Context) {
   const id = fromId(ctx);
   await clearTransientAdminStates(id);
-  const profile = await getAdminProfile(id);
-  await traceEvent("settings:profile", `id=${id} isAdmin=${profile.isAdmin} perms=${profile.permissions.size}`);
+
+  // اگر پروفایل نرسید، پیش‌فرضِ «غیرادمین» را نمایش نده — پیام گیج‌کننده
+  // «شما ادمین نیستید» به مالک داده می‌شود. به‌جایش خطای موقت.
+  let profile: AdminProfile;
+  try {
+    profile = await withDeadline("profile", () => getAdminProfile(id));
+  } catch (err) {
+    const detail = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
+    await traceEvent("settings:profile-FAILED", `id=${id} :: ${detail}`);
+    await ctx
+      .reply("⏳ پنل الان آماده نشد (کندی موقت دیتابیس). یک بار دیگر «⚙️ تنظیمات» را بزن.")
+      .catch(() => {});
+    return;
+  }
+  await traceEvent(
+    "settings:profile",
+    `id=${id} isAdmin=${profile.isAdmin} perms=${profile.permissions.size}`
+  );
+
   if (!profile.isAdmin) {
     await ctx.reply(NOT_ADMIN_HINT(id));
     return;
   }
-  await traceEvent("settings:queries", `id=${id}`);
 
   const db = getDb();
   const canStats = profile.permissions.has("dashboard") || profile.permissions.has("users_view");
   const canFb = profile.permissions.has("feedback_manage") || profile.permissions.has("dashboard");
   const canErr = profile.permissions.has("errors_view") || profile.permissions.has("dashboard");
 
-  const [maintenance, features, totalUsers, activeUsers, pendingFb, openErrs] = await Promise.all([
-    getMaintenanceMode(),
-    getAllFeatureStates(),
-    canStats ? db.select({ value: count() }).from(users).then((r) => r[0]?.value ?? 0) : Promise.resolve(null),
+  // مرحلهٔ ۱ — فقط چیزی که برای ساختن پنل لازم است.
+  // چرا جدا شد: کندی آمار نباید پنل را معطل کند.
+  const [maintenance, features] = await Promise.all([
+    safePanelQuery("maintenance", false, () => getMaintenanceMode()),
+    safePanelQuery("features", [] as Awaited<ReturnType<typeof getAllFeatureStates>>, () =>
+      getAllFeatureStates()
+    ),
+  ]);
+
+  // مرحلهٔ ۲ — آمار داشبورد؛ هر کدام مستقل و با fallback
+  const [totalUsers, activeUsers, pendingFb, openErrs] = await Promise.all([
     canStats
-      ? db
-          .select({ value: count() })
-          .from(users)
-          .where(gt(users.lastSeenAt, sql`now() - interval '24 hours'`))
-          .then((r) => r[0]?.value ?? 0)
+      ? safePanelQuery("totalUsers", null as number | null, () =>
+          db
+            .select({ value: count() })
+            .from(users)
+            .then((r) => r[0]?.value ?? 0)
+        )
+      : Promise.resolve(null),
+    canStats
+      ? safePanelQuery("activeUsers", null as number | null, () =>
+          db
+            .select({ value: count() })
+            .from(users)
+            .where(gt(users.lastSeenAt, sql`now() - interval '24 hours'`))
+            .then((r) => r[0]?.value ?? 0)
+        )
       : Promise.resolve(null),
     canFb
-      ? db
-          .select({ value: count() })
-          .from(feedback)
-          .where(eq(feedback.status, "pending"))
-          .then((r) => r[0]?.value ?? 0)
+      ? safePanelQuery("pendingFeedback", 0, () =>
+          db
+            .select({ value: count() })
+            .from(feedback)
+            .where(eq(feedback.status, "pending"))
+            .then((r) => r[0]?.value ?? 0)
+        )
       : Promise.resolve(0),
     canErr
-      ? db
-          .select({ value: count() })
-          .from(operationalErrors)
-          .where(isNull(operationalErrors.resolvedAt))
-          .then((r) => r[0]?.value ?? 0)
+      ? safePanelQuery("openErrors", 0, () =>
+          db
+            .select({ value: count() })
+            .from(operationalErrors)
+            .where(isNull(operationalErrors.resolvedAt))
+            .then((r) => r[0]?.value ?? 0)
+        )
       : Promise.resolve(0),
   ]);
 
@@ -337,16 +444,32 @@ async function showSettings(ctx: Context) {
 
   lines.push("", "💡 <i>برای جستجوی کاربر، بخش «👥 کاربران» را باز کن.</i>");
 
-  const keyboard = settingsKeyboard(profile.permissions, profile.isOwner, {
-    maintenance,
-    disabledFeatures: pausedFeatures.length,
-    pendingFeedback: pendingFb,
-    openErrors: openErrs,
-  });
+  const keyboard = await safePanelQuery("keyboard", null as InlineKeyboard | null, async () =>
+    settingsKeyboard(profile.permissions, profile.isOwner, {
+      maintenance,
+      disabledFeatures: pausedFeatures.length,
+      pendingFeedback: pendingFb,
+      openErrors: openErrs,
+    })
+  );
 
-  await traceEvent("settings:render", `id=${id} kb=${keyboard ? "yes" : "no"} len=${lines.join("\n").length}`);
-  await render(ctx, lines.join("\n"), keyboard);
-  await traceEvent("settings:rendered", `id=${id}`);
+  const text = lines.join("\n");
+  await traceEvent("settings:render", `id=${id} kb=${keyboard ? "yes" : "no"} len=${text.length}`);
+
+  try {
+    await render(ctx, text, keyboard ?? new InlineKeyboard().text("🏠 منوی اصلی", "menu:home"));
+    await traceEvent("settings:rendered", `id=${id}`);
+  } catch (err) {
+    const detail = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
+    await traceEvent("settings:render-FAILED", `id=${id} :: ${detail}`);
+    // آخرین تلاش: پیام ساده بدون HTML و بدون کیبورد
+    await ctx
+      .reply("⚙️ پنل مدیریت ربات\n(نمایش کامل پنل ممکن نشد؛ خطا ثبت شد.)", {
+        reply_markup: new InlineKeyboard().text("🔄 تلاش دوباره", "menu:settings"),
+      })
+      .catch(() => {});
+    throw err;
+  }
 }
 
 // ---------- داشبورد و آمار ----------
@@ -1242,12 +1365,26 @@ export function registerAdminPanel(bot: Bot) {
   // ورود به پنل ادمین فقط با دکمهٔ «⚙️ تنظیمات» (هیچ دستوری برای پنل وجود ندارد)
   bot.hears(BTN.settings, async (ctx) => {
     const uid = fromId(ctx);
-    if (!(await isAdminUser(uid))) {
-      await ctx.reply(NOT_ADMIN_HINT(uid));
-      return;
+    // هر خطای این مسیر قبلاً بی‌صدا بالا می‌رفت و کاربر سکوت مطلق می‌دید.
+    try {
+      await traceEvent("settings:entry", `uid=${uid}`);
+      if (!(await isAdminUser(uid))) {
+        await ctx.reply(NOT_ADMIN_HINT(uid));
+        return;
+      }
+      await clearMode(uid).catch(() => {});
+      await showSettings(ctx);
+    } catch (err) {
+      const detail = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
+      await traceEvent("settings:FAILED", `uid=${uid} :: ${detail}`);
+      console.error("adminPanel settings entry failed:", detail);
+      await logOperationalError("adminPanel.settings", err);
+      await ctx
+        .reply("⚠️ باز کردن پنل با خطا مواجه شد. یک بار دیگر تلاش کن؛ اگر تکرار شد به مالک بگو.", {
+          reply_markup: new InlineKeyboard().text("🔄 تلاش دوباره", "menu:settings"),
+        })
+        .catch(() => {});
     }
-    await clearMode(uid).catch(() => {});
-    await showSettings(ctx);
   });
 
   bot.hears(BTN.feedback, async (ctx) => {

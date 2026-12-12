@@ -1,4 +1,4 @@
-import { eq } from "drizzle-orm";
+import { eq, inArray } from "drizzle-orm";
 import type { MessageEntity, ReplyKeyboardMarkup } from "grammy/types";
 import { getDb } from "./db";
 import { cache } from "./schema";
@@ -155,12 +155,35 @@ export async function setFeatureEnabled(feature: ManagedFeature, enabled: boolea
 }
 
 export async function getAllFeatureStates() {
-  return Promise.all(
-    MANAGED_FEATURES.map(async (feature) => ({
-      ...feature,
-      enabled: await isFeatureEnabled(feature.key),
-    }))
-  );
+  // همهٔ کلیدها در یک کوئری خوانده می‌شوند (به‌جای ۶ کوئری جداگانه که هر
+  // کدام می‌توانست روی استخر ۳ اتصالی صف بکشد و پنل را معطل کند).
+  const keys = MANAGED_FEATURES.map((f) => `admin:feature:${f.key}`);
+  try {
+    const now = Date.now();
+    const missing = keys.filter((k) => {
+      const hit = runtimeCache.get(k);
+      return !hit || hit.expiresAt <= now;
+    });
+    if (missing.length > 0) {
+      const fetched = await getDb()
+        .select({ key: cache.key, data: cache.data })
+        .from(cache)
+        .where(inArray(cache.key, missing));
+      const byKey = new Map(fetched.map((r) => [r.key, r.data as { value?: boolean } | undefined]));
+      for (const key of missing) {
+        runtimeCache.set(key, {
+          value: byKey.get(key)?.value ?? true,
+          expiresAt: now + SETTINGS_CACHE_MS,
+        });
+      }
+    }
+  } catch {
+    // در خطا از همان runtimeCache (یا مقدار پیش‌فرض «فعال») استفاده می‌شود
+  }
+  return MANAGED_FEATURES.map((feature) => {
+    const cached = runtimeCache.get(`admin:feature:${feature.key}`);
+    return { ...feature, enabled: (cached?.value as boolean | undefined) ?? true };
+  });
 }
 
 export async function enableAllFeatures() {
