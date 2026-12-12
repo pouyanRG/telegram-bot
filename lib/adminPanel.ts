@@ -275,7 +275,7 @@ async function showSettings(ctx: Context) {
   await clearTransientAdminStates(id);
   const profile = await getAdminProfile(id);
   if (!profile.isAdmin) {
-    await ctx.reply("⛔️ فقط ادمین.");
+    await ctx.reply(NOT_ADMIN_HINT(id));
     return;
   }
 
@@ -1191,6 +1191,26 @@ async function resolveSingleUserByQuery(rawQuery: string): Promise<number | null
   return null;
 }
 
+// ---------- تشخیص دقیق دلیل رد شدن دسترسی ----------
+
+/**
+ * وقتی پنل باز نمی‌شود، کاربر باید بداند «چرا»؛ پیام مبهم «فقط ادمین» باعث
+ * اشتباه گرفتن این حالت با خرابی دکمه می‌شود.
+ */
+function adminAccessDiagnosis(uid: number): string {
+  const owner = ownerId();
+  if (!owner) {
+    return "⚠️ پنل مدیریت هنوز پیکربندی نشده است:\nمتغیر محیطی OWNER_ID در تنظیمات ربات خالی است.\nآن را با آیدی عددی خودتان پر کنید و ربات را دوباره دیپلوی کنید.";
+  }
+  if (owner !== uid) {
+    return `⛔️ شما ادمین این ربات نیستید.\nمالک ثبت‌شده با آیدی دیگری تنظیم شده است.\nآیدی عددی شما: ${uid}`;
+  }
+  return "⛔️ فقط ادمین.";
+}
+
+const NOT_ADMIN_SHORT = "⛔️ فقط ادمین — OWNER_ID تنظیم نشده یا آیدی شما ادمین نیست.";
+const NOT_ADMIN_HINT = (uid: number) => adminAccessDiagnosis(uid);
+
 // ---------- ثبت هندلرهای تلگرام ----------
 
 export function registerAdminPanel(bot: Bot) {
@@ -1198,7 +1218,7 @@ export function registerAdminPanel(bot: Bot) {
   bot.hears(BTN.settings, async (ctx) => {
     const uid = fromId(ctx);
     if (!(await isAdminUser(uid))) {
-      await ctx.reply("⛔️ فقط ادمین.");
+      await ctx.reply(NOT_ADMIN_HINT(uid));
       return;
     }
     await clearMode(uid).catch(() => {});
@@ -1534,7 +1554,11 @@ export function registerAdminPanel(bot: Bot) {
 
   bot.callbackQuery("menu:settings", async (ctx) => {
     if (!(await isAdminUser(ctx.from.id))) {
-      await ctx.answerCallbackQuery({ text: "⛔️ فقط ادمین.", show_alert: true });
+      // متن کامل در alert جا می‌شود؛ دلیل دقیق رد شدن را نشان می‌دهیم
+      await ctx.answerCallbackQuery({
+        text: NOT_ADMIN_SHORT,
+        show_alert: true,
+      });
       return;
     }
     await ctx.answerCallbackQuery();
