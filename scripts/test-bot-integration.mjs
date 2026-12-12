@@ -965,13 +965,20 @@ async function test(name, fn) {
 
 console.log("\n--- تست واقعی ربات (دیتابیس حافظه‌ای + Bot API محلی) ---\n");
 
-await test("/start منوی دکمه‌ای کامل می‌فرستد", async () => {
+await test("/start منوی عمومی را می‌فرستد و تنظیمات را از کاربر عادی مخفی می‌کند", async () => {
   const s = sent(await run(msg(USER_ID, "/start")));
   assert.equal(s.length, 1, q(await run(msg(USER_ID, "/start"))).join("\n"));
   const kb = JSON.stringify(kbOf(s[0]));
-  for (const label of ["ویس ⟵ متن", "موزیک یاب", "خبرهای امروز", "قیمت ارزها", "استیکر و گیف بساز", "ویدیو مسیج بساز", "نظرت چیه؟", "راهنما", "تنظیمات"]) {
+  for (const label of ["ویس ⟵ متن", "موزیک یاب", "خبرهای امروز", "قیمت ارزها", "استیکر و گیف بساز", "ویدیو مسیج بساز", "نظرت چیه؟", "راهنما"]) {
     assert.ok(kb.includes(label), "دکمهٔ " + label + " نیست");
   }
+  assert.ok(!kb.includes("تنظیمات"), "دکمهٔ ادمین تنظیمات نباید برای کاربر عادی نمایش داده شود");
+});
+
+await test("/start دکمهٔ تنظیمات را برای ادمین نمایش می‌دهد", async () => {
+  const s = sent(await run(msg(OWNER_ID, "/start")));
+  assert.equal(s.length, 1);
+  assert.ok(JSON.stringify(kbOf(s[0])).includes("تنظیمات"), "ادمین باید دکمهٔ ورود به پنل را ببیند");
 });
 
 // تلگرام متن پیام را با فاصله شروع نمی‌کند؛ بقیهٔ کاراکترها و فاصله‌های داخلی/پایانی باید حفظ شوند
@@ -1098,7 +1105,7 @@ await test("دکمهٔ تنظیمات: ادمین وارد پنل، کاربر �
   const ok = sent(await run(msg(OWNER_ID, "⚙️ تنظیمات")));
   assert.match(textOf(ok[0]), /پنل مدیریت/);
   const no = sent(await run(msg(USER_ID + 5, "⚙️ تنظیمات")));
-  assert.match(textOf(no[0]), /فقط ادمین/);
+  assert.match(textOf(no[0]), /ادمین این ربات نیستید/);
 });
 
 await test("بازخورد فقط با دکمه کار می‌کند (بدون دستور)", async () => {
