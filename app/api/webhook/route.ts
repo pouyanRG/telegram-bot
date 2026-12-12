@@ -1,5 +1,7 @@
 import { timingSafeEqual } from "node:crypto";
 import { after } from "next/server";
+import { sql } from "drizzle-orm";
+import { getDb } from "@/lib/db";
 import { webhookCallback } from "grammy";
 import type { Update } from "grammy/types";
 import { getBot } from "@/lib/bot";
@@ -58,6 +60,34 @@ const ACK_FIRST = process.env.WEBHOOK_ACK_FIRST === "1";
 // پاسخ‌دادن به تلگرام و نوشتن لاگ باقی می‌ماند. بودجهٔ داخلی رسانه (۴۸ ثانیه)
 // از این عدد هم کمتر است تا FFmpeg هرگز از پنجرهٔ تابع بیرون نزند.
 const HANDLER_TIMEOUT_MS = Number(process.env.WEBHOOK_HANDLER_TIMEOUT_MS) || 55_000;
+
+/**
+ * بودجهٔ پردازش دکمه/متن داخل خود درخواست.
+ * تلگرام حدود ۳ ثانیه برای تحویل پاسخ صبر می‌کند؛ اگر دیرتر شود
+ * «Read timeout expired» می‌دهد و پاسخ پنل هرگز نمی‌رسد. پس فقط این
+ * مقدار صبر می‌کنیم و ادامهٔ کار را (بدون گم شدن) به after() می‌سپاریم.
+ */
+const INLINE_BUDGET_MS = Number(process.env.WEBHOOK_INLINE_BUDGET_MS) || 1_800;
+
+/**
+ * گرم‌کردن ربات قبل از درخواست تلگرام.
+ * اولین درخواست بعد از هر دیپلوی هزینهٔ import و init دارد و به‌تنهایی
+ * می‌تواند از بودجهٔ تلگرام بگذرد.
+ */
+let _warmup: Promise<void> | null = null;
+function warmup() {
+  _warmup ??= (async () => {
+    try {
+      const bot = getBot();
+      await bot.init();
+      // یک کوئری سبک تا استخر اتصال دیتابیس سرد نماند
+      await getDb().execute(sql`select 1`);
+    } catch {
+      _warmup = null; // بار بعد دوباره تلاش شود
+    }
+  })();
+  return _warmup;
+}
 
 // ---------- ابزارها ----------
 
@@ -131,10 +161,21 @@ async function ackFirst(req: Request) {
     }
   };
 
-  // دکمه‌ها و متن ساده در همان درخواست پردازش می‌شوند؛ اگر after() به هر
-  // دلیلی اجرا نشود، آپدیت بی‌صدا گم می‌شد و هیچ خطایی هم ثبت نمی‌شد.
+  // دکمه‌ها و متن ساده در همان درخواست پردازش می‌شوند تا آپدیت گم نشود،
+  // ولی هرگز بیشتر از INLINE_BUDGET_MS صبر نمی‌کنیم: پاسخ دیرتر از حدود
+  // ۳ ثانیه، در تلگرام «Read timeout expired» می‌شود و کاربر سکوت می‌بیند.
   if (shouldProcessInline(update)) {
-    await processUpdate("inline");
+    let finished = false;
+    const work = processUpdate("inline").finally(() => {
+      finished = true;
+    });
+    await Promise.race([
+      work,
+      new Promise((resolve) => setTimeout(resolve, INLINE_BUDGET_MS)),
+    ]);
+    if (finished) return new Response("ok");
+    // بودجه تمام شد: بقیه به after() می‌رود و پاسخ فوری نمی‌شود
+    after(() => work);
     return new Response("ok");
   }
 
@@ -157,6 +198,7 @@ export async function POST(req: Request) {
   // ۲) پردازش
   try {
     after(() => maybeRunDueCryptoAlerts());
+    after(warmup);
     return ACK_FIRST ? await ackFirst(req) : await classicHandler()(req);
   } catch (e) {
     // اگر 5xx برگردد، تلگرام همان آپدیت را بارها دوباره می‌فرستد (و پیام‌ها تکراری پردازش می‌شوند)
