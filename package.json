@@ -18,7 +18,8 @@
     "bench:media": "node scripts/bench-media.mjs",
     "test:downloader": "node scripts/test-downloader.mjs && node scripts/test-downloader-ux.mjs",
     "test:admin": "node scripts/test-admin-access.mjs",
-    "test:ig-embed": "node scripts/test-instagram-embed.mjs"
+    "test:ig-embed": "node scripts/test-instagram-embed.mjs",
+    "test:admin-render": "node scripts/test-admin-render.mjs"
   },
   "dependencies": {
     "@upstash/ratelimit": "^2.2.0",

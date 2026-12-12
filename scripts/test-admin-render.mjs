@@ -1,0 +1,283 @@
+/**
+ * تست کامل رندر پنل ادمین با Context جعلی — بدون تلگرام.
+ * اجرا: node scripts/test-admin-render.mjs
+ *
+ * هدف: هر خطای احتمالی در showSettings (HTML، کوئری، دکمه‌ها) قبل از
+ * رسیدن به کاربر گرفته شود.
+ */
+import assert from "node:assert/strict";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { build } from "esbuild";
+
+const root = process.cwd();
+const dir = mkdtempSync(join(root, ".admin-render-"));
+const entry = join(dir, "e.ts");
+
+writeFileSync(
+  entry,
+  [
+    `export { registerAdminPanel } from ${JSON.stringify(join(root, "lib/adminPanel"))};`,
+    `export { BTN, mainMenu } from ${JSON.stringify(join(root, "lib/menu"))};`,
+    `export { setDbForTests } from ${JSON.stringify(join(root, "lib/db"))};`,
+    `export { setRedisForTests } from ${JSON.stringify(join(root, "lib/rateLimit"))};`,
+    `export { clearAdminRuntimeCache } from ${JSON.stringify(join(root, "lib/adminControls"))};`,
+  ].join("\n") + "\n",
+  "utf8"
+);
+
+const bundled = await build({
+  entryPoints: [entry],
+  bundle: true,
+  write: false,
+  format: "esm",
+  platform: "node",
+  target: "node22",
+  absWorkingDir: root,
+  plugins: [
+    {
+      name: "x",
+      setup(b) {
+        b.onResolve({ filter: /.*/ }, (args) => {
+          const p = args.path;
+          if (p.startsWith("node:")) return { path: p, external: true };
+          if (p.startsWith("@/")) return { path: join(root, p.slice(2)) + ".ts" };
+          if (p.startsWith("/")) return { path: p.endsWith(".ts") ? p : `${p}.ts` };
+          if (p.startsWith(".")) {
+            return { path: join(args.resolveDir, p) + (p.endsWith(".ts") ? "" : ".ts") };
+          }
+          return { path: p, external: true };
+        });
+      },
+    },
+  ],
+});
+
+const out = join(dir, "b.mjs");
+writeFileSync(out, bundled.outputFiles[0].text, "utf8");
+const mod = await import(`file://${out}`);
+const { registerAdminPanel, BTN, setDbForTests, setRedisForTests, clearAdminRuntimeCache } = mod;
+
+// ---------- دیتابیس جعلی ----------
+const OWNER = 8358596161;
+// isOwner() مقدار OWNER_ID را می‌خواند؛ در محیط تست باید ست شود
+process.env.OWNER_ID = String(OWNER);
+
+const store = {
+  admins: new Map(),
+  users: new Map([[OWNER, { telegramId: OWNER, isBanned: false, banUntil: null, proUntil: null }]]),
+  feedback: new Map([[1, { id: 1, status: "pending" }]]),
+  operational_errors: new Map([[1, { id: 1, resolvedAt: null }]]),
+  cache: new Map(),
+};
+
+/** خواندن شرط eq از زنجیرهٔ drizzle */
+function extractEq(cond) {
+  const chunks = cond?.queryChunks ?? [];
+  let column;
+  let value;
+  let seenValue = false;
+  for (const ch of chunks) {
+    if (ch && typeof ch === "object") {
+      if (ch.constructor?.name === "Param" && !seenValue) {
+        value = ch.value;
+        seenValue = true;
+      } else if (ch.name && ch.table && !column) {
+        column = ch.name;
+      }
+    }
+  }
+  if (!column || !seenValue) return null;
+  return { column, value };
+}
+
+const camel = (snake) => snake.replace(/_([a-z])/g, (_, c) => c.toUpperCase());
+const rowMatches = (row, eq) =>
+  !eq || row[eq.column] === eq.value || row[camel(eq.column)] === eq.value;
+
+function makeQuery(tableName) {
+  const st = { t: tableName, eq: null, where: false };
+  const rowsOf = () => [...(store[st.t]?.values() ?? [])].filter((r) => rowMatches(r, st.eq));
+  const q = {
+    from(t) {
+      st.t = t?.[Symbol.for("drizzle:Name")] ?? st.t;
+      return q;
+    },
+    where(cond) {
+      st.where = true;
+      st.eq = extractEq(cond) ?? st.eq;
+      return q;
+    },
+    limit: async () => rowsOf(),
+    orderBy: () => q,
+    then(resolve, reject) {
+      try {
+        const rows = rowsOf();
+        // شمارش: یک ستون با نام value
+        const isCount = Object.keys(rows[0] ?? { value: 0 }).length === 1;
+        resolve(isCount && rows.length === 0 ? [] : rows);
+      } catch (e) {
+        reject(e);
+      }
+    },
+  };
+  return q;
+}
+
+/**
+ * select(): هر ستونِ خواسته‌شده را از ردیف‌ها برمی‌گرداند.
+ * count() در drizzle یک SQL expression است؛ در mock تشخیص می‌دهیم که
+ * کوئری فقط شمارش می‌خواهد و عدد برمی‌گردانیم.
+ */
+function makeSelect() {
+  let tableName = "users";
+  let eq = null;
+  let isCount = false;
+
+  const rows = () => [...(store[tableName]?.values() ?? [])].filter((r) => rowMatches(r, eq));
+
+  const q = {
+    from(table) {
+      tableName = table?.[Symbol.for("drizzle:Name")] ?? tableName;
+      return q;
+    },
+    where(cond) {
+      eq = extractEq(cond) ?? eq;
+      return q;
+    },
+    limit: async () => rows(),
+    orderBy: () => q,
+    then(resolve, reject) {
+      try {
+        const matched = rows();
+        resolve(isCount ? [{ value: matched.length }] : matched);
+      } catch (e) {
+        reject(e);
+      }
+    },
+  };
+
+  return { q, markCount: () => (isCount = true) };
+}
+
+const dbMock = {
+  select: (fields) => {
+    const { q, markCount } = makeSelect();
+    if (fields && typeof fields === "object" && "value" in fields) markCount();
+    return q;
+  },
+  insert: () => ({
+    values: () => ({
+      onConflictDoUpdate: () => ({ returning: async () => [], catch: async () => {} }),
+      returning: async () => [],
+    }),
+  }),
+  update: () => ({ set: () => ({ where: () => ({ catch: async () => {} }) }) }),
+  execute: async () => [],
+  transaction: async (fn) => fn(dbMock),
+};
+
+setDbForTests(dbMock);
+setRedisForTests(null);
+clearAdminRuntimeCache?.();
+
+let passed = 0;
+let failed = 0;
+async function test(name, fn) {
+  try {
+    await fn();
+    console.log(`  ✅ ${name}`);
+    passed++;
+  } catch (err) {
+    console.log(`  ❌ ${name}`);
+    console.log(`     ${err?.message ?? err}`);
+    failed++;
+  }
+}
+
+// ---------- ربات و Context جعلی ----------
+const handlers = { hears: new Map(), callback: new Map(), on: [] };
+
+const fakeBot = {
+  hears(label, fn) {
+    handlers.hears.set(label, fn);
+  },
+  callbackQuery(data, fn) {
+    handlers.callback.set(data, fn);
+  },
+  on(evt, fn) {
+    handlers.on.push({ evt, fn });
+  },
+  command() {},
+  use() {},
+};
+
+registerAdminPanel(fakeBot);
+
+function makeCtx(uid, { callback = false } = {}) {
+  const replies = [];
+  const edits = [];
+  const ctx = {
+    from: { id: uid, first_name: "tester" },
+    chat: { id: uid, type: "private" },
+    message: { message_id: 1, text: BTN.settings },
+    callbackQuery: callback ? { data: "menu:settings" } : undefined,
+    reply: async (text, opts) => {
+      replies.push({ text, opts });
+      return {};
+    },
+    replyWithPhoto: async (photo, opts) => {
+      replies.push({ text: opts?.caption ?? "", opts, photo: true });
+      return {};
+    },
+    editMessageText: async (text, opts) => {
+      edits.push({ text, opts });
+      return {};
+    },
+    answerCallbackQuery: async (arg) => {
+      edits.push({ alert: arg });
+      return {};
+    },
+    api: { deleteMessage: async () => {} },
+  };
+  return { ctx, replies, edits };
+}
+
+console.log("\nرندر پنل ادمین:");
+
+await test("دکمهٔ تنظیمات برای مالک پیام می‌فرستد (بدون throw)", async () => {
+  const handler = handlers.hears.get(BTN.settings);
+  assert.ok(handler, "هندلر BTN.settings ثبت نشده");
+  const { ctx, replies } = makeCtx(OWNER);
+  await handler(ctx);
+  assert.equal(replies.length, 1, "باید دقیقاً یک پیام بفرستد");
+  assert.ok(
+    !replies[0].text.includes("ادمین نیست"),
+    `پیام غیرمنتظره: ${replies[0].text.slice(0, 120)}`
+  );
+});
+
+await test("پیام پنل HTML متوازن دارد", async () => {
+  const handler = handlers.hears.get(BTN.settings);
+  const { ctx, replies } = makeCtx(OWNER);
+  await handler(ctx);
+  const text = replies[0]?.text ?? "";
+  const opens = (text.match(/<(b|i|code|blockquote)>/g) ?? []).length;
+  const closes = (text.match(/<\/(b|i|code|blockquote)>/g) ?? []).length;
+  assert.equal(opens, closes, `تگ باز/بسته برابر نیست:\n${text}`);
+});
+
+await test("کیبورد پنل ساخته می‌شود", async () => {
+  const handler = handlers.hears.get(BTN.settings);
+  const { ctx, replies } = makeCtx(OWNER);
+  await handler(ctx);
+  const kb = replies[0]?.opts?.reply_markup;
+  assert.ok(kb, `reply_markup ندارد؛ متن پیام: ${replies[0]?.text?.slice(0, 200)}`);
+  const buttons = kb?.inline_keyboard ?? [];
+  assert.ok(buttons.length > 0, "کیبورد خالی است");
+});
+
+console.log(
+  failed === 0 ? "\n✅ همهٔ تست‌های رندر پنل موفق" : `\n${failed} تست ناموفق`
+);
+process.exit(failed === 0 ? 0 : 1);
