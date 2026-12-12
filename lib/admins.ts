@@ -11,7 +11,7 @@ export const ADMIN_PERMISSIONS = [
   { key: "audit_view", label: "گزارش اقدامات ادمین‌ها" },
   { key: "sticker_manage", label: "تنظیم استیکر پردازش" },
   { key: "help_manage", label: "ویرایش متن راهنما" },
-  { key: "feedback_manage", label: "مدیریت و پاسخ به بازخوردها" },
+  { key: "feedback_manage", label: "مدیریت، پاسخ و حذف بازخوردها" },
   { key: "maintenance_manage", label: "حالت تعمیرات" },
   { key: "features_manage", label: "فعال/غیرفعال‌کردن قابلیت‌ها" },
   { key: "rate_limit_manage", label: "تنظیم محدودیت نرخ" },
@@ -450,6 +450,8 @@ export function formatAuditAction(action: string, details: Record<string, unknow
       return "پاسخ به بازخورد کاربر";
     case "feedback.reopen":
       return "بازگشایی بازخورد";
+    case "feedback.delete":
+      return `حذف بازخورد #${String(details.feedbackId ?? "")}`;
     case "maintenance.toggle":
       return details.enabled ? "روشن‌کردن حالت تعمیرات" : "خاموش‌کردن حالت تعمیرات";
     case "feature.toggle":

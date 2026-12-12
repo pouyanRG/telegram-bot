@@ -65,8 +65,16 @@ process.env.OWNER_ID = String(OWNER);
 
 const store = {
   admins: new Map(),
-  users: new Map([[OWNER, { telegramId: OWNER, isBanned: false, banUntil: null, proUntil: null }]]),
-  feedback: new Map([[1, { id: 1, status: "pending" }]]),
+  users: new Map([[OWNER, { id: OWNER, telegramId: OWNER, username: "owner", firstName: "Tester", isBanned: false, banUntil: null, proUntil: null }]]),
+  feedback: new Map([[1, {
+    id: 1,
+    userId: OWNER,
+    message: "Please improve this feature.",
+    status: "pending",
+    handledBy: null,
+    handledAt: null,
+    createdAt: new Date("2025-01-01T00:00:00Z"),
+  }]]),
   operational_errors: new Map([[1, { id: 1, resolvedAt: null }]]),
   cache: new Map(),
 };
@@ -145,7 +153,8 @@ function makeSelect() {
       eq = extractEq(cond) ?? eq;
       return q;
     },
-    limit: async () => rows(),
+    limit: () => q,
+    offset: () => q,
     orderBy: () => q,
     then(resolve, reject) {
       try {
@@ -160,19 +169,53 @@ function makeSelect() {
   return { q, markCount: () => (isCount = true) };
 }
 
+const auditActions = [];
 const dbMock = {
   select: (fields) => {
     const { q, markCount } = makeSelect();
     if (fields && typeof fields === "object" && "value" in fields) markCount();
     return q;
   },
-  insert: () => ({
-    values: () => ({
-      onConflictDoUpdate: () => ({ returning: async () => [], catch: async () => {} }),
-      returning: async () => [],
-    }),
+  insert: (table) => ({
+    values: (row) => {
+      if (table?.[Symbol.for("drizzle:Name")] === "admin_audit_logs") auditActions.push(row);
+      return {
+        onConflictDoUpdate: () => ({ returning: async () => [], catch: async () => {} }),
+        returning: async () => [],
+      };
+    },
   }),
   update: () => ({ set: () => ({ where: () => ({ catch: async () => {} }) }) }),
+  delete: (table) => {
+    const tableName = table?.[Symbol.for("drizzle:Name")];
+    return {
+      where: (condition) => {
+        const eq = extractEq(condition);
+        const remove = () => {
+          const tableRows = store[tableName];
+          if (!tableRows) return [];
+          const deleted = [];
+          for (const [key, row] of tableRows) {
+            if (rowMatches(row, eq)) {
+              tableRows.delete(key);
+              deleted.push(row);
+            }
+          }
+          return deleted;
+        };
+        return {
+          returning: async () => remove(),
+          then: (resolve, reject) => {
+            try {
+              resolve(remove());
+            } catch (error) {
+              reject(error);
+            }
+          },
+        };
+      },
+    };
+  },
   execute: async () => [],
   transaction: async (fn) => fn(dbMock),
 };
@@ -213,6 +256,18 @@ const fakeBot = {
 };
 
 registerAdminPanel(fakeBot);
+
+async function invokeCallback(data, ctx) {
+  let selected;
+  for (const [matcher, handler] of handlers.callback) {
+    const match = matcher instanceof RegExp ? data.match(matcher) : matcher === data ? [data] : null;
+    if (match) selected = { handler, match };
+  }
+  assert.ok(selected, `callback handler not found for ${data}`);
+  ctx.callbackQuery = { data };
+  ctx.match = selected.match;
+  await selected.handler(ctx);
+}
 
 function makeCtx(uid, { callback = false } = {}) {
   const replies = [];
@@ -417,6 +472,42 @@ await test("feature ها با یک کوئری خوانده می‌شوند نه 
   setDbForTests(dbMock);
   clearAdminRuntimeCache?.();
   assert.ok(cacheSelects <= 2, `تعداد کوئری cache زیاد است: ${cacheSelects}`);
+});
+
+await test("کاربر بدون مجوز نمی‌تواند بازخورد را حذف کند", async () => {
+  const { ctx, edits } = makeCtx(OWNER + 1, { callback: true });
+  await invokeCallback("admin:fb:delete:confirm:1", ctx);
+  assert.ok(store.feedback.has(1), "بازخورد نباید بدون مجوز حذف شود");
+  assert.equal(edits.at(-1)?.alert?.show_alert, true, "باید پیام منع دسترسی نشان داده شود");
+});
+
+await test("حذف بازخورد نیازمند تأیید است و بعد از تأیید حذف می‌شود", async () => {
+  const details = makeCtx(OWNER, { callback: true });
+  await invokeCallback("admin:feedback:item:1", details.ctx);
+  const detailButtons = details.edits.at(-1)?.opts?.reply_markup?.inline_keyboard?.flat() ?? [];
+  assert.ok(
+    detailButtons.some((button) => button.callback_data === "admin:fb:delete:1"),
+    "دکمهٔ حذف در صفحهٔ جزئیات نیست"
+  );
+
+  const confirmation = makeCtx(OWNER, { callback: true });
+  await invokeCallback("admin:fb:delete:1", confirmation.ctx);
+  assert.match(confirmation.edits.at(-1)?.text ?? "", /قابل بازگشت نیست/);
+  const confirmButtons = confirmation.edits.at(-1)?.opts?.reply_markup?.inline_keyboard?.flat() ?? [];
+  assert.ok(
+    confirmButtons.some((button) => button.callback_data === "admin:fb:delete:confirm:1"),
+    "دکمهٔ تأیید حذف نیست"
+  );
+  assert.ok(store.feedback.has(1), "قبل از تأیید، بازخورد نباید حذف شود");
+
+  const result = makeCtx(OWNER, { callback: true });
+  await invokeCallback("admin:fb:delete:confirm:1", result.ctx);
+  assert.equal(store.feedback.has(1), false, "بازخورد پس از تأیید حذف نشد");
+  assert.match(result.edits.find((edit) => edit.alert)?.alert?.text ?? "", /حذف شد/);
+  assert.match(result.edits.at(-1)?.text ?? "", /مدیریت بازخوردها/);
+  assert.equal(auditActions.at(-1)?.action, "feedback.delete", "حذف باید در گزارش مدیریتی ثبت شود");
+  assert.equal(auditActions.at(-1)?.targetId, null);
+  assert.equal(auditActions.at(-1)?.details?.feedbackId, 1);
 });
 
 console.log(
