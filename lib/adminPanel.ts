@@ -341,7 +341,45 @@ async function safePanelQuery<T>(label: string, fallback: T, work: () => Promise
   }
 }
 
+/**
+ * سقف کلی پنل: تضمین می‌کند پاسخ همیشه داخل بودجهٔ inline (۱۸۰۰ms) برود.
+ * اگر مراحل داخلی کند باشند، یک پنل حداقلی فوری می‌رود و بقیه ادامه می‌یابد.
+ */
+const SETTINGS_DEADLINE_MS = Number(process.env.SETTINGS_DEADLINE_MS) || 1500;
+
 async function showSettings(ctx: Context) {
+  let answered = false;
+  const markAnswered = () => {
+    answered = true;
+  };
+
+  const guard = new Promise<void>((resolve) => {
+    setTimeout(() => {
+      if (answered) return;
+      answered = true;
+      void ctx
+        .reply(
+          "⚙️ <b>پنل مدیریت ربات</b>\n<i>دیتابیس کند است؛ خلاصهٔ کامل این بار نیامد. چند لحظه بعد دوباره بزن.</i>",
+          {
+            ...HTML,
+            reply_markup: new InlineKeyboard()
+              .text("📊 داشبورد", "admin:dashboard")
+              .text("👥 کاربران", "admin:users:page:0")
+              .row()
+              .text("🔄 تلاش دوباره", "menu:settings")
+              .text("🏠 منوی اصلی", "menu:home"),
+          }
+        )
+        .catch(() => {});
+      resolve();
+    }, SETTINGS_DEADLINE_MS);
+  });
+
+  const body = showSettingsBody(ctx, markAnswered);
+  await Promise.race([body, guard]);
+}
+
+async function showSettingsBody(ctx: Context, markAnswered: () => void) {
   const id = fromId(ctx);
   await clearTransientAdminStates(id);
 
@@ -353,6 +391,7 @@ async function showSettings(ctx: Context) {
   } catch (err) {
     const detail = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
     await traceEvent("settings:profile-FAILED", `id=${id} :: ${detail}`);
+    markAnswered();
     await ctx
       .reply("⏳ پنل الان آماده نشد (کندی موقت دیتابیس). یک بار دیگر «⚙️ تنظیمات» را بزن.")
       .catch(() => {});
@@ -364,6 +403,7 @@ async function showSettings(ctx: Context) {
   );
 
   if (!profile.isAdmin) {
+    markAnswered();
     await ctx.reply(NOT_ADMIN_HINT(id));
     return;
   }
@@ -457,6 +497,7 @@ async function showSettings(ctx: Context) {
   await traceEvent("settings:render", `id=${id} kb=${keyboard ? "yes" : "no"} len=${text.length}`);
 
   try {
+    markAnswered();
     await render(ctx, text, keyboard ?? new InlineKeyboard().text("🏠 منوی اصلی", "menu:home"));
     await traceEvent("settings:rendered", `id=${id}`);
   } catch (err) {
