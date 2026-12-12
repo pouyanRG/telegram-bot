@@ -15,6 +15,7 @@ import {
   formatAuditAction,
   getAdminInput,
   getAdminProfile,
+  type AdminProfile,
   getAdminsWithPermission,
   getThinkingSticker,
   getUserQuotaSummary,
@@ -271,46 +272,85 @@ function settingsKeyboard(
   return kb.text("🔄 بروزرسانی پنل", "menu:settings").text("🏠 منوی اصلی", "menu:home");
 }
 
+/**
+ * اجرای یک کوئری پنل با محافظت کامل.
+ * چرا: اگر یکی از این کوئری‌ها شکست بخورد (تغییر ستون، قطع موقت، تایم‌اوت)
+ * کل Promise.all رد می‌شود و کاربر هیچ پیامی نمی‌گیرد — دقیقاً همان
+ * «دکمه کار نمی‌کند» که ساعت‌ها وقت گرفت. هر کوئری جدا و با fallback.
+ */
+async function safePanelQuery<T>(label: string, fallback: T, work: () => Promise<T>): Promise<T> {
+  try {
+    return await work();
+  } catch (err) {
+    const detail = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
+    await traceEvent("settings:query-failed", `${label} :: ${detail}`);
+    console.error(`adminPanel ${label} failed:`, detail);
+    return fallback;
+  }
+}
+
 async function showSettings(ctx: Context) {
   const id = fromId(ctx);
   await clearTransientAdminStates(id);
-  const profile = await getAdminProfile(id);
-  await traceEvent("settings:profile", `id=${id} isAdmin=${profile.isAdmin} perms=${profile.permissions.size}`);
-  if (!profile.isAdmin) {
+
+  const profile = await safePanelQuery<AdminProfile | null>("profile", null, () =>
+    getAdminProfile(id)
+  );
+  await traceEvent(
+    "settings:profile",
+    `id=${id} isAdmin=${profile?.isAdmin} perms=${profile?.permissions.size ?? 0}`
+  );
+
+  if (!profile || !profile.isAdmin) {
     await ctx.reply(NOT_ADMIN_HINT(id));
     return;
   }
-  await traceEvent("settings:queries", `id=${id}`);
 
   const db = getDb();
   const canStats = profile.permissions.has("dashboard") || profile.permissions.has("users_view");
   const canFb = profile.permissions.has("feedback_manage") || profile.permissions.has("dashboard");
   const canErr = profile.permissions.has("errors_view") || profile.permissions.has("dashboard");
 
+  // هر کوئری مستقل: شکست یکی، پنل را خالی نمی‌کند
   const [maintenance, features, totalUsers, activeUsers, pendingFb, openErrs] = await Promise.all([
-    getMaintenanceMode(),
-    getAllFeatureStates(),
-    canStats ? db.select({ value: count() }).from(users).then((r) => r[0]?.value ?? 0) : Promise.resolve(null),
+    safePanelQuery("maintenance", false, () => getMaintenanceMode()),
+    safePanelQuery("features", [] as Awaited<ReturnType<typeof getAllFeatureStates>>, () =>
+      getAllFeatureStates()
+    ),
     canStats
-      ? db
-          .select({ value: count() })
-          .from(users)
-          .where(gt(users.lastSeenAt, sql`now() - interval '24 hours'`))
-          .then((r) => r[0]?.value ?? 0)
+      ? safePanelQuery("totalUsers", null as number | null, () =>
+          db
+            .select({ value: count() })
+            .from(users)
+            .then((r) => r[0]?.value ?? 0)
+        )
+      : Promise.resolve(null),
+    canStats
+      ? safePanelQuery("activeUsers", null as number | null, () =>
+          db
+            .select({ value: count() })
+            .from(users)
+            .where(gt(users.lastSeenAt, sql`now() - interval '24 hours'`))
+            .then((r) => r[0]?.value ?? 0)
+        )
       : Promise.resolve(null),
     canFb
-      ? db
-          .select({ value: count() })
-          .from(feedback)
-          .where(eq(feedback.status, "pending"))
-          .then((r) => r[0]?.value ?? 0)
+      ? safePanelQuery("pendingFeedback", 0, () =>
+          db
+            .select({ value: count() })
+            .from(feedback)
+            .where(eq(feedback.status, "pending"))
+            .then((r) => r[0]?.value ?? 0)
+        )
       : Promise.resolve(0),
     canErr
-      ? db
-          .select({ value: count() })
-          .from(operationalErrors)
-          .where(isNull(operationalErrors.resolvedAt))
-          .then((r) => r[0]?.value ?? 0)
+      ? safePanelQuery("openErrors", 0, () =>
+          db
+            .select({ value: count() })
+            .from(operationalErrors)
+            .where(isNull(operationalErrors.resolvedAt))
+            .then((r) => r[0]?.value ?? 0)
+        )
       : Promise.resolve(0),
   ]);
 
@@ -337,16 +377,32 @@ async function showSettings(ctx: Context) {
 
   lines.push("", "💡 <i>برای جستجوی کاربر، بخش «👥 کاربران» را باز کن.</i>");
 
-  const keyboard = settingsKeyboard(profile.permissions, profile.isOwner, {
-    maintenance,
-    disabledFeatures: pausedFeatures.length,
-    pendingFeedback: pendingFb,
-    openErrors: openErrs,
-  });
+  const keyboard = await safePanelQuery("keyboard", null as InlineKeyboard | null, async () =>
+    settingsKeyboard(profile.permissions, profile.isOwner, {
+      maintenance,
+      disabledFeatures: pausedFeatures.length,
+      pendingFeedback: pendingFb,
+      openErrors: openErrs,
+    })
+  );
 
-  await traceEvent("settings:render", `id=${id} kb=${keyboard ? "yes" : "no"} len=${lines.join("\n").length}`);
-  await render(ctx, lines.join("\n"), keyboard);
-  await traceEvent("settings:rendered", `id=${id}`);
+  const text = lines.join("\n");
+  await traceEvent("settings:render", `id=${id} kb=${keyboard ? "yes" : "no"} len=${text.length}`);
+
+  try {
+    await render(ctx, text, keyboard ?? new InlineKeyboard().text("🏠 منوی اصلی", "menu:home"));
+    await traceEvent("settings:rendered", `id=${id}`);
+  } catch (err) {
+    const detail = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
+    await traceEvent("settings:render-FAILED", `id=${id} :: ${detail}`);
+    // آخرین تلاش: پیام ساده بدون HTML و بدون کیبورد
+    await ctx
+      .reply("⚙️ پنل مدیریت ربات\n(نمایش کامل پنل ممکن نشد؛ خطا ثبت شد.)", {
+        reply_markup: new InlineKeyboard().text("🔄 تلاش دوباره", "menu:settings"),
+      })
+      .catch(() => {});
+    throw err;
+  }
 }
 
 // ---------- داشبورد و آمار ----------

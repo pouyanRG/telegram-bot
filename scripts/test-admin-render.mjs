@@ -277,6 +277,48 @@ await test("کیبورد پنل ساخته می‌شود", async () => {
   assert.ok(buttons.length > 0, "کیبورد خالی است");
 });
 
+await test("اگر یکی از کوئری‌ها خطا بدهد، پنل باز هم باز می‌شود", async () => {
+  // دیتابیس را طوری خراب می‌کنیم که شمارش کاربران خطا بدهد
+  const broken = {
+    ...dbMock,
+    select: (fields) => {
+      const q = dbMock.select(fields);
+      const isCount = fields && typeof fields === "object" && "value" in fields;
+      if (!isCount) return q;
+      // only the users count fails
+      const origThen = q.then?.bind(q);
+      void origThen;
+      return new Proxy(q, {
+        get(target, prop) {
+          if (prop === "then") {
+            return (_res, rej) => rej(new Error("simulated db failure"));
+          }
+          return Reflect.get(target, prop);
+        },
+      });
+    },
+  };
+  setDbForTests(broken);
+  clearAdminRuntimeCache?.();
+
+  const handler = handlers.hears.get(BTN.settings);
+  const { ctx, replies } = makeCtx(OWNER);
+  await handler(ctx);
+
+  setDbForTests(dbMock);
+  clearAdminRuntimeCache?.();
+
+  assert.ok(replies.length >= 1, "با وجود خطای کوئری هم باید پیام بدهد");
+  assert.ok(
+    !replies[0].text.includes("ادمین نیست"),
+    `نباید کاربر را غیرادمین بداند: ${replies[0].text.slice(0, 120)}`
+  );
+  assert.ok(
+    replies[0].text.includes("پنل مدیریت"),
+    `باید پنل را نشان دهد: ${replies[0].text.slice(0, 120)}`
+  );
+});
+
 console.log(
   failed === 0 ? "\n✅ همهٔ تست‌های رندر پنل موفق" : `\n${failed} تست ناموفق`
 );
