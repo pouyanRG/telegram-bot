@@ -310,11 +310,13 @@ async function processConversion(ctx: Context, state: ConversionState) {
     if (state.pack) {
       const stickerSetUrl = await addToStickerPack(ctx, outputPath, state.kind, state.packName);
       await ctx.reply(`${action?.message ?? "✅ به پکت اضافه شد."}\n${stickerSetUrl}`, {
-        reply_markup: mainMenu(),
+        reply_markup: mainMenu(await isAdminUser(ctx.from!.id)),
       });
     } else {
       await deliver(ctx, outputPath, state.kind);
-      await ctx.reply(action?.message ?? "✅ آماده شد!", { reply_markup: mainMenu() });
+      await ctx.reply(action?.message ?? "✅ آماده شد!", {
+        reply_markup: mainMenu(await isAdminUser(ctx.from!.id)),
+      });
     }
   } catch (error) {
     if (!(error instanceof UserError)) {
@@ -402,7 +404,7 @@ async function processVideoNote(ctx: Context, request: VideoNoteRequest) {
             length: VIDEO_NOTE.size,
             duration: lengthSec,
             thumbnail: thumbnail ? new InputFile(thumbnail, "thumb.jpg") : undefined,
-            reply_markup: mainMenu(),
+            reply_markup: mainMenu(await isAdminUser(ctx.from!.id)),
           });
         },
       }
