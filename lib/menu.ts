@@ -5,8 +5,8 @@ const DEFS = {
   voice: { emoji: "🎙", text: "ویس ⟵ متن" },
   music: { emoji: "🎧", text: "دانلودر Spotify" },
   news: { emoji: "📰", text: "خبرهای امروز" },
-  mediaStickers: { emoji: "🎨", text: "استیکر و گیف بساز" },
-  mediaVideoNote: { emoji: "📽️", text: "ویدیو مسیج بساز" },
+  mediaStickers: { emoji: "✨", text: "Sticker | GIF" },
+  mediaVideoNote: { emoji: "🪄", text: "ویدئو مسیج بساز" },
   settings: { emoji: "⚙️", text: "تنظیمات" },
   menu: { emoji: "🏠", text: "منوی اصلی" },
 } as const;
@@ -50,7 +50,8 @@ export function mainMenu(isAdmin = false) {
   const keyboard = [
     [BTN.downloader],
     [BTN.music],
-    [BTN.mediaStickers, BTN.mediaVideoNote, BTN.voice],
+    [BTN.mediaVideoNote, BTN.voice],
+    [BTN.mediaStickers],
     [BTN.prices, BTN.news],
     ...(isAdmin ? [[BTN.settings]] : []),
     [BTN.feedback],

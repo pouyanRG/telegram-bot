@@ -972,7 +972,8 @@ await test("/start منو را با ترتیب درخواستی می‌فرست�
   assert.deepEqual(markup?.keyboard, [
     ["⚡️دانلودر  Insta & TikTok"],
     ["🎧 دانلودر Spotify"],
-    ["🎨 استیکر و گیف بساز", "📽️ ویدیو مسیج بساز", "🎙 ویس ⟵ متن"],
+    ["🪄 ویدئو مسیج بساز", "🎙 ویس ⟵ متن"],
+    ["✨ Sticker | GIF"],
     ["💰 قیمت ارزها", "📰 خبرهای امروز"],
     ["📮 نظرت چیه؟"],
   ]);
@@ -987,7 +988,8 @@ await test("/start منوی ادمین را با تنظیمات و بازخور�
   assert.deepEqual(kbOf(s[0])?.keyboard, [
     ["⚡️دانلودر  Insta & TikTok"],
     ["🎧 دانلودر Spotify"],
-    ["🎨 استیکر و گیف بساز", "📽️ ویدیو مسیج بساز", "🎙 ویس ⟵ متن"],
+    ["🪄 ویدئو مسیج بساز", "🎙 ویس ⟵ متن"],
+    ["✨ Sticker | GIF"],
     ["💰 قیمت ارزها", "📰 خبرهای امروز"],
     ["⚙️ تنظیمات"],
     ["📮 نظرت چیه؟"],
@@ -1042,7 +1044,7 @@ await test("پنل: دکمهٔ «🔤 متن دکمه‌های کاربران» 
   const panelKb = JSON.stringify(kbOf(sent(await run(msg(OWNER_ID, "⚙️ تنظیمات")))[0]));
   assert.ok(panelKb.includes("🔤 متن دکمه‌های کاربران"), "دکمهٔ پنل نیست: " + panelKb);
   const mgr = textOf(sent(await run(cb(OWNER_ID, "admin:intro")))[0]);
-  for (const label of ["ویس ⟵ متن", "🎧 دانلودر Spotify", "خبرهای امروز", "قیمت ارزها", "ویدیو مسیج بساز", "استیکر و گیف بساز", "نظرت چیه؟", "راهنما"]) {
+  for (const label of ["ویس ⟵ متن", "🎧 دانلودر Spotify", "خبرهای امروز", "قیمت ارزها", "🪄 ویدئو مسیج بساز", "✨ Sticker | GIF", "نظرت چیه؟", "راهنما"]) {
     assert.ok(mgr.includes(label), "ردیف " + label + " نیست");
   }
   assert.ok(mgr.includes("همه روی متن خود ربات"), "وضعیت اولیه اشتباه است: " + mgr);
