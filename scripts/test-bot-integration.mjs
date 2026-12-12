@@ -969,7 +969,7 @@ await test("/start منوی عمومی را می‌فرستد و تنظیمات 
   const s = sent(await run(msg(USER_ID, "/start")));
   assert.equal(s.length, 1, q(await run(msg(USER_ID, "/start"))).join("\n"));
   const kb = JSON.stringify(kbOf(s[0]));
-  for (const label of ["ویس ⟵ متن", "موزیک یاب", "خبرهای امروز", "قیمت ارزها", "استیکر و گیف بساز", "ویدیو مسیج بساز", "نظرت چیه؟", "راهنما"]) {
+  for (const label of ["ویس ⟵ متن", "🎧 دانلودر Spotify", "خبرهای امروز", "قیمت ارزها", "استیکر و گیف بساز", "ویدیو مسیج بساز", "نظرت چیه؟", "راهنما"]) {
     assert.ok(kb.includes(label), "دکمهٔ " + label + " نیست");
   }
   assert.ok(!kb.includes("تنظیمات"), "دکمهٔ ادمین تنظیمات نباید برای کاربر عادی نمایش داده شود");
@@ -1029,7 +1029,7 @@ await test("پنل: دکمهٔ «🔤 متن دکمه‌های کاربران» 
   const panelKb = JSON.stringify(kbOf(sent(await run(msg(OWNER_ID, "⚙️ تنظیمات")))[0]));
   assert.ok(panelKb.includes("🔤 متن دکمه‌های کاربران"), "دکمهٔ پنل نیست: " + panelKb);
   const mgr = textOf(sent(await run(cb(OWNER_ID, "admin:intro")))[0]);
-  for (const label of ["ویس ⟵ متن", "موزیک یاب", "خبرهای امروز", "قیمت ارزها", "ویدیو مسیج بساز", "استیکر و گیف بساز", "نظرت چیه؟", "راهنما"]) {
+  for (const label of ["ویس ⟵ متن", "🎧 دانلودر Spotify", "خبرهای امروز", "قیمت ارزها", "ویدیو مسیج بساز", "استیکر و گیف بساز", "نظرت چیه؟", "راهنما"]) {
     assert.ok(mgr.includes(label), "ردیف " + label + " نیست");
   }
   assert.ok(mgr.includes("همه روی متن خود ربات"), "وضعیت اولیه اشتباه است: " + mgr);
@@ -1044,7 +1044,7 @@ await test("ذخیرهٔ متن دکمه عیناً (بدون تغییر) و ف�
   assert.equal(textOf(s[0]), INTRO_VOICE);
   assert.equal(s[0].body.parse_mode, undefined, "متن سفارشی نباید با قالب بفرستد");
   assert.deepEqual(s[0].body.reply_markup?.keyboard, [["✖️ لغو"]], "متن سفارشی دکمهٔ حالت‌دار باید کیبورد لغو داشته باشد");
-  const other = sent(await run(msg(USER_ID + 71, "🎵 موزیک یاب")));
+  const other = sent(await run(msg(USER_ID + 71, "🎧 دانلودر Spotify")));
   assert.ok(other.length >= 1, "دکمهٔ دیگر باید پاسخ بدهد");
   assert.ok(!other.some((c) => textOf(c) === INTRO_VOICE), "متن این دکمه نباید به دکمهٔ دیگر برسد");
 });
@@ -1067,8 +1067,8 @@ await test("🔁 برگشت به متن خود ربات: فقط همان دکم�
 await test("جایگزینی متن دکمهٔ موزیک، راهنمای ورودی بخش را می‌پوشاند", async () => {
   await run(cb(OWNER_ID, "admin:intro:edit:music"));
   await run(msg(OWNER_ID, INTRO_MUSIC));
-  const s = sent(await run(msg(USER_ID + 74, "🎵 موزیک یاب")));
-  assert.equal(s.length, 1, q(await run(msg(USER_ID + 74, "🎵 موزیک یاب"))).join(" | "));
+  const s = sent(await run(msg(USER_ID + 74, "🎧 دانلودر Spotify")));
+  assert.equal(s.length, 1, q(await run(msg(USER_ID + 74, "🎧 دانلودر Spotify"))).join(" | "));
   assert.equal(textOf(s[0]), INTRO_MUSIC);
   await run(cb(OWNER_ID, "admin:intro:reset:music"));
   assert.equal(globalThis.__settings.get("admin:button_intro:music"), undefined);
@@ -1207,7 +1207,7 @@ await test("موتور موزیک: دو پیام متوالی (کاور با ک�
   }));
 
   const musicUser = USER_ID + 55;
-  const enterBatch = await run(msg(musicUser, "🎵 موزیک یاب"));
+  const enterBatch = await run(msg(musicUser, "🎧 دانلودر Spotify"));
   assert.match(textOf(sent(enterBatch)[0]), /موزیک رو پیدا کنم/);
 
   // ── ۱) جستجوی متنی: پیام اول کاور با کپشن بولد، پیام دوم صوت بدون کپشن ──
@@ -1399,7 +1399,7 @@ await test("موتور موزیک: منبع خراب، استریم webm و کش
   setShazamFactoryForTests(null);
   setPersianFetchForTests(null);
   setProviderFetchForTests(null);
-  await run(msg(musicUser, "🎵 موزیک یاب"));
+  await run(msg(musicUser, "🎧 دانلودر Spotify"));
 
   // ۱) منبع SoundCloud (HLS): اسمبل سگمنت‌ها سمت سرور + تاریخ انتشار در کپشن
   setYoutubeSearchForTests(async () => [
