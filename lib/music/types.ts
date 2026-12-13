@@ -29,6 +29,8 @@ export interface IdentifiedTrack {
   artist: string;
   cacheKey: string;
   isPersian: boolean;
+  /** Spotify catalog ID, when identity was resolved against the catalog. */
+  spotifyId?: string;
   youtubeId?: string;
   youtubeUrl?: string;
   durationSec?: number;
@@ -38,7 +40,8 @@ export interface IdentifiedTrack {
   coverFileId?: string;
   /** تاریخ انتشار به فرمت YYYY-MM-DD (یا فقط سال) — از iTunes/Deezer/Spotify/SoundCloud/JioSaavn/Shazam */
   releaseDate?: string;
-  identifiedBy: "shazam" | "youtube" | "query" | "spotify";
+  identifiedBy: "shazam" | "youtube" | "query" | "spotify" | "catalog" | "lrclib" | "filename_hint";
+  confidence?: "high" | "medium" | "low";
 }
 
 export interface SourcedMp3 {
@@ -64,6 +67,7 @@ export interface CachedMusicEntry {
   title: string;
   artist: string;
   source: string;
+  spotifyId?: string | null;
   youtubeId?: string | null;
   youtubeUrl?: string | null;
   mp3Url?: string | null;
@@ -73,6 +77,10 @@ export interface CachedMusicEntry {
   coverThumbUrl?: string | null;
   coverFileId?: string | null;
   releaseDate?: string | null;
+  /** Internal payload version; legacy cache entries are treated as untrusted. */
+  cacheVersion?: number | null;
+  /** Confidence rank for preserving a stronger cache result on conflict. */
+  qualityScore?: number | null;
 }
 
 /**
@@ -202,6 +210,28 @@ export function normalizeMusicText(input: string): string {
     .replace(/\u200c+/g, " ")
     .replace(/\s+/g, " ")
     .trim();
+}
+
+/** Compare independently measured durations using caller-selected safety caps. */
+export function isDurationWithinTolerance(
+  actualDurationSec: number | null | undefined,
+  expectedDurationSec: number | null | undefined,
+  maxDifferenceSec: number,
+  maxDifferenceRatio?: number
+): boolean {
+  if (
+    typeof expectedDurationSec !== "number" ||
+    !Number.isFinite(expectedDurationSec) ||
+    expectedDurationSec <= 0
+  ) return true;
+  if (
+    typeof actualDurationSec !== "number" ||
+    !Number.isFinite(actualDurationSec) ||
+    actualDurationSec <= 0
+  ) return false;
+  const difference = Math.abs(actualDurationSec - expectedDurationSec);
+  return difference <= maxDifferenceSec &&
+    (maxDifferenceRatio === undefined || difference / expectedDurationSec <= maxDifferenceRatio);
 }
 
 export function isPersianText(text: string): boolean {
@@ -377,7 +407,7 @@ export function isLikelyInstrumental(text: string): boolean {
 }
 
 const NOISE_PATTERNS: RegExp[] = [
-  /\[[^\]]*(?:official|music\s*video|lyric|lyrics|audio|hd|4k|hq|320|128|mp3|visualizer|live|remix\s*video)[^\]]*\]/gi,
+  /\[[^\]]*(?:official|music\s*video|lyric|lyrics|audio|hd|4k|hq|320|128|mp3|visualizer)[^\]]*\]/gi,
   /\([^)]*(?:official|music\s*video|lyric|lyrics|audio|hd|4k|hq|320|128|mp3|visualizer|video\s*clip)[^)]*\)/gi,
   /(?:دانلود\s+آهنگ\s*(?:جدید)?|موزیک\s+ویدیو\s*(?:رسمی)?|با\s+کیفیت\s*(?:عالی|320|128)|کیفیت\s*(?:320|128)|متن\s+آهنگ|پخش\s+آنلاین)/gi,
   /\b(?:official\s+(?:music\s+)?video|official\s+audio|lyric\s+video|audio\s+only|full\s+hd|4k\s+remaster)\b/gi,
@@ -528,26 +558,42 @@ function keySlug(value: string): string {
     .trim();
 }
 
+export function isGenericMusicArtist(value: string): boolean {
+  const normalized = normalizeMusicText(value).trim();
+  const identityChars = normalized.replace(/[^\p{L}\p{N}]/gu, "");
+  return (
+    !normalized ||
+    [...identityChars].length <= 1 ||
+    /^(?:unknown artist|various artists?|youtube(?: music)?|vevo|unknown|n\/?a)$/i.test(normalized) ||
+    /(?:^|\s)topic$/i.test(normalized) ||
+    /^(?:https?:\/\/|www\.|@)/i.test(value.trim()) ||
+    /^(?:[a-z0-9-]+\.)+[a-z]{2,}(?::\d+)?(?:[/?#].*)?$/i.test(value.trim())
+  );
+}
+
 export function buildTrackCacheKey(
   artist: string,
   title: string,
-  youtubeId?: string
+  youtubeId?: string,
+  spotifyId?: string
 ): string {
   const cleanTitle = keySlug(title);
   const cleanArtist = keySlug(artist);
-  if (cleanTitle && cleanArtist && cleanArtist !== "unknown artist") {
+  const genericArtist = isGenericMusicArtist(artist);
+
+  // Provider IDs identify exact recordings/links (including otherwise
+  // indistinguishable editions), so prefer them over a normalized name key.
+  if (spotifyId) return `track:spotify:${spotifyId}`;
+  if (youtubeId) return `track:yt:${youtubeId}`;
+
+  if (cleanTitle && cleanArtist && !genericArtist) {
     return `track:${cleanArtist} - ${cleanTitle}`;
   }
   if (cleanTitle) {
-    // هرگز کلید فقط-عنوان تولید نشود: آهنگ‌های همنامِ خوانندگان مختلف روی هم نیفتند.
-    // خواننده نامشخص است پس هویت با youtubeId یا هشِ (artist:title) از هم تفکیک می‌شود.
-    const suffix =
-      youtubeId ||
-      createHash("sha256").update(`${artist}:${title}`).digest("hex").slice(0, 24);
+    // Never use a title-only key. Without an artist/provider ID, keep the raw
+    // artist+title pair hashed; cache validation can reject this as unverified.
+    const suffix = createHash("sha256").update(`${artist}:${title}`).digest("hex").slice(0, 24);
     return `track:unknown - ${cleanTitle}:${suffix}`;
-  }
-  if (youtubeId) {
-    return `yt:${youtubeId}`;
   }
   return `q:${createHash("sha256").update(`${artist}:${title}`).digest("hex").slice(0, 24)}`;
 }
@@ -604,13 +650,24 @@ export function isSafeHttpUrl(rawUrl: string | null | undefined): rawUrl is stri
   return true;
 }
 
+const RECORDING_VARIANT_TAG_RE =
+  /\b(?:live|remix(?:ed)?|acoustic|slowed|speed[\s-]*up|sped[\s-]*up|nightcore|reverb|remaster(?:ed)?|radio\s+edit|extended(?:\s+mix)?|instrumental|karaoke|cover|demo|version)\b/i;
+
+function stripNonVariantBracketTags(text: string): string {
+  return text
+    .replace(/\(([^)]*)\)/g, (_whole, inner: string) => RECORDING_VARIANT_TAG_RE.test(inner) ? ` ${inner} ` : " ")
+    .replace(/\[([^\]]*)\]/g, (_whole, inner: string) => RECORDING_VARIANT_TAG_RE.test(inner) ? ` ${inner} ` : " ")
+    .replace(/\{([^}]*)\}/g, (_whole, inner: string) => RECORDING_VARIANT_TAG_RE.test(inner) ? ` ${inner} ` : " ");
+}
+
 export function cleanTrackQuery(artist: string, title = ""): string {
   const cleanPart = (raw: string, isArtist = false) => {
     let text = normalizeMusicText(raw);
     if (!text) return "";
 
-    // Remove all bracketed / parenthesized / curly segments such as (Official Video), [Lyrics], (Visualizer)
-    text = text.replace(/\([^)]*\)/g, " ").replace(/\[[^\]]*\]/g, " ").replace(/\{[^}]*\}/g, " ");
+    // Drop presentation noise but retain recording versions (Live, Remix,
+    // Acoustic, Slowed, Remastered, etc.) in searches and identity matching.
+    text = stripNonVariantBracketTags(text);
 
     // Remove YouTube auto-channel suffixes
     text = text.replace(/\s*-\s*Topic\b/gi, " ").replace(/\s*VEVO$/i, "");

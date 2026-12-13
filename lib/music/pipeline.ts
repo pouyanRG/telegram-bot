@@ -17,12 +17,15 @@ import {
   searchDirectCatalogFallback,
   searchSpotifyTracks,
   type MusicMetaEnrichment,
+  type SpotifyTrackRef,
 } from "./providers";
-import { identifyWithShazam } from "./shazam";
+import { identifyFromFilenameHint, identifyWithShazam } from "./shazam";
 import {
   buildTrackCacheKey,
   classifyUserInput,
   cleanTrackQuery,
+  isGenericMusicArtist,
+  isDurationWithinTolerance,
   isLikelyInstrumental,
   isLikelyPersianTrack,
   isPersianText,
@@ -60,15 +63,61 @@ export type MusicResolution =
     };
 
 /** Apply the same artist/title gate to cache and fallback candidates. */
-function matchesRequestedTrack(candidate: { artist?: string | null; title?: string | null }, expected: { artist: string; title: string }): boolean {
+function matchesRequestedTrack(
+  candidate: { artist?: string | null; title?: string | null; durationSec?: number | null },
+  expected: { artist: string; title: string; durationSec?: number }
+): boolean {
   if (!candidate.artist || !candidate.title || candidate.artist === "Unknown Artist") return false;
-  return !!pickBestSpotifyTrack([{
-    spotifyId: "candidate", spotifyUrl: "", artist: candidate.artist, title: candidate.title,
-  }], expected);
+  if (
+    expected.durationSec &&
+    typeof candidate.durationSec === "number" &&
+    !isDurationWithinTolerance(candidate.durationSec, expected.durationSec, 30, 0.20)
+  ) {
+    return false;
+  }
+  return !!pickBestSpotifyTrack(
+    [{
+      spotifyId: "candidate",
+      spotifyUrl: "",
+      artist: candidate.artist,
+      title: candidate.title,
+      durationSec: candidate.durationSec ?? undefined,
+    }],
+    { artist: expected.artist, title: expected.title }
+  );
+}
+
+function expectedIdentityOf(track: Pick<IdentifiedTrack, "artist" | "title" | "durationSec">) {
+  return { artist: track.artist, title: track.title, durationSec: track.durationSec };
+}
+
+function cachedEntryMatchesLockedTrack(
+  entry: CachedMusicEntry,
+  track: IdentifiedTrack
+): boolean {
+  if (track.spotifyId && entry.spotifyId && track.spotifyId !== entry.spotifyId) return false;
+  return matchesRequestedTrack(entry, {
+    artist: track.artist,
+    title: track.title,
+    durationSec: track.durationSec,
+  });
+}
+
+async function lookupCachedTrackByYoutubeId(
+  track: IdentifiedTrack
+): Promise<CachedMusicEntry | null> {
+  if (!track.youtubeId) return null;
+  const cached = await lookupMusicCache({
+    youtubeId: track.youtubeId,
+    expectedDurationSec: track.durationSec,
+    expectedIdentity: expectedIdentityOf(track),
+  });
+  return cached && cachedEntryMatchesLockedTrack(cached, track) ? cached : null;
 }
 
 /** سقف زمانی کل فرآیند resolve (I-01)؛ با AbortController + race اعمال می‌شود */
 export const MUSIC_RESOLVE_DEADLINE_MS = 28_000;
+const MAX_REASONABLE_MUSIC_DURATION_SEC = 15 * 60;
 
 function withDeadline<T>(
   work: (signal: AbortSignal) => Promise<T>,
@@ -103,8 +152,8 @@ function settleEnrichmentBriefly(
 }
 
 /**
- * تلفیق نتایج غنی‌سازی (iTunes/Deezer) با آهنگ شناسایی‌شده:
- * تاریخ انتشار، کاور مربع باکیفیت و (در صورت تطابق مطمئن) نام استاندارد خواننده/آهنگ.
+ * تلفیق غنی‌سازی تزئینی (iTunes/Deezer): فقط تاریخ انتشار و کاورها را تکمیل می‌کند.
+ * هویت نهاییِ قفل‌شده (artist/title/cacheKey) هیچ‌وقت پس از منبع‌یابی بازنویسی نمی‌شود.
  */
 export function applyMetadataEnrichment(
   track: IdentifiedTrack,
@@ -121,19 +170,6 @@ export function applyMetadataEnrichment(
   }
   if (enrichment.coverThumbUrl && (!out.coverThumbUrl || enrichment.matched)) {
     out.coverThumbUrl = enrichment.coverThumbUrl;
-  }
-
-  if (enrichment.matched && track.identifiedBy !== "spotify") {
-    const nextArtist =
-      enrichment.artist && enrichment.artist !== "Unknown Artist" ? enrichment.artist : undefined;
-    const nextTitle =
-      enrichment.title && enrichment.title !== "Unknown Track" ? enrichment.title : undefined;
-    if (nextArtist) out.artist = nextArtist;
-    if (nextTitle) out.title = nextTitle;
-    if (nextArtist || nextTitle) {
-      out.cacheKey = buildTrackCacheKey(out.artist, out.title, out.youtubeId);
-      out.isPersian = out.isPersian || isLikelyPersianTrack(out.artist, out.title, undefined);
-    }
   }
 
   return out;
@@ -188,6 +224,7 @@ export async function sourceMp3ForTrack(
             signal: options.signal,
             expectedTitle: track.title,
             expectedArtist: track.artist,
+            expectedDurationSec: track.durationSec,
           }).catch(() => null)
         : Promise.resolve(null),
     ]);
@@ -197,7 +234,7 @@ export async function sourceMp3ForTrack(
         fallbacks: catalogHit.fallbacks,
         track: {
           ...track,
-          durationSec: track.durationSec ?? catalogHit.primary.durationSec,
+          durationSec: track.durationSec,
           coverUrl: track.coverUrl ?? catalogHit.primary.coverUrl,
           coverThumbUrl: track.coverThumbUrl ?? catalogHit.primary.coverThumbUrl,
           releaseDate: track.releaseDate ?? catalogHit.primary.releaseDate,
@@ -209,7 +246,7 @@ export async function sourceMp3ForTrack(
         ...track,
         youtubeId: ytTrack.youtubeId,
         youtubeUrl: ytTrack.youtubeUrl,
-        durationSec: track.durationSec ?? ytTrack.durationSec,
+        durationSec: track.durationSec,
         coverUrl: track.coverUrl ?? ytTrack.coverUrl,
       };
     }
@@ -223,7 +260,7 @@ export async function sourceMp3ForTrack(
         mp3: cobaltHit,
         track: {
           ...resolvedTrack,
-          durationSec: resolvedTrack.durationSec ?? cobaltHit.durationSec,
+          durationSec: resolvedTrack.durationSec,
           coverUrl: resolvedTrack.coverUrl ?? cobaltHit.coverUrl,
           coverThumbUrl: resolvedTrack.coverThumbUrl ?? cobaltHit.coverThumbUrl,
           releaseDate: resolvedTrack.releaseDate ?? cobaltHit.releaseDate,
@@ -243,7 +280,7 @@ export async function sourceMp3ForTrack(
       fallbacks: multiHit.fallbacks,
       track: {
         ...resolvedTrack,
-        durationSec: resolvedTrack.durationSec ?? multiHit.primary.durationSec,
+        durationSec: resolvedTrack.durationSec,
         coverUrl: resolvedTrack.coverUrl ?? multiHit.primary.coverUrl,
         coverThumbUrl: resolvedTrack.coverThumbUrl ?? multiHit.primary.coverThumbUrl,
         releaseDate: resolvedTrack.releaseDate ?? multiHit.primary.releaseDate,
@@ -261,7 +298,14 @@ export async function sourceMp3ForTrack(
 
     if (persianQueries.length > 0) {
       const persianHit = await searchPersianMp3(persianQueries);
-      if (persianHit && matchesRequestedTrack(persianHit, { artist: track.artist, title: track.title })) {
+      if (
+        persianHit &&
+        matchesRequestedTrack(persianHit, {
+          artist: track.artist,
+          title: track.title,
+          durationSec: track.durationSec,
+        })
+      ) {
         return {
           mp3: persianHit,
           track: {
@@ -294,14 +338,8 @@ async function resolveMusicFromLink(
     };
   }
 
-  // Fast alias cache check for the canonical link URL (and original tracking URL)
-  if (!bypassCache) {
-    const aliasHit =
-      (await lookupMusicByQueryAlias(link.url)) ||
-      (link.originalUrl !== link.url ? await lookupMusicByQueryAlias(link.originalUrl) : null);
-    if (aliasHit) return { kind: "cache-hit", entry: aliasHit, rawQuery: link.url };
-  }
-
+  // URLs are not text aliases. Provider-specific lookups below use canonical IDs
+  // or resolved track identity instead of a many-to-one hash of the URL string.
   // 1) YouTube & YouTube Music
   if (link.kind === "youtube") {
     if (!bypassCache) {
@@ -336,6 +374,7 @@ async function resolveMusicFromLink(
         cacheKey: track.cacheKey,
         youtubeId: track.youtubeId,
         rawQuery: link.url,
+        expectedIdentity: expectedIdentityOf(track),
       });
       if (cached) return { kind: "cache-hit", entry: cached, rawQuery: link.url };
     }
@@ -368,6 +407,17 @@ async function resolveMusicFromLink(
 
   // 2) Spotify (open.spotify.com/track/..., /intl-xx/track/..., spotify.link/...)
   if (link.kind === "spotify") {
+    // A canonical Spotify track ID is enough to hit its deterministic cache key;
+    // do this before oEmbed/metadata fetches so repeat links need no network.
+    if (!bypassCache && link.trackId) {
+      const spotifyCacheKey = buildTrackCacheKey("", "", undefined, link.trackId);
+      const idHit = await lookupMusicCache({
+        cacheKey: spotifyCacheKey,
+        spotifyId: link.trackId,
+      });
+      if (idHit) return { kind: "cache-hit", entry: idHit, rawQuery: link.url };
+    }
+
     const spotifyTrack = await resolveSpotifyLinkMeta(link);
     if (!spotifyTrack) {
       return { kind: "not-found", reason: "track_not_found" };
@@ -376,7 +426,10 @@ async function resolveMusicFromLink(
     if (!bypassCache) {
       const cached = await lookupMusicCache({
         cacheKey: spotifyTrack.cacheKey,
+        spotifyId: spotifyTrack.spotifyId,
+        expectedDurationSec: spotifyTrack.durationSec,
         rawQuery: link.url,
+        expectedIdentity: expectedIdentityOf(spotifyTrack),
       });
       if (cached) return { kind: "cache-hit", entry: cached, rawQuery: link.url };
     }
@@ -388,21 +441,26 @@ async function resolveMusicFromLink(
         signal,
         expectedTitle: spotifyTrack.title,
         expectedArtist: spotifyTrack.artist,
+        expectedDurationSec: spotifyTrack.durationSec,
       }).catch(() => null);
       if (ytMatch) {
         enrichedTrack = {
           ...spotifyTrack,
           youtubeId: ytMatch.youtubeId,
           youtubeUrl: ytMatch.youtubeUrl,
-          durationSec: spotifyTrack.durationSec ?? ytMatch.durationSec,
+          durationSec: spotifyTrack.durationSec,
           coverUrl: spotifyTrack.coverUrl ?? ytMatch.coverUrl,
         };
         if (!bypassCache && enrichedTrack.youtubeId) {
-          const ytHit = await lookupMusicCache({
+          const exactYtHit = await lookupMusicCache({
             cacheKey: enrichedTrack.cacheKey,
             youtubeId: enrichedTrack.youtubeId,
+            spotifyId: spotifyTrack.spotifyId,
+            expectedDurationSec: spotifyTrack.durationSec,
             rawQuery: link.url,
+            expectedIdentity: expectedIdentityOf(spotifyTrack),
           });
+          const ytHit = exactYtHit ?? await lookupCachedTrackByYoutubeId(enrichedTrack);
           if (ytHit) return { kind: "cache-hit", entry: ytHit, rawQuery: link.url };
         }
       }
@@ -448,7 +506,9 @@ async function resolveMusicFromLink(
   if (!bypassCache) {
     const cached = await lookupMusicCache({
       cacheKey: scResolved.track.cacheKey,
+      expectedDurationSec: scResolved.track.durationSec,
       rawQuery: cacheAlias,
+      expectedIdentity: expectedIdentityOf(scResolved.track),
     });
     if (cached) return { kind: "cache-hit", entry: cached, rawQuery: cacheAlias };
   }
@@ -552,11 +612,18 @@ async function resolveMusicFromTextInternal(
   // خواندن alias برای ورودی شعری هم بسته است تا aliasهای مسمومِ ذخیره‌شده قبل از
   // گاردِ ذخیره (W-07) بازیابی نشوند؛ شعر از LRCLIB + کلید ترک شناسایی می‌شود.
   if (!bypassCache && !lyrics) {
-    const aliasHit = await lookupMusicByQueryAlias(query);
+    const expectedCacheIdentity = expectedRequest
+      ? { artist: expectedRequest.artist, title: expectedRequest.title }
+      : undefined;
+    const aliasHit = await lookupMusicByQueryAlias(query, expectedCacheIdentity);
     if (aliasHit && (!expectedRequest || matchesRequestedTrack(aliasHit, expectedRequest))) return { kind: "cache-hit", entry: aliasHit, rawQuery: query };
 
     const quickKey = buildTrackCacheKey("", query);
-    const quickHit = await lookupMusicCache({ cacheKey: quickKey, rawQuery: query });
+    const quickHit = await lookupMusicCache({
+      cacheKey: quickKey,
+      rawQuery: query,
+      expectedIdentity: expectedCacheIdentity,
+    });
     if (quickHit && (!expectedRequest || matchesRequestedTrack(quickHit, expectedRequest))) return { kind: "cache-hit", entry: quickHit, rawQuery: query };
   }
 
@@ -569,7 +636,9 @@ async function resolveMusicFromTextInternal(
       if (!bypassCache) {
         const cached = await lookupMusicCache({
           cacheKey: lrTrack.cacheKey,
+          expectedDurationSec: lrTrack.durationSec,
           rawQuery: query,
+          expectedIdentity: expectedIdentityOf(lrTrack),
         });
         if (cached) return { kind: "cache-hit", entry: cached, rawQuery: query };
       }
@@ -611,19 +680,24 @@ async function resolveMusicFromTextInternal(
       const spTrack: IdentifiedTrack = {
         title: spBest.title,
         artist: spBest.artist,
-        cacheKey: buildTrackCacheKey(spBest.artist, spBest.title),
+        spotifyId: spBest.spotifyId,
+        cacheKey: buildTrackCacheKey(spBest.artist, spBest.title, undefined, spBest.spotifyId),
         isPersian:
           isPersianText(`${spBest.artist} ${spBest.title}`) ||
           isLikelyPersianTrack(spBest.artist, spBest.title, query),
         durationSec: spBest.durationSec,
         coverUrl: spBest.coverUrl,
         identifiedBy: "spotify",
+        confidence: "high",
       };
 
       if (!bypassCache) {
         const cached = await lookupMusicCache({
           cacheKey: spTrack.cacheKey,
+          spotifyId: spTrack.spotifyId,
+          expectedDurationSec: spTrack.durationSec,
           rawQuery: query,
+          expectedIdentity: expectedIdentityOf(spTrack),
         });
         if (cached) return { kind: "cache-hit", entry: cached, rawQuery: query };
       }
@@ -662,7 +736,9 @@ async function resolveMusicFromTextInternal(
       if (!bypassCache) {
         const cached = await lookupMusicCache({
           cacheKey: catalogHit.track.cacheKey,
+          expectedDurationSec: catalogHit.track.durationSec,
           rawQuery: query,
+          expectedIdentity: expectedIdentityOf(catalogHit.track),
         });
         if (cached) return { kind: "cache-hit", entry: cached, rawQuery: query };
       }
@@ -689,12 +765,18 @@ async function resolveMusicFromTextInternal(
           artist,
           cacheKey: buildTrackCacheKey(artist, title),
           isPersian: true,
+          durationSec: directPersian.durationSec,
           coverUrl: directPersian.coverUrl,
           identifiedBy: "query",
         };
 
         if (!bypassCache) {
-          const cached = await lookupMusicCache({ cacheKey: directTrack.cacheKey, rawQuery: query });
+          const cached = await lookupMusicCache({
+            cacheKey: directTrack.cacheKey,
+            expectedDurationSec: directTrack.durationSec,
+            rawQuery: query,
+            expectedIdentity: expectedIdentityOf(directTrack),
+          });
           if (cached) return { kind: "cache-hit", entry: cached, rawQuery: query };
         }
 
@@ -718,7 +800,9 @@ async function resolveMusicFromTextInternal(
     const cached = await lookupMusicCache({
       cacheKey: track.cacheKey,
       youtubeId: track.youtubeId,
+      expectedDurationSec: track.durationSec,
       rawQuery: query,
+      expectedIdentity: expectedIdentityOf(track),
     });
     if (cached) return { kind: "cache-hit", entry: cached, rawQuery: query };
   }
@@ -743,20 +827,7 @@ async function resolveMusicFromTextInternal(
 
   sourced.track = applyMetadataEnrichment(sourced.track, await settleEnrichmentBriefly(enrichPromise));
 
-  // Re-check cache if Persian title/artist refinement produced a cleaner key
-  if (sourced.track.title !== track.title || sourced.track.artist !== track.artist) {
-    const refinedKey = buildTrackCacheKey(
-      sourced.track.artist,
-      sourced.track.title,
-      sourced.track.youtubeId
-    );
-    sourced.track = { ...sourced.track, cacheKey: refinedKey };
-    if (!bypassCache) {
-      const refinedHit = await lookupMusicCache({ cacheKey: refinedKey, rawQuery: query });
-      if (refinedHit) return { kind: "cache-hit", entry: refinedHit, rawQuery: query };
-    }
-  }
-
+  // Metadata enrichment is cosmetic only, so the resolved cache key remains locked.
   return {
     kind: "sourced",
     track: sourced.track,
@@ -766,9 +837,41 @@ async function resolveMusicFromTextInternal(
   };
 }
 
+function canonicalizeTrackFromSpotify(
+  base: IdentifiedTrack,
+  catalogTrack: SpotifyTrackRef
+): IdentifiedTrack {
+  const title = catalogTrack.title;
+  const artist = catalogTrack.artist;
+  return {
+    ...base,
+    title,
+    artist,
+    spotifyId: catalogTrack.spotifyId,
+    cacheKey: buildTrackCacheKey(
+      artist,
+      title,
+      base.youtubeId,
+      catalogTrack.spotifyId
+    ),
+    durationSec: catalogTrack.durationSec ?? base.durationSec,
+    coverUrl: base.coverUrl ?? catalogTrack.coverUrl,
+    isPersian:
+      base.isPersian || isLikelyPersianTrack(artist, title, `${base.artist} ${base.title}`),
+    identifiedBy: "spotify",
+    confidence: "high",
+  };
+}
+
 export async function resolveMusicFromMedia(
   mediaBuffer: Buffer,
-  options?: { durationSec?: number; filenameHint?: string; bypassCache?: boolean }
+  options?: {
+    durationSec?: number;
+    filenameHint?: string;
+    bypassCache?: boolean;
+    /** Only true for Telegram audio files, not voice notes or short video clips. */
+    fullTrack?: boolean;
+  }
 ): Promise<MusicResolution> {
   return withDeadline(
     (signal) => resolveMusicFromMediaInternal(mediaBuffer, options, signal),
@@ -779,51 +882,121 @@ export async function resolveMusicFromMedia(
 
 async function resolveMusicFromMediaInternal(
   mediaBuffer: Buffer,
-  options: { durationSec?: number; filenameHint?: string; bypassCache?: boolean } | undefined,
+  options:
+    | {
+        durationSec?: number;
+        filenameHint?: string;
+        bypassCache?: boolean;
+        fullTrack?: boolean;
+      }
+    | undefined,
   signal?: AbortSignal
 ): Promise<MusicResolution> {
-  // Step 1: Identify audio/video via node-shazam
-  const track = await identifyWithShazam(mediaBuffer, options);
-  if (!track) {
-    return { kind: "not-found", reason: "shazam_no_match" };
+  // 1) Acoustic identification and filename parsing are separate signals.
+  const acousticTrack = await identifyWithShazam(mediaBuffer, options);
+  let track = acousticTrack ?? identifyFromFilenameHint(options?.filenameHint);
+  if (!track) return { kind: "not-found", reason: "shazam_no_match" };
+
+  const fromFilename = track.identifiedBy === "filename_hint";
+  // A Telegram audio file >= 90s is treated as a full recording for comparison.
+  // Voice notes and short clips never supply the expected duration of a song.
+  const fullAudioDuration =
+    options?.fullTrack &&
+    typeof options.durationSec === "number" &&
+    options.durationSec >= 90 &&
+    options.durationSec <= MAX_REASONABLE_MUSIC_DURATION_SEC
+      ? options.durationSec
+      : undefined;
+
+  // 2) Resolve the identity and its independent catalog duration before cache or
+  // YouTube matching. Filename hints are accepted only after strict catalog match.
+  const catalogQuery = cleanTrackQuery(track.artist, track.title);
+  const hasSpecificArtist = !isGenericMusicArtist(track.artist);
+  const catalogCandidates = catalogQuery && hasSpecificArtist
+    ? await searchSpotifyTracks(catalogQuery).catch(() => [])
+    : [];
+  const catalogMatch = hasSpecificArtist
+    ? pickBestSpotifyTrack(catalogCandidates, {
+        artist: track.artist,
+        title: track.title,
+      })
+    : null;
+  const durationCatalogCandidate =
+    fullAudioDuration && hasSpecificArtist && catalogCandidates.length > 0
+      ? pickBestSpotifyTrack(catalogCandidates, {
+          artist: track.artist,
+          title: track.title,
+          expectedDurationSec: fullAudioDuration,
+        })
+      : null;
+  const durationMatchedCatalog = fullAudioDuration
+    ? durationCatalogCandidate?.durationSec &&
+      Math.abs(durationCatalogCandidate.durationSec - fullAudioDuration) <= 45
+      ? durationCatalogCandidate
+      : null
+    : catalogMatch;
+
+  if (fromFilename) {
+    const verified = fullAudioDuration ? durationMatchedCatalog : catalogMatch;
+    if (!verified) return { kind: "not-found", reason: "track_not_found" };
+    track = canonicalizeTrackFromSpotify(track, verified);
+  } else if (durationMatchedCatalog) {
+    track = canonicalizeTrackFromSpotify(track, durationMatchedCatalog);
+  } else if (fullAudioDuration) {
+    // Shazam still identified this recording acoustically; retain that identity
+    // and use the duration of the full uploaded audio, not a YouTube candidate.
+    track = { ...track, durationSec: fullAudioDuration };
+  } else if (catalogMatch) {
+    track = canonicalizeTrackFromSpotify(track, catalogMatch);
   }
 
   const bypassCache = Boolean(options?.bypassCache);
 
-  // Step 2: Check Upstash Redis & Supabase cache before sourcing
+  // 3) Check cache only with the locked artist/title/key and catalog duration.
   if (!bypassCache) {
-    const cached = await lookupMusicCache({ cacheKey: track.cacheKey });
+    const cached = await lookupMusicCache({
+      cacheKey: track.cacheKey,
+      spotifyId: track.spotifyId,
+      expectedDurationSec: track.durationSec,
+      expectedIdentity: expectedIdentityOf(track),
+    });
     if (cached) return { kind: "cache-hit", entry: cached };
   }
 
-  // Enrich with YouTube metadata/URL so YouTube ID cache & YouTube extractors work seamlessly
+  // 4) Add a YouTube source URL, but never use its duration as the expected
+  // duration when a Shazam/catalog/full-audio duration is already available.
   let enrichedTrack = track;
   if (!track.youtubeUrl || !track.durationSec) {
     const ytMatch = await searchYoutubeTrack(`${track.artist} ${track.title}`, {
       signal,
       expectedTitle: track.title,
       expectedArtist: track.artist,
+      expectedDurationSec: track.durationSec,
     }).catch(() => null);
     if (ytMatch) {
       enrichedTrack = {
         ...track,
         youtubeId: ytMatch.youtubeId,
         youtubeUrl: track.youtubeUrl ?? ytMatch.youtubeUrl,
-        durationSec: track.durationSec ?? ytMatch.durationSec,
+        durationSec: track.durationSec,
         coverUrl: track.coverUrl ?? ytMatch.coverUrl,
       };
 
       if (!bypassCache && enrichedTrack.youtubeId) {
-        const ytHit = await lookupMusicCache({
+        const exactYtHit = await lookupMusicCache({
           cacheKey: enrichedTrack.cacheKey,
           youtubeId: enrichedTrack.youtubeId,
+          spotifyId: track.spotifyId,
+          expectedDurationSec: track.durationSec,
+          expectedIdentity: expectedIdentityOf(track),
         });
+        const ytHit = exactYtHit ?? await lookupCachedTrackByYoutubeId(enrichedTrack);
         if (ytHit) return { kind: "cache-hit", entry: ytHit };
       }
     }
   }
 
-  // Step 3: غنی‌سازی (تاریخ انتشار + کاور باکیفیت) موازی با منبع‌یابی MP3
+  // 5) Cosmetic enrichment runs alongside sourcing; it cannot change identity.
   const enrichPromise = startMetadataEnrichment(
     enrichedTrack,
     `${enrichedTrack.artist} ${enrichedTrack.title}`.trim()

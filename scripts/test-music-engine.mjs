@@ -10,7 +10,7 @@
  * اجرا: npm run test:music
  */
 import assert from "node:assert/strict";
-import { createCipheriv, randomBytes } from "node:crypto";
+import { createCipheriv, createHash, randomBytes } from "node:crypto";
 import { mkdtempSync, existsSync, rmSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -101,21 +101,52 @@ async function test(name, fn) {
 // ---------- In-memory Redis & Drizzle mocks ----------
 function createMockRedis() {
   const store = new Map();
+  const expirations = new Map();
   return {
     store,
+    expirations,
     async get(key) {
       return store.has(key) ? store.get(key) : null;
     },
-    async set(key, value) {
+    async set(key, value, options = {}) {
       store.set(key, value);
+      if (typeof options.ex === "number") expirations.set(key, options.ex);
       return "OK";
     },
     async del(...keys) {
       let count = 0;
       for (const k of keys) {
         if (store.delete(k)) count++;
+        expirations.delete(k);
       }
       return count;
+    },
+    async sadd(key, ...members) {
+      let values = store.get(key);
+      if (!(values instanceof Set)) {
+        values = new Set();
+        store.set(key, values);
+      }
+      let added = 0;
+      for (const member of members) {
+        if (!values.has(member)) added++;
+        values.add(member);
+      }
+      return added;
+    },
+    async srem(key, ...members) {
+      const values = store.get(key);
+      if (!(values instanceof Set)) return 0;
+      let removed = 0;
+      for (const member of members) if (values.delete(member)) removed++;
+      return removed;
+    },
+    async smembers(key) {
+      const values = store.get(key);
+      return values instanceof Set ? [...values] : [];
+    },
+    async expire() {
+      return 1;
     },
   };
 }
@@ -147,7 +178,8 @@ function createMockDb() {
             const cols = colsMatch
               ? colsMatch[1].split(",").map((c) => c.trim().replace(/^.*\./, "").replace(/"/g, ""))
               : [];
-            return filtered.slice(0, 1).map((obj) => cols.map((c) => obj[c] ?? null));
+            const selected = /\blimit\b/i.test(sqlText) ? filtered.slice(0, 1) : filtered;
+            return selected.map((obj) => cols.map((c) => obj[c] ?? null));
           }
           if (/^select\b/i.test(sqlText) && /from\s+"?cache"?/i.test(sqlText)) {
             const k = sqlText.match(/"key"\s*=\s*\$(\d+)/);
@@ -158,7 +190,8 @@ function createMockDb() {
             const cols = colsMatch
               ? colsMatch[1].split(",").map((c) => c.trim().replace(/^.*\./, "").replace(/"/g, ""))
               : [];
-            return list.slice(0, 1).map((obj) => cols.map((c) => obj[c] ?? null));
+            const selected = /\blimit\b/i.test(sqlText) ? list.slice(0, 1) : list;
+            return selected.map((obj) => cols.map((c) => obj[c] ?? null));
           }
           if (/^insert\s+into\s+"?music_cache"?/i.test(sqlText)) {
             const colMatch = sqlText.match(/\(([^)]*)\)\s*values\s*\(([^)]*)\)/i);
@@ -467,7 +500,7 @@ await test("cache & pipeline: کش دولایه Redis + Supabase، مسیر فا
   });
 
   const faRes = await m.resolveMusicFromText("شادمهر عقیلی تقدیر");
-  assert.equal(faRes.kind, "sourced");
+  assert.equal(faRes.kind, "sourced", JSON.stringify(faRes));
   assert.equal(faRes.mp3.source, "persian");
   assert.equal(faRes.mp3.mp3Url, "https://dl.music-fa.com/taghdir-320.mp3");
 
@@ -484,7 +517,8 @@ await test("cache & pipeline: کش دولایه Redis + Supabase، مسیر فا
       telegramFileId: "tg_cached_fa_320",
       durationSec: 260,
     },
-    "شادمهر عقیلی تقدیر"
+    "شادمهر عقیلی تقدیر",
+    { identifiedBy: faRes.track.identifiedBy, confidence: faRes.track.confidence }
   );
   redis.store.clear();
 
@@ -759,6 +793,9 @@ await test("types & links: cleanTrackQuery و تشخیص لینک‌های یو�
     m.cleanTrackQuery("WeekndVEVO", "The Weeknd - Blinding Lights (Visualizer)"),
     "The Weeknd Blinding Lights"
   );
+  assert.equal(m.cleanTrackQuery("Artist", "Song (Live)"), "Artist Song Live");
+  assert.equal(m.cleanTrackQuery("Artist", "Song [Acoustic]"), "Artist Song Acoustic");
+  assert.equal(m.cleanTrackQuery("Artist", "Song (Official Audio)"), "Artist Song");
 
   // YouTube & YouTube Music
   const ytMusic = m.parseMusicLink("https://music.youtube.com/watch?v=dQw4w9WgXcQ&list=RDAMVM");
@@ -799,8 +836,8 @@ await test("types & links: cleanTrackQuery و تشخیص لینک‌های یو�
   assert.equal(m.parseMusicLink("https://example.com/music"), null);
 });
 
-await test("jiosaavn auth & mirrors + soundcloud widget: بدون des-ecb و با ریلکس مدت زمان", async () => {
-  // 1) Official JioSaavn search.getResults -> song.generateAuthToken (bitrate=320) + 45s duration diff tolerance
+await test("jiosaavn auth & mirrors + soundcloud widget: بدون des-ecb و با گیت مدت زمان", async () => {
+  // 1) Official JioSaavn search.getResults -> song.generateAuthToken (bitrate=320) with a bounded duration delta
   m.setProviderFetchForTests(async (url) => {
     if (url.includes("search.getResults")) {
       return new Response(
@@ -835,13 +872,27 @@ await test("jiosaavn auth & mirrors + soundcloud widget: بدون des-ecb و ب�
     return new Response("not found", { status: 404 });
   });
 
-  // 280s target vs 239s JioSaavn track => 41s diff (< 60s relaxed window!)
+  // 280s target vs 239s JioSaavn track => 41s / 14.6%, within the absolute and relative caps.
   const jsAuth = await m.fetchJioSaavnMp3("Rema", "Calm Down (Official Video)", 280);
   assert.ok(jsAuth);
   assert.equal(jsAuth.source, "jiosaavn");
   assert.equal(jsAuth.fileExtension, "m4a");
   assert.equal(jsAuth.qualityLabel, "320kbps");
   assert.ok(jsAuth.mp3Url.includes("calm_down_320.mp4"));
+
+  // A same-title catalog hit outside both duration caps must not be selected.
+  m.setProviderFetchForTests(async (url) => {
+    if (url.includes("search.getResults")) {
+      return new Response(JSON.stringify({ results: [{
+        id: "js_wrong_duration",
+        title: "Calm Down",
+        subtitle: "Rema",
+        more_info: { encrypted_media_url: "enc_wrong", duration: "340", singers: "Rema" },
+      }] }), { status: 200 });
+    }
+    return new Response("not found", { status: 404 });
+  });
+  assert.equal(await m.fetchJioSaavnMp3("Rema", "Calm Down", 280), null);
 
   // 2) Fallback to saavn.dev mirror when official JioSaavn fails
   m.setProviderFetchForTests(async (url) => {
@@ -922,6 +973,37 @@ await test("jiosaavn auth & mirrors + soundcloud widget: بدون des-ecb و ب�
   assert.equal(scWidgetRes.source, "soundcloud");
   assert.equal(scWidgetRes.mp3Url, "https://cf-hls-media.sndcdn.com/nightcall.m3u8");
   assert.equal(scWidgetRes.preferStreamUpload, true);
+
+  m.setProviderFetchForTests(async (url) => {
+    if (url === "https://m.soundcloud.com") return new Response("blocked", { status: 403 });
+    if (url.startsWith("https://w.soundcloud.com/player/")) {
+      return new Response(`<script src="https://widget.sndcdn.com/widget-wrong.js"></script>`, { status: 200 });
+    }
+    if (url === "https://widget.sndcdn.com/widget-wrong.js") {
+      return new Response(`var cfg={client_id:"WidgetWrongDuration123456"};`, { status: 200 });
+    }
+    if (url.startsWith("https://api-v2.soundcloud.com/search/tracks")) {
+      return new Response(JSON.stringify({ collection: [{
+        id: 502,
+        title: "Nightcall",
+        duration: 320_000,
+        full_duration: 320_000,
+        policy: "ALLOW",
+        streamable: true,
+        user: { username: "Kavinsky" },
+        media: { transcodings: [{
+          url: "https://api-v2.soundcloud.com/media/sc_wrong_duration",
+          format: { protocol: "progressive", mime_type: "audio/mpeg" },
+        }] },
+      }] }), { status: 200 });
+    }
+    return new Response("not found", { status: 404 });
+  });
+  assert.equal(
+    await m.fetchSoundCloudMp3("Kavinsky", "Nightcall", 258),
+    null,
+    "SoundCloud same-title candidates with a duration mismatch must be rejected"
+  );
   m.setProviderFetchForTests(null);
 });
 
@@ -1332,19 +1414,20 @@ await test("soundcloud client_id redis & db alias cache: کش توزیع‌شد�
       telegramFileId: "tg_m83_alias_test",
       durationSec: 243,
     },
-    "https://open.spotify.com/track/1eyzqe2QqGZUmfcPZtrIyt"
+    "M83 Midnight City",
+    { identifiedBy: "spotify", confidence: "high" }
   );
   assert.ok(db.cacheRows.size >= 1, "کلید alias باید در جدول cache دیتابیس ذخیره شود");
 
   m.setRedisForTests(null); // Disable Redis completely!
-  const dbAliasHit = await m.lookupMusicByQueryAlias("https://open.spotify.com/track/1eyzqe2QqGZUmfcPZtrIyt");
+  const dbAliasHit = await m.lookupMusicByQueryAlias("M83 Midnight City");
   assert.ok(dbAliasHit);
   assert.equal(dbAliasHit.telegramFileId, "tg_m83_alias_test");
 
   await m.invalidateMusicCache(
     "track:m83 - midnight city",
     null,
-    "https://open.spotify.com/track/1eyzqe2QqGZUmfcPZtrIyt"
+    "M83 Midnight City"
   );
   assert.equal(db.cacheRows.size, 0, "ابطال کش باید alias دیتابیس را هم حذف کند");
 
@@ -1692,7 +1775,7 @@ await test("enrichTrackMetadata: iTunes (تاریخ دقیق + کاور 600/300)
   globalThis.fetch = origFetch;
 });
 
-await test("pipeline: اعمال غنی‌سازی روی آهنگ (تاریخ، کاور، نام استاندارد و کش‌کی کلید)", async () => {
+await test("pipeline: غنی‌سازی تزئینی هویت و cacheKey را تغییر نمی‌دهد", async () => {
   const base = {
     title: "Shape of You (Official Video)",
     artist: "edsheeranVEVO",
@@ -1702,7 +1785,7 @@ await test("pipeline: اعمال غنی‌سازی روی آهنگ (تاریخ،
     coverUrl: "https://i.ytimg.com/vi/x/hqdefault.jpg",
   };
 
-  // تطابق مطمئن: نام استاندارد + تاریخ + کاور iTunes و بازمحاسبهٔ cacheKey
+  // حتی تطابق مطمئن iTunes فقط تاریخ/کاور را کامل می‌کند؛ identity قفل است.
   const strong = m.applyMetadataEnrichment(base, {
     artist: "Ed Sheeran",
     title: "Shape of You",
@@ -1711,12 +1794,12 @@ await test("pipeline: اعمال غنی‌سازی روی آهنگ (تاریخ،
     coverThumbUrl: "https://mzstatic.example/300x300bb.jpg",
     matched: true,
   });
-  assert.equal(strong.artist, "Ed Sheeran");
-  assert.equal(strong.title, "Shape of You");
+  assert.equal(strong.artist, "edsheeranVEVO");
+  assert.equal(strong.title, "Shape of You (Official Video)");
   assert.equal(strong.releaseDate, "2017-01-06");
   assert.equal(strong.coverUrl, "https://mzstatic.example/600x600bb.jpg");
   assert.equal(strong.coverThumbUrl, "https://mzstatic.example/300x300bb.jpg");
-  assert.equal(strong.cacheKey, m.buildTrackCacheKey("Ed Sheeran", "Shape of You", undefined));
+  assert.equal(strong.cacheKey, base.cacheKey);
 
   // تطابق ضعیف: فقط تاریخ/کاور در صورت نبود، نام‌ها دست‌نخورده
   const weak = m.applyMetadataEnrichment(base, {
@@ -2090,6 +2173,10 @@ await test("buildTrackCacheKey: هرگز کلید فقط-عنوان + یکپار
   assert.ok(unknownA.startsWith("track:unknown - kooh:"), unknownA);
   assert.notEqual(unknownA, unknownB);
   assert.notEqual(unknownA, unknownC);
+  assert.ok(m.buildTrackCacheKey("youtube.com", "Kooh").startsWith("track:unknown - kooh:"));
+  assert.equal(m.isGenericMusicArtist("A"), true);
+  assert.ok(m.buildTrackCacheKey("A", "Song").startsWith("track:unknown - song:"));
+  assert.equal(m.buildTrackCacheKey("A", "Song", undefined, "sp_one_char_artist"), "track:spotify:sp_one_char_artist");
   // با youtubeId، هویت دقیق ویدیو وارد کلید می‌شود
   assert.ok(m.buildTrackCacheKey("", "Kooh", "vid12345678").endsWith(":vid12345678"));
   // ارقام فارسی و لاتین یک کلید می‌سازند
@@ -2097,6 +2184,246 @@ await test("buildTrackCacheKey: هرگز کلید فقط-عنوان + یکپار
     m.buildTrackCacheKey("گروه", "آهنگ ۳۲۰"),
     m.buildTrackCacheKey("گروه", "آهنگ 320")
   );
+  assert.equal(m.buildTrackCacheKey("Various Artists", "Kooh", "yt123"), "track:yt:yt123");
+  assert.equal(m.buildTrackCacheKey("Known Artist", "Kooh", "known-yt-id"), "track:yt:known-yt-id");
+  assert.equal(
+    m.buildTrackCacheKey("Unknown Artist", "Kooh", undefined, "spotify123"),
+    "track:spotify:spotify123"
+  );
+  assert.equal(
+    m.buildTrackCacheKey("Known Artist", "Song", undefined, "spotify-known-id"),
+    "track:spotify:spotify-known-id",
+    "Spotify catalog IDs are deterministic identities even with a known artist"
+  );
+  assert.notEqual(
+    m.buildTrackCacheKey("Artist", "Song"),
+    m.buildTrackCacheKey("Artist", "Song (Live)")
+  );
+  assert.match(m.cleanMediaTitle("Artist - Song [Live]"), /Live/i);
+});
+
+await test("music cache: version/identity/duration gate، read-time duration و quality overwrite guard", async () => {
+  const redis = createMockRedis();
+  const db = createMockDb();
+  m.setRedisForTests(redis);
+  m.setDbForTests(db);
+
+  const cacheKey = m.buildTrackCacheKey("Example Artist", "Example Song");
+  const entry = {
+    cacheKey,
+    title: "Example Song",
+    artist: "Example Artist",
+    source: "soundcloud",
+    telegramFileId: "tg_example_high",
+    durationSec: 210,
+  };
+  await m.saveMusicCache(entry, "Example Artist Example Song", { identifiedBy: "spotify" });
+  assert.equal(JSON.parse(redis.store.get(`music:track:${cacheKey}`)).cacheVersion, m.MUSIC_CACHE_VERSION);
+  assert.equal(m.MUSIC_CACHE_VERSION, 3);
+
+  const closeDuration = await m.lookupMusicCache({ cacheKey, expectedDurationSec: 215 });
+  assert.equal(closeDuration?.telegramFileId, "tg_example_high");
+  assert.equal((await m.lookupMusicCache({ cacheKey, expectedDurationSec: 240 }))?.telegramFileId, "tg_example_high");
+  assert.equal(await m.lookupMusicCache({ cacheKey, expectedDurationSec: 241 }), null);
+  assert.equal(
+    (await m.lookupMusicCache({
+      cacheKey,
+      expectedIdentity: { artist: "Example Artist", title: "Example Song", durationSec: 210 },
+    }))?.telegramFileId,
+    "tg_example_high"
+  );
+  assert.equal(
+    await m.lookupMusicCache({
+      cacheKey,
+      expectedIdentity: { artist: "Different Artist", title: "Example Song" },
+    }),
+    null,
+    "known artist mismatch must be a cache miss"
+  );
+  assert.equal(
+    await m.lookupMusicCache({
+      cacheKey,
+      expectedIdentity: { artist: "Example Artist", title: "Example Song (Live)" },
+    }),
+    null,
+    "recording variants must not cross cache identities"
+  );
+
+  const tolerantWriteKey = m.buildTrackCacheKey("Tolerance Artist", "Tolerance Song");
+  await m.saveMusicCache(
+    {
+      cacheKey: tolerantWriteKey,
+      title: "Tolerance Song",
+      artist: "Tolerance Artist",
+      source: "soundcloud",
+      telegramFileId: "tg_tolerance_ok",
+      durationSec: 270,
+    },
+    undefined,
+    { identifiedBy: "spotify", expectedDurationSec: 300 }
+  );
+  assert.ok(db.rows.has(tolerantWriteKey), "30s and 10% duration delta should remain cacheable");
+  const shortTrackKey = m.buildTrackCacheKey("Short Artist", "Short Track");
+  await m.saveMusicCache(
+    {
+      cacheKey: shortTrackKey,
+      title: "Short Track",
+      artist: "Short Artist",
+      source: "soundcloud",
+      telegramFileId: "tg_tolerance_bad",
+      durationSec: 50,
+    },
+    undefined,
+    { identifiedBy: "spotify", expectedDurationSec: 40 }
+  );
+  assert.equal(db.rows.has(shortTrackKey), false, "duration differences over 20% must not be cached");
+  const wrongWriteKey = m.buildTrackCacheKey("Locked Artist", "Expected Song", undefined, "sp_write_gate");
+  await m.saveMusicCache({
+    cacheKey: wrongWriteKey,
+    title: "Unexpected Song",
+    artist: "Locked Artist",
+    source: "soundcloud",
+    spotifyId: "sp_write_gate",
+    telegramFileId: "tg_wrong_identity_write",
+    durationSec: 210,
+  }, undefined, {
+    identifiedBy: "spotify",
+    expectedIdentity: { artist: "Locked Artist", title: "Expected Song", durationSec: 210 },
+  });
+  assert.equal(db.rows.has(wrongWriteKey), false, "writes must honor the caller's locked artist/title identity");
+
+  const healthyRedisPayload = redis.store.get(`music:track:${cacheKey}`);
+  const wrongLookupKey = m.buildTrackCacheKey("Other Artist", "Other Song");
+  redis.store.set(`music:track:${wrongLookupKey}`, healthyRedisPayload);
+  assert.equal(await m.lookupMusicCache({ cacheKey: wrongLookupKey }), null);
+  assert.equal(
+    redis.store.get(`music:track:${cacheKey}`),
+    healthyRedisPayload,
+    "a misplaced Redis pointer must not evict the healthy target entry"
+  );
+
+  await m.saveMusicCache(
+    { ...entry, telegramFileId: "tg_example_low" },
+    "Example Artist Example Song",
+    { identifiedBy: "query" }
+  );
+  const preserved = await m.lookupMusicCache({ cacheKey });
+  assert.equal(preserved?.telegramFileId, "tg_example_high", "کیفیت پایین نباید file_id معتبر را بازنویسی کند");
+
+  const immutableKey = m.buildTrackCacheKey("Locked Artist", "Locked Song", undefined, "sp_immutable");
+  await m.saveMusicCache({
+    cacheKey: immutableKey,
+    title: "Locked Song",
+    artist: "Locked Artist",
+    source: "soundcloud",
+    spotifyId: "sp_immutable",
+    telegramFileId: "tg_locked_identity",
+    durationSec: 210,
+  }, undefined, { identifiedBy: "spotify" });
+  await m.saveMusicCache({
+    cacheKey: immutableKey,
+    title: "Locked Song (Live)",
+    artist: "Locked Artist",
+    source: "soundcloud",
+    spotifyId: "sp_immutable",
+    telegramFileId: "tg_conflicting_identity",
+    durationSec: 210,
+  }, undefined, { identifiedBy: "spotify" });
+  const immutableHit = await m.lookupMusicCache({ cacheKey: immutableKey, spotifyId: "sp_immutable" });
+  assert.equal(immutableHit?.title, "Locked Song");
+  assert.equal(immutableHit?.telegramFileId, "tg_locked_identity", "same-tier conflicting metadata must not relabel a locked provider ID");
+
+  const secondAlias = "Example Song Example Artist";
+  await m.saveMusicCache(entry, secondAlias, { identifiedBy: "spotify" });
+  assert.ok([...db.cacheRows.keys()].filter((key) => key.startsWith("music_q:")).length >= 2);
+  await m.invalidateMusicCache(cacheKey, null, "Example Artist Example Song");
+  assert.equal([...db.cacheRows.keys()].filter((key) => key.startsWith("music_q:")).length, 0);
+  assert.equal(db.rows.has(cacheKey), false);
+
+  const invalidKey = m.buildTrackCacheKey("Wrong Artist", "Wrong Song");
+  await m.saveMusicCache(
+    { ...entry, cacheKey: invalidKey, title: "Different Song", artist: "Another Artist", durationSec: 210 },
+    undefined,
+    { identifiedBy: "spotify" }
+  );
+  assert.equal(await m.lookupMusicCache({ cacheKey: invalidKey }), null);
+
+  const staleKey = m.buildTrackCacheKey("Stale Artist", "Stale Recording");
+  const staleQuery = "Stale Artist Stale Recording";
+  await m.saveMusicCache(
+    {
+      cacheKey: staleKey,
+      title: "Stale Recording",
+      artist: "Stale Artist",
+      source: "soundcloud",
+      telegramFileId: "tg_stale",
+      durationSec: 210,
+    },
+    staleQuery,
+    { identifiedBy: "spotify" }
+  );
+  await redis.del(`music:track:${staleKey}`);
+  db.rows.get(staleKey).created_at = new Date(Date.now() - 91 * 24 * 60 * 60 * 1000);
+  assert.equal(await m.lookupMusicCache({ cacheKey: staleKey }), null, "DB track cache must expire after its max age");
+  assert.equal(db.rows.has(staleKey), false);
+  assert.equal(
+    [...db.cacheRows.keys()].some((key) => key.startsWith("music_q:")),
+    false,
+    "invalidating an expired cache record must remove its persistent aliases"
+  );
+
+  const legacyKey = m.buildTrackCacheKey("Legacy Artist", "Legacy Song");
+  db.rows.set(legacyKey, {
+    id: 999,
+    cache_key: legacyKey,
+    title: "Legacy Song",
+    artist: "Legacy Artist",
+    source: "soundcloud",
+    youtube_id: null,
+    youtube_url: null,
+    mp3_url: null,
+    telegram_file_id: "tg_legacy",
+    duration_sec: 200,
+    cover_url: null,
+    hit_count: 1,
+    created_at: new Date(),
+    updated_at: new Date(),
+  });
+  const legacyPayload = {
+    cacheKey: legacyKey,
+    title: "Legacy Song",
+    artist: "Legacy Artist",
+    source: "soundcloud",
+    telegramFileId: "tg_legacy",
+    durationSec: 200,
+    cacheVersion: 2,
+    qualityScore: 3,
+  };
+  redis.store.set(`music:track:${legacyKey}`, JSON.stringify(legacyPayload));
+  const legacyMetaKey = `music_meta:${createHash("sha256").update(legacyKey).digest("hex").slice(0, 32)}`;
+  db.cacheRows.set(legacyMetaKey, {
+    key: legacyMetaKey,
+    data: { cacheVersion: 2, qualityScore: 3 },
+    updated_at: new Date(),
+  });
+  const legacyAliasQuery = "Legacy Artist Legacy Song";
+  const legacyRedisAlias = `music:q:${m.buildQueryHashKey(legacyAliasQuery)}`;
+  redis.store.set(legacyRedisAlias, legacyKey);
+  await redis.sadd(`music:aliases_of:${legacyKey}`, legacyRedisAlias);
+  const legacyDbAlias = `music_q:${m.buildQueryHashKey(legacyAliasQuery)}`;
+  db.cacheRows.set(legacyDbAlias, {
+    key: legacyDbAlias,
+    data: { cacheKey: legacyKey },
+    updated_at: new Date(),
+  });
+
+  assert.equal(await m.lookupMusicCache({ cacheKey: legacyKey }), null);
+  assert.equal(db.rows.has(legacyKey), false, "نسخهٔ قدیمی باید هنگام خواندن lazy-delete شود");
+  assert.equal(db.cacheRows.has(legacyDbAlias), false, "alias دیتابیسِ ورودی unhealthy باید حذف شود");
+  assert.equal(redis.store.has(legacyRedisAlias), false, "alias ردیسِ ورودی unhealthy باید حذف شود");
+
+  m.setRedisForTests(undefined);
+  m.setDbForTests(null);
 });
 
 await test("parseMusicLink + pipeline: پلی‌لیست/آلبوم/sets لینک پشتیبانی‌نشده است", async () => {
@@ -2132,7 +2459,7 @@ await test("youtube threshold: کاندیدای نامرتبط رد می‌شو�
   ]);
   assert.equal(await m.searchYoutubeTrack("Mohsen Chavoshi Kooh"), null);
 
-  // امتیاز مدت‌زمان معتبر (+۴۰) به‌تنهایی از آستانهٔ ۲۰ رد می‌شود؛ با صفر تطابق توکن نباید پذیرفته شود
+  // Without an independent reference duration, duration alone must not make a random video acceptable.
   m.setYoutubeSearchForTests(async () => [
     {
       id: "unrel2",
@@ -2247,27 +2574,91 @@ await test("persian best-hit: بهترین پست برنده است، نه او�
   m.setPersianFetchForTests(null);
 });
 
-await test("shazam fallback: نام فایل «Artist - Title» وقتی شناسایی صوتی شکست می‌خورد", async () => {
+await test("Shazam: حدس نام فایل از نتیجهٔ تشخیص آکوستیک جداست", async () => {
   m.setShazamFactoryForTests(() => ({
     recognise: async () => ({}),
   }));
-  const hit = await m.identifyWithShazam(Buffer.from("fake audio bytes"), {
+  const acousticMiss = await m.identifyWithShazam(Buffer.from("fake audio bytes"), {
     durationSec: 5,
     filenameHint: "Mohsen Chavoshi - Kooh.mp3",
   });
-  assert.ok(hit);
-  assert.equal(hit.artist, "Mohsen Chavoshi");
-  assert.equal(hit.title, "Kooh");
+  assert.equal(acousticMiss, null, "Shazam باید برای عدم تشخیص آکوستیک null برگرداند");
 
-  const noHint = await m.identifyWithShazam(Buffer.from("fake audio bytes"), {
-    durationSec: 5,
-    filenameHint: "kooh.mp3",
-  });
-  assert.equal(noHint, null);
+  const hint = m.identifyFromFilenameHint("Mohsen Chavoshi - Kooh.mp3");
+  assert.ok(hint);
+  assert.equal(hint.artist, "Mohsen Chavoshi");
+  assert.equal(hint.title, "Kooh");
+  assert.equal(hint.identifiedBy, "filename_hint");
+  assert.equal(m.identifyFromFilenameHint("kooh.mp3"), null);
   m.setShazamFactoryForTests(null);
 });
 
-await test("cache alias guard: برای ورودی شعری alias ثبت نمی‌شود مگر با allowLyricAlias", async () => {
+await test("media filename hint: فقط کاتالوگ تأییدشده و مدت فایل کامل پذیرفته می‌شود", async () => {
+  const redis = createMockRedis();
+  const db = createMockDb();
+  m.setRedisForTests(redis);
+  m.setDbForTests(db);
+  m.setShazamFactoryForTests(() => ({ recognise: async () => null }));
+  m.setYoutubeSearchForTests(async () => []);
+  m.setPersianFetchForTests(async () => new Response("<html><body>not found</body></html>", { status: 200 }));
+
+  const spotifyResponse = (durationMs) => async (url) => {
+    const u = String(url);
+    if (u.includes("open.spotify.com/get_access_token")) {
+      return new Response(JSON.stringify({
+        accessToken: "tok_media_test",
+        accessTokenExpirationTimestampMs: Date.now() + 3600_000,
+      }), { status: 200 });
+    }
+    if (u.includes("api.spotify.com/v1/search")) {
+      return new Response(JSON.stringify({ tracks: { items: [{
+        id: "sp_kooh_media",
+        name: "Kooh",
+        artists: [{ name: "Mohsen Chavoshi" }],
+        duration_ms: durationMs,
+        popularity: 50,
+        external_urls: { spotify: "https://open.spotify.com/track/sp_kooh_media" },
+      }] } }), { status: 200 });
+    }
+    return new Response("not found", { status: 404 });
+  };
+
+  m.setProviderFetchForTests(spotifyResponse(210_000));
+  const mismatch = await m.resolveMusicFromMedia(Buffer.from("fake audio"), {
+    filenameHint: "Mohsen Chavoshi - Kooh.mp3",
+    durationSec: 300,
+    fullTrack: true,
+  });
+  assert.equal(mismatch.kind, "not-found");
+  assert.equal(mismatch.reason, "track_not_found", "نام فایل با مدت کاتالوگ ناسازگار است");
+
+  const unknownArtist = await m.resolveMusicFromMedia(Buffer.from("fake audio"), {
+    filenameHint: "Unknown Artist - Kooh.mp3",
+    durationSec: 200,
+    fullTrack: true,
+  });
+  assert.equal(unknownArtist.kind, "not-found", "عنوان تنها نباید به کاندیدای هنرمند ناشناس canonicalize شود");
+
+  m.setProviderFetchForTests(spotifyResponse(200_000));
+  const verified = await m.resolveMusicFromMedia(Buffer.from("fake audio"), {
+    filenameHint: "Mohsen Chavoshi - Kooh.mp3",
+    durationSec: 200,
+    fullTrack: true,
+  });
+  assert.equal(verified.kind, "not-found");
+  assert.equal(verified.reason, "mp3_not_found");
+  assert.equal(verified.track?.identifiedBy, "spotify");
+  assert.equal(verified.track?.durationSec, 200);
+
+  m.setShazamFactoryForTests(null);
+  m.setYoutubeSearchForTests(null);
+  m.setPersianFetchForTests(null);
+  m.setProviderFetchForTests(null);
+  m.setRedisForTests(undefined);
+  m.setDbForTests(null);
+});
+
+await test("cache alias guard: URL و شعر alias نمی‌گیرند؛ کوئری دقیق خواننده+عنوان می‌گیرد", async () => {
   const redis = createMockRedis();
   const db = createMockDb();
   m.setRedisForTests(redis);
@@ -2283,17 +2674,95 @@ await test("cache alias guard: برای ورودی شعری alias ثبت نمی�
   };
   const lyric = "وقتی که دلت تنگ شده\nو بارون میباره تو شب";
 
-  await m.saveMusicCache(entry, lyric);
+  await m.saveMusicCache(entry, lyric, { identifiedBy: "spotify", allowLyricAlias: true });
   assert.equal(await m.lookupMusicByQueryAlias(lyric), null);
+  const linkQuery = "https://open.spotify.com/track/1234567890123456789012";
+  await m.saveMusicCache(entry, linkQuery, { identifiedBy: "spotify" });
+  assert.equal(await m.lookupMusicByQueryAlias(linkQuery), null);
+  const embeddedLink = "Mohsen Chavoshi Kooh https://open.spotify.com/track/1234567890123456789012";
+  await m.saveMusicCache(entry, embeddedLink, { identifiedBy: "spotify" });
+  assert.equal(await m.lookupMusicByQueryAlias(embeddedLink), null);
 
-  await m.saveMusicCache(entry, lyric, { allowLyricAlias: true });
-  const hit = await m.lookupMusicByQueryAlias(lyric);
+  // نام تنها مبهم است و alias نمی‌گیرد.
+  await m.saveMusicCache(entry, "Kooh", { identifiedBy: "spotify" });
+  assert.equal(await m.lookupMusicByQueryAlias("Kooh"), null);
+
+  // تطابق medium-confidence نباید به alias دائمی تبدیل شود.
+  const mediumQuery = "Mohsen Chavoshi Kooh medium";
+  await m.saveMusicCache(entry, mediumQuery, { identifiedBy: "youtube", confidence: "medium" });
+  assert.equal(await m.lookupMusicByQueryAlias(mediumQuery), null);
+
+  // کوئری دقیق خواننده+عنوان با هویت high-confidence alias می‌گیرد.
+  await m.saveMusicCache(entry, "Mohsen Chavoshi Kooh", { identifiedBy: "spotify" });
+  const canonicalQuery = "Mohsen Chavoshi Kooh";
+  const hit = await m.lookupMusicByQueryAlias(canonicalQuery);
   assert.ok(hit);
   assert.equal(hit.telegramFileId, "tg_kooh_alias_test");
+  const redisAliasKey = `music:q:${m.buildQueryHashKey(canonicalQuery)}`;
+  assert.equal(redis.expirations.get(redisAliasKey), 2 * 24 * 60 * 60, "Redis aliases should have a short two-day TTL");
 
-  // کوئری معمولی خواننده+آهنگ همیشه alias می‌گیرد
-  await m.saveMusicCache(entry, "Mohsen Chavoshi Kooh");
-  assert.ok(await m.lookupMusicByQueryAlias("Mohsen Chavoshi Kooh"));
+  const dbAliasKey = `music_q:${m.buildQueryHashKey(canonicalQuery)}`;
+  const dbAlias = db.cacheRows.get(dbAliasKey);
+  dbAlias.updated_at = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
+  await redis.del(redisAliasKey);
+  assert.equal(await m.lookupMusicByQueryAlias(canonicalQuery), null, "expired DB aliases must be evicted");
+  assert.equal(db.cacheRows.has(dbAliasKey), false);
+
+  await m.saveMusicCache(entry, canonicalQuery, { identifiedBy: "spotify" });
+  assert.equal(
+    await m.lookupMusicByQueryAlias(canonicalQuery, { artist: "Mohsen Chavoshi", title: "Kooh (Live)" }),
+    null,
+    "alias lookup must honor a caller's expected recording identity"
+  );
+
+  const shortAliasKey = `music:q:${m.buildQueryHashKey("Kooh")}`;
+  const shortDbAliasKey = `music_q:${m.buildQueryHashKey("Kooh")}`;
+  redis.store.set(shortAliasKey, entry.cacheKey);
+  await redis.sadd(`music:aliases_of:${entry.cacheKey}`, shortAliasKey);
+  db.cacheRows.set(shortDbAliasKey, { key: shortDbAliasKey, data: { cacheKey: entry.cacheKey }, updated_at: new Date() });
+  assert.equal(await m.lookupMusicByQueryAlias("Kooh"), null, "short legacy aliases must miss");
+  assert.equal(redis.store.has(shortAliasKey), false);
+  assert.equal(db.cacheRows.has(shortDbAliasKey), false);
+
+  m.setRedisForTests(undefined);
+  m.setDbForTests(null);
+});
+
+await test("cache alias warm: خواندن کش نباید alias معتبرِ ترک مبهم دیگری را بازنویسی کند", async () => {
+  const redis = createMockRedis();
+  const db = createMockDb();
+  m.setRedisForTests(redis);
+  m.setDbForTests(db);
+
+  const baseKey = m.buildTrackCacheKey("Example Band", "Moonlight");
+  const liveKey = m.buildTrackCacheKey("Example Band", "Moonlight Live");
+  const ambiguousQuery = "Example Band Moonlight Live";
+  const base = {
+    cacheKey: baseKey,
+    title: "Moonlight",
+    artist: "Example Band",
+    source: "soundcloud",
+    telegramFileId: "tg_moonlight_base",
+    durationSec: 210,
+  };
+  const live = {
+    ...base,
+    cacheKey: liveKey,
+    title: "Moonlight Live",
+    telegramFileId: "tg_moonlight_live",
+    durationSec: 245,
+  };
+
+  await m.saveMusicCache(live, ambiguousQuery, { identifiedBy: "spotify", confidence: "high" });
+  await m.saveMusicCache(base, undefined, { identifiedBy: "spotify", confidence: "high" });
+  await redis.del(`music:track:${baseKey}`);
+  const dbHit = await m.lookupMusicCache({ cacheKey: baseKey, rawQuery: ambiguousQuery });
+  assert.equal(dbHit?.telegramFileId, "tg_moonlight_base");
+
+  const aliasKey = `music:q:${m.buildQueryHashKey(ambiguousQuery)}`;
+  assert.equal(redis.store.get(aliasKey), liveKey, "Redis alias must retain its verified live-version target");
+  const dbAliasKey = [...db.cacheRows.keys()].find((key) => key.startsWith("music_q:"));
+  assert.equal(db.cacheRows.get(dbAliasKey)?.data.cacheKey, liveKey);
 
   m.setRedisForTests(undefined);
   m.setDbForTests(null);
@@ -2381,10 +2850,9 @@ await test("alias read-gate: شعر از alias قدیمی خوانده نمی‌
   };
   const lyric = "وقتی که دلت تنگ شده\nو بارون میباره تو شب";
 
-  // alias شعری (حتی با allowLyricAlias در ذخیره) در پایپ‌لاین خوانده نمی‌شود:
-  // LRCLIB ترک دیگری را برمی‌گرداند و هیچ منبعی صوت ندارد، پس نتیجه not-found است نه cache-hit
-  await m.saveMusicCache(entry, lyric, { allowLyricAlias: true });
-  assert.ok(await m.lookupMusicByQueryAlias(lyric), "alias در لایهٔ کش ذخیره شده است");
+  // Alias شعری در خود لایهٔ کش هم ذخیره/خوانده نمی‌شود.
+  await m.saveMusicCache(entry, lyric, { allowLyricAlias: true, identifiedBy: "spotify" });
+  assert.equal(await m.lookupMusicByQueryAlias(lyric), null);
 
   m.setProviderFetchForTests(async (url) => {
     if (String(url).includes("lrclib.net/api/search")) {
@@ -2402,7 +2870,7 @@ await test("alias read-gate: شعر از alias قدیمی خوانده نمی‌
   assert.equal(lyricRes.kind, "not-found");
 
   // alias غیرشعری همچنان در پایپ‌لاین خوانده می‌شود (cache-hit فوری، بدون شبکه)
-  await m.saveMusicCache(entry, "Mohsen Chavoshi Kooh");
+  await m.saveMusicCache(entry, "Mohsen Chavoshi Kooh", { identifiedBy: "spotify" });
   const phraseRes = await m.resolveMusicFromText("Mohsen Chavoshi Kooh");
   assert.equal(phraseRes.kind, "cache-hit");
 
@@ -2477,6 +2945,14 @@ await test("spotify search+pick: عنوان دقیق برنده است؛ هم‌
   assert.equal(m.resolveLatinArtistAlias("هنرمند ناشناخته"), null);
   assert.equal(m.pickBestSpotifyTrack([{ ...refs[1], title: "Lovely Day" }], { artist: "Billie Eilish", title: "Lovely" }), null);
   assert.equal(m.pickBestSpotifyTrack([{ ...refs[1], title: "Love" }], { artist: "Billie Eilish", title: "Lovely" }), null);
+  assert.equal(
+    m.pickBestSpotifyTrack([{ ...refs[1], title: "Lovely Is My Favorite Song" }], {
+      artist: "Billie Eilish",
+      title: "Lovely Is My Favorite Song Tonight",
+    }),
+    null,
+    "canonical-title replacement requires at least 0.88 token overlap"
+  );
   assert.equal(m.classifyUserInput("این یک جمله معمولی با چند کلمه است").kind, "search_phrase");
   assert.equal(m.classifyUserInput("دلت تنگ شده\nبارون میباره").kind, "lyrics");
   // ساخت‌یافته: Happier محبوب‌تر است ولی عنوانش Lovely نیست → حذف می‌شود
@@ -2486,6 +2962,32 @@ await test("spotify search+pick: عنوان دقیق برنده است؛ هم‌
   assert.equal(picked.title, "lovely");
   assert.equal(picked.durationSec, 200);
   assert.equal(picked.coverUrl, "https://i.scdn.co/image/lovely");
+  assert.equal(
+    m.pickBestSpotifyTrack(refs, {
+      artist: "Billie Eilish",
+      title: "Lovely",
+      expectedDurationSec: 260,
+    }),
+    null,
+    "مدت اسپاتیفای با اختلاف بیش از ۴۵ ثانیه نباید پذیرفته شود"
+  );
+  assert.ok(
+    m.pickBestSpotifyTrack([{ ...refs[1], durationSec: 100 }], {
+      artist: "Billie Eilish",
+      title: "Lovely",
+      expectedDurationSec: 80,
+    }),
+    "exactly 25% relative duration difference remains within the limit"
+  );
+  assert.equal(
+    m.pickBestSpotifyTrack([{ ...refs[1], durationSec: 101 }], {
+      artist: "Billie Eilish",
+      title: "Lovely",
+      expectedDurationSec: 80,
+    }),
+    null,
+    "Spotify candidates beyond 25% duration difference must be rejected"
+  );
 
   // هم‌عنوان ولی خوانندهٔ دیگر → رد
   assert.equal(
@@ -2609,6 +3111,51 @@ await test("youtube expected title: ویدیوی هم‌خواننده با عن
     }),
     null
   );
+
+  const wrongDuration = { ...right, id: "wrong_duration", duration: 320_000 };
+  m.setYoutubeSearchForTests(async () => [wrongDuration]);
+  assert.equal(
+    await m.searchYoutubeTrack("Billie Eilish Lovely", {
+      expectedTitle: "Lovely",
+      expectedArtist: "Billie Eilish",
+      expectedDurationSec: 200,
+    }),
+    null,
+    "ویدیوی هم‌عنوان با اختلاف بیش از ۴۵ ثانیه باید رد شود"
+  );
+
+  m.setYoutubeSearchForTests(async () => [wrongDuration, right]);
+  const durationMatched = await m.searchYoutubeTrack("Billie Eilish Lovely", {
+    expectedTitle: "Lovely",
+    expectedArtist: "Billie Eilish",
+    expectedDurationSec: 200,
+  });
+  assert.equal(durationMatched?.youtubeId, "right1");
+
+  const neutralDuration = { ...right, id: "neutral_duration", duration: 220_000 };
+  const closeDuration = { ...right, id: "close_duration", duration: 205_000 };
+  m.setYoutubeSearchForTests(async () => [neutralDuration, closeDuration]);
+  const closePreferred = await m.searchYoutubeTrack("Billie Eilish Lovely", {
+    expectedTitle: "Lovely",
+    expectedArtist: "Billie Eilish",
+    expectedDurationSec: 200,
+  });
+  assert.equal(closePreferred?.youtubeId, "close_duration", "within 5s gets the strongest +45 duration bonus");
+
+  const relativeBoundary = { ...right, id: "relative_boundary", duration: 100_000 };
+  const relativeOutside = { ...right, id: "relative_outside", duration: 101_000 };
+  m.setYoutubeSearchForTests(async () => [relativeBoundary]);
+  assert.ok(await m.searchYoutubeTrack("Billie Eilish Lovely", {
+    expectedTitle: "Lovely",
+    expectedArtist: "Billie Eilish",
+    expectedDurationSec: 80,
+  }), "exactly 25% duration difference should be allowed");
+  m.setYoutubeSearchForTests(async () => [relativeOutside]);
+  assert.equal(await m.searchYoutubeTrack("Billie Eilish Lovely", {
+    expectedTitle: "Lovely",
+    expectedArtist: "Billie Eilish",
+    expectedDurationSec: 80,
+  }), null, "duration differences beyond 25% must be rejected");
   m.setYoutubeSearchForTests(null);
 });
 
@@ -2621,9 +3168,10 @@ await test("spotify-first pipeline: متن «آهنگ + خواننده» از ا
   // کشِ آهنگ درست (Lovely) از قبل موجود است؛ یوتیوب آهنگ اشتباهِ هم‌خواننده را برمی‌گرداند
   await m.saveMusicCache(
     {
-      cacheKey: m.buildTrackCacheKey("Billie Eilish", "lovely"),
+      cacheKey: m.buildTrackCacheKey("Billie Eilish", "lovely", undefined, "sp_lovely"),
       title: "lovely",
       artist: "Billie Eilish",
+      spotifyId: "sp_lovely",
       source: "soundcloud",
       telegramFileId: "tg_lovely_spotify_first",
       durationSec: 200,

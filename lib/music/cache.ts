@@ -1,29 +1,146 @@
 import { createHash } from "node:crypto";
-import { eq, or, sql } from "drizzle-orm";
+import { and, eq, like, sql } from "drizzle-orm";
 import { getDb } from "../db";
 import { getRedis } from "../rateLimit";
 import { cache, musicCache } from "../schema";
-import { buildQueryHashKey, classifyUserInput, type CachedMusicEntry } from "./types";
+import { pickBestSpotifyTrack } from "./providers";
+import {
+  buildQueryHashKey,
+  buildTrackCacheKey,
+  classifyUserInput,
+  isGenericMusicArtist,
+  isSafeHttpUrl,
+  isDurationWithinTolerance,
+  normalizeMusicText,
+  type CachedMusicEntry,
+  type IdentifiedTrack,
+} from "./types";
+
+export const MUSIC_CACHE_VERSION = 3;
+const CURRENT_CACHE_VERSION = MUSIC_CACHE_VERSION;
+const MIN_CACHED_TRACK_DURATION_SEC = 35;
+const MAX_CACHED_TRACK_DURATION_SEC = 15 * 60;
+const DB_TRACK_MAX_AGE_MS = 90 * 24 * 60 * 60 * 1000;
+const VALID_AUDIO_SOURCES = new Set([
+  "persian", "cobalt", "savetube", "soundcloud", "jiosaavn", "piped", "cnvmp3",
+  "youtube-converter", "youtube-direct",
+]);
+// High-confidence identities map to score 3 (the conservative >=0.85 tier).
+// Medium-confidence YouTube/query guesses must not create a reusable alias.
+const ALIAS_MIN_QUALITY_SCORE = 3;
+
+const ALIAS_STOP_WORDS = new Set([
+  "a", "an", "the", "song", "music", "lyrics", "lyric", "official", "audio", "video",
+  "new", "download", "آهنگ", "اهنگ", "موزیک", "ترانه", "جدید", "دانلود", "متن",
+]);
+const DOMAIN_LIKE_RE = /^(?:[a-z0-9-]+\.)+[a-z]{2,}(?::\d+)?(?:[/?#].*)?$/i;
+
+function queryTokens(value: string): string[] {
+  return normalizeMusicText(value)
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]+/gu, " ")
+    .split(/\s+/)
+    .filter((token) => token.length >= 2 && !ALIAS_STOP_WORDS.has(token));
+}
+
+function isUrlQuery(rawQuery: string): boolean {
+  const value = rawQuery.trim();
+  if (!value) return false;
+  return (
+    /\b[a-z][a-z0-9+.-]*:\/\/|\bwww\./i.test(value) ||
+    /(?:^|[\s(<])(?:[a-z0-9-]+\.)+[a-z]{2,}(?::\d+)?(?:[/?#][^\s<>"'`)]+)?(?=$|[\s)>.,;!?])/i.test(value)
+  );
+}
+
+function queryIdentifiesTrack(rawQuery: string, entry: Pick<CachedMusicEntry, "artist" | "title">): boolean {
+  if (!entry.artist || !entry.title || !rawQuery.trim()) return false;
+  if (isGenericArtist(entry.artist)) return false;
+  if (rawQuery.trim().length < 5) return false;
+  const queryTokensList = queryTokens(rawQuery);
+  if (queryTokensList.length < 2) return false;
+  if (
+    recordingVariantTokens(rawQuery).sort().join(" ") !==
+    recordingVariantTokens(entry.title).sort().join(" ")
+  ) return false;
+  const query = new Set(queryTokensList);
+  const artistTokens = queryTokens(entry.artist);
+  const titleTokens = queryTokens(entry.title);
+  if (!query.size || !artistTokens.length || !titleTokens.length) return false;
+
+  const artistMatches = artistTokens.filter((token) => query.has(token)).length;
+  const artistCoverage = artistMatches / artistTokens.length;
+  const titleMatches = titleTokens.filter((token) => query.has(token)).length;
+  const titleCoverage = titleMatches / titleTokens.length;
+  const titleIsSpecific = titleTokens.length >= 3
+    ? titleMatches >= 3 && titleCoverage >= 0.75
+    : titleCoverage === 1;
+
+  return artistMatches > 0 && artistCoverage >= 0.6 && titleIsSpecific;
+}
+
+const RECORDING_VARIANT_TOKENS = new Set([
+  "live", "remix", "remixed", "acoustic", "slowed", "speed", "sped", "up", "nightcore",
+  "reverb", "remaster", "remastered", "radio", "edit", "extended", "mix", "instrumental",
+  "karaoke", "cover", "demo", "version", "unplugged",
+]);
+
+function recordingVariantTokens(value: string): string[] {
+  return queryTokens(value).filter((token) => RECORDING_VARIANT_TOKENS.has(token));
+}
+
+function expectedIdentityMatches(
+  entry: CachedMusicEntry,
+  expected?: { artist?: string; title?: string; durationSec?: number }
+): boolean {
+  if (!expected) return true;
+  if (expected.durationSec && !durationMatches(entry, expected.durationSec)) return false;
+  if (!expected.artist?.trim() && !expected.title?.trim()) return true;
+  if (!expected.artist?.trim() || !expected.title?.trim()) return false;
+
+  const expectedVariants = recordingVariantTokens(expected.title).sort();
+  const candidateVariants = recordingVariantTokens(entry.title).sort();
+  if (expectedVariants.join(" ") !== candidateVariants.join(" ")) return false;
+
+  return Boolean(pickBestSpotifyTrack(
+    [{
+      spotifyId: "cache-entry",
+      spotifyUrl: "",
+      artist: entry.artist,
+      title: entry.title,
+      durationSec: entry.durationSec ?? undefined,
+    }],
+    {
+      artist: isGenericMusicArtist(expected.artist) ? undefined : expected.artist,
+      title: expected.title,
+    }
+  ));
+}
 
 /**
- * آیا برای این rawQuery باید alias کش ثبت شود؟ (W-07)
- * برای ورودی شعری ثبت نمی‌شود — مگر شناسایی از LRCLIB (allowLyricAlias) آمده باشد —
- * چون یک شناسایی اشتباهِ شعری نباید برای همان قطعه قفل شود.
+ * Text aliases are only safe for specific artist+title queries backed by a
+ * catalog/Shazam/YouTube identity. URL and lyric inputs always use their own
+ * provider/track resolution path instead of becoming a many-to-one text alias.
  */
-function shouldSaveQueryAlias(rawQuery?: string, allowLyricAlias?: boolean): boolean {
-  if (!rawQuery?.trim()) return false;
-  if (allowLyricAlias) return true;
-  return classifyUserInput(rawQuery).kind !== "lyrics";
+function shouldSaveQueryAlias(
+  rawQuery: string | undefined,
+  entry: Pick<CachedMusicEntry, "artist" | "title">,
+  qualityScore: number
+): boolean {
+  if (!rawQuery?.trim() || isUrlQuery(rawQuery)) return false;
+  if (classifyUserInput(rawQuery).kind === "lyrics") return false;
+  if (qualityScore < ALIAS_MIN_QUALITY_SCORE) return false;
+  return queryIdentifiesTrack(rawQuery, entry);
 }
 
 const REDIS_TRACK_TTL_SEC = 60 * 60 * 24 * 30; // 30 days
-const REDIS_QUERY_TTL_SEC = 60 * 60 * 24 * 7; // 7 days
-const DB_QUERY_ALIAS_MAX_AGE_MS = 60 * 60 * 24 * 30 * 1000; // 30 days
+const REDIS_QUERY_TTL_SEC = 60 * 60 * 24 * 2; // 2 days
+const DB_QUERY_ALIAS_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 
 const trackRedisKey = (cacheKey: string) => `music:track:${cacheKey}`;
 const ytRedisKey = (youtubeId: string) => `music:yt:${youtubeId}`;
 const queryRedisKey = (rawQuery: string) => `music:q:${buildQueryHashKey(rawQuery)}`;
 const queryDbAliasKey = (rawQuery: string) => `music_q:${buildQueryHashKey(rawQuery)}`;
+const aliasReverseRedisKey = (cacheKey: string) => `music:aliases_of:${cacheKey}`;
 /**
  * جدول music_cache ستون جداگانه‌ای برای تاریخ انتشار و file_id کاور ندارد؛
  * این داده‌های جانبی سازگار با اسکیمای فعلی در جدول jsonb موجودِ `cache` ذخیره می‌شوند.
@@ -35,6 +152,9 @@ type MusicTrackMeta = {
   releaseDate?: string | null;
   coverFileId?: string | null;
   coverThumbUrl?: string | null;
+  spotifyId?: string | null;
+  cacheVersion?: number | null;
+  qualityScore?: number | null;
 };
 
 function coerceDateString(value: unknown): string | null {
@@ -51,9 +171,81 @@ function coerceMetaObject(value: unknown): MusicTrackMeta | null {
     releaseDate: coerceDateString(raw.releaseDate),
     coverFileId: coerceDateString(raw.coverFileId),
     coverThumbUrl: coerceDateString(raw.coverThumbUrl),
+    spotifyId: coerceDateString(raw.spotifyId),
+    cacheVersion:
+      typeof raw.cacheVersion === "number" && Number.isInteger(raw.cacheVersion)
+        ? raw.cacheVersion
+        : null,
+    qualityScore:
+      typeof raw.qualityScore === "number" && Number.isFinite(raw.qualityScore)
+        ? raw.qualityScore
+        : null,
   };
-  if (!meta.releaseDate && !meta.coverFileId && !meta.coverThumbUrl) return null;
+  if (
+    !meta.releaseDate && !meta.coverFileId && !meta.coverThumbUrl && !meta.spotifyId &&
+    meta.cacheVersion === null && meta.qualityScore === null
+  ) return null;
   return meta;
+}
+
+function isGenericArtist(value: string): boolean {
+  return isGenericMusicArtist(value);
+}
+
+function isCacheEntryHealthy(entry: CachedMusicEntry): boolean {
+  const title = entry.title?.trim() ?? "";
+  const artist = entry.artist?.trim() ?? "";
+  const duration = entry.durationSec;
+  if (entry.cacheVersion !== CURRENT_CACHE_VERSION) return false;
+  if (!entry.cacheKey || !entry.telegramFileId?.trim() || !entry.source?.trim()) return false;
+  if (!VALID_AUDIO_SOURCES.has(entry.source)) return false;
+  if (typeof entry.qualityScore !== "number" || !Number.isFinite(entry.qualityScore)) return false;
+  if (entry.qualityScore < 1 || entry.qualityScore > 3) return false;
+  if (title.length < 2 || artist.length < 2) return false;
+  if (/^(?:unknown track|untitled)$/i.test(title) || /^track\s+[a-z0-9_-]{10,20}$/i.test(title)) return false;
+  if (/^(?:https?:\/\/|www\.|@)/i.test(artist) || isSafeHttpUrl(artist) || DOMAIN_LIKE_RE.test(artist)) return false;
+  if (/^(?:https?:\/\/|www\.)/i.test(title) || isSafeHttpUrl(title) || DOMAIN_LIKE_RE.test(title)) return false;
+  if (/\.(?:mp3|m4a|mp4|ogg|opus|wav|flac|aac)$/i.test(title)) return false;
+  if (/^(?:voice[_ -]?|aud[-_])/i.test(title)) return false;
+  if (typeof duration !== "number" || !Number.isFinite(duration)) return false;
+  if (duration < MIN_CACHED_TRACK_DURATION_SEC || duration > MAX_CACHED_TRACK_DURATION_SEC) return false;
+  if (isGenericArtist(artist) && !entry.spotifyId && !entry.youtubeId) return false;
+
+  const expectedKey = buildTrackCacheKey(
+    artist,
+    title,
+    entry.youtubeId ?? undefined,
+    entry.spotifyId ?? undefined
+  );
+  return expectedKey === entry.cacheKey;
+}
+
+export function isDeliveredMusicDurationValid(
+  actualDurationSec: number | null | undefined,
+  expectedDurationSec?: number | null
+): boolean {
+  if (
+    typeof actualDurationSec !== "number" ||
+    !Number.isFinite(actualDurationSec) ||
+    actualDurationSec < MIN_CACHED_TRACK_DURATION_SEC ||
+    actualDurationSec > MAX_CACHED_TRACK_DURATION_SEC
+  ) return false;
+  return isDurationWithinTolerance(actualDurationSec, expectedDurationSec, 30, 0.20);
+}
+
+function durationMatches(entry: CachedMusicEntry, expectedDurationSec?: number): boolean {
+  if (!expectedDurationSec || expectedDurationSec <= 0) return true;
+  return isDurationWithinTolerance(entry.durationSec, expectedDurationSec, 30);
+}
+
+function cacheIdentityMatches(
+  entry: CachedMusicEntry,
+  params: { cacheKey?: string; youtubeId?: string; spotifyId?: string }
+): boolean {
+  if (params.cacheKey && entry.cacheKey !== params.cacheKey) return false;
+  if (params.youtubeId && entry.youtubeId !== params.youtubeId) return false;
+  if (params.spotifyId && entry.spotifyId !== params.spotifyId) return false;
+  return Boolean(params.cacheKey || params.youtubeId || params.spotifyId);
 }
 
 function parseCachedPayload(raw: unknown): CachedMusicEntry | null {
@@ -80,6 +272,7 @@ function parseCachedPayload(raw: unknown): CachedMusicEntry | null {
     title: typeof candidate.title === "string" ? candidate.title : "Unknown Track",
     artist: typeof candidate.artist === "string" ? candidate.artist : "Unknown Artist",
     source: typeof candidate.source === "string" ? candidate.source : "cache",
+    spotifyId: typeof candidate.spotifyId === "string" ? candidate.spotifyId : null,
     youtubeId: candidate.youtubeId ?? null,
     youtubeUrl: candidate.youtubeUrl ?? null,
     mp3Url: candidate.mp3Url ?? null,
@@ -89,6 +282,8 @@ function parseCachedPayload(raw: unknown): CachedMusicEntry | null {
     coverThumbUrl: typeof candidate.coverThumbUrl === "string" ? candidate.coverThumbUrl : null,
     coverFileId: typeof candidate.coverFileId === "string" ? candidate.coverFileId : null,
     releaseDate: coerceDateString(candidate.releaseDate),
+    cacheVersion: typeof candidate.cacheVersion === "number" ? candidate.cacheVersion : null,
+    qualityScore: typeof candidate.qualityScore === "number" ? candidate.qualityScore : null,
   };
 }
 
@@ -122,11 +317,7 @@ async function saveTrackMeta(cacheKey: string, meta: MusicTrackMeta): Promise<vo
   }
 }
 
-async function warmRedis(
-  entry: CachedMusicEntry,
-  rawQuery?: string,
-  allowLyricAlias?: boolean
-) {
+async function warmRedis(entry: CachedMusicEntry, rawQuery?: string) {
   const redis = getRedis();
   if (!redis) return;
   const payload = JSON.stringify(entry);
@@ -137,8 +328,28 @@ async function warmRedis(
     if (entry.youtubeId) {
       ops.push(redis.set(ytRedisKey(entry.youtubeId), payload, { ex: REDIS_TRACK_TTL_SEC }));
     }
-    if (shouldSaveQueryAlias(rawQuery, allowLyricAlias)) {
-      ops.push(redis.set(queryRedisKey(rawQuery!), entry.cacheKey, { ex: REDIS_QUERY_TTL_SEC }));
+    const aliasAllowed = Boolean(
+      shouldSaveQueryAlias(rawQuery, entry, entry.qualityScore ?? 0) &&
+      await aliasCanBeWritten(rawQuery!, entry)
+    );
+    if (aliasAllowed) {
+      const key = queryRedisKey(rawQuery!);
+      const oldTarget = await redis.get<string>(key).catch(() => null);
+      const redisIndex = redis as unknown as {
+        sadd?: (key: string, ...members: string[]) => Promise<unknown>;
+        srem?: (key: string, ...members: string[]) => Promise<unknown>;
+        expire?: (key: string, seconds: number) => Promise<unknown>;
+      };
+      if (typeof oldTarget === "string" && oldTarget !== entry.cacheKey && redisIndex.srem) {
+        ops.push(redisIndex.srem(aliasReverseRedisKey(oldTarget), key));
+      }
+      ops.push(redis.set(key, entry.cacheKey, { ex: REDIS_QUERY_TTL_SEC }));
+      if (redisIndex.sadd) {
+        ops.push(redisIndex.sadd(aliasReverseRedisKey(entry.cacheKey), key));
+        if (redisIndex.expire) {
+          ops.push(redisIndex.expire(aliasReverseRedisKey(entry.cacheKey), REDIS_TRACK_TTL_SEC));
+        }
+      }
     }
     await Promise.all(ops);
   } catch (err) {
@@ -146,17 +357,69 @@ async function warmRedis(
   }
 }
 
-export async function lookupMusicByQueryAlias(rawQuery: string): Promise<CachedMusicEntry | null> {
-  if (!rawQuery.trim()) return null;
+async function deleteQueryAlias(
+  rawQuery: string,
+  options: { redis?: boolean; database?: boolean } = {}
+): Promise<void> {
+  const removeRedis = options.redis !== false;
+  const removeDatabase = options.database !== false;
+  const redis = removeRedis ? getRedis() : null;
+  const aliasKey = queryRedisKey(rawQuery);
+  if (redis) {
+    try {
+      const mappedKey = await redis.get<string>(aliasKey);
+      await redis.del(aliasKey);
+      if (typeof mappedKey === "string") {
+        const redisIndex = redis as unknown as {
+          srem?: (key: string, ...members: string[]) => Promise<unknown>;
+        };
+        await redisIndex.srem?.(aliasReverseRedisKey(mappedKey), aliasKey);
+      }
+    } catch (err) {
+      console.warn("music redis alias delete error:", err instanceof Error ? err.message : "unknown");
+    }
+  }
+  if (removeDatabase) {
+    await getDb().delete(cache).where(eq(cache.key, queryDbAliasKey(rawQuery))).catch((err) => {
+      console.warn("music db alias delete error:", err instanceof Error ? err.message : "unknown");
+    });
+  }
+}
 
-  // 1) Fast L1 path: Upstash Redis
+export async function lookupMusicByQueryAlias(
+  rawQuery: string,
+  expected?: { artist?: string; title?: string; durationSec?: number }
+): Promise<CachedMusicEntry | null> {
+  if (!rawQuery.trim()) return null;
+  if (
+    isUrlQuery(rawQuery) ||
+    classifyUserInput(rawQuery).kind === "lyrics" ||
+    rawQuery.trim().length < 5 ||
+    queryTokens(rawQuery).length < 2
+  ) {
+    await deleteQueryAlias(rawQuery);
+    return null;
+  }
+
+  // 1) Fast L1 path: Upstash Redis. A stale or mismatching alias is evicted,
+  // then PostgreSQL is still checked in case it contains a newer mapping.
   const redis = getRedis();
   if (redis) {
     try {
       const mappedKey = await redis.get<string>(queryRedisKey(rawQuery));
       if (mappedKey && typeof mappedKey === "string") {
-        const hit = await lookupMusicCache({ cacheKey: mappedKey, rawQuery });
-        if (hit) return hit;
+        const hit = await lookupMusicCache({
+          cacheKey: mappedKey,
+          rawQuery,
+          expectedIdentity: expected,
+          expectedDurationSec: expected?.durationSec,
+        });
+        if (
+          hit &&
+          queryIdentifiesTrack(rawQuery, hit) &&
+          expectedIdentityMatches(hit, expected)
+        ) return hit;
+        await deleteQueryAlias(rawQuery, { database: false });
       }
     } catch (err) {
       console.warn("music redis query lookup error:", err instanceof Error ? err.message : "unknown");
@@ -172,13 +435,32 @@ export async function lookupMusicByQueryAlias(rawQuery: string): Promise<CachedM
       .limit(1);
 
     const mappedKey = (row?.data as { cacheKey?: unknown } | undefined)?.cacheKey;
-    if (typeof mappedKey !== "string" || !mappedKey) return null;
-
-    if (row.updatedAt && Date.now() - row.updatedAt.getTime() > DB_QUERY_ALIAS_MAX_AGE_MS) {
+    if (typeof mappedKey !== "string" || !mappedKey) {
+      if (row) await deleteQueryAlias(rawQuery);
       return null;
     }
 
-    return await lookupMusicCache({ cacheKey: mappedKey, rawQuery });
+    const aliasUpdatedAt = row.updatedAt instanceof Date ? row.updatedAt.getTime() : NaN;
+    if (
+      !Number.isFinite(aliasUpdatedAt) ||
+      Date.now() - aliasUpdatedAt > DB_QUERY_ALIAS_MAX_AGE_MS ||
+      aliasUpdatedAt > Date.now() + 5 * 60 * 1000
+    ) {
+      await deleteQueryAlias(rawQuery);
+      return null;
+    }
+
+    const hit = await lookupMusicCache({
+      cacheKey: mappedKey,
+      rawQuery,
+      expectedIdentity: expected,
+      expectedDurationSec: expected?.durationSec,
+    });
+    if (!hit || !queryIdentifiesTrack(rawQuery, hit) || !expectedIdentityMatches(hit, expected)) {
+      await deleteQueryAlias(rawQuery);
+      return null;
+    }
+    return hit;
   } catch (err) {
     console.warn("music db query lookup error:", err instanceof Error ? err.message : "unknown");
     return null;
@@ -188,20 +470,66 @@ export async function lookupMusicByQueryAlias(rawQuery: string): Promise<CachedM
 export async function lookupMusicCache(params: {
   cacheKey?: string;
   youtubeId?: string;
+  spotifyId?: string;
   rawQuery?: string;
+  expectedDurationSec?: number;
+  expectedIdentity?: { artist?: string; title?: string; durationSec?: number };
 }): Promise<CachedMusicEntry | null> {
-  const { cacheKey, youtubeId, rawQuery } = params;
+  const { cacheKey, youtubeId, spotifyId, rawQuery, expectedDurationSec, expectedIdentity } = params;
   const redis = getRedis();
+  if (!cacheKey && !youtubeId) return null;
 
-  // 1) Fast path: Upstash Redis
+  const acceptRedisPayload = async (key: string, raw: unknown): Promise<CachedMusicEntry | null> => {
+    const hit = parseCachedPayload(raw);
+    if (!hit) {
+      if (raw !== null && raw !== undefined) await redis?.del(key);
+      return null;
+    }
+
+    if (!isCacheEntryHealthy(hit)) {
+      // Remove aliases to this row only when the corrupted payload actually
+      // belongs to the requested identity. A misplaced payload must not evict
+      // another otherwise healthy track's Redis keys.
+      const staleKeys = new Set([key]);
+      if (
+        (cacheKey && hit.cacheKey === cacheKey) ||
+        (youtubeId && hit.youtubeId === youtubeId)
+      ) {
+        staleKeys.add(trackRedisKey(hit.cacheKey));
+        if (hit.youtubeId) staleKeys.add(ytRedisKey(hit.youtubeId));
+      }
+      await redis?.del(...staleKeys);
+      return null;
+    }
+
+    if (!cacheIdentityMatches(hit, params)) {
+      // Evict only a wrongly-indexed key. Do not delete the payload's own keys:
+      // cacheKey/Spotify-ID mismatches can be a valid entry for another track.
+      const isMisindexedTrackKey =
+        Boolean(cacheKey) && key === trackRedisKey(cacheKey!) && hit.cacheKey !== cacheKey;
+      const isMisindexedYoutubeKey =
+        Boolean(youtubeId) && key === ytRedisKey(youtubeId!) && hit.youtubeId !== youtubeId;
+      if (isMisindexedTrackKey || isMisindexedYoutubeKey) await redis?.del(key);
+      return null;
+    }
+
+    return durationMatches(hit, expectedDurationSec) && expectedIdentityMatches(hit, expectedIdentity)
+      ? hit
+      : null;
+  };
+
+  // 1) Fast path: Upstash Redis; invalid/legacy payloads are evicted and the
+  // authoritative database row is checked below.
   if (redis) {
     try {
       if (cacheKey) {
-        const hit = parseCachedPayload(await redis.get(trackRedisKey(cacheKey)));
+        const key = trackRedisKey(cacheKey);
+        const hit = await acceptRedisPayload(key, await redis.get(key));
         if (hit) return hit;
       }
       if (youtubeId) {
-        const hit = parseCachedPayload(await redis.get(ytRedisKey(youtubeId)));
+        const key = ytRedisKey(youtubeId);
+        const hit = await acceptRedisPayload(key, await redis.get(key));
         if (hit) return hit;
       }
     } catch (err) {
@@ -209,12 +537,13 @@ export async function lookupMusicCache(params: {
     }
   }
 
-  // 2) Fallback: Supabase / PostgreSQL via Drizzle ORM
+  // 2) Fallback: Supabase / PostgreSQL via Drizzle ORM. If both identifiers are
+  // supplied they must point to the same row (never accept an OR-only match).
   try {
     const db = getDb();
     const condition =
       cacheKey && youtubeId
-        ? or(eq(musicCache.cacheKey, cacheKey), eq(musicCache.youtubeId, youtubeId))
+        ? and(eq(musicCache.cacheKey, cacheKey), eq(musicCache.youtubeId, youtubeId))
         : cacheKey
           ? eq(musicCache.cacheKey, cacheKey)
           : youtubeId
@@ -224,7 +553,21 @@ export async function lookupMusicCache(params: {
     if (!condition) return null;
 
     const [row] = await db.select().from(musicCache).where(condition).limit(1);
-    if (!row || !row.telegramFileId) return null;
+    if (!row) return null;
+    if (!row.telegramFileId?.trim()) {
+      await invalidateMusicCache(row.cacheKey, row.youtubeId);
+      return null;
+    }
+
+    const cacheCreatedAt = row.createdAt instanceof Date ? row.createdAt.getTime() : NaN;
+    if (
+      !Number.isFinite(cacheCreatedAt) ||
+      Date.now() - cacheCreatedAt > DB_TRACK_MAX_AGE_MS ||
+      cacheCreatedAt > Date.now() + 5 * 60 * 1000
+    ) {
+      await invalidateMusicCache(row.cacheKey, row.youtubeId);
+      return null;
+    }
 
     const meta = await loadTrackMeta(row.cacheKey);
     const entry: CachedMusicEntry = {
@@ -232,6 +575,7 @@ export async function lookupMusicCache(params: {
       title: row.title,
       artist: row.artist,
       source: row.source,
+      spotifyId: meta?.spotifyId ?? null,
       youtubeId: row.youtubeId,
       youtubeUrl: row.youtubeUrl,
       mp3Url: row.mp3Url,
@@ -241,7 +585,21 @@ export async function lookupMusicCache(params: {
       coverThumbUrl: meta?.coverThumbUrl ?? null,
       coverFileId: meta?.coverFileId ?? null,
       releaseDate: meta?.releaseDate ?? null,
+      cacheVersion: meta?.cacheVersion ?? null,
+      qualityScore: meta?.qualityScore ?? null,
     };
+
+    if (!isCacheEntryHealthy(entry)) {
+      await invalidateMusicCache(entry.cacheKey, entry.youtubeId);
+      return null;
+    }
+    if (
+      !cacheIdentityMatches(entry, params) ||
+      !durationMatches(entry, expectedDurationSec) ||
+      !expectedIdentityMatches(entry, expectedIdentity)
+    ) {
+      return null;
+    }
 
     // Warm Upstash Redis for sub-second future hits
     await warmRedis(entry, rawQuery);
@@ -266,41 +624,132 @@ export async function recordMusicCacheHit(cacheKey: string) {
   }
 }
 
+function getIdentityQualityScore(options?: {
+  identifiedBy?: IdentifiedTrack["identifiedBy"];
+  confidence?: IdentifiedTrack["confidence"];
+  qualityScore?: number;
+}): number {
+  if (typeof options?.qualityScore === "number" && Number.isFinite(options.qualityScore)) {
+    return Math.min(3, Math.max(0, options.qualityScore));
+  }
+  if (options?.confidence === "high") return 3;
+  if (options?.confidence === "medium") return 2;
+  if (options?.confidence === "low") return 1;
+  switch (options?.identifiedBy) {
+    case "spotify":
+    case "shazam":
+    case "catalog":
+    case "lrclib":
+      return 3;
+    case "youtube":
+      return 2;
+    case "filename_hint":
+      return 0;
+    default:
+      return 1;
+  }
+}
+
+async function aliasCanBeWritten(
+  rawQuery: string,
+  entry: CachedMusicEntry
+): Promise<boolean> {
+  const redis = getRedis();
+  const redisKey = queryRedisKey(rawQuery);
+  const dbKey = queryDbAliasKey(rawQuery);
+  const targets = new Set<string>();
+  if (redis) {
+    const mapped = await redis.get<string>(redisKey).catch(() => null);
+    if (typeof mapped === "string" && mapped) targets.add(mapped);
+  }
+  try {
+    const [row] = await getDb().select().from(cache).where(eq(cache.key, dbKey)).limit(1);
+    const mapped = (row?.data as { cacheKey?: unknown } | undefined)?.cacheKey;
+    if (typeof mapped === "string" && mapped) targets.add(mapped);
+  } catch {
+    // Redis/DB write paths below remain independently best-effort.
+  }
+
+  for (const targetKey of targets) {
+    if (targetKey === entry.cacheKey) continue;
+    const previous = await lookupMusicCache({ cacheKey: targetKey });
+    if (previous && queryIdentifiesTrack(rawQuery, previous)) return false;
+    await deleteQueryAlias(rawQuery);
+  }
+  return true;
+}
+
 export async function saveMusicCache(
   entry: CachedMusicEntry,
   rawQuery?: string,
-  options?: { allowLyricAlias?: boolean }
+  options?: {
+    allowLyricAlias?: boolean;
+    identifiedBy?: IdentifiedTrack["identifiedBy"];
+    confidence?: IdentifiedTrack["confidence"];
+    qualityScore?: number;
+    expectedDurationSec?: number;
+    expectedIdentity?: { artist?: string; title?: string; durationSec?: number };
+  }
 ): Promise<void> {
-  if (!entry.cacheKey || !entry.telegramFileId) return;
+  const qualityScore = getIdentityQualityScore(options);
+  const validatedEntry: CachedMusicEntry = {
+    ...entry,
+    title: typeof entry.title === "string" ? entry.title.trim().slice(0, 200) : "",
+    artist: typeof entry.artist === "string" ? entry.artist.trim().slice(0, 200) : "",
+    source: typeof entry.source === "string" ? entry.source.trim().slice(0, 40) : "",
+    cacheVersion: CURRENT_CACHE_VERSION,
+    qualityScore,
+  };
+
+  // Filename parsing is never an identity source for persistent files. The
+  // caller must first canonicalize it against a catalog (then pass spotify).
+  if (qualityScore < 1 || options?.identifiedBy === "filename_hint" || !isCacheEntryHealthy(validatedEntry)) return;
+  if (options?.expectedIdentity && !expectedIdentityMatches(validatedEntry, options.expectedIdentity)) return;
+  if (
+    options?.expectedDurationSec &&
+    !isDeliveredMusicDurationValid(validatedEntry.durationSec, options.expectedDurationSec)
+  ) {
+    return;
+  }
+
+  // Once a cache key has a verified identity, neither weaker nor conflicting
+  // same-tier metadata may relabel it (provider IDs can make keys identity-stable).
+  const existing = await lookupMusicCache({ cacheKey: validatedEntry.cacheKey }).catch(() => null);
+  if (
+    existing &&
+    ((existing.qualityScore ?? 0) > qualityScore ||
+      !expectedIdentityMatches(existing, { artist: validatedEntry.artist, title: validatedEntry.title }))
+  ) return;
 
   try {
     await getDb()
       .insert(musicCache)
       .values({
-        cacheKey: entry.cacheKey,
-        title: entry.title.slice(0, 200),
-        artist: entry.artist.slice(0, 200),
-        source: entry.source.slice(0, 40),
-        youtubeId: entry.youtubeId ?? null,
-        youtubeUrl: entry.youtubeUrl ?? null,
-        mp3Url: entry.mp3Url ?? null,
-        telegramFileId: entry.telegramFileId,
-        durationSec: entry.durationSec ?? null,
-        coverUrl: entry.coverUrl ?? null,
+        cacheKey: validatedEntry.cacheKey,
+        title: validatedEntry.title,
+        artist: validatedEntry.artist,
+        source: validatedEntry.source,
+        youtubeId: validatedEntry.youtubeId ?? null,
+        youtubeUrl: validatedEntry.youtubeUrl ?? null,
+        mp3Url: validatedEntry.mp3Url ?? null,
+        telegramFileId: validatedEntry.telegramFileId,
+        durationSec: validatedEntry.durationSec ?? null,
+        coverUrl: validatedEntry.coverUrl ?? null,
         hitCount: 1,
       })
       .onConflictDoUpdate({
         target: musicCache.cacheKey,
         set: {
-          title: entry.title.slice(0, 200),
-          artist: entry.artist.slice(0, 200),
-          source: entry.source.slice(0, 40),
-          youtubeId: entry.youtubeId ?? null,
-          youtubeUrl: entry.youtubeUrl ?? null,
-          mp3Url: entry.mp3Url ?? null,
-          telegramFileId: entry.telegramFileId,
-          durationSec: entry.durationSec ?? null,
-          coverUrl: entry.coverUrl ?? null,
+          title: validatedEntry.title,
+          artist: validatedEntry.artist,
+          source: validatedEntry.source,
+          youtubeId: validatedEntry.youtubeId ?? null,
+          youtubeUrl: validatedEntry.youtubeUrl ?? null,
+          mp3Url: validatedEntry.mp3Url ?? null,
+          telegramFileId: validatedEntry.telegramFileId,
+          durationSec: validatedEntry.durationSec ?? null,
+          coverUrl: validatedEntry.coverUrl ?? null,
+          createdAt: new Date(),
           updatedAt: new Date(),
         },
       });
@@ -308,16 +757,23 @@ export async function saveMusicCache(
     console.error("music db save error:", err instanceof Error ? err.message : "unknown");
   }
 
-  await saveTrackMeta(entry.cacheKey, {
-    releaseDate: entry.releaseDate ?? null,
-    coverFileId: entry.coverFileId ?? null,
-    coverThumbUrl: entry.coverThumbUrl ?? null,
+  await saveTrackMeta(validatedEntry.cacheKey, {
+    releaseDate: validatedEntry.releaseDate ?? null,
+    coverFileId: validatedEntry.coverFileId ?? null,
+    coverThumbUrl: validatedEntry.coverThumbUrl ?? null,
+    spotifyId: validatedEntry.spotifyId ?? null,
+    cacheVersion: CURRENT_CACHE_VERSION,
+    qualityScore,
   });
 
-  if (shouldSaveQueryAlias(rawQuery, options?.allowLyricAlias)) {
+  const aliasAllowed = Boolean(
+    shouldSaveQueryAlias(rawQuery, validatedEntry, qualityScore) &&
+    await aliasCanBeWritten(rawQuery!, validatedEntry)
+  );
+  if (aliasAllowed) {
     try {
       const aliasKey = queryDbAliasKey(rawQuery!);
-      const data = { cacheKey: entry.cacheKey };
+      const data = { cacheKey: validatedEntry.cacheKey };
       await getDb()
         .insert(cache)
         .values({ key: aliasKey, data })
@@ -330,7 +786,7 @@ export async function saveMusicCache(
     }
   }
 
-  await warmRedis(entry, rawQuery, options?.allowLyricAlias);
+  await warmRedis(validatedEntry, aliasAllowed ? rawQuery : undefined);
 }
 
 export async function invalidateMusicCache(
@@ -339,11 +795,24 @@ export async function invalidateMusicCache(
   rawQuery?: string
 ) {
   try {
-    await getDb().delete(musicCache).where(eq(musicCache.cacheKey, cacheKey));
-    await getDb().delete(cache).where(eq(cache.key, trackMetaDbKey(cacheKey)));
+    const db = getDb();
+    await db.delete(musicCache).where(eq(musicCache.cacheKey, cacheKey));
+    await db.delete(cache).where(eq(cache.key, trackMetaDbKey(cacheKey)));
+
+    // Remove every persistent text alias pointing at this cache entry, not just
+    // the query that happened to trigger the invalidation.
+    const aliasRows = await db.select().from(cache).where(like(cache.key, "music_q:%"));
+    const aliasKeys = aliasRows
+      .filter((row) => (row.data as { cacheKey?: unknown } | null)?.cacheKey === cacheKey)
+      .map((row) => row.key);
     if (rawQuery?.trim()) {
-      await getDb().delete(cache).where(eq(cache.key, queryDbAliasKey(rawQuery)));
+      const rawAlias = queryDbAliasKey(rawQuery);
+      const [row] = await db.select().from(cache).where(eq(cache.key, rawAlias)).limit(1);
+      if ((row?.data as { cacheKey?: unknown } | null)?.cacheKey === cacheKey) aliasKeys.push(rawAlias);
     }
+    await Promise.all(
+      [...new Set(aliasKeys)].map((key) => db.delete(cache).where(eq(cache.key, key)))
+    );
   } catch (err) {
     console.warn("music db delete error:", err instanceof Error ? err.message : "unknown");
   }
@@ -351,9 +820,25 @@ export async function invalidateMusicCache(
   const redis = getRedis();
   if (!redis) return;
   try {
+    const redisIndex = redis as unknown as {
+      smembers?: (key: string) => Promise<string[]>;
+      srem?: (key: string, ...members: string[]) => Promise<unknown>;
+    };
+    const reverseKey = aliasReverseRedisKey(cacheKey);
+    const reverseMembers = (await redisIndex.smembers?.(reverseKey).catch(() => [])) ?? [];
+    const aliasKeys = new Set(reverseMembers.filter((key) => typeof key === "string"));
+    if (rawQuery?.trim()) aliasKeys.add(queryRedisKey(rawQuery));
+
     const keys = [trackRedisKey(cacheKey)];
     if (youtubeId) keys.push(ytRedisKey(youtubeId));
-    if (rawQuery?.trim()) keys.push(queryRedisKey(rawQuery));
+    for (const aliasKey of aliasKeys) {
+      const mappedKey = await redis.get<string>(aliasKey).catch(() => null);
+      if (mappedKey === cacheKey) {
+        keys.push(aliasKey);
+        await redisIndex.srem?.(reverseKey, aliasKey);
+      }
+    }
+    keys.push(reverseKey);
     await redis.del(...keys);
   } catch (err) {
     console.warn("music redis delete error:", err instanceof Error ? err.message : "unknown");

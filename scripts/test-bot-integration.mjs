@@ -160,6 +160,15 @@ const server = createServer((req, res) => {
         return;
       }
       const isMultipart = String(req.headers["content-type"] || "").includes("multipart/form-data");
+      // The test uploads synthetic audio bytes. Mirror its declared duration in
+      // the fake Telegram response so cache-validation tests model a valid file.
+      const multipartDuration =
+        typeof body === "string" ? body.match(/name="duration"\r\n\r\n(\d+)/)?.[1] : undefined;
+      let responseDuration = Number(multipartDuration ?? body?.duration) || 210;
+      if (typeof globalThis.__overrideTelegramAudioDurationOnce === "number") {
+        responseDuration = globalThis.__overrideTelegramAudioDurationOnce;
+        globalThis.__overrideTelegramAudioDurationOnce = null;
+      }
       res.end(
         JSON.stringify({
           ok: true,
@@ -170,7 +179,7 @@ const server = createServer((req, res) => {
             audio: {
               file_id: isMultipart ? "tg_audio_stream_" + calls.length : "tg_audio_file_" + calls.length,
               file_unique_id: "uniq_" + calls.length,
-              duration: (body && body.duration) || 210,
+              duration: responseDuration,
               title: body && body.title,
               performer: body && body.performer,
             },
@@ -248,7 +257,11 @@ const autoFetch = (input, init) => {
     );
   }
   // فایل MP3 با هدر ID3 تبلیغاتی سایت مبدأ (باید حذف و با تگ استاندارد جایگزین شود)
-  if (url === "https://dl.cobalt.example/viva.mp3" || url === "https://dl.music-fa.com/taghdir-320.mp3") {
+  if (
+    url === "https://dl.cobalt.example/viva.mp3" ||
+    url === "https://dl.cobalt.example/duration-mismatch.mp3" ||
+    url === "https://dl.music-fa.com/taghdir-320.mp3"
+  ) {
     const ad = Buffer.alloc(24, 0x41); // «MUSIC-FA» inside the legacy tag
     const legacyTag = Buffer.concat([
       Buffer.from("ID3"),
@@ -1282,7 +1295,10 @@ await test("موتور موزیک: دو پیام متوالی (کاور با ک�
 
   // ── ۱) جستجوی متنی: پیام اول کاور با کپشن بولد، پیام دوم صوت بدون کپشن ──
   const searchBatch = await run(msg(musicUser, "Coldplay Viva La Vida"));
-  assert.ok(searchBatch.some((c) => c.method === "sendMessage" && textOf(c).includes("دارم می‌گردم")));
+  assert.ok(
+    searchBatch.some((c) => c.method === "sendMessage" && textOf(c).includes("دارم می‌گردم")),
+    "پیام وضعیت جستجو ارسال نشد: " + q(searchBatch).join(" | ")
+  );
 
   const photoIdx = searchBatch.findIndex((c) => c.method === "sendPhoto");
   const audioIdx = searchBatch.findIndex((c) => c.method === "sendAudio");
@@ -1355,7 +1371,7 @@ await test("موتور موزیک: دو پیام متوالی (کاور با ک�
   assert.match(textOf(sent(bigVideoBatch)[0]), /۲۰ مگابایت/);
 
   // ── ۴) file_id منقضی: حذف پیام کاور تکراری + ارسال تازه ──
-  const storedViva = mem.musicCache.get("track:coldplay - viva la vida");
+  const storedViva = mem.musicCache.get("track:yt:abc123music");
   assert.ok(storedViva && storedViva.telegram_file_id);
   globalThis.__failAudioOnce = storedViva.telegram_file_id;
   const recoveredBatch = await run(msg(musicUser, "Coldplay Viva La Vida"));
@@ -1403,7 +1419,7 @@ await test("موتور موزیک: دو پیام متوالی (کاور با ک�
   assert.equal(fieldOf(bayatAudio, "caption"), undefined);
   assert.ok(String(bayatAudio.raw).includes("cover.jpg"), "تصویر کاور iTunes روی تامبنیل صوت می‌نشیند");
   // کش، تاریخ انتشار را هم نگه می‌دارد تا در مراجعات بعدی همان کپشن ساخته شود
-  const storedBayat = mem.musicCache.get("track:younes bayat - bia to migam");
+  const storedBayat = mem.musicCache.get("track:yt:bayat9");
   assert.ok(storedBayat, "آهنگ باید در کش ذخیره می‌شد");
   assert.ok(mem.cache.size > 0, "متادیتای جانبی (تاریخ/کاور) در جدول cache ذخیره می‌شود");
   setProviderFetchForTests(null);
@@ -1460,6 +1476,46 @@ await test("موتور موزیک: دو پیام متوالی (کاور با ک�
   setCobaltFetchForTests(null);
   setShazamFactoryForTests(null);
   assert.ok(cobaltCalls >= 2);
+});
+
+await test("تحویل تلگرام: حذف صوتی که اختلاف مدت آن از حد هویت قفل‌شده بیشتر است", async () => {
+  const mismatchUser = USER_ID + 77;
+  setYoutubeSearchForTests(async () => [{
+    id: "duration_mismatch_video",
+    title: "Example Artist - Safe Song (Official Audio)",
+    url: "https://www.youtube.com/watch?v=duration_mismatch_video",
+    duration: 210_000,
+    live: false,
+    shorts: false,
+    views: 200_000,
+    channel: { name: "Example Artist", verified: true },
+    music: [{ title: "Safe Song", artist: "Example Artist" }],
+  }]);
+  setCobaltFetchForTests(async () => new Response(
+    JSON.stringify({ status: "tunnel", url: "https://dl.cobalt.example/duration-mismatch.mp3" }),
+    { status: 200, headers: { "content-type": "application/json" } }
+  ));
+  setProviderFetchForTests(async () => new Response("not found", { status: 404 }));
+  await run(msg(mismatchUser, "🎧 دانلودر Spotify"));
+
+  globalThis.__overrideTelegramAudioDurationOnce = 250;
+  const batch = await run(msg(mismatchUser, "Example Artist Safe Song"));
+  const audioIndex = batch.findIndex((call) => call.method === "sendAudio");
+  assert.ok(audioIndex >= 0, "primary audio candidate should reach Telegram for duration inspection");
+  assert.ok(
+    batch.some((call, index) => index > audioIndex && call.method === "deleteMessage"),
+    "mismatched audio must be deleted rather than delivered"
+  );
+  assert.equal(
+    mem.musicCache.has("track:yt:duration_mismatch_video"),
+    false,
+    "a duration-mismatched Telegram upload must never populate the file_id cache"
+  );
+  assert.equal(globalThis.__overrideTelegramAudioDurationOnce, null);
+
+  setYoutubeSearchForTests(null);
+  setCobaltFetchForTests(null);
+  setProviderFetchForTests(null);
 });
 
 await test("موتور موزیک: منبع خراب، استریم webm و کش لینک Spotify (بدون URL خام)", async () => {

@@ -9,6 +9,7 @@ import {
   isLikelyPersianTrack,
   isPersianText,
   isSafeHttpUrl,
+  isDurationWithinTolerance,
   normalizeMusicText,
   normalizeReleaseDate,
   parseArtistAndTitle,
@@ -543,12 +544,17 @@ function scoreSoundCloudCandidate(
   );
   if (hasProgressiveMp3) score += 25;
 
-  // Relaxed duration bonus/soft-penalty: tolerance up to 60s, missing duration allowed
-  if (expectedDurationSec && expectedDurationSec > 20 && durMs > 0) {
-    const diffSec = Math.abs(durMs / 1000 - expectedDurationSec);
-    if (diffSec <= 20) score += 30;
-    else if (diffSec <= 60) score += 15;
-    else score -= 10;
+  // An independently known recording duration is a hard match signal; a
+  // different/full-length upload must not win on text alone.
+  if (expectedDurationSec && expectedDurationSec > 0) {
+    const candidateDurationSec = durMs > 0 ? durMs / 1000 : undefined;
+    if (!isDurationWithinTolerance(candidateDurationSec, expectedDurationSec, 45, 0.25)) {
+      return -5_000;
+    }
+    const diffSec = Math.abs(candidateDurationSec! - expectedDurationSec);
+    if (diffSec <= 5) score += 45;
+    else if (diffSec <= 15) score += 25;
+    else if (diffSec > 30) score -= 25;
   }
 
   const penalties = ["slowed", "nightcore", "8d", "karaoke", "cover", "remix", "live"];
@@ -971,12 +977,15 @@ function scoreSaavnCandidate(
   let score = matchedTitle * 30 + matchedArtist * 20;
   if (titleTokens.length > 0 && matchedTitle === titleTokens.length) score += 25;
 
-  // Relaxed duration check: <=60s or missing duration allowed; >60s only soft penalty
-  if (expectedDurationSec && expectedDurationSec > 0 && candidateDurationSec > 0) {
+  // Duration is an independent hard gate whenever the catalog supplied it.
+  if (expectedDurationSec && expectedDurationSec > 0) {
+    if (!isDurationWithinTolerance(candidateDurationSec, expectedDurationSec, 45, 0.25)) {
+      return -1_000;
+    }
     const diff = Math.abs(candidateDurationSec - expectedDurationSec);
-    if (diff <= 15) score += 25;
-    else if (diff <= 60) score += 10;
-    else score -= 10;
+    if (diff <= 5) score += 45;
+    else if (diff <= 15) score += 25;
+    else if (diff > 30) score -= 25;
   }
 
   if (sTitle.includes("karaoke") && !queryLower.includes("karaoke")) score -= 20;
@@ -1983,13 +1992,15 @@ export async function resolveSpotifyLinkMeta(
   return {
     title: finalTitle,
     artist: finalArtist,
-    cacheKey: buildTrackCacheKey(finalArtist, finalTitle),
+    cacheKey: buildTrackCacheKey(finalArtist, finalTitle, undefined, trackId),
     isPersian: isLikelyPersianTrack(finalArtist, finalTitle),
+    spotifyId: trackId,
     durationSec: embedMeta.durationSec,
     coverUrl: embedMeta.coverUrl || oembedCover,
     coverThumbUrl: toSmallCoverUrl(embedMeta.coverUrl || oembedCover),
     releaseDate: embedMeta.releaseDate,
-    identifiedBy: "query",
+    identifiedBy: "spotify",
+    confidence: "high",
   };
 }
 
@@ -2067,7 +2078,8 @@ export async function resolveSoundCloudLinkTrack(
             coverUrl: isSafeHttpUrl(rawArtwork) ? rawArtwork : undefined,
             coverThumbUrl: toSmallCoverUrl(rawArtwork),
             releaseDate: pickSoundCloudReleaseDate(item),
-            identifiedBy: "query",
+            identifiedBy: "catalog",
+            confidence: "high",
           };
           const fullDurMs = Number(item.full_duration ?? item.duration ?? 0);
           const isFullTrack =
@@ -2109,7 +2121,8 @@ export async function resolveSoundCloudLinkTrack(
             cacheKey: buildTrackCacheKey(parsed.artist, parsed.title),
             isPersian: isLikelyPersianTrack(parsed.artist, parsed.title),
             coverUrl: isSafeHttpUrl(json.thumbnail_url) ? json.thumbnail_url : undefined,
-            identifiedBy: "query",
+            identifiedBy: "catalog",
+            confidence: "high",
           },
           canonicalUrl: targetUrl,
         };
@@ -2448,7 +2461,8 @@ export async function resolveTrackFromLyricsLrclib(
       typeof item.duration === "number" && item.duration > 0
         ? Math.round(item.duration)
         : undefined,
-    identifiedBy: "query",
+    identifiedBy: "lrclib",
+    confidence: "high",
   };
 }
 
@@ -2510,13 +2524,10 @@ function mapSpotifyTrackItem(
   fallbackCoverUrl?: string
 ): SpotifyTrackRef | null {
   const id = typeof item.id === "string" ? item.id : "";
-  // جدا کردن پسوندهای نسخه‌ای اسپاتیفای تا عنوان با جستجوی کاربر یکی شود:
-  // "lovely (with Khalid)" ← "lovely" ، "Song - Remastered 2011" ← "Song"
-  // (قبل از cleanMediaTitle انجام می‌شود چون آن پرانتزها را حذف می‌کند)
+  // Remove featuring-artist suffixes from the title, but preserve recording
+  // variants such as remastered/live/remix so they retain separate identities.
   const rawTitle = typeof item.name === "string" ? item.name : "";
-  const preStripped = rawTitle
-    .replace(/\s*\((?:with|feat\.?|ft\.?)\s+[^)]*\)\s*$/gi, "")
-    .replace(/\s+-\s*remaster(?:ed)?(?:\s+\d{4})?\s*$/i, "");
+  const preStripped = rawTitle.replace(/\s*\((?:with|feat\.?|ft\.?)\s+[^)]*\)\s*$/gi, "");
   const title = cleanMediaTitle(preStripped);
   if (!id || !title) return null;
   // فقط خوانندهٔ اصلی در کلید کش و کپشن می‌نشیند تا با مسیرهای دیگر (یوتیوب/ساندکلاد) یکی شود
@@ -2574,7 +2585,12 @@ export async function searchSpotifyTracks(
  */
 export function pickBestSpotifyTrack(
   candidates: SpotifyTrackRef[],
-  expected: { artist?: string; title?: string; rawQuery?: string }
+  expected: {
+    artist?: string;
+    title?: string;
+    rawQuery?: string;
+    expectedDurationSec?: number;
+  }
 ): SpotifyTrackRef | null {
   if (!candidates.length) return null;
   const expectedArtist = (expected.artist || "").trim();
@@ -2607,10 +2623,13 @@ export function pickBestSpotifyTrack(
       ) {
         artistRatio = 1;
       }
-      if (titleTokens.length > 0 && titleMatched === 0) continue;
-      if (titleTokens.length >= 2 && titleRatio < 0.8) continue;
+      if (titleTokens.length === 0) continue;
+      if (titleMatched === 0) continue;
+      // Catalog-driven canonical identity is stricter than search relevance:
+      // require at least 0.88 title and 0.75 artist overlap before replacing it.
+      if (titleTokens.length >= 2 && titleRatio < 0.88) continue;
       if (titleTokens.length === 1 && actualTitleTokens.length > 1) continue;
-      if (artistTokens.length > 0 && artistRatio < 0.8) continue;
+      if (artistTokens.length > 0 && artistRatio < 0.75) continue;
       score = titleRatio * 100 + artistRatio * 30;
     } else {
       if (!combinedTokens.length) continue;
@@ -2621,6 +2640,17 @@ export function pickBestSpotifyTrack(
       if (combinedTokens.length === 1 && matched === 0) continue;
       score = ratio * 100;
     }
+
+    if (expected.expectedDurationSec && expected.expectedDurationSec > 0) {
+      if (!isDurationWithinTolerance(ref.durationSec, expected.expectedDurationSec, 45, 0.25)) {
+        continue;
+      }
+      const durationDiff = Math.abs(ref.durationSec! - expected.expectedDurationSec);
+      if (durationDiff <= 5) score += 45;
+      else if (durationDiff <= 15) score += 25;
+      else if (durationDiff > 30) score -= 25;
+    }
+
     score += Math.min(ref.popularity ?? 0, 100) / 1000;
     if (!best || score > best.score) best = { ref, score };
   }
@@ -2852,7 +2882,8 @@ export async function searchDirectCatalogFallback(
       isPersian: isPersianText(`${finalArtist} ${finalTitle} ${rawQuery}`),
       durationSec: best.durationSec,
       coverUrl: best.coverUrl,
-      identifiedBy: "query",
+      identifiedBy: "catalog",
+      confidence: "high",
     },
     mp3: best,
     fallbacks: hits.slice(1),

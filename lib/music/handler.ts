@@ -17,6 +17,7 @@ import { getRedis } from "../rateLimit";
 import { downloadTelegramFile } from "../telegramFile";
 import {
   invalidateMusicCache,
+  isDeliveredMusicDurationValid,
   lookupMusicCache,
   recordMusicCacheHit,
   saveMusicCache,
@@ -1150,13 +1151,25 @@ async function deliverMusicResolution(
     try {
       // ۱) پیام اول: کاور + کپشن بولد  ۲) پیام دوم: فایل صوتی کش‌شده بدون کپشن
       coverMessage = await sendMusicCoverMessage(ctx, meta, replyToId, cover);
-      await sendMusicAudioMessage(
+      const cachedAudio = await sendMusicAudioMessage(
         ctx,
         entry.telegramFileId,
         meta,
         cover.thumb,
         coverMessage.messageId
       );
+      if (!isDeliveredMusicDurationValid(cachedAudio.audio?.duration, entry.durationSec)) {
+        console.warn("cached Telegram audio duration mismatch; invalidating:", entry.cacheKey);
+        if (ctx.chat) {
+          await ctx.api.deleteMessage(ctx.chat.id, cachedAudio.message_id).catch(() => {});
+          await ctx.api.deleteMessage(ctx.chat.id, coverMessage.messageId).catch(() => {});
+        }
+        await invalidateMusicCache(entry.cacheKey, entry.youtubeId, resolution.rawQuery);
+        if (retryFresh) {
+          return await deliverMusicResolution(ctx, await retryFresh(), replyToId);
+        }
+        return { ok: false, errorText: "🎵 فایل صوتی کش‌شده معتبر نبود؛ لطفاً دوباره تلاش کن." };
+      }
       await recordMusicCacheHit(entry.cacheKey);
       return { ok: true };
     } catch (err) {
@@ -1174,8 +1187,11 @@ async function deliverMusicResolution(
   }
 
   // resolution.kind === "sourced"
-  const { mp3, fallbacks, rawQuery, allowLyricAlias } = resolution;
-  let track = resolution.track;
+  const { mp3, fallbacks, rawQuery } = resolution;
+  const track = resolution.track;
+  // Provider fallbacks may attach transport metadata, but never mutate the
+  // resolved track identity or its canonical cache key.
+  let sourceTrack = track;
   const candidateQueue: SourcedMp3[] = [mp3, ...(fallbacks ?? [])];
   let lazyFallbacksLoaded = Boolean(fallbacks && fallbacks.length > 0);
   let secondaryYoutubeLoaded = false;
@@ -1218,6 +1234,17 @@ async function deliverMusicResolution(
         sharedCover,
         coverMessage.messageId
       );
+      if (!isDeliveredMusicDurationValid(sent.audio?.duration, track.durationSec)) {
+        const mismatchedMessageId = sent.message_id;
+        const actualDuration = sent.audio?.duration;
+        sent = null;
+        if (ctx.chat) {
+          await ctx.api.deleteMessage(ctx.chat.id, mismatchedMessageId).catch(() => {});
+        }
+        throw new Error(
+          `Telegram audio duration mismatch: expected ${track.durationSec ?? "unknown"}, received ${actualDuration ?? "unknown"}`
+        );
+      }
       deliveredSource = current;
       break;
     } catch (err) {
@@ -1244,22 +1271,26 @@ async function deliverMusicResolution(
       // If primary persian/cobalt/soundcloud link was dead, lazily load multi-provider & secondary YT fallbacks
       if (!lazyFallbacksLoaded && idx >= candidateQueue.length) {
         lazyFallbacksLoaded = true;
-        if (!track.youtubeUrl) {
+        if (!sourceTrack.youtubeUrl) {
           const ytMatch = await searchYoutubeTrack(
             `${track.artist !== "Unknown Artist" ? track.artist : ""} ${track.title}`.trim(),
-            { expectedTitle: track.title, expectedArtist: track.artist }
+            {
+              expectedTitle: track.title,
+              expectedArtist: track.artist,
+              expectedDurationSec: track.durationSec,
+            }
           ).catch(() => null);
           if (ytMatch) {
-            track = {
+            sourceTrack = {
               ...track,
-              youtubeId: ytMatch.youtubeId,
-              youtubeUrl: ytMatch.youtubeUrl,
-              durationSec: track.durationSec ?? ytMatch.durationSec,
+              youtubeId: track.youtubeId ?? ytMatch.youtubeId,
+              youtubeUrl: track.youtubeUrl ?? ytMatch.youtubeUrl,
+              durationSec: track.durationSec,
               coverUrl: track.coverUrl ?? ytMatch.coverUrl,
             };
           }
         }
-        const extra = await resolveMultiProviderAudio(track, { rawQuery }).catch(() => null);
+        const extra = await resolveMultiProviderAudio(sourceTrack, { rawQuery }).catch(() => null);
         if (extra) {
           for (const item of [extra.primary, ...extra.fallbacks]) {
             if (!candidateQueue.some((c) => c.mp3Url === item.mp3Url)) {
@@ -1269,9 +1300,9 @@ async function deliverMusicResolution(
         }
       }
 
-      if (!secondaryYoutubeLoaded && idx >= candidateQueue.length && track.youtubeUrl) {
+      if (!secondaryYoutubeLoaded && idx >= candidateQueue.length && sourceTrack.youtubeUrl) {
         secondaryYoutubeLoaded = true;
-        const secondaryHits = await fetchSecondaryYoutubeMp3(track.youtubeUrl, track.title).catch(
+        const secondaryHits = await fetchSecondaryYoutubeMp3(sourceTrack.youtubeUrl, track.title).catch(
           () => []
         );
         for (const item of secondaryHits) {
@@ -1295,26 +1326,51 @@ async function deliverMusicResolution(
   }
 
   const telegramFileId = sent.audio?.file_id;
-  if (telegramFileId) {
+  const actualDurationSec = sent.audio?.duration;
+  const durationValidated = isDeliveredMusicDurationValid(actualDurationSec, track.durationSec);
+  const candidateYoutubeId = track.youtubeId ?? sourceTrack.youtubeId;
+  // A late fallback's YouTube ID is transport metadata, not a reason to alter
+  // the locked cache identity. Persist it only when the existing cache key stays
+  // canonical with that secondary ID attached.
+  const cacheYoutubeId =
+    candidateYoutubeId &&
+    buildTrackCacheKey(track.artist, track.title, candidateYoutubeId, track.spotifyId) ===
+      track.cacheKey
+      ? candidateYoutubeId
+      : null;
+  if (telegramFileId && durationValidated && track.identifiedBy !== "filename_hint") {
     await saveMusicCache(
       {
         cacheKey: track.cacheKey,
         title: track.title,
         artist: track.artist,
         source: deliveredSource.source,
-        youtubeId: track.youtubeId ?? null,
-        youtubeUrl: track.youtubeUrl ?? null,
+        spotifyId: track.spotifyId ?? null,
+        youtubeId: cacheYoutubeId,
+        youtubeUrl: cacheYoutubeId ? track.youtubeUrl ?? sourceTrack.youtubeUrl ?? null : null,
         mp3Url: deliveredSource.mp3Url,
         telegramFileId,
-        durationSec: sent.audio?.duration ?? track.durationSec ?? deliveredSource.durationSec ?? null,
+        durationSec: actualDurationSec,
         coverUrl: track.coverUrl ?? deliveredSource.coverUrl ?? null,
         coverThumbUrl: track.coverThumbUrl ?? deliveredSource.coverThumbUrl ?? null,
         coverFileId: coverMessage.coverFileId ?? null,
         releaseDate: replyMeta.releaseDate ?? deliveredSource.releaseDate ?? null,
       },
       rawQuery,
-      { allowLyricAlias: Boolean(allowLyricAlias) }
+      {
+        identifiedBy: track.identifiedBy,
+        confidence: track.confidence,
+        expectedDurationSec: track.durationSec,
+        expectedIdentity: { artist: track.artist, title: track.title, durationSec: track.durationSec },
+      }
     );
+  } else if (telegramFileId) {
+    console.warn("music cache save skipped: delivered duration/identity was not validated", {
+      cacheKey: track.cacheKey,
+      actualDurationSec,
+      expectedDurationSec: track.durationSec,
+      identifiedBy: track.identifiedBy,
+    });
   }
 
   return { ok: true };
@@ -1445,14 +1501,19 @@ async function handleSpotifyArtistBulk(
     for (let i = 0; i < tracks.length; i++) {
       const ref = tracks[i];
       try {
-        const cacheKey = buildTrackCacheKey(ref.artist, ref.title);
-        const existing = await lookupMusicCache({ cacheKey }).catch(() => null);
+        const cacheKey = buildTrackCacheKey(ref.artist, ref.title, undefined, ref.spotifyId);
+        const existing = await lookupMusicCache({
+          cacheKey,
+          spotifyId: ref.spotifyId,
+          expectedDurationSec: ref.durationSec,
+        }).catch(() => null);
         if (existing) {
           skipped++;
         } else {
           const track: IdentifiedTrack = {
             title: ref.title,
             artist: ref.artist,
+            spotifyId: ref.spotifyId,
             cacheKey,
             isPersian:
               isPersianText(`${ref.artist} ${ref.title}`) ||
@@ -1460,6 +1521,7 @@ async function handleSpotifyArtistBulk(
             durationSec: ref.durationSec,
             coverUrl: ref.coverUrl,
             identifiedBy: "spotify",
+            confidence: "high",
           };
           const sourced = await sourceMp3ForTrack(track, {
             rawQuery: `${ref.artist} - ${ref.title}`,
@@ -1485,13 +1547,17 @@ async function handleSpotifyArtistBulk(
               try {
                 const sent = await sendSingleAudioCandidate(ctx, candidate, meta, cover);
                 const fid = sent.audio?.file_id;
-                if (fid) {
+                const candidateDuration = sent.audio?.duration;
+                if (fid && isDeliveredMusicDurationValid(candidateDuration, sourced.track.durationSec)) {
                   telegramFileId = fid;
                   delivered = candidate;
-                  sentDuration = sent.audio?.duration;
+                  sentDuration = candidateDuration;
                   // پیام فایل در چت ادمین می‌ماند فقط تا ذخیره روی تلگرام؛ بعد حذفش می‌کنیم
                   await ctx.api.deleteMessage(ctx.chat.id, sent.message_id).catch(() => {});
                   break;
+                }
+                if (fid) {
+                  await ctx.api.deleteMessage(ctx.chat.id, sent.message_id).catch(() => {});
                 }
               } catch {
                 // نامزد بعدی را امتحان می‌کنیم
@@ -1499,25 +1565,39 @@ async function handleSpotifyArtistBulk(
             }
           }
 
-          if (sourced && delivered && telegramFileId) {
+          const durationValidated = isDeliveredMusicDurationValid(
+            sentDuration,
+            sourced?.track.durationSec
+          );
+          if (sourced && delivered && telegramFileId && durationValidated) {
             await saveMusicCache(
               {
                 cacheKey: sourced.track.cacheKey,
                 title: sourced.track.title,
                 artist: sourced.track.artist,
                 source: delivered.source,
+                spotifyId: sourced.track.spotifyId ?? null,
                 youtubeId: sourced.track.youtubeId ?? null,
                 youtubeUrl: sourced.track.youtubeUrl ?? null,
                 mp3Url: delivered.mp3Url,
                 telegramFileId,
-                durationSec:
-                  sentDuration ?? sourced.track.durationSec ?? delivered.durationSec ?? null,
+                durationSec: sentDuration ?? null,
                 coverUrl: sourced.track.coverUrl ?? delivered.coverUrl ?? null,
                 coverThumbUrl: sourced.track.coverThumbUrl ?? delivered.coverThumbUrl ?? null,
                 coverFileId: null,
                 releaseDate: sourced.track.releaseDate ?? delivered.releaseDate ?? null,
               },
-              undefined
+              undefined,
+              {
+                identifiedBy: sourced.track.identifiedBy,
+                confidence: sourced.track.confidence,
+                expectedDurationSec: sourced.track.durationSec,
+                expectedIdentity: {
+                  artist: sourced.track.artist,
+                  title: sourced.track.title,
+                  durationSec: sourced.track.durationSec,
+                },
+              }
             ).catch(() => {});
             cachedCount++;
           } else {
@@ -1597,7 +1677,13 @@ export async function handleMusicText(ctx: Context): Promise<void> {
 
 async function handleMusicMedia(
   ctx: Context,
-  file: { fileId: string; fileSize?: number; durationSec?: number; filenameHint: string }
+  file: {
+    fileId: string;
+    fileSize?: number;
+    durationSec?: number;
+    filenameHint: string;
+    fullTrack?: boolean;
+  }
 ) {
   const msg = ctx.message;
   const userId = ctx.from?.id;
@@ -1633,11 +1719,13 @@ async function handleMusicMedia(
       const resolution = await resolveMusicFromMedia(buffer, {
         durationSec: file.durationSec,
         filenameHint: file.filenameHint,
+        fullTrack: file.fullTrack,
       });
       return await deliverMusicResolution(ctx, resolution, msg.message_id, () =>
         resolveMusicFromMedia(buffer, {
           durationSec: file.durationSec,
           filenameHint: file.filenameHint,
+          fullTrack: file.fullTrack,
           bypassCache: true,
         })
       );
@@ -1702,6 +1790,7 @@ export function registerMusic(
       fileSize: audio.file_size,
       durationSec: audio.duration,
       filenameHint: audio.file_name || "audio.mp3",
+      fullTrack: true,
     });
   });
 

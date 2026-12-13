@@ -146,6 +146,7 @@ export function mapShazamResult(root: ShazamRoot | null | undefined): Identified
     coverThumbUrl,
     releaseDate: extractShazamReleaseDate(root),
     identifiedBy: "shazam",
+    confidence: "high",
   };
 }
 
@@ -186,12 +187,11 @@ async function recognizeWav(
 }
 
 /**
- * فال‌بک متادیتا (N-12): اگر Shazam در هر سه پنجره بی‌نتیجه بود ولی نام فایل
- * (مثلاً «Artist - Title.mp3» که کاربر/تلگرام داده) الگوی خواننده - عنوان داشت،
- * همان را به‌عنوان ترک برگردان تا پایپ‌لاین جستجوی متنی ادامه دهد.
- * فقط وقتی الگوی خط‌تیرهٔ صریح باشد؛ نام‌های عمومی مثل voice.ogg نادیده گرفته می‌شوند.
+ * Parse an explicit `Artist - Title` filename as an untrusted hint. This is not
+ * called by acoustic Shazam; the pipeline must validate it against a catalog.
+ * Generic filenames such as `voice.ogg` are ignored.
  */
-function trackFromFilenameHint(filenameHint?: string): IdentifiedTrack | null {
+export function identifyFromFilenameHint(filenameHint?: string): IdentifiedTrack | null {
   if (!filenameHint) return null;
   let base = basename(filenameHint);
   base = base.replace(/\.[a-z0-9]{1,8}$/i, "").replace(/[_]+/g, " ").trim();
@@ -208,7 +208,8 @@ function trackFromFilenameHint(filenameHint?: string): IdentifiedTrack | null {
     cacheKey: buildTrackCacheKey(artist, title),
     isPersian:
       isPersianText(title) || isPersianText(artist) || isLikelyPersianTrack(artist, title),
-    identifiedBy: "query",
+    identifiedBy: "filename_hint",
+    confidence: "low",
   };
 }
 
@@ -238,7 +239,7 @@ export async function identifyWithShazam(
         SHAZAM_API_TIMEOUT_MS,
         "shazam.recognise(raw)"
       ).catch(() => null);
-      return mapShazamResult(rawRes) ?? trackFromFilenameHint(options?.filenameHint);
+      return mapShazamResult(rawRes);
     }
 
     // Window 1: first 12 seconds -> 16kHz mono 16-bit WAV (~384 KB)
@@ -309,11 +310,12 @@ export async function identifyWithShazam(
       }
     }
 
-    // هر سه پنجره بی‌نتیجه: فال‌بک به الگوی «Artist - Title» در نام فایل
-    return trackFromFilenameHint(options?.filenameHint);
+    // Acoustic recognition missed all windows. Filename parsing is a separate,
+    // explicitly low-confidence step owned by the caller.
+    return null;
   } catch (err) {
     console.error("shazam identification error:", err instanceof Error ? err.message : "unknown");
-    return trackFromFilenameHint(options?.filenameHint);
+    return null;
   } finally {
     if (tempDir) {
       await rm(tempDir, { recursive: true, force: true }).catch(() => {});
