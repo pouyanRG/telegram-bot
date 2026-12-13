@@ -1,8 +1,11 @@
 import { UserError } from "./errors";
 import {
+  archiveNewsStory,
   beginNewsCategoryDraft,
+  changeNewsSelection,
   formatNewsItem,
   formatNewsTitle,
+  getArchivedNewsStories,
   getNewsAlertsEnabled,
   getNewsCategoryDraft,
   getNewsFeed,
@@ -10,6 +13,7 @@ import {
   getNewsUserState,
   markNewsRead,
   refreshNewsFeed,
+  searchNewsStories,
   setNewsAlertsEnabled,
   setNewsSelection,
   toggleNewsFavorite,
@@ -144,7 +148,7 @@ function normalizeFa(s: string) {
 
 const homeKb = new InlineKeyboard().text("🏠 منوی اصلی", "menu:home");
 
-type NewsListKind = "all" | "unread" | "favorites" | "history";
+type NewsListKind = "all" | "unread" | "favorites" | "history" | "search" | `cat-${string}`;
 
 const pricesKb = new InlineKeyboard()
   .text("🔄 تازه‌سازی", "prices:refresh")
@@ -163,8 +167,11 @@ function newsHomeKb() {
     .text("🗞 همهٔ خبرها", "news:list:all:0")
     .text("🆕 خوانده‌نشده‌ها", "news:list:unread:0")
     .row()
+    .text("🏷 دسته‌بندی‌ها", "news:browse")
+    .text("🔍 جست‌وجو", "news:search")
+    .row()
     .text("⭐ ذخیره‌ها", "news:list:favorites:0")
-    .text("📚 خونده‌شده‌ها", "news:list:history:0")
+    .text("📚 تاریخچه", "news:list:history:0")
     .row()
     .text("🔄 بیار دوباره", "news:refresh")
     .row()
@@ -187,15 +194,15 @@ function newsSettingsKb(alertsEnabled: boolean) {
 function newsCategoriesKb(categories: NewsCategory[], selected: string[]) {
   const kb = new InlineKeyboard();
   const active = new Set(selected);
-  for (const category of categories) {
+  categories.forEach((category, index) => {
     const mark = active.has(category.id) ? "✅" : "▫️";
     const label = Array.from(category.label).slice(0, 28).join("");
-    kb.text(`${mark} ${label} (${category.count.toLocaleString("fa-IR-u-nu-latn")})`, `news:toggle:${category.id}`).row();
-  }
-  return kb
-    .text("💾 ذخیره", "news:categories:save")
-    .text("✖️ لغو", "news:categories:cancel")
-    .row();
+    kb.text(`${mark} ${label} (${category.count})`, `news:pref:toggle:${category.id}`);
+    if (index % 2 === 1) kb.row();
+  });
+  if (categories.length % 2) kb.row();
+  return kb.text("✅ انتخاب همه", "news:pref:all").text("✖️ حذف همه", "news:pref:none")
+    .row().text("⬅️ بازگشت", "news:settings");
 }
 
 function newsHomeText() {
@@ -220,7 +227,7 @@ function newsCategoriesText(selectedCount: number, total: number) {
   return [
     "🏷 <b>دسته‌های خبر</b>",
     "",
-    "هر کدوم رو که می‌خوای انتخاب کن، آخرش 💾 <b>ذخیره</b> رو بزن.",
+    "دسته‌های موردعلاقه‌ت رو انتخاب کن؛ تغییرات خودکار ذخیره می‌شن.",
     `✅ ${selectedCount.toLocaleString("fa-IR-u-nu-latn")} از ${total.toLocaleString("fa-IR-u-nu-latn")} انتخاب شد`,
   ].join("\n");
 }
@@ -238,11 +245,10 @@ function newsCardKeyboard(
     kb.text("بعدی ➡️", `news:open:${listKind}:${stories[index + 1].id}`);
   }
   if (index > 0 || index + 1 < stories.length) kb.row();
-  kb.text(isFavorite ? "⭐ ذخیره شد" : "☆ ذخیره‌ش کن", `news:favorite:${storyId}`)
+  kb.text(isFavorite ? "⭐ ذخیره شد" : "☆ ذخیره", `news:favorite:${storyId}`)
+    .text("📤 ارسال برای دیگران", `news:share:${storyId}`)
     .row()
     .text("🗞 فهرست خبرها", `news:list:${listKind}:${Math.floor(index / NEWS_PAGE_SIZE)}`)
-    .text("⭐ ذخیره‌ها", "news:list:favorites:0")
-    .row()
     .text("🏠 منو", "menu:home");
   return kb;
 }
@@ -433,7 +439,7 @@ async function renderNewsSettings(ctx: Context) {
 }
 
 async function renderNewsCategories(ctx: Context, feed: NewsFeed) {
-  const selected = await getNewsCategoryDraft(ctx.from!.id, feed.categories);
+  const selected = await getNewsSelection(ctx.from!.id, feed.categories);
   const available = new Set(feed.categories.map((c) => c.id));
   await renderNewsScreen(
     ctx,
@@ -444,16 +450,22 @@ async function renderNewsCategories(ctx: Context, feed: NewsFeed) {
 
 async function getNewsListStories(userId: number, feed: NewsFeed, kind: NewsListKind) {
   if (kind === "all") return feed.stories;
+  if (kind.startsWith("cat-")) return feed.stories.filter((story) => (story.categoryIds ?? [story.categoryId]).includes(kind.slice(4)));
+  if (kind === "search") {
+    const mode = await getMode(userId);
+    const query = mode?.startsWith("news_results:") ? decodeURIComponent(mode.slice(13)) : "";
+    return searchNewsStories(query, feed.stories);
+  }
   const state = await getNewsUserState(userId);
   if (kind === "favorites") {
-    return feed.stories.filter((story) => state.favoriteIds.includes(story.id));
+    return getArchivedNewsStories(state.favoriteIds, feed.stories);
   }
   if (kind === "history") {
-    return feed.stories.filter((story) => state.readIds.includes(story.id));
+    return getArchivedNewsStories(state.readIds, feed.stories);
   }
   const selected = new Set(await getNewsSelection(userId, feed.categories));
   return feed.stories.filter(
-    (story) => (!selected.size || selected.has(story.categoryId)) && !state.readIds.includes(story.id)
+    (story) => (!selected.size || (story.categoryIds ?? [story.categoryId]).some((id) => selected.has(id))) && !state.readIds.includes(story.id)
   );
 }
 
@@ -465,6 +477,8 @@ function newsListTitle(kind: NewsListKind) {
     case "unread": return "🆕 <b>تازه‌ها</b>";
     case "favorites": return "⭐ <b>خبرهای ذخیره‌شده</b>";
     case "history": return "📚 <b>خونده‌شده‌ها</b>";
+    case "search": return "🔍 <b>نتایج جست‌وجو</b>";
+    default: return "🏷 <b>خبرهای دسته</b>";
   }
 }
 
@@ -579,6 +593,7 @@ async function showNewsCard(
     await ctx.deleteMessage().catch(() => {});
     await sendNewsCard(ctx, story, caption, keyboard);
   }
+  await archiveNewsStory(story);
   await markNewsRead(userId, story.id);
 }
 
@@ -889,7 +904,7 @@ export function getBot() {
     await renderNewsHome(ctx);
   });
 
-  bot.callbackQuery(/^news:list:(all|unread|favorites|history):(\d+)$/, async (ctx) => {
+  bot.callbackQuery(/^news:list:(all|unread|favorites|history|search|cat-[a-f0-9]{12}):(\d+)$/, async (ctx) => {
     await ctx.answerCallbackQuery();
     try {
       const feed = await getNewsFeed();
@@ -899,7 +914,7 @@ export function getBot() {
     }
   });
 
-  bot.callbackQuery(/^news:page:(all|unread|favorites|history):(\d+)$/, async (ctx) => {
+  bot.callbackQuery(/^news:page:(all|unread|favorites|history|search|cat-[a-f0-9]{12}):(\d+)$/, async (ctx) => {
     await ctx.answerCallbackQuery();
     try {
       const feed = await getNewsFeed();
@@ -907,6 +922,42 @@ export function getBot() {
     } catch (error) {
       await reportNewsError(ctx, error);
     }
+  });
+
+  bot.callbackQuery("news:browse", async (ctx) => {
+    await ctx.answerCallbackQuery();
+    try {
+      const feed = await getNewsFeed();
+      const kb = new InlineKeyboard();
+      feed.categories.forEach((category, i) => {
+        kb.text(`${category.label.slice(0, 28)} (${category.count})`, `news:list:cat-${category.id}:0`);
+        if (i % 2 === 1) kb.row();
+      });
+      if (feed.categories.length % 2) kb.row();
+      kb.text("⬅️ بازگشت", "menu:news");
+      await renderNewsScreen(ctx, "🏷 <b>مرور دسته‌بندی‌ها</b>\n\nیک دسته رو انتخاب کن:", kb);
+    } catch (error) { await reportNewsError(ctx, error); }
+  });
+
+  bot.callbackQuery("news:search", async (ctx) => {
+    await ctx.answerCallbackQuery();
+    await setMode(ctx.from.id, "news_search");
+    await renderNewsScreen(ctx, "🔍 عبارت موردنظرت رو بفرست (حداقل ۲ نویسه).", new InlineKeyboard().text("⬅️ بازگشت", "menu:news"));
+  });
+
+  bot.callbackQuery(/^news:share:([a-f0-9]{16})$/, async (ctx) => {
+    await ctx.answerCallbackQuery();
+    try {
+      const feed = await getNewsFeed();
+      const [story] = await getArchivedNewsStories([ctx.match[1]], feed.stories);
+      if (!story) return void await ctx.reply("این خبر دیگه در دسترس نیست.");
+      await ctx.reply(formatNewsItem(story, 0, 1), { ...HTML, reply_markup: new InlineKeyboard().text("🗑 بستن", "news:share:close") });
+    } catch (error) { await reportNewsError(ctx, error); }
+  });
+
+  bot.callbackQuery("news:share:close", async (ctx) => {
+    await ctx.answerCallbackQuery();
+    await ctx.deleteMessage().catch(() => {});
   });
 
   bot.callbackQuery("news:refresh", async (ctx) => {
@@ -928,11 +979,25 @@ export function getBot() {
     await ctx.answerCallbackQuery();
     try {
       const feed = await getNewsFeed();
-      await beginNewsCategoryDraft(ctx.from.id, feed.categories);
       await renderNewsCategories(ctx, feed);
     } catch (error) {
       await reportNewsError(ctx, error);
     }
+  });
+
+  bot.callbackQuery(/^news:pref:(toggle:([a-f0-9]{12})|all|none)$/, async (ctx) => {
+    await ctx.answerCallbackQuery();
+    try {
+      const feed = await getNewsFeed();
+      const action = ctx.match[1];
+      if (action.startsWith("toggle:")) {
+        if (!feed.categories.some((category) => category.id === ctx.match[2])) throw new UserError("این دسته فعلاً در فید نیست.");
+        await changeNewsSelection(ctx.from.id, "toggle", [ctx.match[2]]);
+      } else {
+        await changeNewsSelection(ctx.from.id, action as "all" | "none", feed.categories.map((category) => category.id));
+      }
+      await renderNewsCategories(ctx, feed);
+    } catch (error) { await reportNewsError(ctx, error); }
   });
 
   bot.callbackQuery(/^news:toggle:([a-f0-9]{12})$/, async (ctx) => {
@@ -1019,7 +1084,7 @@ export function getBot() {
     }
   });
 
-  bot.callbackQuery(/^news:open:(all|unread|favorites|history):([a-f0-9]{16})$/, async (ctx) => {
+  bot.callbackQuery(/^news:open:(all|unread|favorites|history|search|cat-[a-f0-9]{12}):([a-f0-9]{16})$/, async (ctx) => {
     await ctx.answerCallbackQuery();
     try {
       const feed = await getNewsFeed();
@@ -1066,7 +1131,7 @@ export function getBot() {
       const inline_keyboard = rows.map((row) =>
         row.map((button) =>
           "callback_data" in button && button.callback_data === target
-            ? { ...button, text: favorited ? "⭐ ذخیره شد" : "☆ ذخیره‌ش کن" }
+            ? { ...button, text: favorited ? "⭐ ذخیره شد" : "☆ ذخیره" }
             : button
         )
       );
@@ -1154,6 +1219,14 @@ export function getBot() {
   bot.on("message:text", async (ctx) => {
     const userId = ctx.from.id;
     const mode = await getMode(userId);
+    if (mode === "news_search") {
+      const query = ctx.message.text.trim().slice(0, 100);
+      if (Array.from(query).length < 2) return void await ctx.reply("حداقل ۲ نویسه برای جست‌وجو بفرست.");
+      await setMode(userId, `news_results:${encodeURIComponent(query)}`);
+      try { await showNewsList(ctx, await getNewsFeed(), "search"); }
+      catch (error) { await reportNewsError(ctx, error); }
+      return;
+    }
     if (mode === "downloader") {
       return void (await handleDownloaderText(ctx));
     }

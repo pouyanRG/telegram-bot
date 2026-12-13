@@ -453,7 +453,11 @@ export async function setAdminRateLimit() {}`,
 const m = () => (globalThis.__modes ??= new Map());
 export async function voiceGuide(ctx){ await ctx.reply("🎙 ویس بفرست تا متنش را بدهم."); }
 export async function handleVoice(ctx){ await ctx.reply("voice-handled"); }`,
-  "lib/news": `export const beginNewsCategoryDraft = async ()=>{};
+  "lib/news": `export const archiveNewsStory = async ()=>{};
+export const changeNewsSelection = async ()=>{};
+export const getArchivedNewsStories = async ()=> [];
+export const searchNewsStories = async ()=> [];
+export const beginNewsCategoryDraft = async ()=>{};
 export const formatNewsItem = ()=> "";
 export const formatNewsTitle = (s)=> (s && s.title) || "";
 export const getNewsAlertsEnabled = async ()=> false;

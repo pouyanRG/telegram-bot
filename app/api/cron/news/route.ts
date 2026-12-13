@@ -37,6 +37,7 @@ export async function GET(request: Request) {
   }
   if (!isAuthorized(request)) return new Response("Unauthorized", { status: 401 });
 
+  const deadline = Date.now() + 45_000;
   try {
     if (!(await isFeatureEnabled("news"))) {
       return Response.json({ ok: true, disabled: true, notified: 0 });
@@ -55,11 +56,16 @@ export async function GET(request: Request) {
     let notified = 0;
     let deliveryError: unknown = null;
 
-    for (const story of newStories) {
-      for (const subscriber of subscribers) {
-        if (!subscriber.selected.includes(story.categoryId)) continue;
-        const state = await getNewsUserState(subscriber.userId);
-        if (state.deliveredIds.includes(story.id)) continue;
+    let stoppedByBudget = false;
+    let lastSentAt = 0;
+    // Read each subscriber state once, instead of once per story and user.
+    for (const subscriber of subscribers) {
+      if (Date.now() >= deadline) { stoppedByBudget = true; break; }
+      const state = await getNewsUserState(subscriber.userId);
+      const delivered = new Set(state.deliveredIds);
+      for (const story of newStories) {
+        if (Date.now() >= deadline) { stoppedByBudget = true; break; }
+        if (!(story.categoryIds ?? [story.categoryId]).some((id) => subscriber.selected.includes(id)) || delivered.has(story.id)) continue;
         const text = formatNewsItem(story, 0, 1, story.imageUrl ? 1024 : 4096);
         const options = {
           parse_mode: "HTML" as const,
@@ -67,17 +73,24 @@ export async function GET(request: Request) {
           reply_markup: { inline_keyboard: [[{ text: "📰 خبرهای بیشتر", callback_data: "menu:news" }]] },
         };
         try {
+          // Keep the single sequential worker below Telegram's broadcast rate.
+          const wait = 60 - (Date.now() - lastSentAt);
+          if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
           if (story.imageUrl) {
             try {
+              lastSentAt = Date.now();
               await bot.api.sendPhoto(subscriber.userId, story.imageUrl, { caption: text, ...options });
             } catch (error) {
               if (telegramErrorCode(error) !== 400) throw error;
+              lastSentAt = Date.now();
               await bot.api.sendMessage(subscriber.userId, text, options);
             }
           } else {
+            lastSentAt = Date.now();
             await bot.api.sendMessage(subscriber.userId, text, options);
           }
           await markNewsDelivered(subscriber.userId, story.id);
+          delivered.add(story.id);
           notified += 1;
         } catch (error) {
           const description = error instanceof Error ? error.message : String(error);
@@ -86,13 +99,21 @@ export async function GET(request: Request) {
           if (permanent) {
             await setNewsAlertsEnabled(subscriber.userId, false);
             console.warn("news alerts disabled for an unreachable user");
-          } else {
-            deliveryError ??= error;
-            console.error("news alert delivery failed:", error instanceof Error ? error.message : "unknown");
-            await logOperationalError("news.alert.delivery", error);
+            break;
           }
+          deliveryError ??= error;
+          console.error("news alert delivery failed:", description);
+          await logOperationalError("news.alert.delivery", error);
+          // A rate limit applies globally, so avoid making it worse.
+          if (telegramErrorCode(error) === 429) { stoppedByBudget = true; break; }
         }
       }
+      if (stoppedByBudget) break;
+    }
+    // Do not discard undelivered stories. The next invocation uses deliveredIds
+    // to skip successful sends; Telegram and Postgres cannot provide exactly-once delivery.
+    if (stoppedByBudget) {
+      return Response.json({ ok: false, stoppedByBudget: true, notified }, { status: 503 });
     }
 
     if (deliveryError) throw deliveryError;
