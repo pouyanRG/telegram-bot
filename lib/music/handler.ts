@@ -30,8 +30,11 @@ import {
 } from "./pipeline";
 import {
   fetchSecondaryYoutubeMp3,
+  fetchSpotifyArtistInfoForTrack,
   fetchSpotifyArtistTracks,
+  fetchSpotifyTrackLyrics,
   resolveMultiProviderAudio,
+  resolveSpotifyLinkMeta,
 } from "./providers";
 import {
   buildTrackCacheKey,
@@ -773,6 +776,9 @@ type CoverAssets = {
   fileId?: string;
 };
 
+type CoverMessageRef = { messageId: number; coverFileId?: string };
+type DeliveryOptions = { existingCoverMessage?: CoverMessageRef };
+
 /**
  * پیام اول: تصویر کاور با کپشن بولد.
  * اگر کاوری پیدا نشود (یا تلگرام بپذیرد نشود) همان کپشن به‌صورت پیام متنی ارسال می‌شود.
@@ -781,8 +787,9 @@ async function sendMusicCoverMessage(
   ctx: Context,
   meta: MusicReplyMeta,
   replyToId: number,
-  cover: CoverAssets
-): Promise<{ messageId: number; coverFileId?: string }> {
+  cover: CoverAssets,
+  replyMarkup?: InlineKeyboard
+): Promise<CoverMessageRef> {
   const caption = buildMusicCaptionHtml(meta);
   const photo: string | InputFile | undefined = cover.fileId
     ? cover.fileId
@@ -798,6 +805,7 @@ async function sendMusicCoverMessage(
         caption,
         parse_mode: "HTML",
         reply_parameters: { message_id: replyToId },
+        reply_markup: replyMarkup,
       });
       const sizes = msg.photo?.length ? msg.photo : undefined;
       const fileId = sizes?.[sizes.length - 1]?.file_id;
@@ -821,6 +829,7 @@ async function sendMusicCoverMessage(
   const textMsg = await ctx.reply(caption, {
     ...HTML,
     reply_parameters: { message_id: replyToId },
+    reply_markup: replyMarkup,
   });
   return { messageId: textMsg.message_id };
 }
@@ -1092,7 +1101,8 @@ async function deliverMusicResolution(
   ctx: Context,
   resolution: MusicResolution,
   replyToId: number,
-  retryFresh?: () => Promise<MusicResolution>
+  retryFresh?: () => Promise<MusicResolution>,
+  options: DeliveryOptions = {}
 ): Promise<{ ok: boolean; errorText?: string; youtubeUrl?: string }> {
   if (resolution.kind === "unsupported_playlist") {
     return {
@@ -1147,10 +1157,11 @@ async function deliverMusicResolution(
       thumb: await prepareAudioThumbnail(cachedThumbSource, meta.coverThumbUrl),
     };
 
-    let coverMessage: { messageId: number; coverFileId?: string } | null = null;
+    let coverMessage: CoverMessageRef | null = options.existingCoverMessage ?? null;
+    const coverWasCreated = !coverMessage;
     try {
-      // ۱) پیام اول: کاور + کپشن بولد  ۲) پیام دوم: فایل صوتی کش‌شده بدون کپشن
-      coverMessage = await sendMusicCoverMessage(ctx, meta, replyToId, cover);
+      // اگر کارت از قبل در پیام لینک اسپاتیفای هست، فقط فایل صوتی را به همان پیام وصل می‌کنیم.
+      if (!coverMessage) coverMessage = await sendMusicCoverMessage(ctx, meta, replyToId, cover);
       const cachedAudio = await sendMusicAudioMessage(
         ctx,
         entry.telegramFileId,
@@ -1162,11 +1173,13 @@ async function deliverMusicResolution(
         console.warn("cached Telegram audio duration mismatch; invalidating:", entry.cacheKey);
         if (ctx.chat) {
           await ctx.api.deleteMessage(ctx.chat.id, cachedAudio.message_id).catch(() => {});
-          await ctx.api.deleteMessage(ctx.chat.id, coverMessage.messageId).catch(() => {});
+          if (coverWasCreated) {
+            await ctx.api.deleteMessage(ctx.chat.id, coverMessage.messageId).catch(() => {});
+          }
         }
         await invalidateMusicCache(entry.cacheKey, entry.youtubeId, resolution.rawQuery);
         if (retryFresh) {
-          return await deliverMusicResolution(ctx, await retryFresh(), replyToId);
+          return await deliverMusicResolution(ctx, await retryFresh(), replyToId, retryFresh, options);
         }
         return { ok: false, errorText: "🎵 فایل صوتی کش‌شده معتبر نبود؛ لطفاً دوباره تلاش کن." };
       }
@@ -1175,12 +1188,12 @@ async function deliverMusicResolution(
     } catch (err) {
       if (err instanceof GrammyError && err.error_code === 400 && retryFresh) {
         console.warn("stale cached file_id invalidated:", entry.cacheKey);
-        if (coverMessage && ctx.chat) {
+        if (coverWasCreated && coverMessage && ctx.chat) {
           await ctx.api.deleteMessage(ctx.chat.id, coverMessage.messageId).catch(() => {});
         }
         await invalidateMusicCache(entry.cacheKey, entry.youtubeId, resolution.rawQuery);
         const fresh = await retryFresh();
-        return await deliverMusicResolution(ctx, fresh, replyToId);
+        return await deliverMusicResolution(ctx, fresh, replyToId, retryFresh, options);
       }
       throw err;
     }
@@ -1208,8 +1221,11 @@ async function deliverMusicResolution(
   // کاور و تامبنیل یک‌بار ساخته و بین همهٔ نامزدها به اشتراک گذاشته می‌شوند
   const sharedCover: CoverAssets = await resolveCoverAssets(replyMeta, mp3.coverUrl);
 
-  // پیام اول (کاور + کپشن بولد) پیش از آپلود صوت ارسال می‌شود
-  let coverMessage = await sendMusicCoverMessage(ctx, replyMeta, replyToId, sharedCover);
+  // کارت Spotify از قبل ارسال شده باشد، همان کارت حفظ می‌شود و دوباره کاور نمی‌فرستیم.
+  const coverWasCreated = !options.existingCoverMessage;
+  const coverMessage =
+    options.existingCoverMessage ??
+    (await sendMusicCoverMessage(ctx, replyMeta, replyToId, sharedCover));
 
   let sent = null;
   let deliveredSource: SourcedMp3 = mp3;
@@ -1315,8 +1331,8 @@ async function deliverMusicResolution(
   }
 
   if (!sent) {
-    // هیچ منبعی فایل صوتی نداد؛ پیام کاور تنها می‌ماند و یتیم می‌شود، پس حتماً حذفش می‌کنیم
-    if (ctx.chat && coverMessage) {
+    // کاوری که همین عملیات ساخته باشد حذف می‌شود؛ کارت انتخاب اسپاتیفای متعلق به کاربر است و می‌ماند.
+    if (coverWasCreated && ctx.chat) {
       await ctx.api.deleteMessage(ctx.chat.id, coverMessage.messageId).catch(() => {});
     }
     if (lastTooLargeError) {
@@ -1656,6 +1672,61 @@ export async function handleMusicText(ctx: Context): Promise<void> {
     return;
   }
 
+  if (parsedLink?.kind === "spotify") {
+    if (!(await acquireMusicLock(userId))) {
+      await ctx.reply("⏳ جستجوی قبلیت هنوز تموم نشده؛\nچند لحظه صبر کن.", {
+        reply_parameters: { message_id: msg.message_id },
+      });
+      return;
+    }
+
+    try {
+      await ctx.replyWithChatAction("typing").catch(() => {});
+      const track = await resolveSpotifyLinkMeta(parsedLink);
+      if (track?.spotifyId && /^[A-Za-z0-9]{22}$/.test(track.spotifyId)) {
+        const meta: MusicReplyMeta = {
+          title: track.title,
+          artist: track.artist,
+          releaseDate: track.releaseDate ?? null,
+          durationSec: track.durationSec,
+          coverUrl: track.coverUrl ?? null,
+          coverThumbUrl: track.coverThumbUrl ?? null,
+        };
+        const keyboard = new InlineKeyboard()
+          .text("⬇️ دانلود", `music:spotify:download:${track.spotifyId}`)
+          .text("📝 متن", `music:spotify:lyrics:${track.spotifyId}`)
+          .row()
+          .text(
+            (track.artist && track.artist !== "Unknown Artist" ? track.artist : "اطلاعات خواننده").slice(0, 64),
+            `music:spotify:artist:${track.spotifyId}`
+          );
+        const cover = await resolveCoverAssets(meta, meta.coverUrl);
+        await sendMusicCoverMessage(ctx, meta, msg.message_id, cover, keyboard);
+      } else {
+        // اگر متادیتای Spotify در دسترس نبود، رفتار قدیمیِ دانلود مستقیم حفظ می‌شود.
+        await runWithSearchStatus(ctx, msg.message_id, async () => {
+          const resolution = await resolveMusicFromText(query);
+          return await deliverMusicResolution(ctx, resolution, msg.message_id, () =>
+            resolveMusicFromText(query, { bypassCache: true })
+          );
+        });
+      }
+    } catch (err) {
+      const userMessage =
+        err instanceof UserError
+          ? err.message
+          : "😕 نتونستم اطلاعات این آهنگ اسپاتیفای رو بگیرم. یه بار دیگه امتحان کن.";
+      if (!(err instanceof UserError)) {
+        console.error("Spotify preview failed:", err instanceof Error ? err.message : "unknown");
+        await logOperationalError("music.spotify_preview", err);
+      }
+      await ctx.reply(userMessage, { reply_parameters: { message_id: msg.message_id } }).catch(() => {});
+    } finally {
+      await releaseMusicLock(userId);
+    }
+    return;
+  }
+
   if (!(await acquireMusicLock(userId))) {
     await ctx.reply("⏳ جستجوی قبلیت هنوز تموم نشده؛\nچند لحظه صبر کن.", {
       reply_parameters: { message_id: msg.message_id },
@@ -1735,6 +1806,157 @@ async function handleMusicMedia(
   }
 }
 
+function callbackMessageId(ctx: Context): number | undefined {
+  const message = ctx.callbackQuery?.message;
+  return message && "message_id" in message ? message.message_id : undefined;
+}
+
+function callbackCoverMessage(ctx: Context): CoverMessageRef | undefined {
+  const message = ctx.callbackQuery?.message;
+  if (!message || !("message_id" in message)) return undefined;
+  const photos = "photo" in message ? message.photo : undefined;
+  const fileId = photos?.length ? photos[photos.length - 1]?.file_id : undefined;
+  return { messageId: message.message_id, coverFileId: fileId };
+}
+
+function splitTelegramText(text: string, maxLength = 3900): string[] {
+  const chunks: string[] = [];
+  let remaining = text.trim();
+  while (remaining.length > maxLength) {
+    let cut = remaining.lastIndexOf("\n", maxLength);
+    if (cut < maxLength / 2) cut = maxLength;
+    chunks.push(remaining.slice(0, cut).trimEnd());
+    remaining = remaining.slice(cut).trimStart();
+  }
+  if (remaining) chunks.push(remaining);
+  return chunks;
+}
+
+async function handleSpotifyDownloadButton(ctx: Context, trackId: string) {
+  const userId = ctx.from?.id;
+  if (!userId || !(await ensureMusicEnabled(ctx))) return;
+  const replyToId = callbackMessageId(ctx);
+  if (!replyToId) {
+    await ctx.reply("این پیام دیگه در دسترس نیست.");
+    return;
+  }
+  if (!(await acquireMusicLock(userId))) {
+    await ctx.reply("⏳ یک جستجو در حال انجامه.", { reply_parameters: { message_id: replyToId } });
+    return;
+  }
+  const spotifyUrl = `https://open.spotify.com/track/${trackId}`;
+  const existingCoverMessage = callbackCoverMessage(ctx);
+  try {
+    await runWithSearchStatus(ctx, replyToId, async () => {
+      const resolution = await resolveMusicFromText(spotifyUrl);
+      return await deliverMusicResolution(
+        ctx,
+        resolution,
+        replyToId,
+        () => resolveMusicFromText(spotifyUrl, { bypassCache: true }),
+        existingCoverMessage ? { existingCoverMessage } : {}
+      );
+    });
+  } finally {
+    await releaseMusicLock(userId);
+  }
+}
+
+async function handleSpotifyLyricsButton(ctx: Context, trackId: string) {
+  const userId = ctx.from?.id;
+  if (!userId || !(await ensureMusicEnabled(ctx))) return;
+  const replyToId = callbackMessageId(ctx);
+  if (!replyToId) {
+    await ctx.reply("این پیام دیگه در دسترس نیست.");
+    return;
+  }
+  const status = await ctx
+    .reply("🔎 دارم متن آهنگ رو پیدا می‌کنم…", { reply_parameters: { message_id: replyToId } })
+    .catch(() => null);
+
+  try {
+    const spotifyUrl = `https://open.spotify.com/track/${trackId}`;
+    const track = await resolveSpotifyLinkMeta({
+      kind: "spotify",
+      url: spotifyUrl,
+      originalUrl: spotifyUrl,
+      trackId,
+    });
+    const lyrics = track ? await fetchSpotifyTrackLyrics(track) : null;
+    const text = lyrics && track
+      ? `🎵 ${track.title} — ${track.artist}\n\n${lyrics}`
+      : "متن این آهنگ در منبع متن پیدا نشد.";
+    const chunks = splitTelegramText(text);
+
+    if (status && ctx.chat) {
+      await ctx.api.editMessageText(ctx.chat.id, status.message_id, chunks[0]);
+      for (const chunk of chunks.slice(1)) {
+        await ctx.reply(chunk, { reply_parameters: { message_id: status.message_id } });
+      }
+    } else {
+      await ctx.reply(chunks[0], { reply_parameters: { message_id: replyToId } });
+      for (const chunk of chunks.slice(1)) {
+        await ctx.reply(chunk, { reply_parameters: { message_id: replyToId } });
+      }
+    }
+  } catch (err) {
+    console.warn("Spotify lyrics lookup failed:", err instanceof Error ? err.message : "unknown");
+    const errorText = "😕 نتونستم متن این آهنگ رو دریافت کنم. بعداً دوباره امتحان کن.";
+    if (status && ctx.chat) {
+      await ctx.api.editMessageText(ctx.chat.id, status.message_id, errorText).catch(() => {});
+    } else {
+      await ctx.reply(errorText, { reply_parameters: { message_id: replyToId } }).catch(() => {});
+    }
+  }
+}
+
+async function handleSpotifyArtistButton(ctx: Context, trackId: string) {
+  const userId = ctx.from?.id;
+  if (!userId || !(await ensureMusicEnabled(ctx))) return;
+  const replyToId = callbackMessageId(ctx);
+  if (!replyToId) {
+    await ctx.reply("این پیام دیگه در دسترس نیست.");
+    return;
+  }
+  const status = await ctx
+    .reply("🔎 دارم اطلاعات خواننده رو می‌گیرم…", { reply_parameters: { message_id: replyToId } })
+    .catch(() => null);
+
+  try {
+    const artist = await fetchSpotifyArtistInfoForTrack(trackId);
+    if (!artist) {
+      const text = "اطلاعات این خواننده از Spotify در دسترس نیست.";
+      if (status && ctx.chat) await ctx.api.editMessageText(ctx.chat.id, status.message_id, text);
+      else await ctx.reply(text, { reply_parameters: { message_id: replyToId } });
+      return;
+    }
+
+    const details = [
+      `🎤 ${artist.name}`,
+      typeof artist.followers === "number"
+        ? `👥 دنبال‌کننده‌ها: ${artist.followers.toLocaleString("fa-IR")}`
+        : null,
+      artist.genres.length ? `🎼 سبک‌ها: ${artist.genres.join("، ")}` : null,
+      typeof artist.popularity === "number" ? `⭐ محبوبیت: ${artist.popularity}/100` : null,
+    ].filter((line): line is string => Boolean(line));
+    const text = details.join("\n");
+    const keyboard = new InlineKeyboard().url("باز کردن صفحه در Spotify", artist.spotifyUrl);
+    if (status && ctx.chat) {
+      await ctx.api.editMessageText(ctx.chat.id, status.message_id, text, { reply_markup: keyboard });
+    } else {
+      await ctx.reply(text, { reply_parameters: { message_id: replyToId }, reply_markup: keyboard });
+    }
+  } catch (err) {
+    console.warn("Spotify artist lookup failed:", err instanceof Error ? err.message : "unknown");
+    const errorText = "😕 نتونستم اطلاعات خواننده رو دریافت کنم. بعداً دوباره امتحان کن.";
+    if (status && ctx.chat) {
+      await ctx.api.editMessageText(ctx.chat.id, status.message_id, errorText).catch(() => {});
+    } else {
+      await ctx.reply(errorText, { reply_parameters: { message_id: replyToId } }).catch(() => {});
+    }
+  }
+}
+
 export function registerMusic(
   bot: Bot,
   options?: { beforeEnter?: (ctx: Context) => Promise<void> }
@@ -1767,6 +1989,18 @@ export function registerMusic(
         reply_markup: mainMenu(await isAdminUser(ctx.from.id)),
       });
     });
+  });
+
+  bot.callbackQuery(/^music:spotify:(download|lyrics|artist):([A-Za-z0-9]{22})$/, async (ctx) => {
+    await ctx.answerCallbackQuery().catch(() => {});
+    const match = /^music:spotify:(download|lyrics|artist):([A-Za-z0-9]{22})$/.exec(
+      ctx.callbackQuery.data
+    );
+    if (!match) return;
+    const [, action, trackId] = match;
+    if (action === "download") await handleSpotifyDownloadButton(ctx, trackId);
+    else if (action === "lyrics") await handleSpotifyLyricsButton(ctx, trackId);
+    else await handleSpotifyArtistButton(ctx, trackId);
   });
 
   bot.on("message:voice", async (ctx, next) => {
