@@ -574,7 +574,7 @@ export function latinNewsDigits(value: string) {
   });
 }
 
-export function formatNewsTitle(title: string, maxLength = 350) {
+function visibleNewsTitle(title: string, maxLength = 350) {
   const characters = Array.from(latinNewsDigits(title).trim());
   let visibleTitle = characters.slice(0, maxLength).join("");
   if (characters.length > maxLength) {
@@ -587,7 +587,11 @@ export function formatNewsTitle(title: string, maxLength = 350) {
     }
     visibleTitle = `${characters.slice(0, boundary).join("").trimEnd()}…`;
   }
-  return `\u2067${escapeHtml(visibleTitle)}\u2069`;
+  return visibleTitle;
+}
+
+export function formatNewsTitle(title: string, maxLength = 350) {
+  return `\u2067${escapeHtml(visibleNewsTitle(title, maxLength))}\u2069`;
 }
 
 // Limit by UTF-16 units without cutting an emoji surrogate pair in half.
@@ -622,7 +626,7 @@ export function formatNewsItem(
   // Recreate the original card layout while measuring Telegram's plain UTF-16
   // budget before HTML escaping. Keep a margin for caller-added stale notices.
   const limit = Math.max(0, maxLength - 24);
-  const title = truncateNewsText(latinNewsDigits(story.title), Math.min(350, Math.floor(limit / 2)));
+  const title = truncateNewsText(visibleNewsTitle(story.title), Math.floor(limit / 2));
   const category = truncateNewsText(latinNewsDigits(story.category), 80);
   const header = `\u2067${title}\u2069`;
   const categoryText = `\u2067${category}\u2069`;
@@ -630,7 +634,8 @@ export function formatNewsItem(
   const plainWithPlaceholder = [header, "\n\nx", `🕒 ${published}`, `\n🏷 ${categoryText}`,
     showPosition ? `\n\n${position}` : ""].filter(Boolean).join("\n");
   const available = Math.max(0, limit - (plainWithPlaceholder.length - 1));
-  const description = truncateNewsText(latinNewsDigits(story.description), Math.min(550, available));
+  const previousDescriptionLimit = Math.max(0, maxLength - Math.min(Array.from(story.title).length, 350) - 200);
+  const description = truncateNewsText(latinNewsDigits(story.description), Math.min(550, available, previousDescriptionLimit));
   return [
     `<b>${escapeHtml(header)}</b>`,
     description ? `\n\n<b>${escapeHtml(description)}</b>` : "",

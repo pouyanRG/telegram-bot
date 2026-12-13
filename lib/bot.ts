@@ -160,19 +160,21 @@ const pricesKb = new InlineKeyboard()
   .row()
   .text("🏠 منوی اصلی", "menu:home");
 
-function newsHomeKb(unread?: number, favorites?: number) {
-  const kb = new InlineKeyboard();
-  return kb
+function newsHomeKb() {
+  return new InlineKeyboard()
     .text("🗞 همهٔ خبرها", "news:list:all:0")
-    .text(`🆕 خوانده‌نشده‌ها${unread === undefined ? "" : ` (${unread})`}`, "news:list:unread:0")
+    .text("🆕 تازه‌ها", "news:list:unread:0")
+    .row()
+    .text("⭐ ذخیره‌ها", "news:list:favorites:0")
+    .text("📚 خونده‌شده‌ها", "news:list:history:0")
+    .row()
+    .text("🔄 بیار دوباره", "news:refresh")
+    .row()
+    .text("⚙️ تنظیمات", "news:settings")
     .row()
     .text("🏷 دسته‌بندی‌ها", "news:browse")
     .text("🔍 جست‌وجو", "news:search")
     .row()
-    .text(`⭐ ذخیره‌ها${favorites === undefined ? "" : ` (${favorites})`}`, "news:list:favorites:0")
-    .text("📚 تاریخچه", "news:list:history:0")
-    .row()
-    .text("⚙️ تنظیمات", "news:settings")
     .text("🏠 منوی اصلی", "menu:home");
 }
 
@@ -197,13 +199,12 @@ function newsCategoriesKb(categories: NewsCategory[], selected: string[], page: 
   const pages = Math.max(1, Math.ceil(categories.length / NEWS_CATEGORY_PAGE_SIZE));
   const current = Math.max(0, Math.min(page, pages - 1));
   const visible = categories.slice(current * NEWS_CATEGORY_PAGE_SIZE, (current + 1) * NEWS_CATEGORY_PAGE_SIZE);
-  visible.forEach((category, index) => {
+  visible.forEach((category) => {
     const mark = active.has(category.id) ? "✅" : "▫️";
     const label = Array.from(latinNewsDigits(category.label)).slice(0, 28).join("");
     kb.text(`${mark} ${label} (${category.count})`, `news:pref:toggle:${category.id}:${current}`);
-    if (index % 2 === 1) kb.row();
+    kb.row();
   });
-  if (visible.length % 2) kb.row();
   if (pages > 1) {
     if (current > 0) kb.text("⬅️ قبلی", `news:categories:page:${current - 1}`);
     kb.text(`${current + 1} / ${pages}`, "news:noop");
@@ -218,8 +219,8 @@ function newsHomeText() {
   return [
     "📰 <b>خبرهای امروز</b>",
     "",
-    "شمارهٔ هر خبر رو بزن تا چکیده‌ش رو بخونی.",
-    "خوانده‌نشده‌ها بر اساس دسته‌های انتخابی میان؛ اگه دسته‌ای انتخاب نکرده باشی، همه رو می‌بینی.",
+    "روی عنوان هر خبر بزن تا کاملش رو بخونی.",
+    "تازه‌ها بر اساس دسته‌هایی میاد که انتخاب کرده‌ای.",
   ].join("\n");
 }
 
@@ -250,16 +251,18 @@ function newsCardKeyboard(
 ) {
   const kb = new InlineKeyboard();
   if (index > 0) kb.text("⬅️ قبلی", `news:open:${listKind}:${stories[index - 1].id}`);
-  if (stories.length > 1) kb.text(`${index + 1} / ${stories.length}`, "news:noop");
   if (index + 1 < stories.length) {
     kb.text("بعدی ➡️", `news:open:${listKind}:${stories[index + 1].id}`);
   }
   if (index > 0 || index + 1 < stories.length) kb.row();
-  kb.text(isFavorite ? "⭐ ذخیره شد" : "☆ ذخیره", `news:favorite:${storyId}`)
-    .text("📤 ارسال برای دیگران", `news:share:${storyId}`)
+  kb.text(isFavorite ? "⭐ ذخیره شد" : "☆ ذخیره‌ش کن", `news:favorite:${storyId}`)
     .row()
     .text("🗞 فهرست خبرها", `news:list:${listKind}:${Math.floor(index / NEWS_PAGE_SIZE)}`)
-    .text("🏠 منو", "menu:home");
+    .text("⭐ ذخیره‌ها", "news:list:favorites:0")
+    .row()
+    .text("🏠 منو", "menu:home")
+    .row()
+    .text("📤 ارسال برای دیگران", `news:share:${storyId}`);
   return kb;
 }
 
@@ -440,18 +443,7 @@ async function renderNewsScreen(ctx: Context, text: string, keyboard: InlineKeyb
 }
 
 async function renderNewsHome(ctx: Context) {
-  try {
-    const feed = await getNewsFeed();
-    const state = await getNewsUserState(ctx.from!.id);
-    const selected = new Set(await getNewsSelection(ctx.from!.id, feed.categories));
-    const read = new Set(state.readIds);
-    const unread = feed.stories.filter((story) => !read.has(story.id) && (!selected.size || (story.categoryIds ?? [story.categoryId]).some((id) => selected.has(id)))).length;
-    const updated = new Date(feed.updatedAt).toLocaleString("fa-IR-u-nu-latn", { timeZone: "Asia/Tehran", dateStyle: "short", timeStyle: "short" });
-    await renderNewsScreen(ctx, `${newsHomeText()}\n\n🕒 آخرین بروزرسانی: ${updated}${feed.stale ? " (نسخهٔ کش)" : ""}`, newsHomeKb(unread, state.favoriteIds.length));
-  } catch (error) {
-    console.warn("news home statistics unavailable:", error instanceof Error ? error.message : "unknown");
-    await renderNewsScreen(ctx, newsHomeText(), newsHomeKb());
-  }
+  await renderNewsScreen(ctx, newsHomeText(), newsHomeKb());
 }
 
 async function renderNewsSettings(ctx: Context) {
@@ -530,13 +522,14 @@ async function showNewsList(ctx: Context, feed: NewsFeed, kind: NewsListKind, pa
     if (index % 2 === 1 || index === visibleStories.length - 1) keyboard.row();
   });
   if (currentPage > 0) keyboard.text("⬅️ قبلی", `news:page:${kind}:${currentPage - 1}`);
-  if (pageCount > 1) keyboard.text(`${currentPage + 1} / ${pageCount}`, "news:noop");
   if (currentPage + 1 < pageCount) {
     keyboard.text("بعدی ➡️", `news:page:${kind}:${currentPage + 1}`);
   }
   if (currentPage > 0 || currentPage + 1 < pageCount) keyboard.row();
   keyboard
     .text("⬅️ بازگشت", kind.startsWith("cat-") ? "news:browse" : "menu:news")
+    .text("⚙️ تنظیمات", "news:settings")
+    .row()
     .text("🔄 بروزرسانی", `news:refresh:${kind}:${currentPage}`);
 
   const position = `صفحهٔ ${(currentPage + 1).toLocaleString("fa-IR-u-nu-latn")} از ${pageCount.toLocaleString("fa-IR-u-nu-latn")} · ${stories.length.toLocaleString("fa-IR-u-nu-latn")} خبر`;
@@ -976,7 +969,7 @@ export function getBot() {
       const feed = await getNewsFeed();
       const [story] = await getArchivedNewsStories([ctx.match[1]], feed.stories);
       if (!story) return void await ctx.reply("این خبر دیگه در دسترس نیست.");
-      await ctx.reply(formatNewsItem(story, 0, 1, 4096, false), { ...HTML, reply_markup: new InlineKeyboard().text("🗑 بستن", "news:share:close") });
+      await ctx.reply(formatNewsItem(story, 0, 1), { ...HTML, reply_markup: new InlineKeyboard().text("🗑 بستن", "news:share:close") });
     } catch (error) { await reportNewsError(ctx, error); }
   });
 
@@ -1148,7 +1141,7 @@ export function getBot() {
       const inline_keyboard = rows.map((row) =>
         row.map((button) =>
           "callback_data" in button && button.callback_data === target
-            ? { ...button, text: favorited ? "⭐ ذخیره شد" : "☆ ذخیره" }
+            ? { ...button, text: favorited ? "⭐ ذخیره شد" : "☆ ذخیره‌ش کن" }
             : button
         )
       );
