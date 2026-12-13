@@ -1612,49 +1612,11 @@ await test("موتور موزیک: منبع خراب، استریم webm و کش
   ]);
   setProviderFetchForTests(async (url) => {
     if (url.startsWith("https://open.spotify.com/oembed")) {
-      return new Response(
-        JSON.stringify({
-          title: "Never Gonna Give You Up",
-          thumbnail_url: "https://cdn.example/album-cover.jpg",
-        }),
-        { status: 200 }
-      );
+      return new Response(JSON.stringify({ title: "Never Gonna Give You Up" }), { status: 200 });
     }
     if (url === "https://open.spotify.com/embed/track/4cOdK2wGLETKBW3PvgPWqT") {
       return new Response(
         `<html><head><meta property="music:release_date" content="1987-07-27" /></head><title>Never Gonna Give You Up - song and lyrics by Rick Astley | Spotify</title></html>`,
-        { status: 200 }
-      );
-    }
-    if (url.startsWith("https://lrclib.net/api/get")) {
-      return new Response(
-        JSON.stringify({
-          trackName: "Never Gonna Give You Up",
-          artistName: "Rick Astley",
-          duration: 213,
-          plainLyrics: "We're no strangers to love\nYou know the rules and so do I",
-        }),
-        { status: 200 }
-      );
-    }
-    if (url === "https://open.spotify.com/get_access_token") {
-      return new Response(JSON.stringify({ accessToken: "spotify-test-token" }), { status: 200 });
-    }
-    if (url === "https://api.spotify.com/v1/tracks/4cOdK2wGLETKBW3PvgPWqT") {
-      return new Response(
-        JSON.stringify({ artists: [{ id: "artistRickAstley123456", name: "Rick Astley" }] }),
-        { status: 200 }
-      );
-    }
-    if (url === "https://api.spotify.com/v1/artists/artistRickAstley123456") {
-      return new Response(
-        JSON.stringify({
-          name: "Rick Astley",
-          followers: { total: 1234567 },
-          genres: ["pop", "synth-pop"],
-          popularity: 84,
-          external_urls: { spotify: "https://open.spotify.com/artist/artistRickAstley123456" },
-        }),
         { status: 200 }
       );
     }
@@ -1677,74 +1639,31 @@ await test("موتور موزیک: منبع خراب، استریم webm و کش
     }
     return new Response("not found", { status: 404 });
   });
-  const spotifyTrackId = "4cOdK2wGLETKBW3PvgPWqT";
-  const spotifyBatch = await run(msg(musicUser, `https://open.spotify.com/track/${spotifyTrackId}?si=tracking999`));
-  const spotifyPreview = spotifyBatch.find((c) => c.method === "sendPhoto");
-  assert.ok(spotifyPreview, "لینک Spotify باید ابتدا کارت کاوردار بفرستد: " + q(spotifyBatch).join(" | "));
-  assert.equal(spotifyBatch.some((c) => c.method === "sendAudio"), false, "دانلود تا زدن دکمه شروع نمی‌شود");
+  const spotifyBatch = await run(msg(musicUser, "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT?si=tracking999"));
+  const spotifyAudios = spotifyBatch.filter((c) => c.method === "sendAudio");
+  assert.equal(spotifyAudios.length, 1, "استریم .m4a باید یک‌بار و با InputFile آپلود شود");
+  assert.ok(String(spotifyAudios[0].raw).includes(".m4a"), "نام فایل باید پسوند .m4a داشته باشد");
+  assert.ok(String(spotifyAudios[0].raw).includes("ftyp"), "بافر m4a سمت سرور خوانده و دوباره آپلود می‌شود");
+  assert.equal(fieldOf(spotifyAudios[0], "caption"), undefined);
   assert.ok(
-    String(fieldOf(spotifyPreview, "caption")).includes("Release date: 1987-07-27"),
-    "تاریخ انتشار Spotify باید روی کارت کاور باشد"
-  );
-  const previewMarkup = JSON.parse(fieldOf(spotifyPreview, "reply_markup"));
-  assert.deepEqual(previewMarkup.inline_keyboard[0].map((button) => button.text), ["⬇️ دانلود", "📝 متن"]);
-  assert.equal(previewMarkup.inline_keyboard[1][0].text, "Rick Astley", "دکمهٔ سوم نام خواننده را نشان می‌دهد");
-  assert.equal(previewMarkup.inline_keyboard[0][0].callback_data, `music:spotify:download:${spotifyTrackId}`);
-  assert.equal(previewMarkup.inline_keyboard[0][1].callback_data, `music:spotify:lyrics:${spotifyTrackId}`);
-  assert.equal(previewMarkup.inline_keyboard[1][0].callback_data, `music:spotify:artist:${spotifyTrackId}`);
-
-  const spotifyButtonUpdate = (action) => {
-    const update = cb(musicUser, `music:spotify:${action}:${spotifyTrackId}`);
-    delete update.callback_query.message.text;
-    update.callback_query.message.caption = "<b>Artist : Rick Astley\nTrack : Never Gonna Give You Up</b>";
-    update.callback_query.message.photo = [
-      { file_id: "tg_spotify_preview_cover", file_unique_id: "spotify-cover", width: 600, height: 600 },
-    ];
-    return update;
-  };
-
-  const lyricsBatch = await run(spotifyButtonUpdate("lyrics"));
-  assert.ok(
-    sent(lyricsBatch).some((call) => textOf(call).includes("We're no strangers to love")),
-    "دکمهٔ متن باید متن آهنگ را در چت نشان بدهد"
+    spotifyBatch.some((c) => String(fieldOf(c, "caption") || textOf(c)).includes("Release date: 1987-07-27")),
+    "تاریخ انتشار اسپاتیفای باید در کپشن پیام اول باشد: " + q(spotifyBatch).join(" | ")
   );
 
-  const artistBatch = await run(spotifyButtonUpdate("artist"));
-  const artistInfoMessage = sent(artistBatch).at(-1);
-  assert.ok(textOf(artistInfoMessage).includes("Rick Astley"));
-  assert.ok(textOf(artistInfoMessage).includes("دنبال‌کننده‌ها"));
-  assert.ok(textOf(artistInfoMessage).includes("pop"));
-  assert.ok(textOf(artistInfoMessage).includes("84/100"));
-  assert.equal(
-    kbOf(artistInfoMessage).inline_keyboard[0][0].url,
-    "https://open.spotify.com/artist/artistRickAstley123456"
-  );
-
-  // دکمهٔ دانلود همان کارت را نگه می‌دارد و فقط صوت را پاسخ می‌دهد.
-  const spotifyDownloadBatch = await run(spotifyButtonUpdate("download"));
-  const spotifyAudio = spotifyDownloadBatch.find((c) => c.method === "sendAudio");
-  assert.ok(spotifyAudio, "با زدن دانلود باید فایل ارسال شود: " + q(spotifyDownloadBatch).join(" | "));
-  assert.ok(String(spotifyAudio.raw).includes(".m4a"), "نام فایل باید پسوند .m4a داشته باشد");
-  assert.ok(String(spotifyAudio.raw).includes("ftyp"), "بافر m4a سمت سرور خوانده و دوباره آپلود می‌شود");
-  assert.equal(fieldOf(spotifyAudio, "caption"), undefined);
-  assert.equal(spotifyDownloadBatch.some((c) => c.method === "sendPhoto"), false, "کاور preview دوباره ارسال نمی‌شود");
-  assert.equal(
-    mem.musicCache.has(`track:spotify:${spotifyTrackId}`),
-    true,
-    "فایل دانلودشده باید با شناسهٔ Spotify در کش ثبت شود"
-  );
-
-  // زدن دوبارهٔ دانلود از همان کارت باید file_id کش‌شده را بدهد، بدون درخواست provider.
+  // ارسال مجدد همان لینک: بدون هیچ درخواست بیرونی، از کش alias + file_id سرویس می‌شود
   let networkCallsOnRepeat = 0;
   setProviderFetchForTests(async () => {
     networkCallsOnRepeat++;
     return new Response("should not be called", { status: 500 });
   });
-  const spotifyCachedBatch = await run(spotifyButtonUpdate("download"));
+  const spotifyCachedBatch = await run(msg(musicUser, "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT?si=tracking999"));
   const cachedAudio2 = spotifyCachedBatch.find((c) => c.method === "sendAudio");
   assert.ok(cachedAudio2 && String(fieldOf(cachedAudio2, "audio")).startsWith("tg_audio_stream_"));
-  assert.equal(spotifyCachedBatch.some((c) => c.method === "sendPhoto"), false);
-  assert.equal(networkCallsOnRepeat, 0, "دانلود دوباره باید از کش Spotify انجام شود");
+  assert.equal(fieldOf(cachedAudio2, "caption"), undefined);
+  assert.ok(
+    spotifyCachedBatch.some((c) => String(fieldOf(c, "caption") || textOf(c)).includes("Never Gonna Give You Up"))
+  );
+  assert.equal(networkCallsOnRepeat, 0, "تکرار لینک باید کاملاً از کش سرویس شود");
   setProviderFetchForTests(null);
 
   // ۳) استریم webm → تبدیل به .m4a + قرارگیری کاور روی تامبنیل

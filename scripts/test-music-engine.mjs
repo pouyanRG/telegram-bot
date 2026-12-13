@@ -2017,49 +2017,6 @@ await test("تاریخ انتشار از منابع موجود: Spotify، SoundC
   assert.equal(sp.coverUrl, "https://i.scdn.co/image/abcover");
   m.setProviderFetchForTests(null);
 
-  await test("Spotify buttons: lyrics are returned only for the requested artist/title", async () => {
-    m.setProviderFetchForTests(async (url) => {
-      if (url.startsWith("https://lrclib.net/api/get")) {
-        return new Response(
-          JSON.stringify({
-            trackName: "Never Gonna Give You Up",
-            artistName: "Wrong Artist",
-            duration: 213,
-            plainLyrics: "wrong lyrics",
-          }),
-          { status: 200 }
-        );
-      }
-      if (url.startsWith("https://lrclib.net/api/search")) {
-        return new Response(
-          JSON.stringify([
-            {
-              trackName: "Never Gonna Give You Up",
-              artistName: "Wrong Artist",
-              duration: 213,
-              plainLyrics: "wrong lyrics",
-            },
-            {
-              trackName: "Never Gonna Give You Up",
-              artistName: "Rick Astley",
-              duration: 213,
-              syncedLyrics: "[00:01.00]We're no strangers\n[00:03.00]to love",
-            },
-          ]),
-          { status: 200 }
-        );
-      }
-      return new Response("not found", { status: 404 });
-    });
-    const lyrics = await m.fetchSpotifyTrackLyrics({
-      artist: "Rick Astley",
-      title: "Never Gonna Give You Up",
-      durationSec: 213,
-    });
-    assert.equal(lyrics, "We're no strangers\nto love");
-    m.setProviderFetchForTests(null);
-  });
-
   // 4) Shazam: sections[].metadata با برچسب Released
   const mapped = m.mapShazamResult({
     matches: [],
