@@ -80,9 +80,12 @@ export async function GET(request: Request) {
           await markNewsDelivered(subscriber.userId, story.id);
           notified += 1;
         } catch (error) {
-          if (telegramErrorCode(error) === 403) {
+          const description = error instanceof Error ? error.message : String(error);
+          const permanent = telegramErrorCode(error) === 403 ||
+            (telegramErrorCode(error) === 400 && /chat not found|user is deactivated|peer_id_invalid/i.test(description));
+          if (permanent) {
             await setNewsAlertsEnabled(subscriber.userId, false);
-            console.warn("news alerts disabled for a user who blocked the bot");
+            console.warn("news alerts disabled for an unreachable user");
           } else {
             deliveryError ??= error;
             console.error("news alert delivery failed:", error instanceof Error ? error.message : "unknown");

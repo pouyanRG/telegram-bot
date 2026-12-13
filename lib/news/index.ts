@@ -207,10 +207,10 @@ function isCachedFeed(value: unknown): value is CachedFeed {
   return Array.isArray(data.stories) && Array.isArray(data.categories);
 }
 
-async function loadNewsFeed(forceRefresh = false): Promise<NewsFeed> {
+async function loadNewsFeed(forceRefresh = false, minRefreshInterval = 0): Promise<NewsFeed> {
   const [row] = await getDb().select().from(cache).where(eq(cache.key, FEED_CACHE_KEY));
   const cached = isCachedFeed(row?.data) ? row.data : null;
-  if (!forceRefresh && cached && Date.now() - row.updatedAt.getTime() < FEED_TTL_MS) {
+  if (cached && Date.now() - row.updatedAt.getTime() < (forceRefresh ? minRefreshInterval : FEED_TTL_MS)) {
     return { ...cached, updatedAt: row.updatedAt.toISOString(), stale: false };
   }
 
@@ -224,7 +224,29 @@ async function loadNewsFeed(forceRefresh = false): Promise<NewsFeed> {
       signal: AbortSignal.timeout(12_000),
     });
     if (!response.ok) throw new Error(`RSS request failed with HTTP ${response.status}`);
-    fresh = parseRssFeed(await response.text());
+    // Enforce the limit while streaming, not after allocating the entire body.
+    const maxBytes = 2 * 1024 * 1024;
+    const declared = Number(response.headers.get("content-length"));
+    if (declared > maxBytes) throw new Error("RSS response is too large");
+    if (!response.body) throw new Error("RSS response has no body");
+    const reader = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        size += value.byteLength;
+        if (size > maxBytes) {
+          await reader.cancel();
+          throw new Error("RSS response is too large");
+        }
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    fresh = parseRssFeed(new TextDecoder().decode(Buffer.concat(chunks)));
   } catch (error) {
     console.error("Iran International RSS refresh failed:", error instanceof Error ? error.message : "unknown");
     if (cached && row) {
@@ -251,8 +273,15 @@ export function getNewsFeed() {
   return request;
 }
 
-export async function refreshNewsFeed() {
-  return loadNewsFeed(true);
+export async function refreshNewsFeed(manual = false) {
+  // Manual refresh shares a per-instance in-flight request; the DB timestamp
+  // enforces the cooldown across instances after a successful fetch.
+  if (!manual) return loadNewsFeed(true);
+  const running = inFlight.get(FEED_CACHE_KEY);
+  if (running) return running;
+  const request = loadNewsFeed(true, 90_000).finally(() => inFlight.delete(FEED_CACHE_KEY));
+  inFlight.set(FEED_CACHE_KEY, request);
+  return request;
 }
 
 export async function getNewsAlertCursor(): Promise<string[] | null> {
@@ -434,48 +463,42 @@ export function formatNewsTitle(title: string, maxLength = 350) {
   return `\u2067${escapeHtml(visibleTitle)}\u2069`;
 }
 
+// Limit by UTF-16 units without cutting an emoji surrogate pair in half.
 function truncateNewsText(value: string, maxLength: number) {
-  const characters = Array.from(value.trim());
-  if (characters.length <= maxLength) return value;
-  const contentLength = Math.max(0, maxLength - 1);
-  let boundary = contentLength;
-  for (let index = contentLength - 1; index >= Math.floor(contentLength * 0.7); index -= 1) {
-    if (/[\s\u200c،؛:!?؟-]/u.test(characters[index])) {
-      boundary = index;
-      break;
-    }
+  if (maxLength <= 0) return "";
+  const input = value.trim();
+  if (input.length <= maxLength) return input;
+  if (maxLength === 1) return "…";
+  let result = "";
+  for (const character of input) {
+    if (result.length + character.length > maxLength - 1) break;
+    result += character;
   }
-  return `${characters.slice(0, boundary).join("").trimEnd()}…`;
+  const boundary = result.search(/[\s\u200c،؛:!?؟-][^\s\u200c،؛:!?؟-]*$/u);
+  if (boundary >= result.length * 0.7) result = result.slice(0, boundary);
+  return `${result.trimEnd()}…`;
 }
 
 export function formatNewsItem(
   story: NewsStory,
-  index: number,
-  total: number,
+  _index: number,
+  _total: number,
   maxLength = 4096
 ) {
   const published = story.publishedAt
     ? new Date(story.publishedAt).toLocaleString("fa-IR-u-nu-latn", {
-        timeZone: "Asia/Tehran",
-        dateStyle: "short",
-        timeStyle: "short",
+        timeZone: "Asia/Tehran", dateStyle: "short", timeStyle: "short",
       })
     : "بدون زمان";
-  const title = formatNewsTitle(story.title);
-  const titleLength = Math.min(Array.from(story.title).length, 350);
-  const descriptionLength = Math.min(550, Math.max(0, maxLength - titleLength - 200));
-  const descriptionText = truncateNewsText(story.description, descriptionLength);
-  const description = descriptionText
-    ? `<b>${escapeHtml(descriptionText)}</b>`
-    : "";
-  const category = `\u2067${escapeHtml(Array.from(story.category).slice(0, 80).join(""))}\u2069`;
-  return [
-    `<b>${title}</b>`,
-    description ? `\n\n${description}` : "",
-    `<b>🕒 ${published}</b>`,
-    `\n🏷 ${category}`,
-    `\n\n${(index + 1).toLocaleString("fa-IR-u-nu-latn")} از ${total.toLocaleString("fa-IR-u-nu-latn")}`,
-  ].filter(Boolean).join("\n");
+  // Budget the actual unescaped text, including RTL isolates and separators.
+  const limit = Math.max(0, maxLength - 24);
+  const title = truncateNewsText(story.title, Math.min(280, Math.floor(limit / 2)));
+  const category = truncateNewsText(story.category, 80);
+  const header = `\u2067${title}\u2069`;
+  const footer = `🕒 ${published}\n🏷 \u2067${category}\u2069`;
+  const available = Math.max(0, limit - header.length - footer.length - 4);
+  const description = truncateNewsText(story.description, Math.min(550, available));
+  return `<b>${escapeHtml(header)}</b>${description ? `\n\n${escapeHtml(description)}` : ""}\n\n${escapeHtml(footer)}`;
 }
 
 function escapeHtml(value: string) {

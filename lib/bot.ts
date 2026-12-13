@@ -161,14 +161,15 @@ function newsHomeKb() {
   const kb = new InlineKeyboard();
   return kb
     .text("🗞 همهٔ خبرها", "news:list:all:0")
-    .text("🆕 تازه‌ها", "news:list:unread:0")
+    .text("🆕 خوانده‌نشده‌ها", "news:list:unread:0")
     .row()
     .text("⭐ ذخیره‌ها", "news:list:favorites:0")
     .text("📚 خونده‌شده‌ها", "news:list:history:0")
     .row()
     .text("🔄 بیار دوباره", "news:refresh")
     .row()
-    .text("⚙️ تنظیمات", "news:settings");
+    .text("⚙️ تنظیمات", "news:settings")
+    .text("🏠 منوی اصلی", "menu:home");
 }
 
 function newsSettingsKb(alertsEnabled: boolean) {
@@ -201,8 +202,8 @@ function newsHomeText() {
   return [
     "📰 <b>خبرهای امروز</b>",
     "",
-    "روی عنوان هر خبر بزن تا کاملش رو بخونی.",
-    "تازه‌ها بر اساس دسته‌هایی میاد که انتخاب کرده‌ای.",
+    "شمارهٔ هر خبر رو بزن تا چکیده‌ش رو بخونی.",
+    "خوانده‌نشده‌ها بر اساس دسته‌های انتخابی میان؛ اگه دسته‌ای انتخاب نکرده باشی، همه رو می‌بینی.",
   ].join("\n");
 }
 
@@ -219,7 +220,7 @@ function newsCategoriesText(selectedCount: number, total: number) {
   return [
     "🏷 <b>دسته‌های خبر</b>",
     "",
-    "هری رو که می‌خوای انتخاب کن، آخرش 💾 <b>ذخیره</b> رو بزن.",
+    "هر کدوم رو که می‌خوای انتخاب کن، آخرش 💾 <b>ذخیره</b> رو بزن.",
     `✅ ${selectedCount.toLocaleString("fa-IR-u-nu-latn")} از ${total.toLocaleString("fa-IR-u-nu-latn")} انتخاب شد`,
   ].join("\n");
 }
@@ -415,7 +416,7 @@ async function renderTopMovers(ctx: Context, direction: "gainers" | "losers") {
 async function renderNewsScreen(ctx: Context, text: string, keyboard: InlineKeyboard) {
   const message = ctx.callbackQuery?.message;
   if (message && "photo" in message && message.photo?.length) {
-    await ctx.deleteMessage();
+    await ctx.deleteMessage().catch(() => {});
     await ctx.reply(text, { ...HTML, reply_markup: keyboard });
     return;
   }
@@ -452,7 +453,7 @@ async function getNewsListStories(userId: number, feed: NewsFeed, kind: NewsList
   }
   const selected = new Set(await getNewsSelection(userId, feed.categories));
   return feed.stories.filter(
-    (story) => selected.has(story.categoryId) && !state.readIds.includes(story.id)
+    (story) => (!selected.size || selected.has(story.categoryId)) && !state.readIds.includes(story.id)
   );
 }
 
@@ -469,16 +470,8 @@ function newsListTitle(kind: NewsListKind) {
 
 async function showNewsList(ctx: Context, feed: NewsFeed, kind: NewsListKind, page = 0) {
   const stories = await getNewsListStories(ctx.from!.id, feed, kind);
-  if (
-    kind === "unread" &&
-    !stories.length &&
-    !(await getNewsSelection(ctx.from!.id, feed.categories)).length
-  ) {
-    await renderNewsCategories(ctx, feed);
-    return;
-  }
   if (!stories.length) {
-    await editOrReply(
+    await renderNewsScreen(
       ctx,
       `${newsListTitle(kind)}\n\n🤷 این‌جا فعلاً خبری نیست.`,
       new InlineKeyboard()
@@ -504,8 +497,8 @@ async function showNewsList(ctx: Context, feed: NewsFeed, kind: NewsListKind, pa
   visibleStories.forEach((story, index) => {
     const number = (start + index + 1).toLocaleString("fa-IR-u-nu-latn");
     keyboard
-      .text(`📰 خبر ${number}`, `news:open:${kind}:${story.id}`);
-    if (index % 2 === 1 || index === visibleStories.length - 1) keyboard.row();
+      .text(number, `news:open:${kind}:${story.id}`);
+    if (index === visibleStories.length - 1) keyboard.row();
   });
   if (currentPage > 0) keyboard.text("⬅️ قبلی", `news:page:${kind}:${currentPage - 1}`);
   if (currentPage + 1 < pageCount) {
@@ -523,10 +516,10 @@ async function showNewsList(ctx: Context, feed: NewsFeed, kind: NewsListKind, pa
     position,
     "",
     headlines.join("\n\n"),
-    "شمارهٔ هر خبر رو بزن تا کاملش رو بخونی 👇",
+    "شمارهٔ هر خبر رو بزن تا چکیده‌ش رو بخونی 👇",
     staleNotice,
   ].filter(Boolean).join("\n\n");
-  await editOrReply(ctx, listText, keyboard);
+  await renderNewsScreen(ctx, listText, keyboard);
 }
 
 async function reportNewsError(ctx: Context, error: unknown) {
@@ -575,14 +568,15 @@ async function showNewsCard(
         { reply_markup: keyboard }
       );
     } catch (error) {
+      if (isNotModified(error)) return;
       console.warn("news image edit failed:", error instanceof Error ? error.message : "unknown");
-      await ctx.deleteMessage();
+      await ctx.deleteMessage().catch(() => {});
       await ctx.reply(caption, { ...HTML, reply_markup: keyboard });
     }
   } else if (!hasPhoto && !story.imageUrl) {
     await editOrReply(ctx, caption, keyboard);
   } else {
-    await ctx.deleteMessage();
+    await ctx.deleteMessage().catch(() => {});
     await sendNewsCard(ctx, story, caption, keyboard);
   }
   await markNewsRead(userId, story.id);
@@ -918,7 +912,7 @@ export function getBot() {
   bot.callbackQuery("news:refresh", async (ctx) => {
     await ctx.answerCallbackQuery({ text: "📰 در حال تازه‌سازی…" });
     try {
-      const feed = await refreshNewsFeed();
+      const feed = await refreshNewsFeed(true);
       await showNewsList(ctx, feed, "all");
     } catch (error) {
       await reportNewsError(ctx, error);
@@ -1036,7 +1030,7 @@ export function getBot() {
         await showNewsList(ctx, feed, listKind);
         return;
       }
-      await showNewsCard(ctx, feed, stories, index, listKind, true);
+      await showNewsCard(ctx, feed, stories, index, listKind);
     } catch (error) {
       await reportNewsError(ctx, error);
     }
