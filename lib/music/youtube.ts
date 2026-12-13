@@ -7,6 +7,7 @@ import {
   isLikelyPersianTrack,
   isPersianText,
   isSafeHttpUrl,
+  isDurationWithinTolerance,
   normalizeMusicText,
   parseArtistAndTitle,
   type IdentifiedTrack,
@@ -47,7 +48,11 @@ export function setYoutubeSearchForTests(fn: YoutubeSearchFn | null) {
 function scoreCandidate(
   video: YoutubeVideoLike,
   queryNorm: string,
-  expected?: { titleTokens: string[]; artistTokens: string[] }
+  expected?: {
+    titleTokens: string[];
+    artistTokens: string[];
+    expectedDurationSec?: number;
+  }
 ): {
   score: number;
   matchedTokens: number;
@@ -66,8 +71,18 @@ function scoreCandidate(
   const channelLower = normalizeMusicText(video.channel?.name ?? "").toLowerCase();
   const queryLower = queryNorm.toLowerCase();
 
-  if (durationMs >= MIN_SONG_DURATION_MS && durationMs <= 8 * 60 * 1000) {
-    score += 40;
+  // Duration is neutral unless compared with an independent expected duration.
+  // A normal-length video must not pass the acceptance threshold by duration alone.
+  if (expected?.expectedDurationSec && expected.expectedDurationSec > 0) {
+    if (durationMs <= 0) return { ...none, score: -5_000 };
+    const candidateDurationSec = durationMs / 1000;
+    const diff = Math.abs(candidateDurationSec - expected.expectedDurationSec);
+    if (!isDurationWithinTolerance(candidateDurationSec, expected.expectedDurationSec, 45, 0.25)) {
+      return { ...none, score: -5_000 };
+    }
+    if (diff <= 5) score += 45;
+    else if (diff <= 15) score += 25;
+    else if (diff > 30) score -= 25;
   } else if (durationMs > 0 && durationMs < MIN_SONG_DURATION_MS) {
     score -= 40;
   }
@@ -149,6 +164,8 @@ export async function searchYoutubeTrack(
     /** عنوان قطعی ترک (وقتی از اسپاتیفای/شازم/لینک معلوم است) — تطابق عنوان الزامی می‌شود */
     expectedTitle?: string;
     expectedArtist?: string;
+    /** Duration from a separate catalog/Shazam/full-audio source, in seconds. */
+    expectedDurationSec?: number;
   }
 ): Promise<IdentifiedTrack | null> {
   const cleaned = normalizeMusicText(rawQuery);
@@ -220,8 +237,11 @@ export async function searchYoutubeTrack(
             .toLowerCase()
             .split(/\s+/)
             .filter((t) => t.length >= 2),
+          expectedDurationSec: options.expectedDurationSec,
         }
-      : undefined;
+      : options?.expectedDurationSec && options.expectedDurationSec > 0
+        ? { titleTokens: [], artistTokens: [], expectedDurationSec: options.expectedDurationSec }
+        : undefined;
   const expectedTitleRequired =
     expected && expected.titleTokens.length > 0
       ? expected.titleTokens.length <= 2
@@ -259,8 +279,7 @@ export async function searchYoutubeTrack(
 
   // آستانهٔ اطمینان: کاندیدای کم‌امتیاز به‌عنوان ترک قطعی پذیرفته نمی‌شود تا
   // مسیرهای دیگر (LRCLIB/فارسی/کاتالوگ) فرصت بررسی داشته باشند (W-01).
-  // امتیاز مدت‌زمان معتبر (+۴۰) به‌تنهایی از آستانه رد می‌شود، پس تطابق صفر توکن
-  // با کوئری یعنی ویدیو نامرتبط است هرچقدر هم «تمیز» آپلود شده باشد.
+  // طول عادی دیگر امتیاز مثبتِ مستقل ندارد؛ تطابق نام لازم است تا کاندیدا پذیرفته شود.
   if (
     !bestVideo ||
     !bestVideo.id ||
@@ -303,5 +322,6 @@ export async function searchYoutubeTrack(
     durationSec,
     coverUrl,
     identifiedBy: "youtube",
+    confidence: "medium",
   };
 }
