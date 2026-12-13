@@ -462,6 +462,7 @@ export const beginNewsCategoryDraft = async ()=>{};
 export const formatNewsItem = ()=> "";
 export const formatNewsRelativeTime = ()=> "همین حالا";
 export const formatNewsTitle = (s)=> s || "";
+export const latinNewsDigits = (s)=> s;
 export const getNewsAlertsEnabled = async ()=> false;
 export const getNewsCategoryDraft = async ()=> null;
 export const getNewsFeed = async ()=> (globalThis.__newsFeed ?? { stories: [], categories: [], updatedAt: new Date().toISOString(), stale: false });
@@ -1188,6 +1189,7 @@ await test("خبر: خانه، فهرست عددی، مرور دسته و باز
     result = sent(await run(cb(USER_ID, "news:list:unread:0")));
     assert.match(textOf(result.at(-1)), /تیتر تست/);
     assert.ok(JSON.stringify(kbOf(result.at(-1))).includes("news:open:unread:1234567890abcdef"));
+    assert.ok(JSON.stringify(kbOf(result.at(-1))).includes("📰 خبر 1"));
     result = sent(await run(cb(USER_ID, "news:browse")));
     assert.ok(JSON.stringify(kbOf(result.at(-1))).includes("news:list:cat-123456abcdef:0"));
     const update = cb(USER_ID, "news:list:all:0");

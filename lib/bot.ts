@@ -4,13 +4,13 @@ import {
   changeNewsSelection,
   clearNewsReads,
   formatNewsItem,
-  formatNewsRelativeTime,
   formatNewsTitle,
   getArchivedNewsStories,
   getNewsAlertsEnabled,
   getNewsFeed,
   getNewsSelection,
   getNewsUserState,
+  latinNewsDigits,
   markNewsRead,
   refreshNewsFeed,
   searchNewsStories,
@@ -199,7 +199,7 @@ function newsCategoriesKb(categories: NewsCategory[], selected: string[], page: 
   const visible = categories.slice(current * NEWS_CATEGORY_PAGE_SIZE, (current + 1) * NEWS_CATEGORY_PAGE_SIZE);
   visible.forEach((category, index) => {
     const mark = active.has(category.id) ? "✅" : "▫️";
-    const label = Array.from(category.label).slice(0, 28).join("");
+    const label = Array.from(latinNewsDigits(category.label)).slice(0, 28).join("");
     kb.text(`${mark} ${label} (${category.count})`, `news:pref:toggle:${category.id}:${current}`);
     if (index % 2 === 1) kb.row();
   });
@@ -446,7 +446,7 @@ async function renderNewsHome(ctx: Context) {
     const selected = new Set(await getNewsSelection(ctx.from!.id, feed.categories));
     const read = new Set(state.readIds);
     const unread = feed.stories.filter((story) => !read.has(story.id) && (!selected.size || (story.categoryIds ?? [story.categoryId]).some((id) => selected.has(id)))).length;
-    const updated = new Date(feed.updatedAt).toLocaleString("fa-IR", { timeZone: "Asia/Tehran", dateStyle: "short", timeStyle: "short" });
+    const updated = new Date(feed.updatedAt).toLocaleString("fa-IR-u-nu-latn", { timeZone: "Asia/Tehran", dateStyle: "short", timeStyle: "short" });
     await renderNewsScreen(ctx, `${newsHomeText()}\n\n🕒 آخرین بروزرسانی: ${updated}${feed.stale ? " (نسخهٔ کش)" : ""}`, newsHomeKb(unread, state.favoriteIds.length));
   } catch (error) {
     console.warn("news home statistics unavailable:", error instanceof Error ? error.message : "unknown");
@@ -520,19 +520,14 @@ async function showNewsList(ctx: Context, feed: NewsFeed, kind: NewsListKind, pa
   const start = currentPage * NEWS_PAGE_SIZE;
   const visibleStories = stories.slice(start, start + NEWS_PAGE_SIZE);
   const keyboard = new InlineKeyboard();
-  const readState = await getNewsUserState(ctx.from!.id);
-  const readIds = new Set(readState.readIds);
   const headlines = visibleStories.map((story, index) => {
     const number = (start + index + 1).toLocaleString("fa-IR-u-nu-latn");
-    const marker = readIds.has(story.id) ? "▫️" : "🔵";
-    const time = formatNewsRelativeTime(story.publishedAt);
-    return `\u200f${number}. ${marker} ${formatNewsTitle(story.title, 110)}\n🏷 ${formatNewsTitle(story.category, 50)} · 🕒 ${time}`;
+    return `\u200f${number}. ${formatNewsTitle(story.title, 110)}`;
   });
   visibleStories.forEach((story, index) => {
     const number = (start + index + 1).toLocaleString("fa-IR-u-nu-latn");
-    keyboard
-      .text(number, `news:open:${kind}:${story.id}`);
-    if (index === visibleStories.length - 1) keyboard.row();
+    keyboard.text(`📰 خبر ${number}`, `news:open:${kind}:${story.id}`);
+    if (index % 2 === 1 || index === visibleStories.length - 1) keyboard.row();
   });
   if (currentPage > 0) keyboard.text("⬅️ قبلی", `news:page:${kind}:${currentPage - 1}`);
   if (pageCount > 1) keyboard.text(`${currentPage + 1} / ${pageCount}`, "news:noop");
@@ -954,7 +949,7 @@ export function getBot() {
       const visible = feed.categories.slice(page * NEWS_CATEGORY_PAGE_SIZE, (page + 1) * NEWS_CATEGORY_PAGE_SIZE);
       const kb = new InlineKeyboard();
       visible.forEach((category, i) => {
-        kb.text(`${category.label.slice(0, 28)} (${category.count})`, `news:list:cat-${category.id}:0`);
+        kb.text(`${latinNewsDigits(category.label).slice(0, 28)} (${category.count})`, `news:list:cat-${category.id}:0`);
         if (i % 2 === 1) kb.row();
       });
       if (visible.length % 2) kb.row();
@@ -981,7 +976,7 @@ export function getBot() {
       const feed = await getNewsFeed();
       const [story] = await getArchivedNewsStories([ctx.match[1]], feed.stories);
       if (!story) return void await ctx.reply("این خبر دیگه در دسترس نیست.");
-      await ctx.reply(formatNewsItem(story, 0, 1), { ...HTML, reply_markup: new InlineKeyboard().text("🗑 بستن", "news:share:close") });
+      await ctx.reply(formatNewsItem(story, 0, 1, 4096, false), { ...HTML, reply_markup: new InlineKeyboard().text("🗑 بستن", "news:share:close") });
     } catch (error) { await reportNewsError(ctx, error); }
   });
 

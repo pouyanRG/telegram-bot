@@ -559,15 +559,23 @@ export function formatNewsRelativeTime(publishedAt: string | null, now = Date.no
   if (!Number.isFinite(timestamp)) return "بدون زمان";
   const minutes = Math.max(0, Math.floor((now - timestamp) / 60_000));
   if (minutes < 1) return "همین حالا";
-  if (minutes < 60) return `${minutes.toLocaleString("fa-IR")} دقیقه پیش`;
+  if (minutes < 60) return `${minutes.toLocaleString("fa-IR-u-nu-latn")} دقیقه پیش`;
   const hours = Math.floor(minutes / 60);
-  if (hours < 24) return `${hours.toLocaleString("fa-IR")} ساعت پیش`;
+  if (hours < 24) return `${hours.toLocaleString("fa-IR-u-nu-latn")} ساعت پیش`;
   const days = Math.floor(hours / 24);
-  return `${days.toLocaleString("fa-IR")} روز پیش`;
+  return `${days.toLocaleString("fa-IR-u-nu-latn")} روز پیش`;
+}
+
+/** Convert digits for display only; persisted feed content is not changed. */
+export function latinNewsDigits(value: string) {
+  return value.replace(/[۰-۹٠-٩]/g, (digit) => {
+    const code = digit.charCodeAt(0);
+    return String(code >= 1776 ? code - 1776 : code - 1632);
+  });
 }
 
 export function formatNewsTitle(title: string, maxLength = 350) {
-  const characters = Array.from(title.trim());
+  const characters = Array.from(latinNewsDigits(title).trim());
   let visibleTitle = characters.slice(0, maxLength).join("");
   if (characters.length > maxLength) {
     let boundary = maxLength;
@@ -600,24 +608,36 @@ function truncateNewsText(value: string, maxLength: number) {
 
 export function formatNewsItem(
   story: NewsStory,
-  _index: number,
-  _total: number,
-  maxLength = 4096
+  index: number,
+  total: number,
+  maxLength = 4096,
+  showPosition = true
 ) {
   const published = story.publishedAt
     ? new Date(story.publishedAt).toLocaleString("fa-IR-u-nu-latn", {
         timeZone: "Asia/Tehran", dateStyle: "short", timeStyle: "short",
       })
     : "بدون زمان";
-  // Budget the actual unescaped text, including RTL isolates and separators.
+
+  // Recreate the original card layout while measuring Telegram's plain UTF-16
+  // budget before HTML escaping. Keep a margin for caller-added stale notices.
   const limit = Math.max(0, maxLength - 24);
-  const title = truncateNewsText(story.title, Math.min(280, Math.floor(limit / 2)));
-  const category = truncateNewsText(story.category, 80);
+  const title = truncateNewsText(latinNewsDigits(story.title), Math.min(350, Math.floor(limit / 2)));
+  const category = truncateNewsText(latinNewsDigits(story.category), 80);
   const header = `\u2067${title}\u2069`;
-  const footer = `🕒 ${published} (${formatNewsRelativeTime(story.publishedAt)})\n🏷 \u2067${category}\u2069`;
-  const available = Math.max(0, limit - header.length - footer.length - 4);
-  const description = truncateNewsText(story.description, Math.min(550, available));
-  return `<b>${escapeHtml(header)}</b>${description ? `\n\n<blockquote>${escapeHtml(description)}</blockquote>` : ""}\n\n${escapeHtml(footer)}`;
+  const categoryText = `\u2067${category}\u2069`;
+  const position = `${(index + 1).toLocaleString("fa-IR-u-nu-latn")} از ${total.toLocaleString("fa-IR-u-nu-latn")}`;
+  const plainWithPlaceholder = [header, "\n\nx", `🕒 ${published}`, `\n🏷 ${categoryText}`,
+    showPosition ? `\n\n${position}` : ""].filter(Boolean).join("\n");
+  const available = Math.max(0, limit - (plainWithPlaceholder.length - 1));
+  const description = truncateNewsText(latinNewsDigits(story.description), Math.min(550, available));
+  return [
+    `<b>${escapeHtml(header)}</b>`,
+    description ? `\n\n<b>${escapeHtml(description)}</b>` : "",
+    `<b>🕒 ${escapeHtml(published)}</b>`,
+    `\n🏷 ${escapeHtml(categoryText)}`,
+    showPosition ? `\n\n${position}` : "",
+  ].filter(Boolean).join("\n");
 }
 
 function escapeHtml(value: string) {
