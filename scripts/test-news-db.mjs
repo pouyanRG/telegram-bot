@@ -37,6 +37,11 @@ try {
   await n.archiveNewsStory(story);
   assert.equal((await n.searchNewsStories("خبر", [])).length, 1);
   assert.equal((await n.searchNewsStories("ناموجود", [])).length, 0);
+  await n.archiveNewsStory({ ...story, id: "abcdefabcdefabcd", title: "کشـور", description: "" });
+  assert.equal((await n.searchNewsStories("کشور", [])).length, 1, "SQL search removes tatweel like JS normalization");
+  await n.saveNewsUnreadSession(123, [story.id, "abcdefabcdefabcd"]);
+  assert.deepEqual(await n.getNewsUnreadSession(123), [story.id, "abcdefabcdefabcd"]);
+  assert.equal(await n.getNewsUnreadSession(999), null);
   await pg.exec("UPDATE cache SET updated_at = now() - interval '31 days' WHERE key LIKE 'news-story:%'");
   await n.cleanupNewsArchive();
   assert.equal((await n.getArchivedNewsStories([story.id], [])).length, 1, "favorite survives cleanup");

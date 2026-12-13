@@ -467,8 +467,10 @@ export const getNewsAlertsEnabled = async ()=> false;
 export const getNewsCategoryDraft = async ()=> null;
 export const getNewsFeed = async ()=> (globalThis.__newsFeed ?? { stories: [], categories: [], updatedAt: new Date().toISOString(), stale: false });
 export const getNewsSelection = async ()=> [];
-export const getNewsUserState = async ()=> ({ favoriteIds: [], readIds: [], deliveredIds: [] });
-export const markNewsRead = async ()=>{};
+export const getNewsUserState = async ()=> ({ favoriteIds: [], readIds: globalThis.__newsRead ?? [], deliveredIds: [] });
+export const saveNewsUnreadSession = async (_user, ids)=>{ globalThis.__unreadSession = ids; };
+export const getNewsUnreadSession = async ()=> globalThis.__unreadSession ?? null;
+export const markNewsRead = async (_user, id)=>{ (globalThis.__newsRead ??= []).push(id); };
 export const refreshNewsFeed = async ()=>{};
 export const setNewsAlertsEnabled = async ()=>{};
 export const setNewsSelection = async ()=>{};
@@ -1203,6 +1205,25 @@ await test("خبر: خانه، فهرست عددی، مرور دسته و باز
     assert.ok(calls.some((call) => call.method === "deleteMessage"));
     assert.ok(calls.some((call) => call.method === "sendMessage"));
   } finally { delete globalThis.__newsFeed; }
+});
+
+await test("خبر: پیمایش تازه‌ها بعد از خواندن خبر", async () => {
+  globalThis.__newsRead = [];
+  globalThis.__newsFeed = { updatedAt: new Date().toISOString(), stale: false, categories: [], stories: [
+    { id: "1111111111111111", title: "اول", categoryId: "123456abcdef", category: "ایران", description: "متن", publishedAt: null },
+    { id: "2222222222222222", title: "دوم", categoryId: "123456abcdef", category: "ایران", description: "متن", publishedAt: null },
+  ] };
+  try {
+    await run(cb(USER_ID, "news:list:unread:0"));
+    let result = sent(await run(cb(USER_ID, "news:open:unread:1111111111111111")));
+    assert.ok(JSON.stringify(kbOf(result.at(-1))).includes("news:open:unread:2222222222222222"));
+    result = sent(await run(cb(USER_ID, "news:open:unread:2222222222222222")));
+    assert.ok(JSON.stringify(kbOf(result.at(-1))).includes("news:open:unread:1111111111111111"));
+    result = sent(await run(cb(USER_ID, "news:open:unread:1111111111111111")));
+    assert.ok(JSON.stringify(kbOf(result.at(-1))).includes("news:open:unread:2222222222222222"));
+    result = sent(await run(cb(USER_ID, "news:list:unread:0")));
+    assert.match(textOf(result.at(-1)), /همهٔ خبرها رو خوندی/);
+  } finally { delete globalThis.__newsFeed; delete globalThis.__newsRead; delete globalThis.__unreadSession; }
 });
 
 await test("موتور موزیک: دو پیام متوالی (کاور با کپشن بولد، سپس صوت بدون کپشن با تگ و تامبنیل)", async () => {

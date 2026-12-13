@@ -48,7 +48,7 @@ export async function GET(request: Request) {
         }
         const wait = 60 - (Date.now() - lastSent);
         if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
-        const text = formatNewsItem(job.story, 0, 1, job.story.imageUrl ? 1024 : 4096);
+        const text = formatNewsItem(job.story, 0, 1, job.story.imageUrl ? 1024 : 4096, false);
         const options = { parse_mode: "HTML" as const, disable_notification: true,
           reply_markup: { inline_keyboard: [[{ text: "📰 خبرهای بیشتر", callback_data: "menu:news" }]] } };
         if (job.story.imageUrl) {

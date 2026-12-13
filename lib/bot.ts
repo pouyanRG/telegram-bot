@@ -10,6 +10,8 @@ import {
   getNewsFeed,
   getNewsSelection,
   getNewsUserState,
+  getNewsUnreadSession,
+  saveNewsUnreadSession,
   latinNewsDigits,
   markNewsRead,
   refreshNewsFeed,
@@ -219,7 +221,7 @@ function newsHomeText() {
   return [
     "📰 <b>خبرهای امروز</b>",
     "",
-    "روی عنوان هر خبر بزن تا کاملش رو بخونی.",
+    "شمارهٔ هر خبر رو بزن تا کاملش رو بخونی.",
     "تازه‌ها بر اساس دسته‌هایی میاد که انتخاب کرده‌ای.",
   ].join("\n");
 }
@@ -497,6 +499,7 @@ function newsListTitle(kind: NewsListKind) {
 
 async function showNewsList(ctx: Context, feed: NewsFeed, kind: NewsListKind, page = 0) {
   const stories = await getNewsListStories(ctx.from!.id, feed, kind);
+  if (kind === "unread") await saveNewsUnreadSession(ctx.from!.id, stories.map((story) => story.id));
   if (!stories.length) {
     await renderNewsScreen(
       ctx,
@@ -969,7 +972,7 @@ export function getBot() {
       const feed = await getNewsFeed();
       const [story] = await getArchivedNewsStories([ctx.match[1]], feed.stories);
       if (!story) return void await ctx.reply("این خبر دیگه در دسترس نیست.");
-      await ctx.reply(formatNewsItem(story, 0, 1), { ...HTML, reply_markup: new InlineKeyboard().text("🗑 بستن", "news:share:close") });
+      await ctx.reply(formatNewsItem(story, 0, 1, 4096, false), { ...HTML, reply_markup: new InlineKeyboard().text("🗑 بستن", "news:share:close") });
     } catch (error) { await reportNewsError(ctx, error); }
   });
 
@@ -1099,7 +1102,14 @@ export function getBot() {
     try {
       const feed = await getNewsFeed();
       const listKind = ctx.match[1] as NewsListKind;
-      const stories = await getNewsListStories(ctx.from.id, feed, listKind);
+      let stories = await getNewsListStories(ctx.from.id, feed, listKind);
+      if (listKind === "unread") {
+        const ids = await getNewsUnreadSession(ctx.from.id);
+        if (ids) {
+          const available = new Map(feed.stories.map((story) => [story.id, story]));
+          stories = ids.flatMap((id) => available.has(id) ? [available.get(id)!] : []);
+        }
+      }
       const index = stories.findIndex((story) => story.id === ctx.match[2]);
       if (index < 0) {
         await showNewsList(ctx, feed, listKind);
