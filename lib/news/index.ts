@@ -384,6 +384,20 @@ async function updateNewsUserState(userId: number, update: (state: NewsUserState
   });
 }
 
+// Keep the displayed unread list stable while its cards are marked as read.
+const UNREAD_SESSION_KEY = (userId: number) => `news-unread-session:iranintl:${userId}`;
+export async function saveNewsUnreadSession(userId: number, ids: string[]) {
+  const data = { ids: validIds(ids, 100) };
+  await getDb().insert(cache).values({ key: UNREAD_SESSION_KEY(userId), data })
+    .onConflictDoUpdate({ target: cache.key, set: { data, updatedAt: new Date() } });
+}
+
+export async function getNewsUnreadSession(userId: number): Promise<string[] | null> {
+  const [row] = await getDb().select().from(cache).where(eq(cache.key, UNREAD_SESSION_KEY(userId)));
+  const data = row?.data as { ids?: unknown } | undefined;
+  return Array.isArray(data?.ids) ? validIds(data.ids, 100) : null;
+}
+
 /** Preserve the story body independently of the rotating RSS feed. */
 export async function archiveNewsStory(story: NewsStory) {
   await getDb().insert(cache).values({ key: STORY_KEY(story.id), data: story })
@@ -417,7 +431,7 @@ export async function searchNewsStories(query: string, current: NewsStory[]) {
   if (!needle) return [];
   const cutoff = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
   // Filter in Postgres before limiting results, so recent non-matches do not hide matches.
-  const normalized = sql`regexp_replace(regexp_replace(translate(lower(coalesce(${cache.data}->>'title', '') || ' ' || coalesce(${cache.data}->>'description', '')), 'يىكـ‌', 'ییک  '), '[ً-ٰٟ]', '', 'g'), '[[:space:]]+', ' ', 'g')`;
+  const normalized = sql`regexp_replace(regexp_replace(translate(replace(lower(coalesce(${cache.data}->>'title', '') || ' ' || coalesce(${cache.data}->>'description', '')), 'ـ', ''), 'يىك‌', 'ییک '), '[ً-ٰٟ]', '', 'g'), '[[:space:]]+', ' ', 'g')`;
   const rows = await getDb().select().from(cache)
     .where(and(like(cache.key, "news-story:iranintl:%"), gte(cache.updatedAt, cutoff), sql`position(${needle} in ${normalized}) > 0`))
     .orderBy(desc(cache.updatedAt)).limit(1000);
@@ -638,7 +652,7 @@ export function formatNewsItem(
   const description = truncateNewsText(latinNewsDigits(story.description), Math.min(550, available, previousDescriptionLimit));
   return [
     `<b>${escapeHtml(header)}</b>`,
-    description ? `\n\n<b>${escapeHtml(description)}</b>` : "",
+    description ? `\n\n<blockquote><b>${escapeHtml(description)}</b></blockquote>` : "",
     `<b>🕒 ${escapeHtml(published)}</b>`,
     `\n🏷 ${escapeHtml(categoryText)}`,
     showPosition ? `\n\n${position}` : "",

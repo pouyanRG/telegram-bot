@@ -45,9 +45,11 @@ try {
   assert.equal(remapped.feed.stories[0].categoryId, old.categories[0].id);
   assert.equal(remapped.feed.categories.length, 1);
   const simple = { ...feed.stories[0], title: "تیتر", description: "پاراگراف اول\n\nپاراگراف دوم", category: "ایران", publishedAt: null };
-  assert.equal(formatNewsItem(simple, 2, 20), "<b>\u2067تیتر\u2069</b>\n\n\n<b>پاراگراف اول\n\nپاراگراف دوم</b>\n<b>🕒 بدون زمان</b>\n\n🏷 \u2067ایران\u2069\n\n\n3 از 20");
+  assert.equal(formatNewsItem(simple, 2, 20), "<b>\u2067تیتر\u2069</b>\n\n\n<blockquote><b>پاراگراف اول\n\nپاراگراف دوم</b></blockquote>\n<b>🕒 بدون زمان</b>\n\n🏷 \u2067ایران\u2069\n\n\n3 از 20");
   assert.ok(!formatNewsItem(simple, 0, 1, 4096, false).includes("1 از 1"));
-  assert.ok(!formatNewsItem(simple, 0, 1).includes("<blockquote>"));
+  assert.ok(formatNewsItem(simple, 0, 1).includes("<blockquote><b>پاراگراف اول\n\nپاراگراف دوم</b></blockquote>"));
+  assert.ok(!formatNewsItem({ ...simple, description: "" }, 0, 1).includes("<blockquote>"));
+  assert.ok(formatNewsItem({ ...simple, description: "الف < ب & ج" }, 0, 1).includes("<blockquote><b>الف &lt; ب &amp; ج</b></blockquote>"));
   const withDigits = { ...simple, title: "خبر ۱۲", description: "سال ۱۴۰۵ و عدد ٣", category: "جهان ۲" };
   const rendered = formatNewsItem(withDigits, 0, 1);
   assert.ok(rendered.includes("خبر 12"));
