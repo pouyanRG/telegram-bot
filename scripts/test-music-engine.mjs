@@ -2044,7 +2044,7 @@ await test("کش: ذخیرهٔ releaseDate و coverFileId در Redis و کنار
   m.setDbForTests(null);
 });
 
-// ---------- رگرسیون P0/P1/P2: ماتریس شکست بخش E گزارش MUSIC-AI-REPORT ----------
+// ---------- رگرسیون P0/P1/P2: ماتریس شکست بخش E ----------
 
 await test("classifyUserInput: ماتریس تشخیص شعر/خواننده+آهنگ روی متن خام", async () => {
   // چندخطی واقعی با ≥۳ کلمه = شعر (حتی با کمتر از ۶ کلمه)
