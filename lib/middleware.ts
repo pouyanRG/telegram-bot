@@ -273,6 +273,7 @@ async function updateFeature(ctx: Context): Promise<ManagedFeature | null> {
     }
     if (!text.startsWith("/") && ctx.from) {
       const ctxMode = await loadCtxMode(ctx);
+      if (ctxMode === "news_search") return "news";
       if (ctxMode === "music") return "music";
       if (ctxMode === "downloader") return "downloader";
     }

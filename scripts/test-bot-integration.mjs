@@ -57,7 +57,7 @@ const server = createServer((req, res) => {
       );
       return;
     }
-    const ALLOWED_HTML_TAGS = new Set(["b", "strong", "i", "em", "u", "ins", "s", "strike", "del", "code", "pre", "a", "tg-spoiler"]);
+    const ALLOWED_HTML_TAGS = new Set(["b", "strong", "i", "em", "u", "ins", "s", "strike", "del", "code", "pre", "a", "tg-spoiler", "blockquote"]);
     const validateTelegramHtml = (text) => {
       if (typeof text !== "string") return null;
       const stack = [];
@@ -453,19 +453,26 @@ export async function setAdminRateLimit() {}`,
 const m = () => (globalThis.__modes ??= new Map());
 export async function voiceGuide(ctx){ await ctx.reply("🎙 ویس بفرست تا متنش را بدهم."); }
 export async function handleVoice(ctx){ await ctx.reply("voice-handled"); }`,
-  "lib/news": `export const beginNewsCategoryDraft = async ()=>{};
+  "lib/news": `export const archiveNewsStory = async ()=>{};
+export const changeNewsSelection = async ()=>{};
+export const clearNewsReads = async ()=>{};
+export const getArchivedNewsStories = async ()=> [];
+export const searchNewsStories = async ()=> [];
+export const beginNewsCategoryDraft = async ()=>{};
 export const formatNewsItem = ()=> "";
-export const formatNewsTitle = (s)=> (s && s.title) || "";
+export const formatNewsRelativeTime = ()=> "همین حالا";
+export const formatNewsTitle = (s)=> s || "";
 export const getNewsAlertsEnabled = async ()=> false;
 export const getNewsCategoryDraft = async ()=> null;
-export const getNewsFeed = async ()=> ({ stories: [] });
+export const getNewsFeed = async ()=> (globalThis.__newsFeed ?? { stories: [], categories: [], updatedAt: new Date().toISOString(), stale: false });
 export const getNewsSelection = async ()=> [];
-export const getNewsUserState = async ()=> null;
+export const getNewsUserState = async ()=> ({ favoriteIds: [], readIds: [], deliveredIds: [] });
 export const markNewsRead = async ()=>{};
 export const refreshNewsFeed = async ()=>{};
 export const setNewsAlertsEnabled = async ()=>{};
 export const setNewsSelection = async ()=>{};
 export const toggleNewsFavorite = async ()=>{};
+export const toggleNewsAlerts = async ()=>({ enabled: false, noSelection: false });
 export const toggleNewsCategoryDraft = async ()=>{};`,
   "lib/prices": `export const getPrices = async ()=>({ data: { coins: [] }, updatedAt: new Date() });
 export const formatPrices = ()=> "PRICES";
@@ -499,8 +506,8 @@ export const collectHealthChecks = async ()=>({ checks: [], runtime: { uptimeSec
 
 const TABLE_NAMES = [
   "users","admins","cache","processed_updates","bans","quotas","feedback","operational_errors",
-  "admin_audit_logs","voice_jobs","media_jobs","news_items","news_reads","news_favorites","news_user_settings",
-  "news_category_draft","news_selection","price_alerts","watchlist","processedUpdates","music_cache",
+  "admin_audit_logs","voice_jobs","media_jobs","news_delivery_queue",
+  "price_alerts","watchlist","processedUpdates","music_cache",
 ];
 
 const postgresStub = `
@@ -1169,6 +1176,27 @@ await test("setMyCommands فقط دو دستور را ثبت می‌کند", asy
   const script = await readFile(join(root, "scripts/set-commands.mjs"), "utf8");
   const cmds = [...script.matchAll(/command:\s*"([^"]+)"/g)].map((m) => m[1]);
   assert.deepEqual(cmds.sort(), ["help", "start"]);
+});
+
+await test("خبر: خانه، فهرست عددی، مرور دسته و بازگشت از عکس", async () => {
+  globalThis.__newsFeed = { updatedAt: new Date().toISOString(), stale: false,
+    categories: [{ id: "123456abcdef", label: "ایران", count: 1 }],
+    stories: [{ id: "1234567890abcdef", title: "تیتر تست", categoryId: "123456abcdef", category: "ایران", description: "خلاصه", publishedAt: null }] };
+  try {
+    let result = sent(await run(cb(USER_ID, "menu:news")));
+    assert.ok(JSON.stringify(kbOf(result.at(-1))).includes("news:browse"));
+    result = sent(await run(cb(USER_ID, "news:list:unread:0")));
+    assert.match(textOf(result.at(-1)), /تیتر تست/);
+    assert.ok(JSON.stringify(kbOf(result.at(-1))).includes("news:open:unread:1234567890abcdef"));
+    result = sent(await run(cb(USER_ID, "news:browse")));
+    assert.ok(JSON.stringify(kbOf(result.at(-1))).includes("news:list:cat-123456abcdef:0"));
+    const update = cb(USER_ID, "news:list:all:0");
+    delete update.callback_query.message.text;
+    update.callback_query.message.photo = [{ file_id: "photo", file_unique_id: "p", width: 10, height: 10 }];
+    const calls = await run(update);
+    assert.ok(calls.some((call) => call.method === "deleteMessage"));
+    assert.ok(calls.some((call) => call.method === "sendMessage"));
+  } finally { delete globalThis.__newsFeed; }
 });
 
 await test("موتور موزیک: دو پیام متوالی (کاور با کپشن بولد، سپس صوت بدون کپشن با تگ و تامبنیل)", async () => {

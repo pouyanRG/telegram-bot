@@ -241,3 +241,21 @@ export type DownloadedCacheItemRow = {
   width?: number;
   height?: number;
 };
+
+// Durable, per-recipient queue for individual news alerts.
+export const newsDeliveryQueue = pgTable("news_delivery_queue", {
+  userId: bigint("user_id", { mode: "number" }).notNull(),
+  storyId: text("story_id").notNull(),
+  story: jsonb("story").notNull(),
+  status: text("status").notNull().default("pending"),
+  attempts: integer("attempts").notNull().default(0),
+  availableAt: ts("available_at").notNull().defaultNow(),
+  leaseUntil: ts("lease_until"),
+  leaseToken: text("lease_token"),
+  createdAt: ts("created_at").notNull().defaultNow(),
+  finishedAt: ts("finished_at"),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.userId, t.storyId] }),
+  pending: index("news_delivery_pending_idx").on(t.status, t.availableAt, t.createdAt),
+  lease: index("news_delivery_lease_idx").on(t.leaseUntil).where(sql`${t.status} = 'sending'`),
+}));
