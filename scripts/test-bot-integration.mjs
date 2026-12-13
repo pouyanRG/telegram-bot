@@ -1185,7 +1185,11 @@ await test("خبر: خانه، فهرست عددی، مرور دسته و باز
     stories: [{ id: "1234567890abcdef", title: "تیتر تست", categoryId: "123456abcdef", category: "ایران", description: "خلاصه", publishedAt: null }] };
   try {
     let result = sent(await run(cb(USER_ID, "menu:news")));
-    assert.ok(JSON.stringify(kbOf(result.at(-1))).includes("news:browse"));
+    const home = kbOf(result.at(-1)).inline_keyboard;
+    assert.deepEqual(home[0].map((button) => button.text), ["🗞 همهٔ خبرها", "🆕 تازه‌ها"]);
+    assert.deepEqual(home[1].map((button) => button.text), ["⭐ ذخیره‌ها", "📚 خونده‌شده‌ها"]);
+    assert.equal(home[2][0].text, "🔄 بیار دوباره");
+    assert.ok(JSON.stringify(home).includes("news:browse"));
     result = sent(await run(cb(USER_ID, "news:list:unread:0")));
     assert.match(textOf(result.at(-1)), /تیتر تست/);
     assert.ok(JSON.stringify(kbOf(result.at(-1))).includes("news:open:unread:1234567890abcdef"));
