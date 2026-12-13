@@ -16,7 +16,7 @@
     "test:voice": "node scripts/test-voice.mjs && node scripts/test-voice-pipeline.mjs",
     "test:media": "node scripts/test-media-convert.mjs",
     "bench:media": "node scripts/bench-media.mjs",
-    "test:news": "node scripts/test-news-engine.mjs"
+    "test:news": "node scripts/test-news-engine.mjs && node scripts/test-news-db.mjs"
   },
   "dependencies": {
     "@upstash/ratelimit": "^2.2.0",
@@ -35,6 +35,7 @@
     "youtube-sr": "^4.3.12"
   },
   "devDependencies": {
+    "@electric-sql/pglite": "^0.6.3",
     "@types/node": "^22.0.0",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",

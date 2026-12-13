@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { XMLParser } from "fast-xml-parser";
 import { decodeHTML } from "entities";
-import { eq, like, inArray, gte, and, desc } from "drizzle-orm";
+import { eq, like, inArray, gte, and, desc, sql } from "drizzle-orm";
 import { UserError } from "../errors";
 import { getDb } from "../db";
 import { cache } from "../schema";
@@ -10,8 +10,8 @@ const FEED_URL = "https://www.iranintl.com/feed";
 const FEED_CACHE_KEY = "news:rss:iranintl:v1";
 const PREFERENCES_KEY = (userId: number) => `news-pref:iranintl:${userId}`;
 const USER_STATE_KEY = (userId: number) => `news-state:iranintl:${userId}`;
+const CATEGORY_REGISTRY_KEY = "news:categories:iranintl:v1";
 const STORY_KEY = (id: string) => `news-story:iranintl:${id}`;
-const ALERT_CURSOR_KEY = "news:alerts:cursor:v1";
 const FEED_TTL_MS = 12 * 60_000;
 const MAX_STORIES = 100;
 const DEFAULT_CATEGORY = "بدون دسته‌بندی"; // داده: در شناسهٔ هش‌شده و پیکربندی‌های ذخیره‌شده استفاده می‌شود
@@ -133,8 +133,15 @@ export function parseRssFeed(xml: string): CachedFeed {
     if (!title || !url) continue;
 
     const guid = text(item.guid);
-    if (seen.has(url) || (guid && seen.has(guid))) continue;
-    seen.add(url);
+    // Normalize only the duplicate-detection key; preserve legacy story IDs.
+    const canonical = new URL(url);
+    for (const key of [...canonical.searchParams.keys()]) {
+      if (/^utm_/i.test(key) || /^(fbclid|gclid|ref)$/i.test(key)) canonical.searchParams.delete(key);
+    }
+    if (canonical.pathname.length > 1) canonical.pathname = canonical.pathname.replace(/\/+$/, "");
+    const duplicateKey = canonical.href;
+    if (seen.has(duplicateKey) || (guid && seen.has(guid))) continue;
+    seen.add(duplicateKey);
     if (guid) seen.add(guid);
     const identity = guid || url;
 
@@ -175,6 +182,80 @@ export function parseRssFeed(xml: string): CachedFeed {
     stories: limitedStories,
     categories: [...categoryCounts.values()].sort((a, b) => a.label.localeCompare(b.label, "fa")),
   };
+}
+
+export function normalizeNewsCategory(value: string) {
+  return normalizeNewsSearch(value).replace(/[۰-۹]/g, (n) => String(n.charCodeAt(0) - 1776))
+    .replace(/[٠-٩]/g, (n) => String(n.charCodeAt(0) - 1632));
+}
+
+export type CategoryRegistry = { entries: Record<string, { id: string; label: string; aliases: string[] }> };
+/** Preserve the first observed ID for equivalent Persian spellings and remember old IDs. */
+export function mergeNewsCategories(registry: CategoryRegistry, cached: NewsCategory[], fresh: CachedFeed, aliases: Record<string, string> = {}) {
+  const entries: CategoryRegistry["entries"] = Object.assign(Object.create(null), registry.entries ?? {});
+  const idMap = new Map<string, string>();
+  for (const category of [...cached, ...fresh.categories]) {
+    const normalized = normalizeNewsCategory(category.label);
+    const target = aliases[normalized];
+    const oldEntry = entries[normalized];
+    const entry = (target ? entries[target] : undefined) ?? oldEntry ?? { id: category.id, label: category.label, aliases: [] };
+    // A mapping may be configured after the new spelling has already appeared.
+    if (oldEntry && oldEntry.id !== entry.id) {
+      for (const oldId of [oldEntry.id, ...oldEntry.aliases]) {
+        if (oldId !== entry.id && !entry.aliases.includes(oldId)) entry.aliases.push(oldId);
+      }
+      for (const [name, existing] of Object.entries(entries)) {
+        if (existing.id === oldEntry.id) entries[name] = entry;
+      }
+    }
+    entries[normalized] = entry;
+    if (category.id !== entry.id && !entry.aliases.includes(category.id)) entry.aliases.push(category.id);
+    entry.label = category.label;
+    idMap.set(category.id, entry.id);
+  }
+  const counts = new Map<string, number>();
+  const stories = fresh.stories.map((story) => {
+    const ids = [...new Set((story.categoryIds ?? [story.categoryId]).map((id) => idMap.get(id) ?? id))];
+    for (const id of ids) counts.set(id, (counts.get(id) ?? 0) + 1);
+    return { ...story, categoryId: ids[0], categoryIds: ids };
+  });
+  const categories = [...new Map(Object.values(entries).map((entry) => [entry.id, entry])).values()].map((entry) => ({ id: entry.id, label: entry.label, count: counts.get(entry.id) ?? 0 }))
+    .sort((a, b) => a.label.localeCompare(b.label, "fa"));
+  return { registry: { entries }, feed: { stories, categories } };
+}
+
+async function registerNewsCategories(cached: CachedFeed | null, fresh: CachedFeed) {
+  return getDb().transaction(async (tx) => {
+    await tx.insert(cache).values({ key: CATEGORY_REGISTRY_KEY, data: { entries: {} } }).onConflictDoNothing();
+    const [row] = await tx.select().from(cache).where(eq(cache.key, CATEGORY_REGISTRY_KEY)).for("update");
+    const data = row?.data as CategoryRegistry | undefined;
+    let rawAliases: unknown = {};
+    try { rawAliases = JSON.parse(process.env.NEWS_CATEGORY_ALIASES ?? "{}"); } catch { console.warn("Invalid NEWS_CATEGORY_ALIASES"); }
+    const aliases: Record<string, string> = Object.create(null);
+    if (rawAliases && typeof rawAliases === "object" && !Array.isArray(rawAliases)) {
+      for (const [label, target] of Object.entries(rawAliases)) {
+        if (typeof target === "string") aliases[normalizeNewsCategory(label)] = normalizeNewsCategory(target);
+      }
+    }
+    const merged = mergeNewsCategories(data?.entries ? data : { entries: {} }, cached?.categories ?? [], fresh, aliases);
+    await tx.update(cache).set({ data: merged.registry, updatedAt: new Date() }).where(eq(cache.key, CATEGORY_REGISTRY_KEY));
+    return merged.feed;
+  });
+}
+
+async function categoryAliases() {
+  const [row] = await getDb().select().from(cache).where(eq(cache.key, CATEGORY_REGISTRY_KEY));
+  const data = row?.data as CategoryRegistry | undefined;
+  const aliases = new Map<string, string>();
+  for (const entry of Object.values(data?.entries ?? {})) {
+    if (entry && typeof entry.id === "string" && Array.isArray(entry.aliases)) {
+      for (const alias of entry.aliases) aliases.set(alias, entry.id);
+    }
+  }
+  return aliases;
+}
+function resolveCategoryIds(value: unknown, aliases: Map<string, string>) {
+  return [...new Set(validCategoryIds(value).map((id) => aliases.get(id) ?? id))];
 }
 
 function isCachedFeed(value: unknown): value is CachedFeed {
@@ -231,6 +312,7 @@ async function loadNewsFeed(forceRefresh = false, minRefreshInterval = 0): Promi
     throw new UserError("😕 خبرها الان نمی‌رسن.\nچند لحظه دیگه دوباره امتحان کن.");
   }
 
+  fresh = await registerNewsCategories(cached, fresh);
   const now = new Date();
   // A single bulk insert preserves available stories for search and for older
   // bookmarks; legacy IDs without a remaining story body cannot be recovered.
@@ -268,19 +350,6 @@ export async function refreshNewsFeed(manual = false) {
   return request;
 }
 
-export async function getNewsAlertCursor(): Promise<string[] | null> {
-  const [row] = await getDb().select().from(cache).where(eq(cache.key, ALERT_CURSOR_KEY));
-  const ids = (row?.data as { ids?: unknown } | undefined)?.ids;
-  return Array.isArray(ids) ? ids.filter((id): id is string => typeof id === "string") : null;
-}
-
-export async function setNewsAlertCursor(ids: string[]) {
-  const data = { ids: [...new Set(ids)].slice(0, MAX_STORIES) };
-  await getDb()
-    .insert(cache)
-    .values({ key: ALERT_CURSOR_KEY, data })
-    .onConflictDoUpdate({ target: cache.key, set: { data, updatedAt: new Date() } });
-}
 
 function validIds(value: unknown, limit: number) {
   if (!Array.isArray(value)) return [];
@@ -292,7 +361,7 @@ export async function getNewsUserState(userId: number): Promise<NewsUserState> {
   const [row] = await getDb().select().from(cache).where(eq(cache.key, USER_STATE_KEY(userId)));
   const data = row?.data as Partial<NewsUserState> | undefined;
   return {
-    favoriteIds: validIds(data?.favoriteIds, 100),
+    favoriteIds: validIds(data?.favoriteIds, Number.MAX_SAFE_INTEGER),
     readIds: validIds(data?.readIds, 300),
     deliveredIds: validIds(data?.deliveredIds, 500),
   };
@@ -306,7 +375,7 @@ async function updateNewsUserState(userId: number, update: (state: NewsUserState
     const [row] = await tx.select().from(cache).where(eq(cache.key, key)).for("update");
     const old = row?.data as Partial<NewsUserState> | undefined;
     const data = update({
-      favoriteIds: validIds(old?.favoriteIds, 100),
+      favoriteIds: validIds(old?.favoriteIds, Number.MAX_SAFE_INTEGER),
       readIds: validIds(old?.readIds, 300),
       deliveredIds: validIds(old?.deliveredIds, 500),
     });
@@ -322,15 +391,17 @@ export async function archiveNewsStory(story: NewsStory) {
 }
 
 export async function getArchivedNewsStories(ids: string[], current: NewsStory[]) {
-  const wanted = validIds(ids, 300);
+  const wanted = validIds(ids, Number.MAX_SAFE_INTEGER);
   if (!wanted.length) return [];
   const byId = new Map(current.map((story) => [story.id, story]));
   const missing = wanted.filter((id) => !byId.has(id));
   if (missing.length) {
-    const rows = await getDb().select().from(cache).where(inArray(cache.key, missing.map(STORY_KEY)));
+    for (let i = 0; i < missing.length; i += 500) {
+    const rows = await getDb().select().from(cache).where(inArray(cache.key, missing.slice(i, i + 500).map(STORY_KEY)));
     for (const row of rows) {
       const story = row.data as NewsStory;
       if (story && STORY_KEY(story.id) === row.key && typeof story.title === "string") byId.set(story.id, story);
+    }
     }
   }
   return wanted.slice().reverse().flatMap((id) => byId.has(id) ? [byId.get(id)!] : []);
@@ -345,9 +416,11 @@ export async function searchNewsStories(query: string, current: NewsStory[]) {
   const needle = normalizeNewsSearch(query).slice(0, 100);
   if (!needle) return [];
   const cutoff = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
+  // Filter in Postgres before limiting results, so recent non-matches do not hide matches.
+  const normalized = sql`regexp_replace(regexp_replace(translate(lower(coalesce(${cache.data}->>'title', '') || ' ' || coalesce(${cache.data}->>'description', '')), 'يىكـ‌', 'ییک  '), '[ً-ٰٟ]', '', 'g'), '[[:space:]]+', ' ', 'g')`;
   const rows = await getDb().select().from(cache)
-    .where(and(like(cache.key, "news-story:iranintl:%"), gte(cache.updatedAt, cutoff)))
-    .orderBy(desc(cache.updatedAt)).limit(5000);
+    .where(and(like(cache.key, "news-story:iranintl:%"), gte(cache.updatedAt, cutoff), sql`position(${needle} in ${normalized}) > 0`))
+    .orderBy(desc(cache.updatedAt)).limit(1000);
   const stories = new Map<string, NewsStory>();
   for (const story of [...current, ...rows.map((row) => row.data as NewsStory)]) {
     if (story && typeof story.id === "string" && typeof story.title === "string" && typeof story.description === "string") {
@@ -358,11 +431,31 @@ export async function searchNewsStories(query: string, current: NewsStory[]) {
     .sort((a, b) => (b.publishedAt ?? "").localeCompare(a.publishedAt ?? ""));
 }
 
+/** Delete old cached articles only when no legacy or current favorite references them. */
+export async function cleanupNewsArchive() {
+  await getDb().execute(sql`
+    DELETE FROM cache AS story WHERE story.key IN (
+      SELECT s.key FROM cache s
+      WHERE s.key LIKE 'news-story:iranintl:%' AND s.updated_at < now() - interval '30 days'
+        AND NOT EXISTS (
+          SELECT 1 FROM cache state
+          WHERE state.key LIKE 'news-state:iranintl:%'
+            AND (state.data->'favoriteIds') ? substring(s.key from 21)
+        )
+      LIMIT 500
+    )
+  `);
+}
+
 export async function markNewsRead(userId: number, storyId: string) {
   await updateNewsUserState(userId, (state) => ({
     ...state,
     readIds: validIds([...state.readIds, storyId], 300),
   }));
+}
+
+export async function clearNewsReads(userId: number) {
+  await updateNewsUserState(userId, (state) => ({ ...state, readIds: [] }));
 }
 
 export async function toggleNewsFavorite(userId: number, storyId: string) {
@@ -372,26 +465,20 @@ export async function toggleNewsFavorite(userId: number, storyId: string) {
     if (favorites.has(storyId)) favorites.delete(storyId);
     else favorites.add(storyId);
     favorited = favorites.has(storyId);
-    return { ...state, favoriteIds: validIds([...favorites], 100) };
+    return { ...state, favoriteIds: validIds([...favorites], Number.MAX_SAFE_INTEGER) };
   });
   return favorited;
 }
 
-export async function markNewsDelivered(userId: number, storyId: string) {
-  await updateNewsUserState(userId, (state) => ({
-    ...state,
-    deliveredIds: validIds([...state.deliveredIds, storyId], 500),
-  }));
-}
 
 export async function getNewsAlertSubscribers() {
-  const rows = await getDb().select().from(cache).where(like(cache.key, "news-pref:iranintl:%"));
+  const [rows, aliases] = await Promise.all([getDb().select().from(cache).where(like(cache.key, "news-pref:iranintl:%")), categoryAliases()]);
   return rows.flatMap((row) => {
     const match = /^news-pref:iranintl:(\d+)$/.exec(row.key);
-    const data = row.data as { selected?: unknown; alertsEnabled?: unknown };
+    const data = (row.data && typeof row.data === "object" ? row.data : {}) as { selected?: unknown; alertsEnabled?: unknown };
     const userId = match ? Number(match[1]) : NaN;
     if (!Number.isSafeInteger(userId) || userId <= 0 || data.alertsEnabled !== true) return [];
-    const selected = validCategoryIds(data.selected);
+    const selected = resolveCategoryIds(data.selected, aliases);
     return selected.length ? [{ userId, selected }] : [];
   });
 }
@@ -403,10 +490,10 @@ function validCategoryIds(value: unknown) {
 
 async function getPreferences(userId: number) {
   const [row] = await getDb().select().from(cache).where(eq(cache.key, PREFERENCES_KEY(userId)));
-  return (row?.data as { selected?: unknown; draftSelected?: unknown; alertsEnabled?: unknown } | undefined) ?? {};
+  return (row?.data as { selected?: unknown; alertsEnabled?: unknown } | undefined) ?? {};
 }
 
-type NewsPreferences = { selected?: unknown; draftSelected?: unknown; alertsEnabled?: unknown };
+type NewsPreferences = { selected?: unknown; alertsEnabled?: unknown };
 async function updatePreferences(userId: number, update: (old: NewsPreferences) => NewsPreferences) {
   return getDb().transaction(async (tx) => {
     const key = PREFERENCES_KEY(userId);
@@ -419,9 +506,10 @@ async function updatePreferences(userId: number, update: (old: NewsPreferences) 
 }
 
 export async function changeNewsSelection(userId: number, action: "toggle" | "all" | "none", ids: string[]) {
-  const safeIds = validCategoryIds(ids);
+  const aliases = await categoryAliases();
+  const safeIds = resolveCategoryIds(ids, aliases);
   return updatePreferences(userId, (old) => {
-    const selected = new Set(validCategoryIds(old.selected));
+    const selected = new Set(resolveCategoryIds(old.selected, aliases));
     if (action === "toggle" && safeIds[0]) {
       if (selected.has(safeIds[0])) selected.delete(safeIds[0]); else selected.add(safeIds[0]);
     } else if (action === "all") {
@@ -432,44 +520,30 @@ export async function changeNewsSelection(userId: number, action: "toggle" | "al
 }
 
 export async function getNewsSelection(userId: number, _categories?: NewsCategory[]) {
-  return validCategoryIds((await getPreferences(userId)).selected);
+  const [preferences, aliases] = await Promise.all([getPreferences(userId), categoryAliases()]);
+  return resolveCategoryIds(preferences.selected, aliases);
 }
 
-export async function setNewsSelection(userId: number, selected: string[], _categories?: NewsCategory[]) {
-  const previous = await getPreferences(userId);
-  const nextSelection = validCategoryIds(selected);
-  const data = {
-    selected: nextSelection,
-    alertsEnabled: nextSelection.length > 0 && previous.alertsEnabled === true,
-  };
-  await getDb()
-    .insert(cache)
-    .values({ key: PREFERENCES_KEY(userId), data })
-    .onConflictDoUpdate({ target: cache.key, set: { data, updatedAt: new Date() } });
-}
 
-export async function beginNewsCategoryDraft(userId: number, categories: NewsCategory[]) {
-  const selected = await getNewsSelection(userId, categories);
-  const previous = await getPreferences(userId);
-  const data = {
-    selected: validCategoryIds(previous.selected),
-    draftSelected: selected,
-    alertsEnabled: previous.alertsEnabled === true,
-  };
-  await getDb()
-    .insert(cache)
-    .values({ key: PREFERENCES_KEY(userId), data })
-    .onConflictDoUpdate({ target: cache.key, set: { data, updatedAt: new Date() } });
-}
-
-export async function getNewsCategoryDraft(userId: number, _categories?: NewsCategory[]) {
-  const preferences = await getPreferences(userId);
-  const draft = Array.isArray(preferences.draftSelected) ? preferences.draftSelected : preferences.selected;
-  return validCategoryIds(draft);
+export async function getNewsAlertPreference(userId: number) {
+  const [pref, aliases] = await Promise.all([getPreferences(userId), categoryAliases()]);
+  return { selected: resolveCategoryIds(pref.selected, aliases), enabled: pref.alertsEnabled === true, aliases };
 }
 
 export async function getNewsAlertsEnabled(userId: number) {
   return (await getPreferences(userId)).alertsEnabled === true;
+}
+
+export async function toggleNewsAlerts(userId: number) {
+  let enabled = false;
+  let noSelection = false;
+  await updatePreferences(userId, (old) => {
+    const selected = validCategoryIds(old.selected);
+    enabled = old.alertsEnabled !== true;
+    if (enabled && !selected.length) { enabled = false; noSelection = true; }
+    return { ...old, selected, alertsEnabled: enabled };
+  });
+  return { enabled, noSelection };
 }
 
 export async function setNewsAlertsEnabled(userId: number, enabled: boolean) {
@@ -478,29 +552,18 @@ export async function setNewsAlertsEnabled(userId: number, enabled: boolean) {
   }));
 }
 
-export async function toggleNewsCategoryDraft(
-  userId: number,
-  categoryId: string,
-  categories: NewsCategory[]
-) {
-  if (!categories.some((category) => category.id === categoryId)) {
-    throw new UserError("🏷 این دسته دیگه تو فید نیست. فهرست رو دوباره باز کن.");
-  }
-  const selected = await getNewsCategoryDraft(userId, categories);
-  const next = new Set(selected);
-  if (next.has(categoryId)) next.delete(categoryId);
-  else next.add(categoryId);
-  const previous = await getPreferences(userId);
-  const data = {
-    selected: validCategoryIds(previous.selected),
-    draftSelected: [...next],
-    alertsEnabled: previous.alertsEnabled === true,
-  };
-  await getDb()
-    .insert(cache)
-    .values({ key: PREFERENCES_KEY(userId), data })
-    .onConflictDoUpdate({ target: cache.key, set: { data, updatedAt: new Date() } });
-  return [...next];
+
+export function formatNewsRelativeTime(publishedAt: string | null, now = Date.now()) {
+  if (!publishedAt) return "بدون زمان";
+  const timestamp = Date.parse(publishedAt);
+  if (!Number.isFinite(timestamp)) return "بدون زمان";
+  const minutes = Math.max(0, Math.floor((now - timestamp) / 60_000));
+  if (minutes < 1) return "همین حالا";
+  if (minutes < 60) return `${minutes.toLocaleString("fa-IR")} دقیقه پیش`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours.toLocaleString("fa-IR")} ساعت پیش`;
+  const days = Math.floor(hours / 24);
+  return `${days.toLocaleString("fa-IR")} روز پیش`;
 }
 
 export function formatNewsTitle(title: string, maxLength = 350) {
@@ -551,10 +614,10 @@ export function formatNewsItem(
   const title = truncateNewsText(story.title, Math.min(280, Math.floor(limit / 2)));
   const category = truncateNewsText(story.category, 80);
   const header = `\u2067${title}\u2069`;
-  const footer = `🕒 ${published}\n🏷 \u2067${category}\u2069`;
+  const footer = `🕒 ${published} (${formatNewsRelativeTime(story.publishedAt)})\n🏷 \u2067${category}\u2069`;
   const available = Math.max(0, limit - header.length - footer.length - 4);
   const description = truncateNewsText(story.description, Math.min(550, available));
-  return `<b>${escapeHtml(header)}</b>${description ? `\n\n${escapeHtml(description)}` : ""}\n\n${escapeHtml(footer)}`;
+  return `<b>${escapeHtml(header)}</b>${description ? `\n\n<blockquote>${escapeHtml(description)}</blockquote>` : ""}\n\n${escapeHtml(footer)}`;
 }
 
 function escapeHtml(value: string) {
