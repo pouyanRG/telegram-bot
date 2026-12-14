@@ -1583,6 +1583,79 @@ async function fetchJsonConverterMp3(canonicalYtUrl: string): Promise<SourcedMp3
   return null;
 }
 
+/** Direct progressive MP4 YouTube rendition (video + audio in one stream), when available. */
+export async function fetchYoutubeProgressiveVideoUrl(videoId: string): Promise<string | null> {
+  if (!/^[A-Za-z0-9_-]{11}$/.test(videoId)) return null;
+  const doFetch = getFetch();
+  const clients = [
+    {
+      clientName: "ANDROID_VR",
+      clientVersion: "1.60.19",
+      deviceMake: "Oculus",
+      deviceModel: "Quest 3",
+      androidSdkVersion: 32,
+      ua: "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+    },
+    {
+      clientName: "IOS",
+      clientVersion: "19.45.4",
+      deviceMake: "Apple",
+      deviceModel: "iPhone16,2",
+      ua: "com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iPhone OS 18_1_0 like Mac OS X;)",
+    },
+  ];
+
+  for (const client of clients) {
+    try {
+      const res = await doFetch("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "User-Agent": client.ua,
+          Origin: "https://www.youtube.com",
+        },
+        body: JSON.stringify({
+          videoId,
+          contentCheckOk: true,
+          racyCheckOk: true,
+          context: { client: {
+            clientName: client.clientName,
+            clientVersion: client.clientVersion,
+            deviceMake: client.deviceMake,
+            deviceModel: client.deviceModel,
+            ...(client.androidSdkVersion ? { androidSdkVersion: client.androidSdkVersion } : {}),
+            hl: "en",
+            gl: "US",
+          } },
+        }),
+        signal: AbortSignal.timeout(5_000),
+      });
+      if (!res.ok) continue;
+      const data = (await res.json()) as {
+        streamingData?: {
+          formats?: { itag?: number; url?: string; mimeType?: string; qualityLabel?: string; bitrate?: number }[];
+        };
+      };
+      const candidates = (data.streamingData?.formats ?? [])
+        .filter((format) => {
+          const mime = (format.mimeType ?? "").toLowerCase();
+          const hasAacAudio = /mp4a/.test(mime);
+          const lowResolution = !format.qualityLabel || !/^(720|1080|1440|2160)p/i.test(format.qualityLabel);
+          return isSafeHttpUrl(format.url) && mime.startsWith("video/mp4") && lowResolution && (hasAacAudio || format.itag === 18);
+        })
+        .sort((a, b) => {
+          const height = (value?: string) => Number(/^(\d+)p/i.exec(value ?? "")?.[1] ?? 0);
+          return height(b.qualityLabel) - height(a.qualityLabel) || (b.bitrate ?? 0) - (a.bitrate ?? 0);
+        });
+      const best = candidates[0];
+      if (best?.url && isSafeHttpUrl(best.url)) return best.url;
+    } catch {
+      continue;
+    }
+  }
+  return null;
+}
+
 async function fetchYoutubeInnerTubeM4a(videoId: string): Promise<SourcedMp3 | null> {
   const doFetch = getFetch();
   const clients = [

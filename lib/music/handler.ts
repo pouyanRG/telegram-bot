@@ -31,6 +31,7 @@ import {
 import {
   fetchSecondaryYoutubeMp3,
   fetchSaveTubeVideoUrl,
+  fetchYoutubeProgressiveVideoUrl,
   fetchSpotifyArtistInfoForTrack,
   fetchSpotifyArtistTracks,
   fetchSpotifyTrackLyrics,
@@ -2006,8 +2007,13 @@ async function handleSpotifyMusicVideoButton(ctx: Context, trackId: string) {
     const youtubeUrl = `https://www.youtube.com/watch?v=${encodeURIComponent(video.youtubeId)}`;
     let videoBuffer: Buffer | null = null;
     let downloadError: unknown;
-    for (const resolveUrl of [fetchSaveTubeVideoUrl, fetchCobaltVideoUrl]) {
-      const downloadUrl = await resolveUrl(youtubeUrl).catch(() => null);
+    const resolveVideoUrls = [
+      () => fetchYoutubeProgressiveVideoUrl(video.youtubeId!),
+      () => fetchSaveTubeVideoUrl(youtubeUrl),
+      () => fetchCobaltVideoUrl(youtubeUrl),
+    ];
+    for (const resolveUrl of resolveVideoUrls) {
+      const downloadUrl = await resolveUrl().catch(() => null);
       if (!downloadUrl) continue;
       try {
         videoBuffer = await downloadYoutubeVideo(downloadUrl);
