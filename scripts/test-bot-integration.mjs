@@ -94,6 +94,15 @@ const server = createServer((req, res) => {
       return null;
     };
 
+    if (method === "sendVideo") {
+      res.end(JSON.stringify({ ok: true, result: {
+        message_id: calls.length,
+        date: 0,
+        chat: { id: body?.chat_id || USER_ID, type: "private" },
+        video: { file_id: "tg_music_video_file", file_unique_id: "music-video-1", width: 640, height: 360, duration: 210 },
+      } }));
+      return;
+    }
     if (method === "sendPhoto") {
       if (body && body.parse_mode === "HTML" && body.caption) {
         const htmlErr = validateTelegramHtml(body.caption);
@@ -235,6 +244,13 @@ const autoFetch = (input, init) => {
         headers: { "content-type": "audio/mp4", "content-length": String(ftypM4a.length) },
       })
     );
+  }
+  if (url === "https://cdn.example/music-video.mp4") {
+    const mp4 = Buffer.from([0x00, 0x00, 0x00, 0x20, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d, 0x00, 0x00, 0x00, 0x00]);
+    return Promise.resolve(new Response(mp4, {
+      status: 200,
+      headers: { "content-type": "video/mp4", "content-length": String(mp4.length) },
+    }));
   }
   if (url === "https://cdn.example/album-cover.jpg") {
     return Promise.resolve(
@@ -1737,13 +1753,24 @@ await test("موتور موزیک: منبع خراب، استریم webm و کش
       music: [{ title: "Never Gonna Give You Up", artist: "Rick Astley" }],
     }];
   });
+  setCobaltFetchForTests(async (_url, init) => {
+    const request = JSON.parse(String(init?.body ?? "{}"));
+    assert.equal(request.downloadMode, "auto");
+    assert.equal(request.videoQuality, "480");
+    return new Response(JSON.stringify({ status: "tunnel", url: "https://cdn.example/music-video.mp4" }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  });
   const musicVideoBatch = await run(spotifyButtonUpdate("musicvideo"));
-  const musicVideoMessage = sent(musicVideoBatch).find(call =>
-    call.method === "sendMessage" && String(call.body.text).includes("youtube.com/watch?v=dQw4w9WgXcQ")
-  );
-  assert.ok(musicVideoMessage, "دکمهٔ Music Video باید لینک ویدیوی یوتیوب را بفرستد: " + q(musicVideoBatch).join(" | "));
+  const musicVideoFile = musicVideoBatch.find(call => call.method === "sendVideo");
+  assert.ok(musicVideoFile, "دکمهٔ Music Video باید خود فایل ویدیو را بفرستد: " + q(musicVideoBatch).join(" | "));
   assert.match(musicVideoSearchQuery, /official music video/i);
-  assert.equal(musicVideoMessage.body.link_preview_options?.is_disabled, false);
+  assert.ok(hasField(musicVideoFile, "video"), "آپلود فایل باید با متد sendVideo انجام شود");
+  assert.ok(String(musicVideoFile.raw).includes("music-video-dQw4w9WgXcQ.mp4"));
+  assert.ok(String(musicVideoFile.raw).includes("ftyp"), "بایت‌های واقعی MP4 باید آپلود شوند");
+  assert.equal(fieldOf(musicVideoFile, "caption"), "🎬 Never Gonna Give You Up — Rick Astley");
+  setCobaltFetchForTests(null);
   setYoutubeSearchForTests(null);
 
   // دکمهٔ دانلود همان کارت را نگه می‌دارد و فقط صوت را پاسخ می‌دهد.

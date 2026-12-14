@@ -277,6 +277,73 @@ export async function fetchSaveTubeMp3(youtubeUrl: string): Promise<SourcedMp3 |
   return null;
 }
 
+/** Resolve a reasonably sized MP4 rendition through SaveTube for Telegram upload. */
+export async function fetchSaveTubeVideoUrl(youtubeUrl: string): Promise<string | null> {
+  const videoId = extractYoutubeVideoId(youtubeUrl);
+  if (!videoId) return null;
+  const canonicalUrl = `https://www.youtube.com/watch?v=${videoId}`;
+  const doFetch = getFetch();
+  const cdnCandidates: string[] = [];
+  try {
+    const cdnRes = await doFetch("https://media.savetube.vip/api/random-cdn", {
+      headers: { Accept: "application/json", "User-Agent": BROWSER_UA },
+      signal: AbortSignal.timeout(4_500),
+    });
+    if (cdnRes.ok) {
+      const cdnData = (await cdnRes.json()) as { cdn?: string };
+      if (isSafeCdnHostname(cdnData?.cdn)) cdnCandidates.push(cdnData.cdn.trim().toLowerCase());
+    }
+  } catch {
+    // Use fallback CDNs below.
+  }
+  for (const fallback of SAVETUBE_FALLBACK_CDNS) {
+    if (!cdnCandidates.includes(fallback)) cdnCandidates.push(fallback);
+  }
+
+  const headers = {
+    Accept: "application/json, */*",
+    "Content-Type": "application/json",
+    Origin: "https://yt.savetube.me",
+    Referer: "https://yt.savetube.me/",
+    "User-Agent": BROWSER_UA,
+  };
+  for (const cdn of cdnCandidates.slice(0, 2)) {
+    try {
+      const infoRes = await doFetch(`https://${cdn}/v2/info`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ url: canonicalUrl }),
+        signal: AbortSignal.timeout(6_500),
+      });
+      if (!infoRes.ok) continue;
+      const infoJson = (await infoRes.json()) as { data?: string };
+      if (typeof infoJson?.data !== "string" || !infoJson.data) continue;
+      const meta = decryptSaveTubePayload(infoJson.data);
+      if (!meta?.key) continue;
+
+      for (const quality of ["480", "360"] as const) {
+        const downloadRes = await doFetch(`https://${cdn}/download`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ downloadType: "video", quality, key: meta.key }),
+          signal: AbortSignal.timeout(8_000),
+        });
+        if (!downloadRes.ok) continue;
+        const payload = (await downloadRes.json().catch(() => null)) as {
+          data?: { downloadUrl?: string; url?: string };
+          downloadUrl?: string;
+          url?: string;
+        } | null;
+        const directUrl = payload?.data?.downloadUrl || payload?.data?.url || payload?.downloadUrl || payload?.url;
+        if (isSafeHttpUrl(directUrl)) return directUrl;
+      }
+    } catch (err) {
+      console.warn("savetube video error:", err instanceof Error ? err.message : "unknown");
+    }
+  }
+  return null;
+}
+
 // ============================================================================
 // ۲) SoundCloud API v2 Progressive / HLS MP3 Resolver
 // ============================================================================

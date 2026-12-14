@@ -30,6 +30,7 @@ import {
 } from "./pipeline";
 import {
   fetchSecondaryYoutubeMp3,
+  fetchSaveTubeVideoUrl,
   fetchSpotifyArtistInfoForTrack,
   fetchSpotifyArtistTracks,
   fetchSpotifyTrackLyrics,
@@ -50,6 +51,7 @@ import {
   type SourcedMp3,
 } from "./types";
 import { searchYoutubeTrack } from "./youtube";
+import { fetchCobaltVideoUrl } from "./cobalt";
 
 const HTML = { parse_mode: "HTML" as const };
 const STREAM_FALLBACK_TIMEOUT_MS = 25_000;
@@ -1912,6 +1914,52 @@ async function handleSpotifyLyricsButton(ctx: Context, trackId: string) {
 }
 
 const musicVideoUserLocks = new Set<string>();
+const MAX_MUSIC_VIDEO_BYTES = 50 * 1024 * 1024;
+
+async function downloadYoutubeVideo(url: string): Promise<Buffer> {
+  if (!isSafeHttpUrl(url)) throw new UserError("لینک دانلود ویدیو امن نیست.");
+  const response = await fetch(url, {
+    redirect: "follow",
+    headers: { "User-Agent": DEFAULT_AUDIO_FETCH_UA, Accept: "video/mp4,application/octet-stream" },
+    signal: AbortSignal.timeout(25_000),
+  });
+  if (!response.ok || !response.body) throw new Error(`video download failed (${response.status})`);
+  const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
+  const contentLength = Number(response.headers.get("content-length") ?? 0);
+  if (contentLength > MAX_MUSIC_VIDEO_BYTES) {
+    await response.body.cancel().catch(() => {});
+    throw new UserError("حجم موزیک‌ویدیو از سقف ۵۰ مگابایت تلگرام بیشتره.");
+  }
+  if (contentType && !contentType.includes("video/mp4") && !contentType.includes("application/octet-stream")) {
+    await response.body.cancel().catch(() => {});
+    throw new Error("video provider returned a non-MP4 file");
+  }
+
+  const reader = (response.body as unknown as WebReadableStream<Uint8Array>).getReader();
+  const chunks: Buffer[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value?.byteLength) continue;
+      total += value.byteLength;
+      if (total > MAX_MUSIC_VIDEO_BYTES) {
+        await reader.cancel().catch(() => {});
+        throw new UserError("حجم موزیک‌ویدیو از سقف ۵۰ مگابایت تلگرام بیشتره.");
+      }
+      chunks.push(Buffer.from(value));
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  const buffer = Buffer.concat(chunks, total);
+  if (buffer.length < 12 || buffer.toString("ascii", 4, 8) !== "ftyp") {
+    throw new Error("video provider returned an invalid MP4 file");
+  }
+  return buffer;
+}
 
 async function handleSpotifyMusicVideoButton(ctx: Context, trackId: string) {
   const userId = ctx.from?.id;
@@ -1950,21 +1998,41 @@ async function handleSpotifyMusicVideoButton(ctx: Context, trackId: string) {
       expectedDurationSec: track.durationSec,
       preferMusicVideo: true,
     });
-    if (!video?.youtubeId) {
+    if (!video?.youtubeId || !/^[A-Za-z0-9_-]{11}$/.test(video.youtubeId)) {
       await updateStatus("موزیک ویدیوی این آهنگ رو توی یوتیوب پیدا نکردم.");
       return;
     }
 
     const youtubeUrl = `https://www.youtube.com/watch?v=${encodeURIComponent(video.youtubeId)}`;
+    let videoBuffer: Buffer | null = null;
+    let downloadError: unknown;
+    for (const resolveUrl of [fetchSaveTubeVideoUrl, fetchCobaltVideoUrl]) {
+      const downloadUrl = await resolveUrl(youtubeUrl).catch(() => null);
+      if (!downloadUrl) continue;
+      try {
+        videoBuffer = await downloadYoutubeVideo(downloadUrl);
+        break;
+      } catch (err) {
+        if (err instanceof UserError) throw err;
+        downloadError = err;
+      }
+    }
+    if (!videoBuffer) {
+      if (downloadError) throw downloadError;
+      await updateStatus("نتونستم فایل موزیک‌ویدیو رو از یوتیوب دریافت کنم؛ بعداً دوباره امتحان کن.");
+      return;
+    }
+
     if (status && ctx.chat) await ctx.api.deleteMessage(ctx.chat.id, status.message_id).catch(() => {});
-    await ctx.reply(`🎬 ${track.title} — ${track.artist}
-${youtubeUrl}`, {
-      ...reply,
-      link_preview_options: { is_disabled: false },
+    await ctx.replyWithChatAction("upload_video").catch(() => {});
+    await ctx.replyWithVideo(new InputFile(videoBuffer, `music-video-${video.youtubeId}.mp4`), {
+      caption: `🎬 ${track.title} — ${track.artist}`.slice(0, 900),
+      reply_parameters: { message_id: replyToId },
+      supports_streaming: true,
     });
   } catch (err) {
     console.warn("spotify.music_video.lookup", { trackId, errorCode: err instanceof GrammyError ? err.error_code : undefined });
-    await updateStatus("دریافت موزیک ویدیو از یوتیوب ناموفق بود؛ بعداً دوباره امتحان کن.");
+    await updateStatus(err instanceof UserError ? err.message : "دریافت فایل موزیک‌ویدیو از یوتیوب ناموفق بود؛ بعداً دوباره امتحان کن.");
   }
 }
 
