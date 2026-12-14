@@ -844,3 +844,65 @@ export async function invalidateMusicCache(
     console.warn("music redis delete error:", err instanceof Error ? err.message : "unknown");
   }
 }
+
+const canvasCacheKey = (trackId: string) => `music:canvas:spotify:${trackId}`;
+const CANVAS_TTL_SEC = 30 * 24 * 60 * 60;
+const CANVAS_LEGACY_TTL_SEC = 90 * 24 * 60 * 60;
+const CANVAS_NEGATIVE_TTL_SEC = 6 * 60 * 60;
+export type SpotifyCanvasCache =
+  | { kind: "animation" | "video" | "document"; fileId: string; expiresAt: number }
+  | { kind: "not-found"; expiresAt: number };
+
+function parseCanvasCache(raw: unknown, legacyExpiresAt?: number): SpotifyCanvasCache | null {
+  if (typeof raw === "string") {
+    if (!raw || raw.length >= 512) return null;
+    return { kind: "animation", fileId: raw, expiresAt: legacyExpiresAt ?? Date.now() + CANVAS_LEGACY_TTL_SEC * 1000 };
+  }
+  if (!raw || typeof raw !== "object") return null;
+  const data = raw as Record<string, unknown>;
+  const expiresAt = typeof data.expiresAt === "number" ? data.expiresAt : legacyExpiresAt;
+  if (!expiresAt || !Number.isFinite(expiresAt) || expiresAt <= Date.now()) return null;
+  if (data.kind === "not-found") return { kind: "not-found", expiresAt };
+  const kind = data.kind ?? "animation";
+  if ((kind === "animation" || kind === "video" || kind === "document") && typeof data.fileId === "string" && data.fileId.length > 0 && data.fileId.length < 512) return { kind, fileId: data.fileId, expiresAt };
+  return null;
+}
+
+export async function lookupSpotifyCanvasFile(trackId: string): Promise<SpotifyCanvasCache | null> {
+  if (!/^[A-Za-z0-9]{22}$/.test(trackId)) return null;
+  const key = canvasCacheKey(trackId), redis = getRedis();
+  try {
+    const hit = parseCanvasCache(await redis?.get(key));
+    if (hit && hit.expiresAt > Date.now()) return hit;
+  } catch { /* try database */ }
+  try {
+    const [row] = await getDb().select().from(cache).where(eq(cache.key, key)).limit(1);
+    const updated = row?.updatedAt instanceof Date ? row.updatedAt.getTime() : NaN;
+    if (!Number.isFinite(updated) || updated > Date.now()) return null;
+    const hit = parseCanvasCache(row.data, updated + CANVAS_LEGACY_TTL_SEC * 1000);
+    if (!hit) return null;
+    const remaining = Math.floor((hit.expiresAt - Date.now()) / 1000);
+    if (remaining <= 0) return null;
+    await redis?.set(key, hit, { ex: remaining }).catch(() => {});
+    return hit;
+  } catch { return null; }
+}
+
+export async function saveSpotifyCanvasFile(trackId: string, value: { kind: "animation" | "video" | "document"; fileId: string } | { kind: "not-found" }, ttlSeconds?: number): Promise<void> {
+  if (!/^[A-Za-z0-9]{22}$/.test(trackId)) return;
+  if (value.kind !== "not-found" && (!value.fileId || value.fileId.length >= 512)) return;
+  const maxTtl = value.kind === "not-found" ? CANVAS_NEGATIVE_TTL_SEC : CANVAS_TTL_SEC;
+  const ttl = typeof ttlSeconds === "number" && Number.isFinite(ttlSeconds) && ttlSeconds > 0 ? Math.max(1, Math.min(maxTtl, Math.floor(ttlSeconds))) : maxTtl;
+  const key = canvasCacheKey(trackId), data: SpotifyCanvasCache = { ...value, expiresAt: Date.now() + ttl * 1000 };
+  await getRedis()?.set(key, data, { ex: ttl }).catch(() => {});
+  try {
+    await getDb().insert(cache).values({ key, data }).onConflictDoUpdate({ target: cache.key, set: { data, updatedAt: new Date() } });
+  } catch { /* cache is optional */ }
+}
+
+export async function invalidateSpotifyCanvasFile(trackId: string): Promise<void> {
+  if (!/^[A-Za-z0-9]{22}$/.test(trackId)) return;
+  const key = canvasCacheKey(trackId);
+  await getRedis()?.del(key).catch(() => {});
+  try { await getDb().delete(cache).where(eq(cache.key, key)); } catch { /* cache is optional */ }
+}

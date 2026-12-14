@@ -44,7 +44,7 @@ await writeFile(
     `export * from ${JSON.stringify(join(root, "lib/music/shazam"))};`,
     `export * from ${JSON.stringify(join(root, "lib/music/cache"))};`,
     `export * from ${JSON.stringify(join(root, "lib/music/pipeline"))};`,
-    `export { detectAudioContainerExt, hasValidAudioSignature, isBogusUpstreamPayload, fetchCoverBuffer, transcodeWebmToM4a, setHandlerFfmpegForTests, buildMusicCaptionHtml, detectId3v2TagSize, stripId3v2Tag, buildId3v2Tag, prepareAudioThumbnail, scaleCoverToJpeg, createId3RewrittenMp3Stream } from ${JSON.stringify(join(root, "lib/music/handler"))};`,
+    `export { detectAudioContainerExt, hasValidAudioSignature, isBogusUpstreamPayload, fetchCoverBuffer, transcodeWebmToM4a, setHandlerFfmpegForTests, buildMusicCaptionHtml, detectId3v2TagSize, stripId3v2Tag, buildId3v2Tag, prepareAudioThumbnail, scaleCoverToJpeg, createId3RewrittenMp3Stream, isInvalidCanvasFileError } from ${JSON.stringify(join(root, "lib/music/handler"))};`,
     `export { setDbForTests } from ${JSON.stringify(join(root, "lib/db"))};`,
     `export { setRedisForTests } from ${JSON.stringify(join(root, "lib/rateLimit"))};`,
     `export { Shazam } from "node-shazam";`,
@@ -3293,6 +3293,99 @@ await test("spotify-first pipeline: متن «آهنگ + خواننده» از ا
   m.setRedisForTests(undefined);
   m.setDbForTests(null);
 });
+
+await test("Canvas: validated protobuf, errors, size limit and singleflight", async () => {
+  const id = "4cOdK2wGLETKBW3PvgPWqT";
+  const enc = n => { const out = []; do { let b = n % 128; n = Math.floor(n / 128); out.push(b | (n ? 128 : 0)); } while (n); return Buffer.from(out); };
+  const field = (n, value) => { const b = Buffer.from(value); return Buffer.concat([enc(n * 8 + 2), enc(b.length), b]); };
+  const canvas = (url, trackId = id) => field(1, Buffer.concat([field(2, url), field(5, `spotify:track:${trackId}`)]));
+  const proto = bytes => new Response(bytes, { headers: { "content-type": "application/protobuf" } });
+  let calls = 0, response = () => proto(canvas("https://canvaz.scdn.co/upload/test.mp4"));
+  m.resetSpotifyCanvasForTests();
+  m.setProviderFetchForTests(async (url, init) => {
+    if (String(url).includes("get_access_token")) return Response.json({ accessToken: "test", accessTokenExpirationTimestampMs: Date.now() + 600000 });
+    calls++; assert.equal(init.method, "POST");
+    assert.ok(Buffer.from(init.body).includes(Buffer.from(`spotify:track:${id}`)));
+    return response();
+  });
+  try {
+    const pair = await Promise.all([m.fetchSpotifyTrackCanvas(id), m.fetchSpotifyTrackCanvas(id)]);
+    assert.equal(calls, 1); assert.deepEqual(pair[0], { kind: "found", mediaType: "video", url: "https://canvaz.scdn.co/upload/test.mp4" });
+    response = () => new Response("<html>error</html>", { headers: { "content-type": "text/html" } });
+    assert.equal((await m.fetchSpotifyTrackCanvas(id)).reason, "bad-content-type");
+    response = () => new Response("{}", { headers: { "content-type": "application/json" } });
+    assert.equal((await m.fetchSpotifyTrackCanvas(id)).reason, "bad-content-type");
+    response = () => proto(canvas("https://evil.example/test.mp4"));
+    assert.equal((await m.fetchSpotifyTrackCanvas(id)).reason, "url-rejected");
+    response = () => proto(canvas("https://canvaz.scdn.co/test.jpg"));
+    assert.equal((await m.fetchSpotifyTrackCanvas(id)).reason, "unsupported-media-type");
+    response = () => proto(canvas("https://canvaz.scdn.co/test.mp4", "1234567890123456789012"));
+    assert.equal((await m.fetchSpotifyTrackCanvas(id)).reason, "uri-mismatch");
+    response = () => proto(Buffer.alloc(0));
+    assert.equal((await m.fetchSpotifyTrackCanvas(id)).kind, "not-found");
+    response = () => new Response(null, { status: 204 });
+    assert.equal((await m.fetchSpotifyTrackCanvas(id)).kind, "not-found");
+    let cancelled = false;
+    response = () => new Response(new ReadableStream({ pull(controller) { controller.enqueue(new Uint8Array(140000)); }, cancel() { cancelled = true; } }), { headers: { "content-type": "application/protobuf" } });
+    assert.equal((await m.fetchSpotifyTrackCanvas(id)).reason, "payload-too-large"); assert.equal(cancelled, true);
+    response = () => new Response("", { status: 403 });
+    assert.equal((await m.fetchSpotifyTrackCanvas(id)).reason, "http-403");
+    assert.equal((await m.fetchSpotifyTrackCanvas(id)).reason, "cooldown");
+    assert.equal((await m.fetchSpotifyTrackCanvas("bad")).reason, "invalid-track-id");
+  } finally { m.setProviderFetchForTests(null); m.resetSpotifyCanvasForTests(); }
+});
+
+await test("Canvas 401 refresh retries once and shares token requests", async () => {
+  const id = "4cOdK2wGLETKBW3PvgPWqT";
+  let tokenCalls = 0, canvasCalls = 0;
+  m.resetSpotifyCanvasForTests();
+  m.setProviderFetchForTests(async (url) => {
+    if (String(url).includes("get_access_token")) { tokenCalls++; return Response.json({ accessToken: `token-${tokenCalls}`, accessTokenExpirationTimestampMs: Date.now() + 600000 }); }
+    canvasCalls++; return canvasCalls === 1 ? new Response(null, { status: 401 }) : new Response(null, { status: 204 });
+  });
+  try {
+    const result = await Promise.all([m.fetchSpotifyTrackCanvas(id), m.fetchSpotifyTrackCanvas("1234567890123456789012")]);
+    assert.ok(result.every(item => item.kind === "not-found"));
+    assert.equal(tokenCalls, 2);
+    assert.equal(canvasCalls, 3);
+  } finally { m.setProviderFetchForTests(null); m.resetSpotifyCanvasForTests(); }
+});
+
+await test("Canvas cache: remaining TTL, negative entries and old records", async () => {
+  const id = "4cOdK2wGLETKBW3PvgPWqT", key = `music:canvas:spotify:${id}`;
+  const db = createMockDb(), redis = createMockRedis();
+  m.setDbForTests(db); m.setRedisForTests(redis);
+  try {
+    await m.saveSpotifyCanvasFile(id, { kind: "video", fileId: "tg_video" }, 864000);
+    redis.store.delete(key);
+    const result = await m.lookupSpotifyCanvasFile(id);
+    assert.equal(result?.kind, "video"); assert.equal(result?.fileId, "tg_video");
+    assert.ok(redis.expirations.get(key) <= 864000 && redis.expirations.get(key) >= 863998);
+    const record = db.cacheRows.get(key);
+    record.data.expiresAt = Date.now() - 1000;
+    redis.store.delete(key);
+    assert.equal(await m.lookupSpotifyCanvasFile(id), null);
+    assert.equal(redis.store.has(key), false);
+    record.data = { fileId: "old_animation" };
+    record.updated_at = new Date(Date.now() - 80 * 24 * 60 * 60 * 1000);
+    assert.equal((await m.lookupSpotifyCanvasFile(id))?.fileId, "old_animation");
+    assert.ok(redis.expirations.get(key) <= 10 * 86400 && redis.expirations.get(key) >= 10 * 86400 - 3);
+    await m.saveSpotifyCanvasFile(id, { kind: "not-found" });
+    assert.equal((await m.lookupSpotifyCanvasFile(id))?.kind, "not-found");
+    assert.equal(redis.expirations.get(key), 21600);
+    await m.invalidateSpotifyCanvasFile(id);
+    assert.equal(await m.lookupSpotifyCanvasFile(id), null);
+  } finally { m.setDbForTests(null); m.setRedisForTests(undefined); }
+});
+
+await test("Canvas invalidation: only invalid file identifiers", async () => {
+  const { GrammyError } = await import("grammy");
+  const error = description => new GrammyError("failed", { error_code: 400, description }, "sendAnimation", {});
+  assert.equal(m.isInvalidCanvasFileError(error("Bad Request: wrong file identifier/HTTP URL specified")), true);
+  assert.equal(m.isInvalidCanvasFileError(error("Bad Request: not enough rights to send animations")), false);
+  assert.equal(m.isInvalidCanvasFileError(error("Bad Request: message to be replied not found")), false);
+});
+
 
 
 } finally {

@@ -2483,15 +2483,28 @@ export interface SpotifyTrackRef {
 
 let _spotifyToken: string | null = null;
 let _spotifyTokenExpiresAt = 0;
+let _spotifyTokenPending: Promise<string | null> | null = null;
+let _spotifyTokenFailureStatus: number | undefined;
+let _spotifyTokenFailureReason = "token-missing";
 
 async function getSpotifyAccessToken(doFetch: FetchLike): Promise<string | null> {
   if (_spotifyToken && Date.now() < _spotifyTokenExpiresAt - 60_000) return _spotifyToken;
+  if (_spotifyTokenPending) return _spotifyTokenPending;
+  const pending = requestSpotifyAccessToken(doFetch);
+  _spotifyTokenPending = pending;
+  try { return await pending; } finally { if (_spotifyTokenPending === pending) _spotifyTokenPending = null; }
+}
+
+async function requestSpotifyAccessToken(doFetch: FetchLike): Promise<string | null> {
+  _spotifyTokenFailureStatus = undefined;
+  _spotifyTokenFailureReason = "token-missing";
   try {
     const res = await doFetch("https://open.spotify.com/get_access_token", {
       headers: { "User-Agent": BROWSER_UA, Accept: "application/json" },
       signal: AbortSignal.timeout(5_000),
     });
-    if (!res.ok) return null;
+    if (!res.ok) { _spotifyTokenFailureStatus = res.status; _spotifyTokenFailureReason = "token-http-error"; return null; }
+    _spotifyTokenFailureStatus = undefined;
     const json = (await res.json().catch(() => null)) as {
       accessToken?: string;
       accessTokenExpirationTimestampMs?: number;
@@ -2504,7 +2517,8 @@ async function getSpotifyAccessToken(doFetch: FetchLike): Promise<string | null>
         ? json.accessTokenExpirationTimestampMs
         : Date.now() + 30 * 60 * 1000;
     return _spotifyToken;
-  } catch {
+  } catch (err) {
+    _spotifyTokenFailureReason = err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError") ? "timeout" : "network";
     return null;
   }
 }
@@ -2738,6 +2752,164 @@ export async function fetchSpotifyTrackLyrics(track: {
     if (cleaned) return cleaned;
   }
   return null;
+}
+
+// Canvas is an undocumented API; none of its fields are assumed to be stable.
+export type SpotifyCanvasResult =
+  | { kind: "found"; url: string; mediaType: "video"; ttlSeconds?: number }
+  | { kind: "not-found"; ttlSeconds?: number }
+  | { kind: "unavailable"; stage: "token" | "request" | "response" | "parse" | "validate"; reason: string; httpStatus?: number; retryAfterSec?: number };
+
+type ProtoField = { field: number; wire: number; data?: Uint8Array; value?: number };
+function protobufFields(bytes: Uint8Array): ProtoField[] {
+  let offset = 0;
+  const readVarint = (): number => {
+    let n = 0, shift = 0;
+    while (offset < bytes.length && shift <= 49) {
+      const b = bytes[offset++]; n += (b & 127) * 2 ** shift;
+      if (!(b & 128)) { if (!Number.isSafeInteger(n)) throw new Error("protobuf overflow"); return n; }
+      shift += 7;
+    }
+    throw new Error("invalid protobuf");
+  };
+  const result: ProtoField[] = [];
+  while (offset < bytes.length) {
+    const tag = readVarint(), wire = tag & 7, field = Math.floor(tag / 8);
+    if (!field) throw new Error("invalid field");
+    if (wire === 2) {
+      const length = readVarint();
+      if (length > bytes.length - offset) throw new Error("invalid length");
+      result.push({ field, wire, data: bytes.subarray(offset, offset + length) }); offset += length;
+    } else if (wire === 0) result.push({ field, wire, value: readVarint() });
+    else if (wire === 1 || wire === 5) offset += wire === 1 ? 8 : 4;
+    else throw new Error("unsupported wire type");
+    if (offset > bytes.length) throw new Error("invalid field length");
+  }
+  return result;
+}
+function canvasVarint(value: number): Buffer {
+  const bytes: number[] = [];
+  do { const byte = value % 128; value = Math.floor(value / 128); bytes.push(byte | (value ? 128 : 0)); } while (value);
+  return Buffer.from(bytes);
+}
+function canvasField(field: number, value: Buffer): Buffer {
+  return Buffer.concat([canvasVarint(field * 8 + 2), canvasVarint(value.length), value]);
+}
+const canvasInflight = new Map<string, Promise<SpotifyCanvasResult>>();
+let canvasCooldownUntil = 0;
+const CANVAS_MAX_BYTES = 256 * 1024;
+
+export function resetSpotifyCanvasForTests() { canvasCooldownUntil = 0; canvasInflight.clear(); _spotifyToken = null; _spotifyTokenExpiresAt = 0; }
+
+export function fetchSpotifyTrackCanvas(trackId: string): Promise<SpotifyCanvasResult> {
+  if (!/^[A-Za-z0-9]{22}$/.test(trackId)) return Promise.resolve({ kind: "unavailable", stage: "validate", reason: "invalid-track-id" });
+  const inflight = canvasInflight.get(trackId);
+  if (inflight) return inflight;
+  const work = fetchSpotifyCanvasInternal(trackId).finally(() => { if (canvasInflight.get(trackId) === work) canvasInflight.delete(trackId); });
+  canvasInflight.set(trackId, work);
+  return work;
+}
+
+async function fetchSpotifyCanvasInternal(trackId: string): Promise<SpotifyCanvasResult> {
+  const start = Date.now();
+  const metrics: { contentType?: string; byteLength?: number; canvasCount?: number; protoMediaType?: number; hasTtlField?: boolean; tokenCacheHit?: boolean; rejectedHost?: string; rejectedExt?: string } = {};
+  const unavailable = (stage: "token" | "request" | "response" | "parse" | "validate", reason: string, httpStatus?: number, retryAfterSec?: number): SpotifyCanvasResult => {
+    console.warn("spotify.canvas", { trackId, stage, reason, httpStatus, retryAfterSec, durationMs: Date.now() - start, ...metrics });
+    return { kind: "unavailable", stage, reason, ...(httpStatus ? { httpStatus } : {}), ...(retryAfterSec ? { retryAfterSec } : {}) };
+  };
+  if (Date.now() < canvasCooldownUntil) return unavailable("request", "cooldown", undefined, Math.ceil((canvasCooldownUntil - Date.now()) / 1000));
+  const doFetch = getFetch();
+  metrics.tokenCacheHit = Boolean(_spotifyToken && Date.now() < _spotifyTokenExpiresAt - 60_000);
+  let token = await getSpotifyAccessToken(doFetch);
+  if (!token) {
+    if (_spotifyTokenFailureStatus && ([401, 403, 429].includes(_spotifyTokenFailureStatus) || _spotifyTokenFailureStatus >= 500)) canvasCooldownUntil = Date.now() + 60_000;
+    return unavailable("token", _spotifyTokenFailureReason, _spotifyTokenFailureStatus);
+  }
+  const body = canvasField(1, canvasField(1, Buffer.from(`spotify:track:${trackId}`)));
+  let res: Response;
+  try {
+    const request = (accessToken: string) => doFetch("https://spclient.wg.spotify.com/canvaz-cache/v0/canvases", {
+      method: "POST", headers: { Authorization: `Bearer ${accessToken}`, Accept: "application/protobuf", "Content-Type": "application/x-protobuf", "User-Agent": BROWSER_UA },
+      body: Uint8Array.from(body), signal: AbortSignal.timeout(6_000),
+    });
+    res = await request(token);
+    if (res.status === 401) {
+      await res.body?.cancel().catch(() => {});
+      if (_spotifyToken === token) { _spotifyToken = null; _spotifyTokenExpiresAt = 0; }
+      token = await getSpotifyAccessToken(doFetch);
+      if (!token) return unavailable("token", _spotifyTokenFailureReason, _spotifyTokenFailureStatus);
+      res = await request(token);
+    }
+  } catch (err) {
+    const name = err instanceof Error ? err.name : "";
+    return unavailable("request", name === "TimeoutError" || name === "AbortError" ? "timeout" : "network");
+  }
+  if (res.status === 204) return { kind: "not-found" };
+  if (!res.ok) {
+    const status = res.status;
+    const retryHeader = res.headers.get("retry-after");
+    const seconds = retryHeader && /^\d+$/.test(retryHeader) ? Number(retryHeader) : retryHeader ? Math.ceil((Date.parse(retryHeader) - Date.now()) / 1000) : 0;
+    const retry = Number.isFinite(seconds) && seconds > 0 ? Math.min(seconds, 3600) : undefined;
+    if ([401, 403, 429].includes(status) || status >= 500) canvasCooldownUntil = Date.now() + (retry ?? 60) * 1000;
+    await res.body?.cancel().catch(() => {});
+    return unavailable("request", status === 401 || status === 403 || status === 429 ? `http-${status}` : status >= 500 ? "http-5xx" : "http-4xx", status, retry);
+  }
+  if (res.status !== 200) { await res.body?.cancel().catch(() => {}); return unavailable("response", "unexpected-status", res.status); }
+  const contentType = (res.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
+  metrics.contentType = contentType.slice(0, 80);
+  if (contentType !== "application/protobuf" && contentType !== "application/x-protobuf") {
+    await res.body?.cancel().catch(() => {});
+    return unavailable("response", "bad-content-type");
+  }
+  const length = Number(res.headers.get("content-length") ?? 0);
+  if (length > CANVAS_MAX_BYTES) { await res.body?.cancel().catch(() => {}); return unavailable("response", "payload-too-large"); }
+  const chunks: Uint8Array[] = []; let total = 0;
+  try {
+    if (res.body) {
+      const reader = res.body.getReader();
+      try {
+        while (true) {
+          const { done, value } = await reader.read(); if (done) break;
+          total += value.length;
+          if (total > CANVAS_MAX_BYTES) { await reader.cancel().catch(() => {}); return unavailable("response", "payload-too-large"); }
+          chunks.push(value);
+        }
+      } finally { reader.releaseLock(); }
+    }
+  } catch (err) {
+    return unavailable("response", err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError") ? "timeout" : "network");
+  }
+  try {
+    metrics.byteLength = total;
+    const outer = protobufFields(Buffer.concat(chunks));
+    metrics.hasTtlField = outer.some(f => f.field === 2 && f.wire === 0);
+    const ttl = outer.find(f => f.field === 2 && f.wire === 0)?.value;
+    const ttlSeconds = ttl && ttl > 0 ? ttl : undefined;
+    const entries = outer.filter(f => f.field === 1);
+    metrics.canvasCount = entries.length;
+    if (!entries.length) {
+      if (outer.length && !outer.some(f => f.field === 2 && f.wire === 0)) return unavailable("parse", "schema-mismatch");
+      return { kind: "not-found", ...(ttlSeconds ? { ttlSeconds } : {}) };
+    }
+    let reason = "schema-mismatch";
+    for (const entry of entries) {
+      if (!entry.data) continue;
+      const fields = protobufFields(entry.data);
+      metrics.protoMediaType = fields.find(f => f.field === 4 && f.wire === 0)?.value;
+      const text = (n: number) => { const v = fields.find(f => f.field === n && f.data); return v?.data ? Buffer.from(v.data).toString("utf8") : ""; };
+      const uri = text(5); if (!uri) { reason = "schema-mismatch"; continue; }
+      if (uri !== `spotify:track:${trackId}`) { reason = "uri-mismatch"; continue; }
+      const raw = text(2); if (!raw) { reason = "schema-mismatch"; continue; }
+      let url: URL;
+      try { url = new URL(raw); } catch { reason = "url-rejected"; continue; }
+      if (url.protocol !== "https:" || url.hostname !== "canvaz.scdn.co" || url.username || url.password || url.port) { metrics.rejectedHost = /^[a-z0-9.-]{1,253}$/.test(url.hostname) ? url.hostname : "invalid"; reason = "url-rejected"; continue; }
+      // The undocumented enum values are not sufficiently verified to infer a media type.
+      if (!/\.mp4$/i.test(url.pathname)) { metrics.rejectedExt = url.pathname.match(/\.[a-z0-9]{1,8}$/i)?.[0]?.toLowerCase(); reason = "unsupported-media-type"; continue; }
+      console.info("spotify.canvas", { trackId, stage: "complete", result: "found", durationMs: Date.now() - start, ...metrics });
+      return { kind: "found", url: raw, mediaType: "video", ...(ttlSeconds ? { ttlSeconds } : {}) };
+    }
+    return unavailable("validate", reason);
+  } catch { return unavailable("parse", "protobuf-invalid"); }
 }
 
 /** Fetch the primary artist profile for a Spotify track ID. */
