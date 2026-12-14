@@ -17,6 +17,9 @@ import { getRedis } from "../rateLimit";
 import { downloadTelegramFile } from "../telegramFile";
 import {
   invalidateMusicCache,
+  invalidateSpotifyCanvasFile,
+  lookupSpotifyCanvasFile,
+  saveSpotifyCanvasFile,
   isDeliveredMusicDurationValid,
   lookupMusicCache,
   recordMusicCacheHit,
@@ -31,6 +34,7 @@ import {
 import {
   fetchSecondaryYoutubeMp3,
   fetchSpotifyArtistInfoForTrack,
+  fetchSpotifyTrackCanvas,
   fetchSpotifyArtistTracks,
   fetchSpotifyTrackLyrics,
   resolveMultiProviderAudio,
@@ -1694,8 +1698,9 @@ export async function handleMusicText(ctx: Context): Promise<void> {
         };
         const keyboard = new InlineKeyboard()
           .text("⬇️ دانلود", `music:spotify:download:${track.spotifyId}`)
-          .text("📝 متن", `music:spotify:lyrics:${track.spotifyId}`)
-          .row()
+          .text("📝 متن", `music:spotify:lyrics:${track.spotifyId}`);
+        if (isSpotifyCanvasEnabled()) keyboard.text("🎞 Canvas", `music:spotify:canvas:${track.spotifyId}`);
+        keyboard.row()
           .text(
             (track.artist && track.artist !== "Unknown Artist" ? track.artist : "اطلاعات خواننده").slice(0, 64),
             `music:spotify:artist:${track.spotifyId}`
@@ -1910,6 +1915,68 @@ async function handleSpotifyLyricsButton(ctx: Context, trackId: string) {
   }
 }
 
+function isSpotifyCanvasEnabled(): boolean {
+  return /^(1|true|yes|on)$/i.test(process.env.ENABLE_SPOTIFY_CANVAS?.trim() ?? "");
+}
+const canvasUserLocks = new Set<string>();
+
+export function isInvalidCanvasFileError(err: unknown): boolean {
+  return err instanceof GrammyError && err.error_code === 400 &&
+    /wrong (?:remote )?file identifier|file_id invalid|document_invalid/i.test(err.description);
+}
+
+async function handleSpotifyCanvasButton(ctx: Context, trackId: string) {
+  if (!isSpotifyCanvasEnabled()) { await ctx.reply("Canvas در حال حاضر غیرفعال است.").catch(() => {}); return; }
+  if (!ctx.from?.id || !(await ensureMusicEnabled(ctx))) return;
+  const replyToId = callbackMessageId(ctx);
+  if (!replyToId) { await ctx.reply("این پیام دیگه در دسترس نیست.").catch(() => {}); return; }
+  const reply = { reply_parameters: { message_id: replyToId } };
+  const statusText = async (statusId: number | undefined, text: string) => {
+    if (statusId && ctx.chat) {
+      try { await ctx.api.editMessageText(ctx.chat.id, statusId, text); return; } catch { /* status may have been deleted */ }
+    }
+    await ctx.reply(text, reply).catch(() => {});
+  };
+  try {
+    const cached = await lookupSpotifyCanvasFile(trackId);
+    if (cached?.kind === "not-found") { await ctx.reply("این آهنگ Canvas ندارد.", reply).catch(() => {}); return; }
+    if (cached) {
+      try {
+        if (cached.kind === "video") await ctx.replyWithVideo(cached.fileId, reply);
+        else if (cached.kind === "document") await ctx.replyWithDocument(cached.fileId, reply);
+        else await ctx.replyWithAnimation(cached.fileId, reply);
+        return;
+      } catch (err) {
+        if (!isInvalidCanvasFileError(err)) throw err;
+        await invalidateSpotifyCanvasFile(trackId);
+      }
+    }
+    const status = await ctx.reply("🔎 دارم Canvas رو پیدا می‌کنم…", reply).catch(() => null);
+    const result = await fetchSpotifyTrackCanvas(trackId);
+    if (result.kind !== "found") {
+      if (result.kind === "not-found") await saveSpotifyCanvasFile(trackId, { kind: "not-found" }, result.ttlSeconds);
+      await statusText(status?.message_id, result.kind === "not-found" ? "این آهنگ Canvas ندارد." : "دریافت Canvas از Spotify در حال حاضر در دسترس نیست؛ بعداً دوباره امتحان کن.");
+      return;
+    }
+    try {
+      const sent = await ctx.replyWithAnimation(result.url, reply);
+      const payload = sent as typeof sent & { video?: { file_id: string }; document?: { file_id: string } };
+      const media = payload.animation ? { kind: "animation" as const, fileId: payload.animation.file_id }
+        : payload.video ? { kind: "video" as const, fileId: payload.video.file_id }
+        : payload.document ? { kind: "document" as const, fileId: payload.document.file_id } : null;
+      if (media) await saveSpotifyCanvasFile(trackId, media, result.ttlSeconds);
+      if (status && ctx.chat) await ctx.api.deleteMessage(ctx.chat.id, status.message_id).catch(() => {});
+    } catch (err) {
+      // Telegram descriptions may contain the CDN URL: never log them.
+      console.warn("spotify.canvas.delivery", { trackId, stage: "telegram", errorCode: err instanceof GrammyError ? err.error_code : undefined });
+      await statusText(status?.message_id, "ارسال Canvas در تلگرام ناموفق بود؛ بعداً دوباره امتحان کن.");
+    }
+  } catch (err) {
+    console.warn("spotify.canvas.delivery", { trackId, stage: "cache-or-send", errorCode: err instanceof GrammyError ? err.error_code : undefined });
+    await ctx.reply("ارسال Canvas در تلگرام ناموفق بود؛ بعداً دوباره امتحان کن.", reply).catch(() => {});
+  }
+}
+
 async function handleSpotifyArtistButton(ctx: Context, trackId: string) {
   const userId = ctx.from?.id;
   if (!userId || !(await ensureMusicEnabled(ctx))) return;
@@ -1991,13 +2058,20 @@ export function registerMusic(
     });
   });
 
-  bot.callbackQuery(/^music:spotify:(download|lyrics|artist):([A-Za-z0-9]{22})$/, async (ctx) => {
-    await ctx.answerCallbackQuery().catch(() => {});
-    const match = /^music:spotify:(download|lyrics|artist):([A-Za-z0-9]{22})$/.exec(
-      ctx.callbackQuery.data
-    );
-    if (!match) return;
+  bot.callbackQuery(/^music:spotify:(download|lyrics|artist|canvas):([A-Za-z0-9]{22})$/, async (ctx) => {
+    const match = /^music:spotify:(download|lyrics|artist|canvas):([A-Za-z0-9]{22})$/.exec(ctx.callbackQuery.data);
+    if (!match) { await ctx.answerCallbackQuery().catch(() => {}); return; }
     const [, action, trackId] = match;
+    if (action === "canvas") {
+      if (!isSpotifyCanvasEnabled()) { await ctx.answerCallbackQuery({ text: "Canvas در حال حاضر غیرفعال است." }).catch(() => {}); return; }
+      const lockKey = `${ctx.chat?.id}:${ctx.from.id}:${trackId}`;
+      if (canvasUserLocks.has(lockKey)) { await ctx.answerCallbackQuery({ text: "درخواست Canvas در حال انجام است." }).catch(() => {}); return; }
+      canvasUserLocks.add(lockKey);
+      try { await ctx.answerCallbackQuery().catch(() => {}); await handleSpotifyCanvasButton(ctx, trackId); }
+      finally { canvasUserLocks.delete(lockKey); }
+      return;
+    }
+    await ctx.answerCallbackQuery().catch(() => {});
     if (action === "download") await handleSpotifyDownloadButton(ctx, trackId);
     else if (action === "lyrics") await handleSpotifyLyricsButton(ctx, trackId);
     else await handleSpotifyArtistButton(ctx, trackId);
