@@ -421,6 +421,35 @@ await test("YouTube music-video preference ranks the official video above audio 
   m.setYoutubeSearchForTests(null);
 });
 
+await test("SaveTube video resolver requests a downloadable video rendition", async () => {
+  const encryptSaveTube = (obj) => {
+    const iv = randomBytes(16);
+    const key = Buffer.from("C5D58EF67A7584E4A29F6C35BBC4EB12", "hex");
+    const cipher = createCipheriv("aes-128-cbc", key, iv);
+    return Buffer.concat([iv, cipher.update(JSON.stringify(obj), "utf8"), cipher.final()]).toString("base64");
+  };
+  m.setProviderFetchForTests(async (url, init) => {
+    if (url === "https://media.savetube.vip/api/random-cdn") {
+      return new Response(JSON.stringify({ cdn: "cdn51.savetube.su" }), { status: 200 });
+    }
+    if (url === "https://cdn51.savetube.su/v2/info") {
+      return new Response(JSON.stringify({ data: encryptSaveTube({ key: "video_key" }) }), { status: 200 });
+    }
+    if (url === "https://cdn51.savetube.su/download") {
+      const payload = JSON.parse(String(init?.body ?? "{}"));
+      assert.equal(payload.downloadType, "video");
+      assert.equal(payload.quality, "480");
+      return new Response(JSON.stringify({ data: { downloadUrl: "https://cdn51.savetube.su/download/song.mp4" } }), { status: 200 });
+    }
+    return new Response("not found", { status: 404 });
+  });
+  assert.equal(
+    await m.fetchSaveTubeVideoUrl("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
+    "https://cdn51.savetube.su/download/song.mp4"
+  );
+  m.setProviderFetchForTests(null);
+});
+
 await test("cobalt client: پشتیبانی از tunnel، picker، error و آدرس نسبی", async () => {
   m.setCobaltFetchForTests(async () =>
     new Response(
@@ -440,6 +469,19 @@ await test("cobalt client: پشتیبانی از tunnel، picker، error و آد
   );
   const res2 = await m.fetchCobaltMp3("https://www.youtube.com/watch?v=dQw4w9WgXcQ");
   assert.equal(res2, null);
+  m.setCobaltFetchForTests(async (_url, init) => {
+    const body = JSON.parse(String(init?.body ?? "{}"));
+    assert.equal(body.downloadMode, "auto");
+    assert.equal(body.videoQuality, "480");
+    return new Response(JSON.stringify({ status: "tunnel", url: "https://files.example/track.mp4" }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  });
+  assert.equal(
+    await m.fetchCobaltVideoUrl("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
+    "https://files.example/track.mp4"
+  );
   m.setCobaltFetchForTests(null);
 });
 

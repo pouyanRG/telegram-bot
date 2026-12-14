@@ -47,32 +47,33 @@ type CobaltApiResponse = {
   status?: string;
   url?: string;
   audio?: string;
+  video?: string;
   picker?: { type?: string; url?: string }[];
   error?: { code?: string } | string;
 };
 
-function extractCobaltAudioUrl(payload: CobaltApiResponse, endpoint: string): string | null {
-  let rawAudioUrl: string | undefined;
+function extractCobaltMediaUrl(
+  payload: CobaltApiResponse,
+  endpoint: string,
+  type: "audio" | "video"
+): string | null {
+  let rawUrl: string | undefined;
   if (
-    (payload.status === "tunnel" ||
-      payload.status === "redirect" ||
-      payload.status === "stream") &&
+    (payload.status === "tunnel" || payload.status === "redirect" || payload.status === "stream") &&
     typeof payload.url === "string"
   ) {
-    rawAudioUrl = payload.url;
+    rawUrl = payload.url;
   } else if (payload.status === "picker") {
-    rawAudioUrl =
-      payload.audio ||
-      payload.picker?.find((p) => p.type === "audio" || !p.type)?.url ||
-      payload.picker?.[0]?.url;
+    rawUrl = type === "audio"
+      ? payload.audio || payload.picker?.find((p) => p.type === "audio")?.url || payload.picker?.[0]?.url
+      : payload.video || payload.picker?.find((p) => p.type === "video")?.url;
   } else if (typeof payload.url === "string" && payload.status !== "error") {
-    rawAudioUrl = payload.url;
+    rawUrl = payload.url;
   }
 
-  if (!rawAudioUrl) return null;
-
+  if (!rawUrl) return null;
   try {
-    const resolved = new URL(rawAudioUrl, endpoint).toString();
+    const resolved = new URL(rawUrl, endpoint).toString();
     return isSafeHttpUrl(resolved) ? resolved : null;
   } catch {
     return null;
@@ -139,7 +140,7 @@ export async function fetchCobaltMp3(youtubeUrl: string): Promise<SourcedMp3 | n
         continue;
       }
 
-      const resolved = extractCobaltAudioUrl(payload, endpoint);
+      const resolved = extractCobaltMediaUrl(payload, endpoint, "audio");
       if (!resolved) continue;
 
       return {
@@ -153,5 +154,45 @@ export async function fetchCobaltMp3(youtubeUrl: string): Promise<SourcedMp3 | n
     }
   }
 
+  return null;
+}
+
+/** Resolve a YouTube video to a direct downloadable video URL (targeting 480p for Telegram upload). */
+export async function fetchCobaltVideoUrl(youtubeUrl: string): Promise<string | null> {
+  if (!isSafeHttpUrl(youtubeUrl)) return null;
+
+  const doFetch: FetchLike = _fetchOverride ?? ((u, init) => fetch(u, init));
+  const apiKey = process.env.COBALT_API_KEY?.trim();
+  const hasCustomEndpoints = getConfiguredCobaltEndpoints().length > 0;
+
+  for (const endpoint of getCobaltEndpoints()) {
+    const isUnauthDefault =
+      !_fetchOverride && !apiKey && !hasCustomEndpoints && endpoint === "https://api.cobalt.tools/";
+    try {
+      const headers: Record<string, string> = {
+        Accept: "application/json",
+        "Content-Type": "application/json",
+        "User-Agent": "TelegramMusicBot/1.0 (+https://cobalt.tools)",
+      };
+      if (apiKey) headers.Authorization = `Api-Key ${apiKey}`;
+      const isLegacyApiJson = /\/api\/json\/?$/i.test(new URL(endpoint).pathname);
+      const bodyPayload = isLegacyApiJson
+        ? { url: youtubeUrl, isAudioOnly: false, vQuality: "480" }
+        : { url: youtubeUrl, downloadMode: "auto", videoQuality: "480", filenameStyle: "basic" };
+      const res = await doFetch(endpoint, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(bodyPayload),
+        signal: AbortSignal.timeout(isUnauthDefault ? COBALT_UNAUTH_DEFAULT_TIMEOUT_MS : COBALT_TIMEOUT_MS),
+      });
+      if (!res.ok) continue;
+      const payload = (await res.json()) as CobaltApiResponse;
+      if (!payload || typeof payload !== "object" || payload.status === "error") continue;
+      const resolved = extractCobaltMediaUrl(payload, endpoint, "video");
+      if (resolved) return resolved;
+    } catch (err) {
+      console.warn("cobalt video request error:", err instanceof Error ? err.message : "unknown");
+    }
+  }
   return null;
 }
