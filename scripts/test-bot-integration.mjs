@@ -22,7 +22,6 @@ const cjsRequire = createRequire(join(root, "package.json"));
 process.env.BOT_TOKEN = "12345:TEST";
 process.env.DATABASE_URL = "postgres://fake/fake";
 process.env.OWNER_ID = String(OWNER_ID);
-process.env.ENABLE_SPOTIFY_CANVAS = "true";
 
 // ---------- سرور جعلی Bot API ----------
 const calls = [];
@@ -95,18 +94,6 @@ const server = createServer((req, res) => {
       return null;
     };
 
-    if (method === "sendAnimation") {
-      if (globalThis.__canvasSendError) {
-        const description = globalThis.__canvasSendError; globalThis.__canvasSendError = null;
-        res.statusCode = 400; res.end(JSON.stringify({ ok: false, error_code: 400, description })); return;
-      }
-      const type = globalThis.__canvasSendVideo ? "video" : "animation";
-      globalThis.__canvasSendVideo = false;
-      res.end(JSON.stringify({ ok: true, result: { message_id: calls.length, date: 0,
-        chat: { id: body?.chat_id || USER_ID, type: "private" },
-        [type]: { file_id: type === "video" ? "tg_canvas_video" : "tg_canvas_file_1", file_unique_id: "canvas_1", width: 100, height: 200, duration: 3 } } }));
-      return;
-    }
     if (method === "sendPhoto") {
       if (body && body.parse_mode === "HTML" && body.caption) {
         const htmlErr = validateTelegramHtml(body.caption);
@@ -1624,15 +1611,7 @@ await test("موتور موزیک: منبع خراب، استریم webm و کش
       channel: { name: "Rick Astley", verified: true },
     },
   ]);
-  let canvasCalls = 0;
   setProviderFetchForTests(async (url) => {
-    if (url === "https://spclient.wg.spotify.com/canvaz-cache/v0/canvases") {
-      canvasCalls++;
-      if (globalThis.__canvasDelay) await new Promise(resolve => setTimeout(resolve, 30));
-      const field = (n, str) => { const bytes = Buffer.from(str); return Buffer.concat([Buffer.from([n * 8 + 2, bytes.length]), bytes]); };
-      const item = Buffer.concat([field(2, "https://canvaz.scdn.co/upload/clip.mp4"), field(5, "spotify:track:4cOdK2wGLETKBW3PvgPWqT")]);
-      return new Response(Buffer.concat([Buffer.from([10, item.length]), item]), { headers: { "content-type": "application/protobuf" } });
-    }
     if (url.startsWith("https://open.spotify.com/oembed")) {
       return new Response(
         JSON.stringify({
@@ -1709,18 +1688,12 @@ await test("موتور موزیک: منبع خراب، استریم webm و کش
     "تاریخ انتشار Spotify باید روی کارت کاور باشد"
   );
   const previewMarkup = JSON.parse(fieldOf(spotifyPreview, "reply_markup"));
-  assert.deepEqual(previewMarkup.inline_keyboard[0].map((button) => button.text), ["⬇️ دانلود", "📝 متن", "🎞 Canvas"]);
+  assert.deepEqual(previewMarkup.inline_keyboard[0].map((button) => button.text), ["⬇️ دانلود", "📝 متن", "🎬 Music Video"]);
   assert.equal(previewMarkup.inline_keyboard[1][0].text, "Rick Astley", "دکمهٔ سوم نام خواننده را نشان می‌دهد");
   assert.equal(previewMarkup.inline_keyboard[0][0].callback_data, `music:spotify:download:${spotifyTrackId}`);
   assert.equal(previewMarkup.inline_keyboard[0][1].callback_data, `music:spotify:lyrics:${spotifyTrackId}`);
-  assert.equal(previewMarkup.inline_keyboard[0][2].callback_data, `music:spotify:canvas:${spotifyTrackId}`);
+  assert.equal(previewMarkup.inline_keyboard[0][2].callback_data, `music:spotify:musicvideo:${spotifyTrackId}`);
   assert.equal(previewMarkup.inline_keyboard[1][0].callback_data, `music:spotify:artist:${spotifyTrackId}`);
-
-  process.env.ENABLE_SPOTIFY_CANVAS = "false";
-  const hiddenPreview = await run(msg(musicUser, `https://open.spotify.com/track/${spotifyTrackId}`));
-  const hiddenMarkup = JSON.parse(fieldOf(hiddenPreview.find(call => call.method === "sendPhoto"), "reply_markup"));
-  assert.equal(hiddenMarkup.inline_keyboard[0].some(button => button.text === "🎞 Canvas"), false);
-  process.env.ENABLE_SPOTIFY_CANVAS = "true";
 
   const spotifyButtonUpdate = (action) => {
     const update = cb(musicUser, `music:spotify:${action}:${spotifyTrackId}`);
@@ -1749,39 +1722,29 @@ await test("موتور موزیک: منبع خراب، استریم webm و کش
     "https://open.spotify.com/artist/artistRickAstley123456"
   );
 
-  const canvasBatch = await run(spotifyButtonUpdate("canvas"));
-  const animation = canvasBatch.find(call => call.method === "sendAnimation");
-  assert.equal(animation?.body.animation, "https://canvaz.scdn.co/upload/clip.mp4");
-  const canvasCached = await run(spotifyButtonUpdate("canvas"));
-  assert.equal(canvasCached.find(call => call.method === "sendAnimation")?.body.animation, "tg_canvas_file_1");
-  assert.equal(canvasCalls, 1);
-  const canvasKey = `music:canvas:spotify:${spotifyTrackId}`;
-  process.env.ENABLE_SPOTIFY_CANVAS = "false";
-  const disabled = await run(spotifyButtonUpdate("canvas"));
-  assert.ok(disabled.some(call => call.method === "answerCallbackQuery" && String(call.body.text).includes("غیرفعال")));
-  assert.equal(disabled.some(call => call.method === "sendAnimation"), false);
-  process.env.ENABLE_SPOTIFY_CANVAS = "true";
-  globalThis.__canvasSendError = "Bad Request: not enough rights to send animations";
-  await run(spotifyButtonUpdate("canvas"));
-  assert.ok(mem.cache.has(canvasKey), "permissions errors must not evict shared cache");
-  assert.equal(canvasCalls, 1);
-  globalThis.__canvasSendError = "Bad Request: wrong file identifier";
-  globalThis.__canvasSendVideo = true;
-  await run(spotifyButtonUpdate("canvas"));
-  assert.equal(canvasCalls, 2, "invalid cached ID triggers exactly one refetch");
-  assert.equal(mem.cache.get(canvasKey).data.kind, "video");
-  const videoCached = await run(spotifyButtonUpdate("canvas"));
-  assert.equal(videoCached.find(call => call.method === "sendVideo")?.body.video, "tg_canvas_video");
-  mem.cache.delete(canvasKey);
-  globalThis.__canvasDelay = true;
-  const callsBefore = calls.length, providerBefore = canvasCalls;
-  await Promise.all([run(spotifyButtonUpdate("canvas")), run(spotifyButtonUpdate("canvas"))]);
-  globalThis.__canvasDelay = false;
-  const concurrentCalls = calls.slice(callsBefore);
-  assert.equal(canvasCalls - providerBefore, 1);
-  assert.equal(concurrentCalls.filter(call => call.method === "sendAnimation").length, 1);
-  assert.ok(concurrentCalls.some(call => call.method === "answerCallbackQuery" && String(call.body.text ?? "").includes("در حال انجام")));
-
+  let musicVideoSearchQuery = "";
+  setYoutubeSearchForTests(async (query) => {
+    musicVideoSearchQuery = query;
+    return [{
+      id: "dQw4w9WgXcQ",
+      title: "Rick Astley - Never Gonna Give You Up (Official Music Video)",
+      url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+      duration: 213000,
+      live: false,
+      shorts: false,
+      views: 1000000,
+      channel: { name: "RickAstleyVEVO", verified: true },
+      music: [{ title: "Never Gonna Give You Up", artist: "Rick Astley" }],
+    }];
+  });
+  const musicVideoBatch = await run(spotifyButtonUpdate("musicvideo"));
+  const musicVideoMessage = sent(musicVideoBatch).find(call =>
+    call.method === "sendMessage" && String(call.body.text).includes("youtube.com/watch?v=dQw4w9WgXcQ")
+  );
+  assert.ok(musicVideoMessage, "دکمهٔ Music Video باید لینک ویدیوی یوتیوب را بفرستد: " + q(musicVideoBatch).join(" | "));
+  assert.match(musicVideoSearchQuery, /official music video/i);
+  assert.equal(musicVideoMessage.body.link_preview_options?.is_disabled, false);
+  setYoutubeSearchForTests(null);
 
   // دکمهٔ دانلود همان کارت را نگه می‌دارد و فقط صوت را پاسخ می‌دهد.
   const spotifyDownloadBatch = await run(spotifyButtonUpdate("download"));

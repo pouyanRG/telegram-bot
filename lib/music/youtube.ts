@@ -45,6 +45,12 @@ export function setYoutubeSearchForTests(fn: YoutubeSearchFn | null) {
   _searchOverride = fn;
 }
 
+function isAudioOnlyYoutubeUpload(video: YoutubeVideoLike): boolean {
+  const title = normalizeMusicText(video.title ?? "").toLowerCase();
+  const channel = normalizeMusicText(video.channel?.name ?? "").toLowerCase();
+  return /official audio|lyrics?|audio only|visuali[sz]er/.test(title) || channel.endsWith("- topic");
+}
+
 function scoreCandidate(
   video: YoutubeVideoLike,
   queryNorm: string,
@@ -52,6 +58,7 @@ function scoreCandidate(
     titleTokens: string[];
     artistTokens: string[];
     expectedDurationSec?: number;
+    preferMusicVideo?: boolean;
   }
 ): {
   score: number;
@@ -91,8 +98,13 @@ function scoreCandidate(
   if (Array.isArray(video.music) && video.music.length > 0) score += 35;
   if (video.channel?.verified) score += 15;
 
-  if (titleLower.includes("official audio") || channelLower.endsWith("- topic")) score += 30;
-  else if (titleLower.includes("official music video") || titleLower.includes("official video")) score += 20;
+  const isOfficialMusicVideo = /official music video|official video|music video/.test(titleLower);
+  const isAudioOnly = isAudioOnlyYoutubeUpload(video);
+  if (expected?.preferMusicVideo) {
+    if (isOfficialMusicVideo) score += 70;
+    if (isAudioOnly) score -= 60;
+  } else if (isAudioOnly) score += 30;
+  else if (isOfficialMusicVideo) score += 20;
   else if (titleLower.includes("lyric") || titleLower.includes("audio")) score += 10;
 
   // Penalize unwanted variants unless the user specifically asked for them (EN + FA equivalents)
@@ -166,6 +178,8 @@ export async function searchYoutubeTrack(
     expectedArtist?: string;
     /** Duration from a separate catalog/Shazam/full-audio source, in seconds. */
     expectedDurationSec?: number;
+    /** Prefer an actual music video over audio/lyrics uploads. */
+    preferMusicVideo?: boolean;
   }
 ): Promise<IdentifiedTrack | null> {
   const cleaned = normalizeMusicText(rawQuery);
@@ -238,9 +252,10 @@ export async function searchYoutubeTrack(
             .split(/\s+/)
             .filter((t) => t.length >= 2),
           expectedDurationSec: options.expectedDurationSec,
+          preferMusicVideo: options.preferMusicVideo,
         }
       : options?.expectedDurationSec && options.expectedDurationSec > 0
-        ? { titleTokens: [], artistTokens: [], expectedDurationSec: options.expectedDurationSec }
+        ? { titleTokens: [], artistTokens: [], expectedDurationSec: options.expectedDurationSec, preferMusicVideo: options.preferMusicVideo }
         : undefined;
   const expectedTitleRequired =
     expected && expected.titleTokens.length > 0
@@ -255,6 +270,7 @@ export async function searchYoutubeTrack(
   let bestExpectedTitleMatched = 0;
 
   for (const video of videos) {
+    if (options?.preferMusicVideo && isAudioOnlyYoutubeUpload(video)) continue;
     if (options?.expectedTitle && options.expectedArtist && options.expectedArtist !== "Unknown Artist") {
       const meta = video.music?.[0];
       const parsed = parseArtistAndTitle(video.title || "", video.channel?.name);

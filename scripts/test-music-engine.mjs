@@ -44,7 +44,7 @@ await writeFile(
     `export * from ${JSON.stringify(join(root, "lib/music/shazam"))};`,
     `export * from ${JSON.stringify(join(root, "lib/music/cache"))};`,
     `export * from ${JSON.stringify(join(root, "lib/music/pipeline"))};`,
-    `export { detectAudioContainerExt, hasValidAudioSignature, isBogusUpstreamPayload, fetchCoverBuffer, transcodeWebmToM4a, setHandlerFfmpegForTests, buildMusicCaptionHtml, detectId3v2TagSize, stripId3v2Tag, buildId3v2Tag, prepareAudioThumbnail, scaleCoverToJpeg, createId3RewrittenMp3Stream, isInvalidCanvasFileError } from ${JSON.stringify(join(root, "lib/music/handler"))};`,
+    `export { detectAudioContainerExt, hasValidAudioSignature, isBogusUpstreamPayload, fetchCoverBuffer, transcodeWebmToM4a, setHandlerFfmpegForTests, buildMusicCaptionHtml, detectId3v2TagSize, stripId3v2Tag, buildId3v2Tag, prepareAudioThumbnail, scaleCoverToJpeg, createId3RewrittenMp3Stream } from ${JSON.stringify(join(root, "lib/music/handler"))};`,
     `export { setDbForTests } from ${JSON.stringify(join(root, "lib/db"))};`,
     `export { setRedisForTests } from ${JSON.stringify(join(root, "lib/rateLimit"))};`,
     `export { Shazam } from "node-shazam";`,
@@ -375,6 +375,49 @@ await test("youtube-sr wrapper: امتیازدهی دقیق، حذف لایو و
   assert.equal(track.artist, "Daft Punk");
   assert.equal(track.title, "Instant Crush");
   assert.equal(track.durationSec, 337);
+  m.setYoutubeSearchForTests(null);
+});
+
+await test("YouTube music-video preference ranks the official video above audio uploads", async () => {
+  m.setYoutubeSearchForTests(async () => [
+    {
+      id: "audio1234567",
+      title: "M83 - Midnight City (Official Audio)",
+      url: "https://www.youtube.com/watch?v=audio1234567",
+      duration: 240000,
+      channel: { name: "M83 - Topic", verified: false },
+      music: [{ title: "Midnight City", artist: "M83" }],
+    },
+    {
+      id: "video1234567",
+      title: "M83 - Midnight City (Official Music Video)",
+      url: "https://www.youtube.com/watch?v=video1234567",
+      duration: 240000,
+      channel: { name: "M83", verified: true },
+      music: [{ title: "Midnight City", artist: "M83" }],
+    },
+  ]);
+  const video = await m.searchYoutubeTrack("M83 Midnight City official music video", {
+    expectedTitle: "Midnight City",
+    expectedArtist: "M83",
+    expectedDurationSec: 240,
+    preferMusicVideo: true,
+  });
+  assert.equal(video?.youtubeId, "video1234567");
+  m.setYoutubeSearchForTests(async () => [{
+    id: "audio1234567",
+    title: "M83 - Midnight City (Official Audio)",
+    url: "https://www.youtube.com/watch?v=audio1234567",
+    duration: 240000,
+    channel: { name: "M83 - Topic", verified: false },
+    music: [{ title: "Midnight City", artist: "M83" }],
+  }]);
+  assert.equal(await m.searchYoutubeTrack("M83 Midnight City official music video", {
+    expectedTitle: "Midnight City",
+    expectedArtist: "M83",
+    expectedDurationSec: 240,
+    preferMusicVideo: true,
+  }), null, "audio-only uploads must not be sent as music videos");
   m.setYoutubeSearchForTests(null);
 });
 
@@ -3421,14 +3464,6 @@ await test("Canvas cache: remaining TTL, negative entries and old records", asyn
     await m.invalidateSpotifyCanvasFile(id);
     assert.equal(await m.lookupSpotifyCanvasFile(id), null);
   } finally { m.setDbForTests(null); m.setRedisForTests(undefined); }
-});
-
-await test("Canvas invalidation: only invalid file identifiers", async () => {
-  const { GrammyError } = await import("grammy");
-  const error = description => new GrammyError("failed", { error_code: 400, description }, "sendAnimation", {});
-  assert.equal(m.isInvalidCanvasFileError(error("Bad Request: wrong file identifier/HTTP URL specified")), true);
-  assert.equal(m.isInvalidCanvasFileError(error("Bad Request: not enough rights to send animations")), false);
-  assert.equal(m.isInvalidCanvasFileError(error("Bad Request: message to be replied not found")), false);
 });
 
 
