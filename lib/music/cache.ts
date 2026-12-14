@@ -906,3 +906,58 @@ export async function invalidateSpotifyCanvasFile(trackId: string): Promise<void
   await getRedis()?.del(key).catch(() => {});
   try { await getDb().delete(cache).where(eq(cache.key, key)); } catch { /* cache is optional */ }
 }
+
+const youtubeVideoFileCacheKey = (trackId: string) => `music:video:spotify:${trackId}`;
+const YOUTUBE_VIDEO_FILE_TTL_SEC = 30 * 24 * 60 * 60;
+
+function parseYoutubeVideoFileId(raw: unknown, legacyExpiresAt?: number): { fileId: string; expiresAt: number } | null {
+  if (typeof raw === "string") {
+    if (!raw || raw.length >= 512) return null;
+    return { fileId: raw, expiresAt: legacyExpiresAt ?? Date.now() + YOUTUBE_VIDEO_FILE_TTL_SEC * 1000 };
+  }
+  if (!raw || typeof raw !== "object") return null;
+  const value = raw as { fileId?: unknown; expiresAt?: unknown };
+  const expiresAt = typeof value.expiresAt === "number" ? value.expiresAt : legacyExpiresAt;
+  if (typeof value.fileId !== "string" || !value.fileId || value.fileId.length >= 512) return null;
+  if (!expiresAt || !Number.isFinite(expiresAt) || expiresAt <= Date.now()) return null;
+  return { fileId: value.fileId, expiresAt };
+}
+
+export async function lookupYoutubeMusicVideoFile(trackId: string): Promise<string | null> {
+  if (!/^[A-Za-z0-9]{22}$/.test(trackId)) return null;
+  const key = youtubeVideoFileCacheKey(trackId);
+  const redis = getRedis();
+  try {
+    const hit = parseYoutubeVideoFileId(await redis?.get(key));
+    if (hit) return hit.fileId;
+  } catch { /* try database */ }
+  try {
+    const [row] = await getDb().select().from(cache).where(eq(cache.key, key)).limit(1);
+    const updated = row?.updatedAt instanceof Date ? row.updatedAt.getTime() : NaN;
+    if (!Number.isFinite(updated) || updated > Date.now()) return null;
+    const hit = parseYoutubeVideoFileId(row.data, updated + YOUTUBE_VIDEO_FILE_TTL_SEC * 1000);
+    if (!hit) return null;
+    const remaining = Math.floor((hit.expiresAt - Date.now()) / 1000);
+    if (remaining > 0) await redis?.set(key, hit.fileId, { ex: remaining }).catch(() => {});
+    return hit.fileId;
+  } catch { return null; }
+}
+
+export async function saveYoutubeMusicVideoFile(trackId: string, fileId: string): Promise<void> {
+  if (!/^[A-Za-z0-9]{22}$/.test(trackId) || !fileId || fileId.length >= 512) return;
+  const key = youtubeVideoFileCacheKey(trackId);
+  const ttl = YOUTUBE_VIDEO_FILE_TTL_SEC;
+  const data = { fileId, expiresAt: Date.now() + ttl * 1000 };
+  await getRedis()?.set(key, fileId, { ex: ttl }).catch(() => {});
+  try {
+    await getDb().insert(cache).values({ key, data })
+      .onConflictDoUpdate({ target: cache.key, set: { data, updatedAt: new Date() } });
+  } catch { /* cache is optional */ }
+}
+
+export async function invalidateYoutubeMusicVideoFile(trackId: string): Promise<void> {
+  if (!/^[A-Za-z0-9]{22}$/.test(trackId)) return;
+  const key = youtubeVideoFileCacheKey(trackId);
+  await getRedis()?.del(key).catch(() => {});
+  try { await getDb().delete(cache).where(eq(cache.key, key)); } catch { /* cache is optional */ }
+}

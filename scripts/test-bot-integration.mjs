@@ -1772,6 +1772,9 @@ await test("موتور موزیک: منبع خراب، استریم webm و کش
   assert.equal(fieldOf(musicVideoFile, "caption"), "🎬 Never Gonna Give You Up — Rick Astley");
   setCobaltFetchForTests(null);
   setYoutubeSearchForTests(null);
+  const cachedMusicVideoBatch = await run(spotifyButtonUpdate("musicvideo"));
+  const cachedMusicVideo = cachedMusicVideoBatch.find(call => call.method === "sendVideo");
+  assert.equal(cachedMusicVideo?.body.video, "tg_music_video_file", "ارسال بعدی باید از file_id کش‌شده استفاده کند");
 
   // دکمهٔ دانلود همان کارت را نگه می‌دارد و فقط صوت را پاسخ می‌دهد.
   const spotifyDownloadBatch = await run(spotifyButtonUpdate("download"));

@@ -287,7 +287,7 @@ export async function fetchSaveTubeVideoUrl(youtubeUrl: string): Promise<string 
   try {
     const cdnRes = await doFetch("https://media.savetube.vip/api/random-cdn", {
       headers: { Accept: "application/json", "User-Agent": BROWSER_UA },
-      signal: AbortSignal.timeout(4_500),
+      signal: AbortSignal.timeout(3_000),
     });
     if (cdnRes.ok) {
       const cdnData = (await cdnRes.json()) as { cdn?: string };
@@ -307,13 +307,13 @@ export async function fetchSaveTubeVideoUrl(youtubeUrl: string): Promise<string 
     Referer: "https://yt.savetube.me/",
     "User-Agent": BROWSER_UA,
   };
-  for (const cdn of cdnCandidates.slice(0, 2)) {
+  for (const cdn of cdnCandidates.slice(0, 1)) {
     try {
       const infoRes = await doFetch(`https://${cdn}/v2/info`, {
         method: "POST",
         headers,
         body: JSON.stringify({ url: canonicalUrl }),
-        signal: AbortSignal.timeout(6_500),
+        signal: AbortSignal.timeout(4_500),
       });
       if (!infoRes.ok) continue;
       const infoJson = (await infoRes.json()) as { data?: string };
@@ -321,12 +321,12 @@ export async function fetchSaveTubeVideoUrl(youtubeUrl: string): Promise<string 
       const meta = decryptSaveTubePayload(infoJson.data);
       if (!meta?.key) continue;
 
-      for (const quality of ["480", "360"] as const) {
+      for (const quality of ["480"] as const) {
         const downloadRes = await doFetch(`https://${cdn}/download`, {
           method: "POST",
           headers,
           body: JSON.stringify({ downloadType: "video", quality, key: meta.key }),
-          signal: AbortSignal.timeout(8_000),
+          signal: AbortSignal.timeout(5_000),
         });
         if (!downloadRes.ok) continue;
         const payload = (await downloadRes.json().catch(() => null)) as {
@@ -1311,6 +1311,37 @@ export async function fetchSoundCloudMp3(
 // ۴) Direct YouTube Converters & Piped / InnerTube Audio Streams
 // ============================================================================
 
+export async function fetchOceanSaverVideoUrl(canonicalYtUrl: string): Promise<string | null> {
+  if (!extractYoutubeVideoId(canonicalYtUrl)) return null;
+  const doFetch = getFetch();
+  try {
+    const initUrl = `https://p.oceansaver.in/ajax/download.php?format=480&url=${encodeURIComponent(canonicalYtUrl)}&api=dfcb6d76f2f6a9894gjkege8a4ab232222`;
+    const initRes = await doFetch(initUrl, {
+      headers: { "User-Agent": BROWSER_UA, Referer: "https://ddownr.com/", Accept: "application/json" },
+      signal: AbortSignal.timeout(3_500),
+    });
+    if (!initRes.ok) return null;
+    const initJson = (await initRes.json()) as { success?: boolean | number; id?: string };
+    if (!initJson?.id || initJson.success === false || initJson.success === 0) return null;
+
+    const progressUrl = `https://p.oceansaver.in/ajax/progress.php?id=${encodeURIComponent(initJson.id)}`;
+    for (let i = 0; i < 5; i++) {
+      if (i > 0) await sleep(Math.min(_oceanSaverPollDelayMs, 700));
+      const progressRes = await doFetch(progressUrl, {
+        headers: { "User-Agent": BROWSER_UA, Accept: "application/json" },
+        signal: AbortSignal.timeout(2_500),
+      });
+      if (!progressRes.ok) break;
+      const progress = (await progressRes.json()) as { success?: number; download_url?: string; text?: string };
+      if (progress.success === 1 && isSafeHttpUrl(progress.download_url)) return progress.download_url;
+      if (typeof progress.text === "string" && /\b(?:error|fail|unavailable)\b/i.test(progress.text)) break;
+    }
+  } catch (err) {
+    console.warn("oceansaver video resolver failed:", err instanceof Error ? err.message : "unknown");
+  }
+  return null;
+}
+
 export async function fetchOceanSaverMp3(canonicalYtUrl: string): Promise<SourcedMp3 | null> {
   const doFetch = getFetch();
   try {
@@ -1628,7 +1659,7 @@ export async function fetchYoutubeProgressiveVideoUrl(videoId: string): Promise<
             gl: "US",
           } },
         }),
-        signal: AbortSignal.timeout(5_000),
+        signal: AbortSignal.timeout(3_500),
       });
       if (!res.ok) continue;
       const data = (await res.json()) as {
@@ -1649,7 +1680,8 @@ export async function fetchYoutubeProgressiveVideoUrl(videoId: string): Promise<
         });
       const best = candidates[0];
       if (best?.url && isSafeHttpUrl(best.url)) return best.url;
-    } catch {
+    } catch (err) {
+      console.warn("youtube progressive video resolver failed:", err instanceof Error ? err.message : "unknown");
       continue;
     }
   }
