@@ -1459,7 +1459,7 @@ export function registerAdminPanel(bot: Bot) {
     }
   });
 
-  bot.hears(BTN.feedback, async (ctx) => {
+  const startFeedback = async (ctx: Context) => {
     const userId = fromId(ctx);
     await clearMode(userId);
     await takePendingSticker(userId);
@@ -1470,7 +1470,10 @@ export function registerAdminPanel(bot: Bot) {
       "📮 <b>نظرت چیه؟</b>\nانتقاد یا پیشنهادت رو همین‌جا بنویس (۱۰ تا ۲۰۰۰ نویسه):",
       { ...HTML, reply_markup: markup }
     );
-  });
+  };
+  bot.command("comment", startFeedback);
+  // پشتیبانی از کیبوردهای قدیمی که هنوز در چت کاربران نمایش داده می‌شوند.
+  bot.hears(BTN.feedback, startFeedback);
 
   // پشتیبانی از فوروارد پیام غیرمتنی (مثلاً عکس/ویس) هنگام جستجوی کاربر یا افزودن ادمین
   bot.on("message", async (ctx, next) => {

@@ -42,8 +42,7 @@ export const BTN = {
 } as const;
 
 /**
- * همهٔ کارهای ربات فقط با همین دکمه‌ها انجام می‌شود؛
- * هیچ دستوری (/) به‌جز /start و /help وجود ندارد.
+ * دستورهای /start، /help و /comment در منوی دستورهای تلگرام قرار دارند.
  * گزینهٔ پنل مدیریت فقط در کیبورد ادمین‌ها نمایش داده می‌شود.
  */
 export function mainMenu(isAdmin = false) {
@@ -54,7 +53,6 @@ export function mainMenu(isAdmin = false) {
     [BTN.mediaStickers],
     [BTN.prices, BTN.news],
     ...(isAdmin ? [[BTN.settings]] : []),
-    [BTN.feedback],
   ];
 
   return {
