@@ -845,7 +845,10 @@ export async function invalidateMusicCache(
   }
 }
 
-const canvasCacheKey = (trackId: string) => `music:canvas:spotify:${trackId}`;
+// Session-backed results must not inherit anonymous negative cache entries.
+const canvasCacheKey = (trackId: string) => process.env.SPOTIFY_CANVAS_SP_DC?.trim()
+  ? `music:canvas:spotify:session-v1:${trackId}`
+  : `music:canvas:spotify:${trackId}`;
 const CANVAS_TTL_SEC = 30 * 24 * 60 * 60;
 const CANVAS_LEGACY_TTL_SEC = 90 * 24 * 60 * 60;
 const CANVAS_NEGATIVE_TTL_SEC = 6 * 60 * 60;

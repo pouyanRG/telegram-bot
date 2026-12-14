@@ -2803,6 +2803,11 @@ const CANVAS_MAX_BYTES = 256 * 1024;
 // Kept local rather than fetching executable code or secrets from a third party at runtime.
 const CANVAS_TOTP_VERSION = "61";
 const CANVAS_TOTP_DATA = [44,55,47,42,70,40,34,114,76,74,50,111,120,97,75,76,94,102,43,69,49,120,118,80,64,78];
+// The session is optional and only used for Canvas. Never log or follow redirects with it.
+function canvasSession(): string | null {
+  const value = process.env.SPOTIFY_CANVAS_SP_DC?.trim();
+  return value && /^[A-Za-z0-9._~-]{1,4096}$/.test(value) ? value : null;
+}
 let canvasWebToken: string | null = null;
 let canvasWebTokenExpiresAt = 0;
 let canvasWebTokenPending: Promise<string | null> | null = null;
@@ -2822,10 +2827,11 @@ async function getCanvasWebToken(doFetch: FetchLike): Promise<string | null> {
   const pending = (async () => {
     try {
       // Server time is optional: do not let a time endpoint outage suppress the token attempt.
+      const session = canvasSession();
       let serverNow = Date.now();
       try {
         const timeRes = await doFetch("https://open.spotify.com/api/server-time", {
-          headers: { "User-Agent": BROWSER_UA, Accept: "application/json" },
+          headers: { "User-Agent": BROWSER_UA, Accept: "application/json", ...(session ? { Cookie: `sp_dc=${session}` } : {}) },
           redirect: "error", signal: AbortSignal.timeout(3_000),
         });
         if (timeRes.ok) {
@@ -2837,7 +2843,7 @@ async function getCanvasWebToken(doFetch: FetchLike): Promise<string | null> {
       const url = new URL("https://open.spotify.com/api/token");
       url.search = new URLSearchParams({ reason: "init", productType: "mobile-web-player", totp: canvasTotp(Date.now()), totpServer: canvasTotp(serverNow), totpVer: CANVAS_TOTP_VERSION }).toString();
       const res = await doFetch(url.toString(), {
-        headers: { "User-Agent": BROWSER_UA, Accept: "application/json", Origin: "https://open.spotify.com", Referer: "https://open.spotify.com/" },
+        headers: { "User-Agent": BROWSER_UA, Accept: "application/json", Origin: "https://open.spotify.com", Referer: "https://open.spotify.com/", ...(session ? { Cookie: `sp_dc=${session}` } : {}) },
         redirect: "error", signal: AbortSignal.timeout(5_000),
       });
       if (!res.ok) {
@@ -2862,6 +2868,8 @@ async function getCanvasWebToken(doFetch: FetchLike): Promise<string | null> {
 
 async function getCanvasToken(doFetch: FetchLike): Promise<string | null> {
   if (canvasWebToken && Date.now() < canvasWebTokenExpiresAt - 60_000) return canvasWebToken;
+  // An authenticated Canvas session must not reuse an anonymous metadata token.
+  if (canvasSession()) return getCanvasWebToken(doFetch);
   const token = await getSpotifyAccessToken(doFetch);
   // Preserve existing metadata authentication and fall back only for denied/retired endpoints.
   if (token || ![400, 403, 404].includes(_spotifyTokenFailureStatus ?? 0)) return token;
@@ -2898,7 +2906,7 @@ async function fetchSpotifyCanvasInternal(trackId: string): Promise<SpotifyCanva
   let res: Response;
   try {
     const request = (accessToken: string) => doFetch("https://spclient.wg.spotify.com/canvaz-cache/v0/canvases", {
-      method: "POST", headers: { Authorization: `Bearer ${accessToken}`, Accept: "application/protobuf", "Content-Type": "application/x-protobuf", "User-Agent": BROWSER_UA },
+      method: "POST", headers: { Authorization: `Bearer ${accessToken}`, Accept: "application/protobuf", "Content-Type": "application/x-www-form-urlencoded", "Accept-Language": "en", "User-Agent": "Spotify/9.0.34.593 iOS/18.4 (iPhone15,3)" },
       body: Uint8Array.from(body), signal: AbortSignal.timeout(6_000),
     });
     res = await request(token);

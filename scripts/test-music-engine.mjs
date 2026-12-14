@@ -3396,6 +3396,60 @@ await test("Canvas web-token denial reports its own status without posting Canva
   } finally { m.setProviderFetchForTests(null); m.resetSpotifyCanvasForTests(); }
 });
 
+await test("Canvas session uses dedicated web auth and reference request headers", async () => {
+  const id = "43zdsphuZLzwA9k4DJhU0I";
+  const original = process.env.SPOTIFY_CANVAS_SP_DC;
+  process.env.SPOTIFY_CANVAS_SP_DC = "test-session-value";
+  m.resetSpotifyCanvasForTests();
+  let tokenCalls = 0, canvasCalls = 0;
+  m.setProviderFetchForTests(async (url, init) => {
+    assert.ok(!url.includes("get_access_token"));
+    if (url.includes("server-time")) {
+      assert.equal(init.headers.Cookie, "sp_dc=test-session-value");
+      assert.equal(init.redirect, "error");
+      return Response.json({ serverTime: Math.floor(Date.now() / 1000) });
+    }
+    if (url.includes("/api/token?")) {
+      tokenCalls++; assert.equal(init.headers.Cookie, "sp_dc=test-session-value");
+      assert.equal(init.redirect, "error");
+      return Response.json({ accessToken: "session-token", accessTokenExpirationTimestampMs: Date.now() + 600000 });
+    }
+    canvasCalls++;
+    assert.equal(init.headers.Authorization, "Bearer session-token");
+    assert.equal(init.headers.Cookie, undefined);
+    assert.equal(init.headers["Content-Type"], "application/x-www-form-urlencoded");
+    assert.match(init.headers["User-Agent"], /^Spotify\//);
+    const field = (n, value) => { const bytes = Buffer.from(value); assert.ok(bytes.length < 128); return Buffer.concat([Buffer.from([n * 8 + 2, bytes.length]), bytes]); };
+    const entry = Buffer.concat([field(2, "https://canvaz.scdn.co/upload/test.mp4"), field(5, `spotify:track:${id}`)]);
+    return new Response(field(1, entry), { headers: { "content-type": "application/protobuf" } });
+  });
+  try {
+    const result = await m.fetchSpotifyTrackCanvas(id);
+    assert.equal(result.kind, "found"); assert.equal(result.url, "https://canvaz.scdn.co/upload/test.mp4");
+    assert.equal(tokenCalls, 1); assert.equal(canvasCalls, 1);
+  } finally {
+    if (original === undefined) delete process.env.SPOTIFY_CANVAS_SP_DC; else process.env.SPOTIFY_CANVAS_SP_DC = original;
+    m.setProviderFetchForTests(null); m.resetSpotifyCanvasForTests();
+  }
+});
+
+await test("Canvas session cache ignores anonymous negative entries", async () => {
+  const id = "43zdsphuZLzwA9k4DJhU0I", original = process.env.SPOTIFY_CANVAS_SP_DC;
+  const db = createMockDb(), redis = createMockRedis();
+  m.setRedisForTests(redis); m.setDbForTests(db);
+  try {
+    delete process.env.SPOTIFY_CANVAS_SP_DC;
+    await m.saveSpotifyCanvasFile(id, { kind: "not-found" });
+    process.env.SPOTIFY_CANVAS_SP_DC = "test-session-value";
+    assert.equal(await m.lookupSpotifyCanvasFile(id), null);
+    await m.saveSpotifyCanvasFile(id, { kind: "animation", fileId: "session-file" });
+    assert.equal((await m.lookupSpotifyCanvasFile(id)).fileId, "session-file");
+  } finally {
+    if (original === undefined) delete process.env.SPOTIFY_CANVAS_SP_DC; else process.env.SPOTIFY_CANVAS_SP_DC = original;
+    m.setRedisForTests(undefined); m.setDbForTests(null);
+  }
+});
+
 await test("Canvas cache: remaining TTL, negative entries and old records", async () => {
   const id = "4cOdK2wGLETKBW3PvgPWqT", key = `music:canvas:spotify:${id}`;
   const db = createMockDb(), redis = createMockRedis();
