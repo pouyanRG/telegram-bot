@@ -1012,14 +1012,13 @@ await test("/start منو را با ترتیب درخواستی می‌فرست�
     ["🪄 ویدئو مسیج بساز", "🎙 ویس ⟵ متن"],
     ["✨ Sticker | GIF"],
     ["💰 قیمت ارزها", "📰 خبرهای امروز"],
-    ["📮 نظرت چیه؟"],
   ]);
   const kb = JSON.stringify(markup);
   assert.ok(!kb.includes("راهنما"), "راهنما نباید در منوی اصلی باشد");
   assert.ok(!kb.includes("تنظیمات"), "دکمهٔ ادمین تنظیمات نباید برای کاربر عادی نمایش داده شود");
 });
 
-await test("/start منوی ادمین را با تنظیمات و بازخورد در انتها می‌فرستد", async () => {
+await test("/start منوی ادمین را با تنظیمات در انتها می‌فرستد", async () => {
   const s = sent(await run(msg(OWNER_ID, "/start")));
   assert.equal(s.length, 1);
   assert.deepEqual(kbOf(s[0])?.keyboard, [
@@ -1029,7 +1028,6 @@ await test("/start منوی ادمین را با تنظیمات و بازخور�
     ["✨ Sticker | GIF"],
     ["💰 قیمت ارزها", "📰 خبرهای امروز"],
     ["⚙️ تنظیمات"],
-    ["📮 نظرت چیه؟"],
   ]);
 });
 
@@ -1146,7 +1144,7 @@ await test("دستورهای حذف‌شده هیچ کاری نمی‌کنند (
   }
 });
 
-await test("/start و /help تنها دستورهای مجاز هستند", async () => {
+await test("/start و /help و /comment دستورهای مجاز هستند", async () => {
   const a = sent(await run(msg(USER_ID, "/start")));
   assert.equal(a.length, 1);
   const h = sent(await run(msg(USER_ID, "/help")));
@@ -1160,11 +1158,15 @@ await test("دکمهٔ تنظیمات: ادمین وارد پنل، کاربر �
   assert.match(textOf(no[0]), /ادمین این ربات نیستید/);
 });
 
-await test("بازخورد فقط با دکمه کار می‌کند (بدون دستور)", async () => {
-  const batch = await run(msg(USER_ID, "📮 نظرت چیه؟"));
+await test("بازخورد با دستور /comment ثبت می‌شود", async () => {
+  const batch = await run(msg(USER_ID, "/comment"));
   const s = sent(batch);
   assert.equal(s.length, 1);
   assert.match(textOf(s[0]), /پیشنهاد|انتقاد/);
+  assert.deepEqual(kbOf(s[0]).keyboard, [["✖️ لغو"]]);
+  const saved = sent(await run(msg(USER_ID, "پیشنهاد من برای بهتر شدن ربات")));
+  assert.match(textOf(saved[0]), /بازخوردت ثبت شد/);
+  assert.ok(!JSON.stringify(kbOf(saved[0])).includes("نظرت چیه؟"));
 });
 
 await test("ورودی نامعتبر به دکمه‌های منو راهنمایی می‌کند (بدون /menu)", async () => {
@@ -1202,10 +1204,11 @@ await test("پیش‌فرض راهنما هم فقط به دکمه‌ها ارج
   if (before !== undefined) globalThis.__settings.set("admin:help_text", before);
 });
 
-await test("setMyCommands فقط دو دستور را ثبت می‌کند", async () => {
+await test("setMyCommands سه دستور را ثبت می‌کند", async () => {
   const script = await readFile(join(root, "scripts/set-commands.mjs"), "utf8");
   const cmds = [...script.matchAll(/command:\s*"([^"]+)"/g)].map((m) => m[1]);
-  assert.deepEqual(cmds.sort(), ["help", "start"]);
+  assert.deepEqual(cmds.sort(), ["comment", "help", "start"]);
+  assert.match(script, /command:\s*"comment",\s*description:\s*"کامنت"/);
 });
 
 await test("خبر: خانه، فهرست عددی، مرور دسته و بازگشت از عکس", async () => {
@@ -1862,14 +1865,14 @@ await test("موتور موزیک: منبع خراب، استریم webm و کش
   setYoutubeSearchForTests(null);
 });
 
-await test("در کد فقط /start و /help ثبت شده‌اند", async () => {
+await test("در کد /start و /help و /comment ثبت شده‌اند", async () => {
   const files = ["lib/bot.ts", "lib/adminPanel.ts", "lib/mediaConvert.ts", "lib/music/handler.ts"];
   const found = [];
   for (const f of files) {
     const src = await readFile(join(root, f), "utf8");
     found.push(...[...src.matchAll(/bot\.command\(\s*"([^"]+)"/g)].map((m) => m[1]));
   }
-  assert.deepEqual(found.sort(), ["help", "start"], "دستورهای ثبت‌شده: " + found.join(", "));
+  assert.deepEqual(found.sort(), ["comment", "help", "start"], "دستورهای ثبت‌شده: " + found.join(", "));
 });
 
 await test("هیچ متن کاربرپسندی به دستور حذف‌شده ارجاع نمی‌دهد", async () => {

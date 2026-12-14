@@ -12,6 +12,7 @@ const res = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/setMyCommands`
     commands: [
       { command: "start", description: "منوی ربات" },
       { command: "help", description: "راهنمای استفاده" },
+      { command: "comment", description: "کامنت" },
     ],
   }),
 });
