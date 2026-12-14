@@ -3351,6 +3351,51 @@ await test("Canvas 401 refresh retries once and shares token requests", async ()
   } finally { m.setProviderFetchForTests(null); m.resetSpotifyCanvasForTests(); }
 });
 
+await test("Canvas falls back to web-player token after legacy 403", async () => {
+  const ids = ["4cOdK2wGLETKBW3PvgPWqT", "1234567890123456789012"];
+  let legacy = 0, web = 0, canvases = 0;
+  m.resetSpotifyCanvasForTests();
+  m.setProviderFetchForTests(async (url, init) => {
+    if (url.includes("get_access_token")) { legacy++; return new Response(null, { status: 403 }); }
+    if (url.includes("server-time")) return Response.json({ serverTime: Math.floor(Date.now() / 1000) });
+    if (url.includes("/api/token?")) {
+      web++;
+      const params = new URL(url).searchParams;
+      assert.equal(params.get("totpVer"), "61");
+      assert.match(params.get("totp"), /^\d{6}$/);
+      assert.match(params.get("totpServer"), /^\d{6}$/);
+      assert.equal(init.redirect, "error");
+      return Response.json({ accessToken: "web-test", accessTokenExpirationTimestampMs: Date.now() + 600000 });
+    }
+    canvases++; assert.equal(init.headers.Authorization, "Bearer web-test");
+    return new Response(null, { status: 204 });
+  });
+  try {
+    const results = await Promise.all(ids.map(id => m.fetchSpotifyTrackCanvas(id)));
+    assert.ok(results.every(result => result.kind === "not-found"));
+    assert.equal(legacy, 1); assert.equal(web, 1); assert.equal(canvases, 2);
+    assert.equal((await m.fetchSpotifyTrackCanvas(ids[0])).kind, "not-found");
+    assert.equal(legacy, 1); assert.equal(web, 1);
+  } finally { m.setProviderFetchForTests(null); m.resetSpotifyCanvasForTests(); }
+});
+
+await test("Canvas web-token denial reports its own status without posting Canvas", async () => {
+  let posts = 0;
+  m.resetSpotifyCanvasForTests();
+  m.setProviderFetchForTests(async url => {
+    if (url.includes("get_access_token")) return new Response(null, { status: 403 });
+    if (url.includes("server-time")) throw new Error("unavailable");
+    if (url.includes("/api/token?")) return new Response(null, { status: 403 });
+    posts++; return new Response(null, { status: 204 });
+  });
+  try {
+    const result = await m.fetchSpotifyTrackCanvas("4cOdK2wGLETKBW3PvgPWqT");
+    assert.equal(result.stage, "token"); assert.equal(result.reason, "web-token-http-error");
+    assert.equal(result.httpStatus, 403); assert.equal(posts, 0);
+    assert.equal((await m.fetchSpotifyTrackCanvas("1234567890123456789012")).reason, "cooldown");
+  } finally { m.setProviderFetchForTests(null); m.resetSpotifyCanvasForTests(); }
+});
+
 await test("Canvas cache: remaining TTL, negative entries and old records", async () => {
   const id = "4cOdK2wGLETKBW3PvgPWqT", key = `music:canvas:spotify:${id}`;
   const db = createMockDb(), redis = createMockRedis();
