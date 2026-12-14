@@ -421,6 +421,21 @@ await test("YouTube music-video preference ranks the official video above audio 
   m.setYoutubeSearchForTests(null);
 });
 
+await test("YouTube direct resolver selects a progressive MP4 with audio under 720p", async () => {
+  m.setProviderFetchForTests(async (url, init) => {
+    assert.equal(url, "https://www.youtube.com/youtubei/v1/player?prettyPrint=false");
+    const request = JSON.parse(String(init?.body ?? "{}"));
+    assert.equal(request.videoId, "dQw4w9WgXcQ");
+    return new Response(JSON.stringify({ streamingData: { formats: [
+      { itag: 22, qualityLabel: "720p", mimeType: 'video/mp4; codecs="avc1.64001F, mp4a.40.2"', url: "https://r1.googlevideo.com/720.mp4", bitrate: 1000000 },
+      { itag: 18, qualityLabel: "360p", mimeType: 'video/mp4; codecs="avc1.42001E, mp4a.40.2"', url: "https://r1.googlevideo.com/360.mp4", bitrate: 500000 },
+    ] } }), { status: 200 });
+  });
+  assert.equal(await m.fetchYoutubeProgressiveVideoUrl("dQw4w9WgXcQ"), "https://r1.googlevideo.com/360.mp4");
+  assert.equal(await m.fetchYoutubeProgressiveVideoUrl("invalid"), null);
+  m.setProviderFetchForTests(null);
+});
+
 await test("SaveTube video resolver requests a downloadable video rendition", async () => {
   const encryptSaveTube = (obj) => {
     const iv = randomBytes(16);
