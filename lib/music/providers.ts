@@ -1,4 +1,4 @@
-import { createDecipheriv } from "node:crypto";
+import { createDecipheriv, createHmac } from "node:crypto";
 import { getRedis } from "../rateLimit";
 import {
   buildTrackCacheKey,
@@ -2799,7 +2799,76 @@ const canvasInflight = new Map<string, Promise<SpotifyCanvasResult>>();
 let canvasCooldownUntil = 0;
 const CANVAS_MAX_BYTES = 256 * 1024;
 
-export function resetSpotifyCanvasForTests() { canvasCooldownUntil = 0; canvasInflight.clear(); _spotifyToken = null; _spotifyTokenExpiresAt = 0; }
+// Unofficial web-player token protocol. Spotify can rotate this version without notice.
+// Kept local rather than fetching executable code or secrets from a third party at runtime.
+const CANVAS_TOTP_VERSION = "61";
+const CANVAS_TOTP_DATA = [44,55,47,42,70,40,34,114,76,74,50,111,120,97,75,76,94,102,43,69,49,120,118,80,64,78];
+let canvasWebToken: string | null = null;
+let canvasWebTokenExpiresAt = 0;
+let canvasWebTokenPending: Promise<string | null> | null = null;
+
+function canvasTotp(nowMs: number): string {
+  const key = Buffer.from(CANVAS_TOTP_DATA.map((v, i) => v ^ ((i % 33) + 9)).join(""), "utf8");
+  const counter = Buffer.alloc(8);
+  counter.writeBigUInt64BE(BigInt(Math.floor(nowMs / 30_000)));
+  const hash = createHmac("sha1", key).update(counter).digest();
+  const offset = hash[hash.length - 1] & 15;
+  return String((hash.readUInt32BE(offset) & 0x7fffffff) % 1_000_000).padStart(6, "0");
+}
+
+async function getCanvasWebToken(doFetch: FetchLike): Promise<string | null> {
+  if (canvasWebToken && Date.now() < canvasWebTokenExpiresAt - 60_000) return canvasWebToken;
+  if (canvasWebTokenPending) return canvasWebTokenPending;
+  const pending = (async () => {
+    try {
+      // Server time is optional: do not let a time endpoint outage suppress the token attempt.
+      let serverNow = Date.now();
+      try {
+        const timeRes = await doFetch("https://open.spotify.com/api/server-time", {
+          headers: { "User-Agent": BROWSER_UA, Accept: "application/json" },
+          redirect: "error", signal: AbortSignal.timeout(3_000),
+        });
+        if (timeRes.ok) {
+          const data = await timeRes.json() as { serverTime?: unknown };
+          const seconds = Number(data.serverTime);
+          if (Number.isFinite(seconds) && Math.abs(seconds * 1000 - Date.now()) < 300_000) serverNow = seconds * 1000;
+        } else await timeRes.body?.cancel().catch(() => {});
+      } catch { /* use the local clock */ }
+      const url = new URL("https://open.spotify.com/api/token");
+      url.search = new URLSearchParams({ reason: "init", productType: "mobile-web-player", totp: canvasTotp(Date.now()), totpServer: canvasTotp(serverNow), totpVer: CANVAS_TOTP_VERSION }).toString();
+      const res = await doFetch(url.toString(), {
+        headers: { "User-Agent": BROWSER_UA, Accept: "application/json", Origin: "https://open.spotify.com", Referer: "https://open.spotify.com/" },
+        redirect: "error", signal: AbortSignal.timeout(5_000),
+      });
+      if (!res.ok) {
+        _spotifyTokenFailureStatus = res.status; _spotifyTokenFailureReason = "web-token-http-error";
+        await res.body?.cancel().catch(() => {}); return null;
+      }
+      const data = await res.json() as { accessToken?: unknown; accessTokenExpirationTimestampMs?: unknown };
+      if (typeof data.accessToken !== "string" || !data.accessToken) { _spotifyTokenFailureStatus = undefined; _spotifyTokenFailureReason = "web-token-missing"; return null; }
+      canvasWebToken = data.accessToken;
+      canvasWebTokenExpiresAt = typeof data.accessTokenExpirationTimestampMs === "number" && data.accessTokenExpirationTimestampMs > Date.now()
+        ? data.accessTokenExpirationTimestampMs : Date.now() + 5 * 60_000;
+      return canvasWebToken;
+    } catch (err) {
+      _spotifyTokenFailureStatus = undefined;
+      _spotifyTokenFailureReason = err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError") ? "timeout" : "web-token-network";
+      return null;
+    }
+  })();
+  canvasWebTokenPending = pending;
+  try { return await pending; } finally { if (canvasWebTokenPending === pending) canvasWebTokenPending = null; }
+}
+
+async function getCanvasToken(doFetch: FetchLike): Promise<string | null> {
+  if (canvasWebToken && Date.now() < canvasWebTokenExpiresAt - 60_000) return canvasWebToken;
+  const token = await getSpotifyAccessToken(doFetch);
+  // Preserve existing metadata authentication and fall back only for denied/retired endpoints.
+  if (token || ![400, 403, 404].includes(_spotifyTokenFailureStatus ?? 0)) return token;
+  return getCanvasWebToken(doFetch);
+}
+
+export function resetSpotifyCanvasForTests() { canvasCooldownUntil = 0; canvasInflight.clear(); _spotifyToken = null; _spotifyTokenExpiresAt = 0; canvasWebToken = null; canvasWebTokenExpiresAt = 0; canvasWebTokenPending = null; }
 
 export function fetchSpotifyTrackCanvas(trackId: string): Promise<SpotifyCanvasResult> {
   if (!/^[A-Za-z0-9]{22}$/.test(trackId)) return Promise.resolve({ kind: "unavailable", stage: "validate", reason: "invalid-track-id" });
@@ -2819,8 +2888,8 @@ async function fetchSpotifyCanvasInternal(trackId: string): Promise<SpotifyCanva
   };
   if (Date.now() < canvasCooldownUntil) return unavailable("request", "cooldown", undefined, Math.ceil((canvasCooldownUntil - Date.now()) / 1000));
   const doFetch = getFetch();
-  metrics.tokenCacheHit = Boolean(_spotifyToken && Date.now() < _spotifyTokenExpiresAt - 60_000);
-  let token = await getSpotifyAccessToken(doFetch);
+  metrics.tokenCacheHit = Boolean((_spotifyToken && Date.now() < _spotifyTokenExpiresAt - 60_000) || (canvasWebToken && Date.now() < canvasWebTokenExpiresAt - 60_000));
+  let token = await getCanvasToken(doFetch);
   if (!token) {
     if (_spotifyTokenFailureStatus && ([401, 403, 429].includes(_spotifyTokenFailureStatus) || _spotifyTokenFailureStatus >= 500)) canvasCooldownUntil = Date.now() + 60_000;
     return unavailable("token", _spotifyTokenFailureReason, _spotifyTokenFailureStatus);
@@ -2836,7 +2905,8 @@ async function fetchSpotifyCanvasInternal(trackId: string): Promise<SpotifyCanva
     if (res.status === 401) {
       await res.body?.cancel().catch(() => {});
       if (_spotifyToken === token) { _spotifyToken = null; _spotifyTokenExpiresAt = 0; }
-      token = await getSpotifyAccessToken(doFetch);
+      if (canvasWebToken === token) { canvasWebToken = null; canvasWebTokenExpiresAt = 0; }
+      token = await getCanvasToken(doFetch);
       if (!token) return unavailable("token", _spotifyTokenFailureReason, _spotifyTokenFailureStatus);
       res = await request(token);
     }
