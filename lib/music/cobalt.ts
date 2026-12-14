@@ -185,9 +185,17 @@ export async function fetchCobaltVideoUrl(youtubeUrl: string): Promise<string | 
         body: JSON.stringify(bodyPayload),
         signal: AbortSignal.timeout(isUnauthDefault ? COBALT_UNAUTH_DEFAULT_TIMEOUT_MS : COBALT_TIMEOUT_MS),
       });
-      if (!res.ok) continue;
+      if (!res.ok) {
+        console.warn(`cobalt video HTTP ${res.status} from ${new URL(endpoint).hostname}`);
+        continue;
+      }
       const payload = (await res.json()) as CobaltApiResponse;
-      if (!payload || typeof payload !== "object" || payload.status === "error") continue;
+      if (!payload || typeof payload !== "object") continue;
+      if (payload.status === "error") {
+        const code = typeof payload.error === "object" && payload.error !== null ? payload.error.code : payload.error;
+        console.warn("cobalt video API error:", code ?? "unknown");
+        continue;
+      }
       const resolved = extractCobaltMediaUrl(payload, endpoint, "video");
       if (resolved) return resolved;
     } catch (err) {

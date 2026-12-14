@@ -73,7 +73,8 @@ const bundled = await build({
             return { path: imp, external: true };
           }
           if (imp.startsWith("@/")) {
-            return { path: join(root, imp.slice(2)).replace(/\.ts$/, "") };
+            const resolved = join(root, imp.slice(2)).replace(/\.ts$/, "");
+            return { path: existsSync(resolved) ? resolved : `${resolved}.ts` };
           }
           return undefined;
         });
@@ -1134,6 +1135,21 @@ await test("youtube extractors: OceanSaver (poll 10x), CnvMP3 و Piped audioStre
   assert.equal(osHit.source, "youtube-converter");
   assert.equal(pollCount, 4);
   assert.equal(osHit.mp3Url, "https://cdn.oceansaver.example/audio-os.mp3");
+
+  m.setProviderFetchForTests(async (url) => {
+    if (url.startsWith("https://p.oceansaver.in/ajax/download.php")) {
+      assert.match(url, /format=480/);
+      return new Response(JSON.stringify({ success: true, id: "os_video_job" }), { status: 200 });
+    }
+    if (url === "https://p.oceansaver.in/ajax/progress.php?id=os_video_job") {
+      return new Response(JSON.stringify({ success: 1, download_url: "https://cdn.oceansaver.example/music-video.mp4" }), { status: 200 });
+    }
+    return new Response("not found", { status: 404 });
+  });
+  assert.equal(
+    await m.fetchOceanSaverVideoUrl("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
+    "https://cdn.oceansaver.example/music-video.mp4"
+  );
 
   // 2) CnvMP3 check_database -> download_video_ucep.php
   m.setProviderFetchForTests(async (url) => {
