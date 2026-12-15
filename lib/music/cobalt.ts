@@ -1,7 +1,10 @@
 import {
   classifyFetchError,
+  extractSafeProviderErrorCode,
   notifyDiagnostic,
   responseContentType,
+  type CobaltHttp400Inspection,
+  type DiagnosticAttempt,
   type VideoProviderObserver,
   type VideoProviderTrace,
 } from "./spotifyMusicVideoDiagnostics";
@@ -58,6 +61,30 @@ type CobaltApiResponse = {
   picker?: { type?: string; url?: string }[];
   error?: { code?: string } | string;
 };
+
+/** Inspect discarded HTTP 400 responses without retaining bodies, messages or URLs. */
+async function inspectCobaltHttp400(response: Response): Promise<{
+  providerErrorCode: string | number | null;
+  http400Inspection: CobaltHttp400Inspection;
+}> {
+  try {
+    const mime = responseContentType(response);
+    if (mime && mime !== "application/json" && !mime.endsWith("+json")) {
+      return { providerErrorCode: null, http400Inspection: "non_json_response" };
+    }
+    const payload: unknown = await response.json();
+    const providerErrorCode = extractSafeProviderErrorCode(payload);
+    return {
+      providerErrorCode,
+      http400Inspection: providerErrorCode !== null ? "json_code_found" : "json_without_safe_code",
+    };
+  } catch (error) {
+    return {
+      providerErrorCode: null,
+      http400Inspection: error instanceof SyntaxError ? "json_parse_failed" : "inspection_failed",
+    };
+  }
+}
 
 function extractCobaltMediaUrl(
   payload: CobaltApiResponse,
@@ -182,12 +209,22 @@ export async function fetchCobaltVideoUrl(
 
     const doFetch: FetchLike = _fetchOverride ?? ((u, init) => fetch(u, init));
     const apiKey = process.env.COBALT_API_KEY?.trim();
-    const hasCustomEndpoints = getConfiguredCobaltEndpoints().length > 0;
+    const configuredEndpoints = getConfiguredCobaltEndpoints();
+    const hasCustomEndpoints = configuredEndpoints.length > 0;
+    trace.configuration = {
+      apiUrlConfigured: Boolean(process.env.COBALT_API_URL?.trim()),
+      apiUrlsConfigured: Boolean(process.env.COBALT_API_URLS?.split(",").some((value) => value.trim().length > 0)),
+      apiKeyConfigured: Boolean(apiKey),
+      customEndpointConfigured: hasCustomEndpoints,
+    };
     const endpoints = getCobaltEndpoints();
 
     for (let index = 0; index < endpoints.length; index++) {
       const endpoint = endpoints[index];
       const attempt = `endpoint_${index + 1}`;
+      const endpointDiagnostics: Pick<DiagnosticAttempt, "endpointSource"> = {
+        endpointSource: configuredEndpoints.includes(endpoint) ? "configured" : "default",
+      };
       const isUnauthDefault =
         !_fetchOverride && !apiKey && !hasCustomEndpoints && endpoint === "https://api.cobalt.tools/";
       try {
@@ -208,7 +245,18 @@ export async function fetchCobaltVideoUrl(
           signal: AbortSignal.timeout(isUnauthDefault ? COBALT_UNAUTH_DEFAULT_TIMEOUT_MS : COBALT_TIMEOUT_MS),
         });
         if (!res.ok) {
-          trace.attempts.push({ attempt, status: "failure", failureReason: "http_error", httpStatus: res.status, contentType: responseContentType(res) });
+          const http400Diagnostics = res.status === 400
+            ? await inspectCobaltHttp400(res)
+            : null;
+          trace.attempts.push({
+            attempt,
+            status: "failure",
+            failureReason: "http_error",
+            httpStatus: res.status,
+            contentType: responseContentType(res),
+            ...endpointDiagnostics,
+            ...(http400Diagnostics ?? {}),
+          });
           if (!observer) console.warn(`cobalt video HTTP ${res.status} from ${new URL(endpoint).hostname}`);
           continue;
         }
@@ -217,22 +265,29 @@ export async function fetchCobaltVideoUrl(
           payload = (await res.json()) as CobaltApiResponse | null;
         } catch (error) {
           const safe = classifyFetchError(error);
-          trace.attempts.push({ attempt: `${attempt}_json`, status: "failure", failureReason: "json_parse_error", httpStatus: res.status, errorName: safe.errorName, errorCode: safe.errorCode });
+          trace.attempts.push({ attempt: `${attempt}_json`, status: "failure", failureReason: "json_parse_error", httpStatus: res.status, errorName: safe.errorName, errorCode: safe.errorCode, ...endpointDiagnostics });
           continue;
         }
         if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
-          trace.attempts.push({ attempt, status: "empty", failureReason: "invalid_json_payload", httpStatus: res.status });
+          trace.attempts.push({ attempt, status: "empty", failureReason: "invalid_json_payload", httpStatus: res.status, ...endpointDiagnostics });
           continue;
         }
         if (payload.status === "error") {
           const code = typeof payload.error === "object" && payload.error !== null ? payload.error.code : payload.error;
-          trace.attempts.push({ attempt, status: "failure", failureReason: "provider_api_error", httpStatus: res.status, providerErrorCode: typeof code === "string" ? code : null });
+          trace.attempts.push({
+            attempt,
+            status: "failure",
+            failureReason: "provider_api_error",
+            httpStatus: res.status,
+            providerErrorCode: extractSafeProviderErrorCode(payload),
+            ...endpointDiagnostics,
+          });
           if (!observer) console.warn("cobalt video API error:", code ?? "unknown");
           continue;
         }
         const resolved = extractCobaltMediaUrl(payload, endpoint, "video", trace);
         if (resolved) {
-          trace.attempts.push({ attempt, status: "success", httpStatus: res.status });
+          trace.attempts.push({ attempt, status: "success", httpStatus: res.status, ...endpointDiagnostics });
           return resolved;
         }
         trace.attempts.push({
@@ -240,10 +295,11 @@ export async function fetchCobaltVideoUrl(
           status: trace.sawInvalidOutputUrl ? "failure" : "empty",
           failureReason: trace.sawInvalidOutputUrl ? "invalid_output_url" : "missing_media_url",
           httpStatus: res.status,
+          ...endpointDiagnostics,
         });
       } catch (err) {
         const safe = classifyFetchError(err);
-        trace.attempts.push({ attempt, status: "failure", failureReason: safe.failureReason, errorName: safe.errorName, errorCode: safe.errorCode, httpStatus: safe.httpStatus });
+        trace.attempts.push({ attempt, status: "failure", failureReason: safe.failureReason, errorName: safe.errorName, errorCode: safe.errorCode, syscall: safe.syscall, httpStatus: safe.httpStatus, ...endpointDiagnostics });
         if (!observer) console.warn("cobalt video request error:", err instanceof Error ? err.message : "unknown");
       }
     }

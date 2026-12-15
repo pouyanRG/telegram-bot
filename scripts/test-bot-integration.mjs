@@ -12,6 +12,7 @@ import { readFile, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Readable } from "node:stream";
 import { build } from "esbuild";
 
 const OWNER_ID = 424242;
@@ -621,6 +622,7 @@ await writeFile(
     `export { setYoutubeSearchForTests } from ${JSON.stringify(join(root, "lib/music/youtube"))};`,
     `export { setPersianFetchForTests } from ${JSON.stringify(join(root, "lib/music/persian"))};`,
     `export { setCobaltFetchForTests } from ${JSON.stringify(join(root, "lib/music/cobalt"))};`,
+    `export { setYoutubeDirectVideoForTests } from ${JSON.stringify(join(root, "lib/music/youtubeDirectVideo"))};`,
     `export { setProviderFetchForTests } from ${JSON.stringify(join(root, "lib/music/providers"))};`,
     `export { setShazamFactoryForTests } from ${JSON.stringify(join(root, "lib/music/shazam"))};`,
     `export { setHandlerFfmpegForTests } from ${JSON.stringify(join(root, "lib/music/handler"))};`,
@@ -923,6 +925,7 @@ const {
   setYoutubeSearchForTests,
   setPersianFetchForTests,
   setCobaltFetchForTests,
+  setYoutubeDirectVideoForTests,
   setProviderFetchForTests,
   setShazamFactoryForTests,
   setHandlerFfmpegForTests,
@@ -1756,14 +1759,33 @@ await test("موتور موزیک: منبع خراب، استریم webm و کش
       music: [{ title: "Never Gonna Give You Up", artist: "Rick Astley" }],
     }];
   });
-  setCobaltFetchForTests(async (_url, init) => {
-    const request = JSON.parse(String(init?.body ?? "{}"));
-    assert.equal(request.downloadMode, "auto");
-    assert.equal(request.videoQuality, "480");
-    return new Response(JSON.stringify({ status: "tunnel", url: "https://cdn.example/music-video.mp4" }), {
-      status: 200,
-      headers: { "content-type": "application/json" },
-    });
+  let directMusicVideoLookups = 0;
+  let cobaltMusicVideoCalls = 0;
+  const directMp4 = Buffer.from([0x00, 0x00, 0x00, 0x20, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d, 0x00, 0x00, 0x00, 0x00]);
+  const directFormat = {
+    itag: 18, mimeType: "video/mp4; codecs=\"avc1, mp4a\"", container: "mp4", codecs: "avc1, mp4a",
+    videoCodec: "avc1", audioCodec: "mp4a.40.2", audioBitrate: 96, isDrc: false,
+    hasAudio: true, hasVideo: true, isLive: false, isHLS: false, isDrm: false, isOtf: false,
+    client: "visionos", height: 360, width: 640, bitrate: 500000, contentLength: directMp4.length,
+    url: "https://cdn.example/music-video.mp4",
+  };
+  setYoutubeDirectVideoForTests({
+    client: {
+      async getInfo(videoId) {
+        directMusicVideoLookups++;
+        assert.equal(videoId, "dQw4w9WgXcQ");
+        return {
+          videoDetails: { id: videoId, lengthSeconds: 213 }, formats: [directFormat],
+          relatedVideos: [], captionTracks: [], client: "visionos", playerResponse: {},
+          expiresAt: Date.now() + 60000, playableAt: 0,
+        };
+      },
+      download() { return Readable.from([directMp4]); },
+    },
+  });
+  setCobaltFetchForTests(async () => {
+    cobaltMusicVideoCalls++;
+    throw new Error("Cobalt must not be used for Spotify Music Video");
   });
   const musicVideoBatch = await run(spotifyButtonUpdate("musicvideo"));
   const musicVideoFile = musicVideoBatch.find(call => call.method === "sendVideo");
@@ -1773,11 +1795,15 @@ await test("موتور موزیک: منبع خراب، استریم webm و کش
   assert.ok(String(musicVideoFile.raw).includes("music-video-dQw4w9WgXcQ.mp4"));
   assert.ok(String(musicVideoFile.raw).includes("ftyp"), "بایت‌های واقعی MP4 باید آپلود شوند");
   assert.equal(fieldOf(musicVideoFile, "caption"), "🎬 Never Gonna Give You Up — Rick Astley");
-  setCobaltFetchForTests(null);
-  setYoutubeSearchForTests(null);
+  assert.equal(directMusicVideoLookups, 1);
+  assert.equal(cobaltMusicVideoCalls, 0, "مسیر موزیک‌ویدیو نباید Cobalt را صدا بزند");
   const cachedMusicVideoBatch = await run(spotifyButtonUpdate("musicvideo"));
   const cachedMusicVideo = cachedMusicVideoBatch.find(call => call.method === "sendVideo");
   assert.equal(cachedMusicVideo?.body.video, "tg_music_video_file", "ارسال بعدی باید از file_id کش‌شده استفاده کند");
+  assert.equal(directMusicVideoLookups, 1, "cache hit نباید دوباره YouTube را صدا بزند");
+  setYoutubeDirectVideoForTests(null);
+  setCobaltFetchForTests(null);
+  setYoutubeSearchForTests(null);
 
   // دکمهٔ دانلود همان کارت را نگه می‌دارد و فقط صوت را پاسخ می‌دهد.
   const spotifyDownloadBatch = await run(spotifyButtonUpdate("download"));

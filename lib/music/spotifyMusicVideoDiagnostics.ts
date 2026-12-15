@@ -11,6 +11,7 @@ import { createHash, randomUUID } from "node:crypto";
  */
 
 export const SPOTIFY_MUSIC_VIDEO_PROVIDERS = [
+  "youtube-direct",
   "youtube-progressive",
   "oceansaver",
   "savetube",
@@ -52,6 +53,7 @@ export interface SafeErrorFields {
   failureReason: string;
   errorName: string | null;
   errorCode: string | number | null;
+  syscall: string | null;
   httpStatus: number | null;
   telegramErrorCode: number | null;
   errorType:
@@ -67,6 +69,39 @@ export interface SafeErrorFields {
     | "unknown";
 }
 
+export type SafeJsonValueType =
+  | "null"
+  | "string"
+  | "number"
+  | "boolean"
+  | "array"
+  | "object"
+  | "undefined"
+  | "unavailable";
+
+export interface SafeJsonResponseShape {
+  rootType: SafeJsonValueType;
+  keyCount: number;
+  keys: Array<{ key: string; type: SafeJsonValueType }>;
+  redactedKeyCount: number;
+  truncated: boolean;
+}
+
+export type DiagnosticResponsePhase = "before_response" | "after_response";
+export type CobaltHttp400Inspection =
+  | "json_code_found"
+  | "json_without_safe_code"
+  | "json_parse_failed"
+  | "non_json_response"
+  | "inspection_failed";
+
+export interface CobaltConfigurationTrace {
+  apiUrlConfigured: boolean;
+  apiUrlsConfigured: boolean;
+  apiKeyConfigured: boolean;
+  customEndpointConfigured: boolean;
+}
+
 export interface DiagnosticAttempt {
   attempt: string;
   status: "success" | "failure" | "empty";
@@ -76,8 +111,23 @@ export interface DiagnosticAttempt {
   failureReason?: string | null;
   errorName?: string | null;
   errorCode?: string | number | null;
-  providerErrorCode?: string | null;
+  providerErrorCode?: string | number | null;
+  syscall?: string | null;
+  /** Whether headers had arrived for this specific HTTP attempt before it failed. */
+  responsePhase?: DiagnosticResponsePhase;
   optional?: boolean;
+  /** Safe YouTube InnerTube diagnostics; human-readable reasons are never copied. */
+  playabilityStatus?: string | null;
+  playabilityReasonCode?: string | number | null;
+  playabilityReasonPresent?: boolean;
+  streamingDataPresent?: boolean;
+  formatsCount?: number | null;
+  adaptiveFormatsCount?: number | null;
+  /** Structural JSON types only; response values are never included. */
+  responseShape?: SafeJsonResponseShape;
+  /** Cobalt-only safe HTTP 400 inspection and endpoint source. */
+  http400Inspection?: CobaltHttp400Inspection;
+  endpointSource?: "configured" | "default";
 }
 
 export interface SpotifyMetadataTrace {
@@ -90,6 +140,8 @@ export interface VideoProviderTrace {
   attempts: DiagnosticAttempt[];
   /** Set when a resolver produced a URL which failed the existing URL guard. */
   sawInvalidOutputUrl?: boolean;
+  /** Presence flags only; environment variable values are never retained. */
+  configuration?: CobaltConfigurationTrace;
 }
 
 export type VideoProviderObserver = (trace: VideoProviderTrace) => void | Promise<void>;
@@ -159,6 +211,12 @@ export interface MediaDownloadTrace {
   declaredBytes: number | null;
   receivedBytes: number;
   failureReason: string | null;
+  errorType?: SafeErrorFields["errorType"] | null;
+  deliveryMode?: "progressive" | "adaptive_mux";
+  estimatedBytes?: number | null;
+  videoItag?: number | null;
+  audioItag?: number | null;
+  usesSabr?: boolean;
   cause?: unknown;
 }
 
@@ -209,6 +267,14 @@ const SAFE_NAME_RE = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
 const SAFE_CODE_RE = /^[A-Za-z0-9_.:-]{1,64}$/;
 const SAFE_MIME_RE = /^[a-z0-9.+-]+\/[a-z0-9.+-]+$/;
 const SAFE_ATTEMPT_RE = /^[A-Za-z0-9_.:-]{1,64}$/;
+const SAFE_JSON_KEY_RE = /^[A-Za-z_$][A-Za-z0-9_$-]{0,39}$/;
+const MAX_JSON_SHAPE_KEYS = 32;
+const SAFE_JSON_TYPES = new Set<SafeJsonValueType>([
+  "null", "string", "number", "boolean", "array", "object", "undefined", "unavailable",
+]);
+const VALID_HTTP400_INSPECTIONS = new Set<CobaltHttp400Inspection>([
+  "json_code_found", "json_without_safe_code", "json_parse_failed", "non_json_response", "inspection_failed",
+]);
 const VALID_PROVIDERS = new Set<string>(SPOTIFY_MUSIC_VIDEO_PROVIDERS);
 
 function nowMs(): number {
@@ -259,16 +325,131 @@ function safeErrorName(value: unknown): string | null {
   return typeof value === "string" && SAFE_NAME_RE.test(value) ? value : null;
 }
 
+function containsConfiguredSecret(value: string): boolean {
+  return configuredSecretValues().some((secret) => value.includes(secret));
+}
+
+function hasCredentialShape(value: string): boolean {
+  return /^(?:sk-|xox[baprs]-|gh[pousr]_|github_pat_|AIza|ya29\.)/i.test(value) ||
+    /^\d{5,12}:[A-Za-z0-9_-]{20,}$/.test(value) ||
+    /^[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{8,}$/.test(value) ||
+    /^[A-Za-z0-9]{24,}$/.test(value) || /^[A-Za-z0-9_-]{32,}$/.test(value);
+}
+
 function safeErrorCode(value: unknown): string | number | null {
   if (typeof value === "number" && Number.isSafeInteger(value)) return value;
   if (typeof value !== "string" || !SAFE_CODE_RE.test(value)) return null;
-  if (configuredSecretValues().some((secret) => value.includes(secret))) return null;
-  // Error codes are identifiers, not credentials. Reject common key/JWT shapes
-  // and long opaque tokens even if an upstream library misuses `error.code`.
-  if (/^(?:sk-|xox[baprs]-|gh[pousr]_|github_pat_|AIza|ya29\.)/i.test(value)) return null;
-  if (/^[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{8,}$/.test(value)) return null;
-  if (/^[A-Fa-f0-9]{32,}$/.test(value) || /^[A-Za-z0-9_-]{40,}$/.test(value)) return null;
+  if (containsConfiguredSecret(value) || hasCredentialShape(value)) return null;
   return value;
+}
+
+function safeSyscall(value: unknown): string | null {
+  if (typeof value !== "string" || !/^[a-z][a-z0-9_]{0,31}$/.test(value)) return null;
+  return containsConfiguredSecret(value) ? null : value;
+}
+
+/** Machine-readable YouTube status only; free-form player messages are rejected. */
+export function sanitizePlayabilityStatus(value: unknown): string | null {
+  if (typeof value !== "string" || containsConfiguredSecret(value)) return null;
+  const normalized = value.trim().toUpperCase();
+  if (!/^[A-Z][A-Z0-9_]{0,47}$/.test(normalized) || hasCredentialShape(normalized)) return null;
+  return normalized;
+}
+
+/** Read only a machine-safe error.code/code field from an already-parsed JSON value. */
+export function extractSafeProviderErrorCode(payload: unknown): string | number | null {
+  const nestedError = objectField(payload, "error");
+  return safeErrorCode(objectField(nestedError, "code")) ??
+    safeErrorCode(objectField(payload, "code")) ??
+    (typeof nestedError === "string" ? safeErrorCode(nestedError) : null);
+}
+
+function safeJsonKeyName(value: unknown): string | null {
+  if (typeof value !== "string" || !SAFE_JSON_KEY_RE.test(value)) return null;
+  if (containsConfiguredSecret(value) || hasCredentialShape(value)) return null;
+  if (/(?:token|secret|password|passwd|api[-_]?key|private[-_]?key|cookie|authorization|credential|signature|session[-_]?id)/i.test(value)) {
+    return null;
+  }
+  // Long opaque keys are commonly credentials echoed back by broken upstreams;
+  // redact the key name as well as its value (including _/- separated tokens).
+  if (/^[A-Za-z0-9_$-]{24,}$/.test(value)) return null;
+  return value;
+}
+
+function jsonValueType(value: unknown): SafeJsonValueType {
+  if (value === null) return "null";
+  if (Array.isArray(value)) return "array";
+  const type = typeof value;
+  if (type === "string" || type === "number" || type === "boolean" || type === "object" || type === "undefined") {
+    return type;
+  }
+  return "unavailable";
+}
+
+/** Top-level JSON key names and types only; nested/scalar values are never copied. */
+export function inspectSafeJsonResponseShape(payload: unknown): SafeJsonResponseShape {
+  const rootType = jsonValueType(payload);
+  if (rootType !== "object") {
+    return { rootType, keyCount: 0, keys: [], redactedKeyCount: 0, truncated: false };
+  }
+  try {
+    const rawKeys = Object.keys(payload as Record<string, unknown>);
+    const inspected = rawKeys.slice(0, MAX_JSON_SHAPE_KEYS);
+    const keys: SafeJsonResponseShape["keys"] = [];
+    let redactedKeyCount = 0;
+    for (const rawKey of inspected) {
+      const key = safeJsonKeyName(rawKey);
+      if (!key) {
+        redactedKeyCount++;
+        continue;
+      }
+      let type: SafeJsonValueType = "unavailable";
+      try { type = jsonValueType((payload as Record<string, unknown>)[rawKey]); } catch { /* keep unavailable */ }
+      keys.push({ key, type });
+    }
+    return {
+      rootType,
+      keyCount: rawKeys.length,
+      keys,
+      redactedKeyCount,
+      truncated: rawKeys.length > inspected.length,
+    };
+  } catch {
+    return { rootType: "unavailable", keyCount: 0, keys: [], redactedKeyCount: 0, truncated: false };
+  }
+}
+
+function sanitizeJsonResponseShape(shape: SafeJsonResponseShape): SafeJsonResponseShape {
+  const rawKeys = Array.isArray(shape.keys) ? shape.keys.slice(0, MAX_JSON_SHAPE_KEYS) : [];
+  const keys: SafeJsonResponseShape["keys"] = [];
+  let redactedKeyCount = safeByteCount(shape.redactedKeyCount) ?? 0;
+  for (const entry of rawKeys) {
+    const key = safeJsonKeyName(entry?.key);
+    if (!key) {
+      redactedKeyCount++;
+      continue;
+    }
+    keys.push({
+      key,
+      type: SAFE_JSON_TYPES.has(entry?.type) ? entry.type : "unavailable",
+    });
+  }
+  return {
+    rootType: SAFE_JSON_TYPES.has(shape.rootType) ? shape.rootType : "unavailable",
+    keyCount: safeByteCount(shape.keyCount) ?? rawKeys.length,
+    keys,
+    redactedKeyCount,
+    truncated: Boolean(shape.truncated) || (Array.isArray(shape.keys) && shape.keys.length > MAX_JSON_SHAPE_KEYS),
+  };
+}
+
+function sanitizeCobaltConfiguration(configuration: CobaltConfigurationTrace): CobaltConfigurationTrace {
+  return {
+    apiUrlConfigured: Boolean(configuration.apiUrlConfigured),
+    apiUrlsConfigured: Boolean(configuration.apiUrlsConfigured),
+    apiKeyConfigured: Boolean(configuration.apiKeyConfigured),
+    customEndpointConfigured: Boolean(configuration.customEndpointConfigured),
+  };
 }
 
 function objectField(value: unknown, key: string): unknown {
@@ -304,6 +485,10 @@ export function extractSafeError(
     safeErrorCode(objectField(cause, "code")) ??
     safeErrorCode(objectField(nestedError, "code")) ??
     safeErrorCode(objectField(error, "error_code"));
+  const syscall =
+    safeSyscall(objectField(error, "syscall")) ??
+    safeSyscall(objectField(cause, "syscall")) ??
+    safeSyscall(objectField(nestedError, "syscall"));
   const httpStatus =
     safeHttpStatus(objectField(error, "httpStatus")) ??
     safeHttpStatus(objectField(error, "statusCode")) ??
@@ -354,7 +539,7 @@ export function extractSafeError(
       : "provider";
   }
 
-  return { failureReason, errorName, errorCode, httpStatus, telegramErrorCode, errorType };
+  return { failureReason, errorName, errorCode, syscall, httpStatus, telegramErrorCode, errorType };
 }
 
 export function classifyFetchError(error: unknown, signal?: AbortSignal): SafeErrorFields {
@@ -425,7 +610,7 @@ export function sanitizeDiagnosticAttempt(attempt: DiagnosticAttempt): Record<st
     attempt: SAFE_ATTEMPT_RE.test(attempt.attempt) ? attempt.attempt : "unknown",
     status: attempt.status,
     ...(attempt.elapsedMs !== undefined
-      ? { elapsedMs: Math.max(0, Math.round(attempt.elapsedMs)) }
+      ? { elapsedMs: Number.isFinite(attempt.elapsedMs) ? Math.max(0, Math.round(attempt.elapsedMs)) : 0 }
       : {}),
     httpStatus: safeHttpStatus(attempt.httpStatus),
     contentType: safeContentTypeValue(attempt.contentType),
@@ -434,6 +619,47 @@ export function sanitizeDiagnosticAttempt(attempt: DiagnosticAttempt): Record<st
     errorCode: safeErrorCode(attempt.errorCode),
     providerErrorCode: safeErrorCode(attempt.providerErrorCode),
     optional: Boolean(attempt.optional),
+    ...(attempt.syscall !== undefined ? { syscall: safeSyscall(attempt.syscall) } : {}),
+    ...(attempt.responsePhase !== undefined && (attempt.responsePhase === "before_response" || attempt.responsePhase === "after_response")
+      ? { responsePhase: attempt.responsePhase }
+      : {}),
+    ...(attempt.playabilityStatus !== undefined
+      ? { playabilityStatus: sanitizePlayabilityStatus(attempt.playabilityStatus) }
+      : {}),
+    ...(attempt.playabilityReasonCode !== undefined
+      ? { playabilityReasonCode: safeErrorCode(attempt.playabilityReasonCode) }
+      : {}),
+    ...(attempt.playabilityReasonPresent !== undefined
+      ? { playabilityReasonPresent: Boolean(attempt.playabilityReasonPresent) }
+      : {}),
+    ...(attempt.streamingDataPresent !== undefined
+      ? { streamingDataPresent: Boolean(attempt.streamingDataPresent) }
+      : {}),
+    ...(attempt.formatsCount !== undefined ? { formatsCount: safeByteCount(attempt.formatsCount) } : {}),
+    ...(attempt.adaptiveFormatsCount !== undefined
+      ? { adaptiveFormatsCount: safeByteCount(attempt.adaptiveFormatsCount) }
+      : {}),
+    ...(attempt.responseShape !== undefined
+      ? { responseShape: sanitizeJsonResponseShape(attempt.responseShape) }
+      : {}),
+    ...(attempt.http400Inspection !== undefined && VALID_HTTP400_INSPECTIONS.has(attempt.http400Inspection)
+      ? { http400Inspection: attempt.http400Inspection }
+      : {}),
+    ...(attempt.endpointSource !== undefined && (attempt.endpointSource === "configured" || attempt.endpointSource === "default")
+      ? { endpointSource: attempt.endpointSource }
+      : {}),
+  };
+}
+
+function directDeliveryDetails(trace?: MediaDownloadTrace): Record<string, unknown> {
+  return {
+    ...(trace?.deliveryMode === "progressive" || trace?.deliveryMode === "adaptive_mux"
+      ? { deliveryMode: trace.deliveryMode }
+      : {}),
+    ...(trace?.estimatedBytes !== undefined ? { estimatedBytes: safeByteCount(trace.estimatedBytes) } : {}),
+    ...(trace?.videoItag !== undefined ? { videoItag: safeByteCount(trace.videoItag) } : {}),
+    ...(trace?.audioItag !== undefined ? { audioItag: safeByteCount(trace.audioItag) } : {}),
+    ...(trace?.usesSabr !== undefined ? { usesSabr: Boolean(trace.usesSabr) } : {}),
   };
 }
 
@@ -565,9 +791,24 @@ function summarizeAttempts(attempts: DiagnosticAttempt[]): {
         failureReason: safeReason(failed.failureReason, "provider_request_failed")!,
         errorName: safeErrorName(failed.errorName),
         errorCode: safeErrorCode(failed.errorCode),
+        syscall: safeSyscall(failed.syscall),
         httpStatus: safeHttpStatus(failed.httpStatus),
         telegramErrorCode: null,
-        errorType: failed.httpStatus ? "http" : "provider",
+        // A 2xx status only proves that headers arrived; classify body/JSON
+        // failures by the actual error and use responsePhase for HTTP timing.
+        errorType: failed.failureReason === "http_error"
+          ? "http"
+          : failed.failureReason === "network_error"
+            ? "network"
+            : failed.failureReason === "timeout"
+              ? "timeout"
+              : failed.failureReason === "aborted"
+                ? "aborted"
+                : failed.failureReason === "json_parse_error"
+                  ? "parse"
+                  : failed.httpStatus && failed.httpStatus >= 400
+                    ? "http"
+                    : "provider",
       },
     };
   }
@@ -589,8 +830,19 @@ export function summarizeVideoProviderTrace(
   failureReason: string | null;
   error: SafeErrorFields | null;
   attempts: Record<string, unknown>[];
+  providerErrorCode: string | number | null;
+  syscall: string | null;
+  responsePhase: DiagnosticResponsePhase | null;
+  failedAttemptElapsedMs: number | null;
 } {
-  const attempts = (trace?.attempts ?? []).map(sanitizeDiagnosticAttempt);
+  const rawAttempts = trace?.attempts ?? [];
+  const attempts = rawAttempts.map(sanitizeDiagnosticAttempt);
+  const emptyExtra = {
+    providerErrorCode: null,
+    syscall: null,
+    responsePhase: null,
+    failedAttemptElapsedMs: null,
+  } as const;
   if (thrown !== undefined) {
     const error = extractSafeError(thrown, "provider_resolution_failed");
     return {
@@ -599,11 +851,28 @@ export function summarizeVideoProviderTrace(
       failureReason: error.failureReason,
       error,
       attempts,
+      ...emptyExtra,
+      syscall: error.syscall,
     };
   }
   if (result) {
-    return { status: "success", urlStatus: "valid", failureReason: null, error: null, attempts };
+    return { status: "success", urlStatus: "valid", failureReason: null, error: null, attempts, ...emptyExtra };
   }
+
+  const meaningful = rawAttempts.filter((attempt) => !attempt.optional);
+  const failed = firstFailedAttempt(meaningful);
+  const diagnosticAttempt = failed ?? meaningful[meaningful.length - 1];
+  const responsePhase = diagnosticAttempt?.responsePhase === "before_response" || diagnosticAttempt?.responsePhase === "after_response"
+    ? diagnosticAttempt.responsePhase
+    : null;
+  const extra = {
+    providerErrorCode: safeErrorCode(diagnosticAttempt?.providerErrorCode),
+    syscall: safeSyscall(diagnosticAttempt?.syscall),
+    responsePhase,
+    failedAttemptElapsedMs: failed && Number.isFinite(failed.elapsedMs)
+      ? Math.max(0, Math.round(failed.elapsedMs!))
+      : null,
+  };
   if (trace?.sawInvalidOutputUrl) {
     return {
       status: "failure",
@@ -611,10 +880,11 @@ export function summarizeVideoProviderTrace(
       failureReason: "invalid_output_url",
       error: null,
       attempts,
+      ...extra,
     };
   }
-  const summary = summarizeAttempts(trace?.attempts ?? []);
-  return { ...summary, urlStatus: "missing", attempts };
+  const summary = summarizeAttempts(rawAttempts);
+  return { ...summary, urlStatus: "missing", attempts, ...extra };
 }
 
 interface ProviderRecord {
@@ -899,9 +1169,58 @@ export class SpotifyMusicVideoDiagnostics {
           attempts: summary.attempts,
           errorName: summary.error?.errorName ?? null,
           errorCode: summary.error?.errorCode ?? null,
+          errorType: summary.error?.errorType ?? null,
           httpStatus: summary.error?.httpStatus ?? null,
+          ...(summary.providerErrorCode !== null ? { providerErrorCode: summary.providerErrorCode } : {}),
+          ...(summary.syscall !== null ? { syscall: summary.syscall } : {}),
+          ...(summary.responsePhase !== null ? { responsePhase: summary.responsePhase } : {}),
+          ...(summary.failedAttemptElapsedMs !== null ? { failedAttemptElapsedMs: summary.failedAttemptElapsedMs } : {}),
+          ...(record.provider === "cobalt" && record.trace?.configuration
+            ? { configuration: sanitizeCobaltConfiguration(record.trace.configuration) }
+            : {}),
         });
       }
+    });
+  }
+
+  /** Record a local YouTube stream/mux plan without pretending a direct URL exists. */
+  recordDirectYoutubeResolution(input: {
+    ready: boolean;
+    deliveryMode: "progressive" | "adaptive_mux" | null;
+    planCount: number;
+    elapsedMs: number;
+    trace?: VideoProviderTrace;
+    thrown?: unknown;
+  }): void {
+    this.guard(() => {
+      const provider: SpotifyMusicVideoProvider = "youtube-direct";
+      const summary = summarizeVideoProviderTrace(input.ready ? "local-stream" : null, input.trace, input.thrown);
+      this.providerCandidateCount = input.ready && summary.status === "success" ? 1 : 0;
+      this.providers.set(provider, {
+        provider,
+        status: summary.status,
+        failureReason: summary.failureReason,
+      });
+      if (summary.status !== "success") this.lastFailureReason = summary.failureReason;
+      this.emit("spotify_music_video_provider", "provider_resolution", summary.status, input.elapsedMs, summary.failureReason, {
+        provider,
+        deliveryMode: input.deliveryMode,
+        planCount: safeByteCount(input.planCount) ?? 0,
+        // SABR formats deliberately have no media URL; ytdl-core streams them directly.
+        urlStatus: "not_applicable",
+        urlValid: null,
+        selectedForDownload: this.providerCandidateCount === 1,
+        candidateRank: this.providerCandidateCount === 1 ? 0 : null,
+        duplicateUrl: false,
+        attempts: summary.attempts,
+        errorName: summary.error?.errorName ?? null,
+        errorCode: summary.error?.errorCode ?? null,
+        errorType: summary.error?.errorType ?? null,
+        httpStatus: summary.error?.httpStatus ?? null,
+        ...(summary.providerErrorCode !== null ? { providerErrorCode: summary.providerErrorCode } : {}),
+        ...(summary.syscall !== null ? { syscall: summary.syscall } : {}),
+        ...(summary.responsePhase !== null ? { responsePhase: summary.responsePhase } : {}),
+      });
     });
   }
 
@@ -923,8 +1242,9 @@ export class SpotifyMusicVideoDiagnostics {
           httpStatus: safeHttpStatus(input.media.httpStatus ?? trace?.httpStatus),
           contentType: safeContentTypeValue(input.media.contentType) ?? trace?.contentType ?? null,
           fileSizeBytes: safeByteCount(input.media.size),
-          receivedBytes: safeByteCount(input.media.size),
+          receivedBytes: safeByteCount(trace?.receivedBytes ?? input.media.size),
           declaredBytes: trace?.declaredBytes ?? null,
+          ...directDeliveryDetails(trace),
           errorName: null,
           errorCode: null,
           errorType: null,
@@ -937,19 +1257,23 @@ export class SpotifyMusicVideoDiagnostics {
       const safe = originalError !== undefined
         ? classifyFetchError(originalError)
         : null;
-      const transportOverridesReason = safe?.errorType === "timeout" || safe?.errorType === "aborted";
+      // Direct delivery already classifies stream aborts against its shared
+      // deadline (Node emits AbortError even for AbortSignal.timeout). Preserve
+      // that explicit type; legacy downloader traces still use transport inference.
+      const transportOverridesReason = trace?.errorType === undefined
+        && (safe?.errorType === "timeout" || safe?.errorType === "aborted");
       const finalReason = transportOverridesReason
         ? safe.failureReason
         : explicitReason ?? safe?.failureReason ?? "download_failed";
       const errorType = transportOverridesReason
         ? safe.errorType
-        : finalReason === "file_too_large"
+        : trace?.errorType ?? (finalReason === "file_too_large"
           ? "size_limit"
           : finalReason === "http_error"
             ? "http"
             : finalReason === "unsafe_url" || finalReason === "non_media_payload"
               ? "validation"
-              : safe?.errorType ?? (trace?.httpStatus && trace.httpStatus >= 400 ? "http" : "unknown");
+              : safe?.errorType ?? (trace?.httpStatus && trace.httpStatus >= 400 ? "http" : "unknown"));
       this.downloads.push({ ok: false, reason: finalReason });
       this.lastFailureReason = finalReason;
       this.emit("spotify_music_video_download", "video_download", "failure", diagnosticElapsedMs(input.startedAt), finalReason, {
@@ -960,6 +1284,7 @@ export class SpotifyMusicVideoDiagnostics {
         fileSizeBytes: safeByteCount(trace?.receivedBytes) ?? 0,
         receivedBytes: safeByteCount(trace?.receivedBytes) ?? 0,
         declaredBytes: trace?.declaredBytes ?? null,
+        ...directDeliveryDetails(trace),
         errorName: safe?.errorName ?? null,
         errorCode: safe?.errorCode ?? null,
         errorType,
@@ -1158,6 +1483,12 @@ export class SpotifyMusicVideoDiagnostics {
       }
       if (values.length > 0 && values.every((p) => p.failureReason === "network_error")) {
         return { stage: "provider_resolution", reason: "all_providers_network_error" };
+      }
+      const direct = values.length === 1 && values[0].provider === "youtube-direct" ? values[0] : null;
+      if (direct?.status === "failure" && direct.failureReason) {
+        // There is no provider race to aggregate anymore; retain the exact safe
+        // YouTube failure (bot check, PO token, solver, region, etc.) in summary.
+        return { stage: "provider_resolution", reason: direct.failureReason };
       }
       return { stage: "provider_resolution", reason: "no_download_candidates" };
     }

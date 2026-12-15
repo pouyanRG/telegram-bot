@@ -2,6 +2,9 @@
   "name": "my-bot",
   "version": "0.1.0",
   "private": true,
+  "engines": {
+    "node": "22.x"
+  },
   "scripts": {
     "dev": "next dev",
     "build": "next build",
@@ -20,6 +23,7 @@
     "test:news": "node scripts/test-news-engine.mjs && node scripts/test-news-db.mjs"
   },
   "dependencies": {
+    "@distube/ytdl-core": "^5.2.3",
     "@upstash/ratelimit": "^2.2.0",
     "@upstash/redis": "^1.39.0",
     "cheerio": "^1.2.0",
