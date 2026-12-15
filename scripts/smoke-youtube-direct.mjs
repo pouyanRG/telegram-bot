@@ -48,6 +48,9 @@ function verifyWebhookTrace() {
   ]) {
     assert.ok(files.some((file) => file.includes(required)), `webhook trace is missing ${required}`);
   }
+  if (process.platform === "linux" && process.arch === "x64") {
+    assert.ok(files.some((file) => file.includes("@ffmpeg-installer/linux-x64/ffmpeg")), "webhook trace is missing fallback FFmpeg");
+  }
   const staticBinary = require("ffmpeg-static");
   if (staticBinary && existsSync(staticBinary)) {
     assert.ok(files.some((file) => file.includes("ffmpeg-static/ffmpeg")), "webhook trace is missing ffmpeg-static");
@@ -143,6 +146,7 @@ try {
     videoId,
     node: process.version,
     requestedClient,
+    ffmpegVariant: process.env.YOUTUBE_SMOKE_FFMPEG ?? "auto",
     client: plan.info.client,
     mode: plan.mode,
     videoItag: plan.video.itag,

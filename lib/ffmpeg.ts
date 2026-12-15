@@ -1,4 +1,6 @@
+import installerFfmpeg from "@ffmpeg-installer/ffmpeg";
 import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
 import ffmpegPath from "ffmpeg-static";
 
@@ -55,9 +57,17 @@ export function setFfmpegBinariesForTests(bin: { ffmpeg?: string | null; ffprobe
 }
 
 export function ffmpegBinary(): string {
-  const bin = _ffmpegOverride !== undefined ? _ffmpegOverride : ffmpegPath;
-  if (!bin) throw new Error("ffmpeg-static binary is not available on this platform");
-  return bin;
+  if (_ffmpegOverride !== undefined) {
+    if (!_ffmpegOverride) throw new Error("ffmpeg binary is not available");
+    return _ffmpegOverride;
+  }
+  // ffmpeg-static downloads its binary in an install script, which may be
+  // disallowed on a cold serverless install. Reuse the already-deployed
+  // @ffmpeg-installer binary (also used by node-shazam) instead of depending
+  // on a warm Vercel build cache.
+  if (ffmpegPath && existsSync(ffmpegPath)) return ffmpegPath;
+  if (installerFfmpeg.path && existsSync(installerFfmpeg.path)) return installerFfmpeg.path;
+  throw new Error("no bundled FFmpeg binary is available on this platform");
 }
 
 /**

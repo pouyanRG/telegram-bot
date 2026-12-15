@@ -43,8 +43,15 @@ jobs:
         env:
           YOUTUBE_SMOKE_VIDEO_ID: dQw4w9WgXcQ
           YOUTUBE_SMOKE_CLIENT: web_embedded
-      - name: Exercise local PO-token child and SABR-capable client
-        run: node scripts/smoke-youtube-direct.mjs
+      - name: Exercise PO-token child, SABR, and install-script-free FFmpeg fallback
+        run: |
+          static_bin="node_modules/ffmpeg-static/ffmpeg"
+          if [ -f "$static_bin" ]; then
+            mv "$static_bin" "$static_bin.smoke-backup"
+            trap 'mv "$static_bin.smoke-backup" "$static_bin"' EXIT
+          fi
+          node scripts/smoke-youtube-direct.mjs
         env:
           YOUTUBE_SMOKE_VIDEO_ID: dQw4w9WgXcQ
           YOUTUBE_SMOKE_CLIENT: mweb
+          YOUTUBE_SMOKE_FFMPEG: installer-fallback
