@@ -5,7 +5,7 @@
  */
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { appendFileSync, chmodSync, copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -20,6 +20,13 @@ const bundlePath = join(root, `.arena-youtube-smoke-${process.pid}.mjs`);
 let DirectError = class NeverDirectError extends Error {};
 let phase = "setup";
 let failureDetails = null;
+
+function report(result) {
+  console.log(JSON.stringify(result));
+  if (process.env.GITHUB_STEP_SUMMARY) {
+    appendFileSync(process.env.GITHUB_STEP_SUMMARY, `### YouTube direct smoke\n\n\`\`\`json\n${JSON.stringify(result, null, 2)}\n\`\`\`\n`);
+  }
+}
 
 function verifyWebhookTrace() {
   const tracePath = join(root, ".next/server/app/api/webhook/route.js.nft.json");
@@ -49,7 +56,7 @@ try {
   await writeFile(entryPath, [
     `export { DirectYoutubeVideoError, downloadDirectYoutubePlan, planDirectYoutubeFormats, resolveDirectYoutubeVideo } from ${JSON.stringify(join(root, "lib/music/youtubeDirectVideo"))};`,
     `export { isMp4VideoBuffer } from ${JSON.stringify(join(root, "lib/music/spotifyMusicVideo"))};`,
-    `export { extractSafeError, sanitizeDiagnosticAttempt } from ${JSON.stringify(join(root, "lib/music/spotifyMusicVideoDiagnostics"))};`,
+    `export { sanitizeDiagnosticAttempt } from ${JSON.stringify(join(root, "lib/music/spotifyMusicVideoDiagnostics"))};`,
   ].join("\n"));
   const bundled = await build({
     entryPoints: [entryPath],
@@ -112,7 +119,7 @@ try {
     assert.ok(moov > 0 && mdat > moov, "adaptive MP4 is not faststart");
   }
 
-  console.log(JSON.stringify({
+  report({
     ok: true,
     videoId,
     node: process.version,
@@ -129,10 +136,10 @@ try {
     height: video.height,
     elapsedMs: Date.now() - startedAt,
     tracedFiles,
-  }));
+  });
 } catch (error) {
   const safe = error instanceof DirectError ? error : null;
-  console.log(JSON.stringify({
+  report({
     ok: false,
     videoId,
     node: process.version,
@@ -142,7 +149,7 @@ try {
     errorCode: safe?.code ?? null,
     receivedBytes: safe?.receivedBytes ?? null,
     ...(failureDetails ?? {}),
-  }));
+  });
   process.exitCode = 1;
 } finally {
   rmSync(directory, { recursive: true, force: true });
