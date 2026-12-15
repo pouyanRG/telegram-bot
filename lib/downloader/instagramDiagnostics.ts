@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { isSafeHttpUrl } from "@/lib/music/types";
 
 /**
  * لاگ تشخیصی ساختاریافته (یک خط JSON در هر رویداد) برای ردیابی علت شکست
@@ -116,6 +117,43 @@ export type InstagramResolutionReason =
   | "timeout"
   | "invalid_link";
 
+export type InstagramVideoUrlType =
+  | "undefined"
+  | "null"
+  | "empty_string"
+  | "string"
+  | "number"
+  | "boolean"
+  | "array"
+  | "object"
+  | "other";
+
+export type InstagramEmbedFailedStage =
+  | "extract_gql_data"
+  | "select_media_node"
+  | "map_sidecar_items"
+  | "map_photo_url"
+  | "video_url_missing"
+  | "video_url_not_string"
+  | "video_url_empty_string"
+  | "video_url_rejected_by_isSafeHttpUrl";
+
+export interface InstagramEmbedInspection {
+  hasShortcodeMedia: boolean;
+  mediaNodeKey: "shortcode_media" | "xdt_shortcode_media" | "none";
+  isVideo: boolean;
+  hasVideoUrl: boolean;
+  videoUrlType: InstagramVideoUrlType;
+  hasVideoVersions: boolean;
+  hasDashInfo: boolean;
+  hasDashManifest: boolean;
+  hasOgVideo: boolean;
+  hasTwitterPlayerStream: boolean;
+  hasMp4ReferenceInHtml: boolean;
+  isSafeHttpUrlResult: boolean;
+  failedStage: InstagramEmbedFailedStage | null;
+}
+
 export interface InstagramAttemptDiagnostic {
   attempt: InstagramAttemptLabel;
   ok: boolean;
@@ -135,6 +173,7 @@ export interface InstagramAttemptDiagnostic {
   locationKind?: InstagramLocationKind;
   graphqlErrorCount?: number;
   graphqlErrorCode?: number | null;
+  embedInspection?: InstagramEmbedInspection;
 }
 
 export interface InstagramShortUrlDiagnostic {
@@ -215,6 +254,155 @@ const SAFE_ERROR_NAME_RE = /^[A-Za-z][A-Za-z0-9_]{0,39}$/;
 const SAFE_ERROR_CODE_RE = /^[A-Z0-9_.-]{1,40}$/i;
 const SAFE_MIME_RE = /^[a-z0-9.+-]+\/[a-z0-9.+-]+$/;
 const IG_LOGIN_WALL_RE = /\/accounts\/login|login_and_signup_page|LoginPage|not-logged-in/i;
+const META_TAG_RE = /<meta\b[^>]*>/gi;
+const META_ATTR_RE = /\b(property|name|content)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/gi;
+const MP4_REF_RE = /(?:[a-z0-9_-]|%2[0-9a-f])\.mp4(?=[^a-z0-9_]|$)/i;
+
+function scanEmbedHtmlMeta(html: string): {
+  hasOgVideo: boolean;
+  hasTwitterPlayerStream: boolean;
+} {
+  let hasOgVideo = false;
+  let hasTwitterPlayerStream = false;
+  META_TAG_RE.lastIndex = 0;
+
+  let tagMatch: RegExpExecArray | null;
+  while ((tagMatch = META_TAG_RE.exec(html)) !== null) {
+    const tag = tagMatch[0];
+    let key = "";
+    let hasNonEmptyContent = false;
+    META_ATTR_RE.lastIndex = 0;
+
+    let attrMatch: RegExpExecArray | null;
+    while ((attrMatch = META_ATTR_RE.exec(tag)) !== null) {
+      const attrName = attrMatch[1].toLowerCase();
+      const attrValue = (attrMatch[2] ?? attrMatch[3] ?? attrMatch[4] ?? "").trim();
+      if (attrName === "property" || attrName === "name") {
+        key = attrValue.toLowerCase();
+      } else if (attrName === "content") {
+        hasNonEmptyContent = attrValue.length > 0;
+      }
+    }
+
+    if (!hasNonEmptyContent) continue;
+    if (key === "og:video" || key === "og:video:url" || key === "og:video:secure_url") {
+      hasOgVideo = true;
+    } else if (key === "twitter:player:stream") {
+      hasTwitterPlayerStream = true;
+    }
+    if (hasOgVideo && hasTwitterPlayerStream) break;
+  }
+
+  return { hasOgVideo, hasTwitterPlayerStream };
+}
+
+function classifyVideoUrlType(value: unknown): InstagramVideoUrlType {
+  if (value === undefined) return "undefined";
+  if (value === null) return "null";
+  if (typeof value === "string") {
+    return value.trim().length === 0 ? "empty_string" : "string";
+  }
+  if (Array.isArray(value)) return "array";
+  if (typeof value === "number") return "number";
+  if (typeof value === "boolean") return "boolean";
+  if (typeof value === "object") return "object";
+  return "other";
+}
+
+/**
+ * بازرسی ساختاری پاسخ HTML/JSON مربوط به `facebook_preview` در `ig-embed`
+ * بدون ثبت هیچ URL، مقدار یا دادهٔ حساس.
+ */
+export function inspectInstagramEmbedResponse(
+  html: string,
+  gqlData: Record<string, unknown> | null,
+  failureReason: InstagramFailureReason | null
+): InstagramEmbedInspection {
+  const { hasOgVideo, hasTwitterPlayerStream } = scanEmbedHtmlMeta(html);
+  const hasMp4ReferenceInHtml = MP4_REF_RE.test(html);
+
+  const hasShortcodeKey = Boolean(
+    gqlData && typeof gqlData.shortcode_media === "object" && gqlData.shortcode_media !== null
+  );
+  const hasXdtKey = Boolean(
+    gqlData &&
+      typeof gqlData.xdt_shortcode_media === "object" &&
+      gqlData.xdt_shortcode_media !== null
+  );
+  const mediaNodeKey = hasShortcodeKey
+    ? "shortcode_media"
+    : hasXdtKey
+      ? "xdt_shortcode_media"
+      : "none";
+  const media = (
+    hasShortcodeKey
+      ? gqlData?.shortcode_media
+      : hasXdtKey
+        ? gqlData?.xdt_shortcode_media
+        : null
+  ) as Record<string, unknown> | null;
+
+  const hasShortcodeMedia = media !== null;
+  const isVideo = Boolean(media?.is_video);
+  const rawVideoUrl = media ? media.video_url : undefined;
+  const videoUrlType = classifyVideoUrlType(rawVideoUrl);
+  const hasVideoUrl = videoUrlType === "string";
+  const isSafeHttpUrlResult =
+    typeof rawVideoUrl === "string" ? isSafeHttpUrl(rawVideoUrl) : false;
+
+  const rawVideoVersions = media ? media.video_versions : undefined;
+  const hasVideoVersions = Array.isArray(rawVideoVersions) && rawVideoVersions.length > 0;
+
+  const rawDashInfo = media ? media.dash_info : undefined;
+  const dashObj =
+    rawDashInfo && typeof rawDashInfo === "object" && !Array.isArray(rawDashInfo)
+      ? (rawDashInfo as Record<string, unknown>)
+      : null;
+  const rawDashManifest = dashObj?.video_dash_manifest ?? media?.video_dash_manifest;
+  const hasDashManifest =
+    typeof rawDashManifest === "string" && rawDashManifest.trim().length > 0;
+  const hasDashInfo =
+    Boolean(dashObj && Object.keys(dashObj).length > 0) || hasDashManifest;
+
+  let failedStage: InstagramEmbedFailedStage | null = null;
+  if (failureReason !== null) {
+    if (!gqlData) {
+      failedStage = "extract_gql_data";
+    } else if (!hasShortcodeMedia || failureReason === "missing_media_node") {
+      failedStage = "select_media_node";
+    } else if (failureReason === "no_valid_media_items") {
+      failedStage = "map_sidecar_items";
+    } else if (failureReason === "missing_display_url") {
+      failedStage = "map_photo_url";
+    } else if (failureReason === "missing_video_url") {
+      if (videoUrlType === "undefined" || videoUrlType === "null") {
+        failedStage = "video_url_missing";
+      } else if (videoUrlType === "empty_string") {
+        failedStage = "video_url_empty_string";
+      } else if (videoUrlType !== "string") {
+        failedStage = "video_url_not_string";
+      } else {
+        failedStage = "video_url_rejected_by_isSafeHttpUrl";
+      }
+    }
+  }
+
+  return {
+    hasShortcodeMedia,
+    mediaNodeKey,
+    isVideo,
+    hasVideoUrl,
+    videoUrlType,
+    hasVideoVersions,
+    hasDashInfo,
+    hasDashManifest,
+    hasOgVideo,
+    hasTwitterPlayerStream,
+    hasMp4ReferenceInHtml,
+    isSafeHttpUrlResult,
+    failedStage,
+  };
+}
 
 export function hashInstagramShortcode(shortcode: string | undefined): string | null {
   if (!shortcode) return null;
