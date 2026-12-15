@@ -16,12 +16,15 @@ const root = process.cwd();
 const require = createRequire(join(root, "package.json"));
 const videoId = process.env.YOUTUBE_SMOKE_VIDEO_ID?.trim() || "dQw4w9WgXcQ";
 const requestedClient = process.env.YOUTUBE_SMOKE_CLIENT?.trim() || "default";
+const sessionMode = process.env.YOUTUBE_SMOKE_SESSION === "1";
+let sessionReport = {};
 const directory = mkdtempSync(join(tmpdir(), "youtube-direct-smoke-"));
 const bundlePath = join(root, `.arena-youtube-smoke-${process.pid}.mjs`);
 let DirectError = class NeverDirectError extends Error {};
 let phase = "setup";
 let failureDetails = null;
 let failureSummary = null;
+let closeSessions = null;
 
 function report(result) {
   const json = JSON.stringify(result);
@@ -46,6 +49,7 @@ function verifyWebhookTrace() {
     "jsdom/lib/api.js",
     "googlevideo",
     "meriyah",
+    "undici/lib/dispatcher/proxy-agent.js",
   ]) {
     assert.ok(files.some((file) => file.includes(required)), `webhook trace is missing ${required}`);
   }
@@ -61,6 +65,18 @@ function verifyWebhookTrace() {
 
 try {
   assert.match(videoId, /^[A-Za-z0-9_-]{11}$/, "YOUTUBE_SMOKE_VIDEO_ID must be a video ID, not a URL");
+  if (sessionMode) {
+    assert.equal(requestedClient, "default", "YOUTUBE_SMOKE_SESSION uses the production resolver, not a client override");
+    assert.ok(
+      Boolean(process.env.YOUTUBE_COOKIE?.trim() || process.env.YOUTUBE_PROXY_URL?.trim()),
+      "YOUTUBE_SMOKE_SESSION=1 needs YOUTUBE_COOKIE and/or YOUTUBE_PROXY_URL in the environment"
+    );
+    sessionReport = {
+      sessionMode: true,
+      cookieConfigured: Boolean(process.env.YOUTUBE_COOKIE?.trim()),
+      proxyConfigured: Boolean(process.env.YOUTUBE_PROXY_URL?.trim()),
+    };
+  }
   const tracedFiles = verifyWebhookTrace();
   const entryPath = join(directory, "entry.ts");
   await writeFile(entryPath, [
@@ -68,6 +84,7 @@ try {
     `export { isMp4VideoBuffer } from ${JSON.stringify(join(root, "lib/music/spotifyMusicVideo"))};`,
     `export { verifyMusicVideoBuffer } from ${JSON.stringify(join(root, "lib/music/musicVideoMedia"))};`,
     `export { sanitizeDiagnosticAttempt } from ${JSON.stringify(join(root, "lib/music/spotifyMusicVideoDiagnostics"))};`,
+    `export { closeYoutubeSessionsForTests } from ${JSON.stringify(join(root, "lib/music/youtubeSession"))};`,
   ].join("\n"));
   const bundled = await build({
     entryPoints: [entryPath],
@@ -82,6 +99,7 @@ try {
   await writeFile(bundlePath, bundled.outputFiles[0].text);
   const direct = await import(bundlePath);
   DirectError = direct.DirectYoutubeVideoError;
+  closeSessions = direct.closeYoutubeSessionsForTests;
   if (requestedClient !== "default") {
     const { Client, Ytdl } = await import("@distube/ytdl-core");
     const clients = {
@@ -99,6 +117,16 @@ try {
   phase = "resolve";
   const startedAt = Date.now();
   const resolution = await direct.resolveDirectYoutubeVideo(videoId);
+  if (sessionMode) {
+    const winning = resolution.trace.attempts.find((attempt) => attempt.status === "success");
+    sessionReport = {
+      ...sessionReport,
+      sessionEscalated: Boolean(winning?.youtubeTransport || winning?.youtubeAuth),
+      sessionTransport: winning?.youtubeTransport ?? "direct",
+      sessionAuth: winning?.youtubeAuth ?? "anonymous",
+      resolutionAttempts: resolution.trace.attempts.map(direct.sanitizeDiagnosticAttempt),
+    };
+  }
   if (resolution.plans.length === 0) {
     failureSummary = "no_direct_plan";
     failureDetails = { attempts: resolution.trace.attempts.map(direct.sanitizeDiagnosticAttempt) };
@@ -174,6 +202,7 @@ try {
   report({
     ok: true,
     videoId,
+    ...sessionReport,
     node: process.version,
     requestedClient,
     ffmpegVariant: process.env.YOUTUBE_SMOKE_FFMPEG ?? "auto",
@@ -202,6 +231,7 @@ try {
   report({
     ok: false,
     videoId,
+    ...sessionReport,
     node: process.version,
     requestedClient,
     phase,
@@ -213,6 +243,7 @@ try {
   });
   process.exitCode = 1;
 } finally {
+  await closeSessions?.().catch(() => {});
   rmSync(directory, { recursive: true, force: true });
   rmSync(bundlePath, { force: true });
 }

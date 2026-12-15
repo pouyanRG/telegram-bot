@@ -36,6 +36,7 @@
     "postgres": "^3.4.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
+    "undici": "^7.30.5",
     "youtube-sr": "^4.3.12"
   },
   "devDependencies": {

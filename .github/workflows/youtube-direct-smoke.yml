@@ -6,6 +6,7 @@ on:
       - ".github/workflows/youtube-direct-smoke.yml"
       - "scripts/smoke-youtube-direct.mjs"
       - "lib/music/youtubeDirectVideo.ts"
+      - "lib/music/youtubeSession.ts"
       - "lib/music/spotifyMusicVideo.ts"
       - "lib/music/musicVideoMedia.ts"
       - "lib/music/musicVideoRules.ts"
@@ -23,6 +24,11 @@ on:
         type: string
       spotify_duration_sec:
         description: "Optional Spotify duration in seconds for the suitability gate"
+        required: false
+        default: ""
+        type: string
+      session_escalation:
+        description: "Set to 1 to also test BOT_CHECK escalation with repo secrets YOUTUBE_COOKIE/YOUTUBE_PROXY_URL"
         required: false
         default: ""
         type: string
@@ -53,6 +59,15 @@ jobs:
         env:
           YOUTUBE_SMOKE_VIDEO_ID: ${{ inputs.video_id || 'dQw4w9WgXcQ' }}
           YOUTUBE_SMOKE_SPOTIFY_DURATION_SEC: ${{ inputs.spotify_duration_sec || '' }}
+      - name: Verify BOT_CHECK session escalation (manual opt-in, secrets required)
+        if: ${{ inputs.session_escalation == '1' }}
+        run: node scripts/smoke-youtube-direct.mjs
+        env:
+          YOUTUBE_SMOKE_VIDEO_ID: ${{ inputs.video_id || 'dQw4w9WgXcQ' }}
+          YOUTUBE_SMOKE_SPOTIFY_DURATION_SEC: ${{ inputs.spotify_duration_sec || '' }}
+          YOUTUBE_SMOKE_SESSION: "1"
+          YOUTUBE_COOKIE: ${{ secrets.YOUTUBE_COOKIE }}
+          YOUTUBE_PROXY_URL: ${{ secrets.YOUTUBE_PROXY_URL }}
       - name: Exercise local player-signature worker
         run: node scripts/smoke-youtube-direct.mjs
         env:

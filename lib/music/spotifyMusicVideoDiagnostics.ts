@@ -128,6 +128,9 @@ export interface DiagnosticAttempt {
   /** Cobalt-only safe HTTP 400 inspection and endpoint source. */
   http400Inspection?: CobaltHttp400Inspection;
   endpointSource?: "configured" | "default";
+  /** Direct YouTube BOT_CHECK escalation identity; present only when escalated. */
+  youtubeTransport?: "direct" | "proxy";
+  youtubeAuth?: "anonymous" | "cookie";
 }
 
 export interface SpotifyMetadataTrace {
@@ -667,6 +670,12 @@ export function sanitizeDiagnosticAttempt(attempt: DiagnosticAttempt): Record<st
       : {}),
     ...(attempt.endpointSource !== undefined && (attempt.endpointSource === "configured" || attempt.endpointSource === "default")
       ? { endpointSource: attempt.endpointSource }
+      : {}),
+    ...(attempt.youtubeTransport === "direct" || attempt.youtubeTransport === "proxy"
+      ? { youtubeTransport: attempt.youtubeTransport }
+      : {}),
+    ...(attempt.youtubeAuth === "anonymous" || attempt.youtubeAuth === "cookie"
+      ? { youtubeAuth: attempt.youtubeAuth }
       : {}),
   };
 }
