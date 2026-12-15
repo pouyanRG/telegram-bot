@@ -12,6 +12,12 @@ import { isSafeHttpUrl } from "@/lib/music/types";
 
 export const INSTAGRAM_PROVIDERS = ["ig-graphql", "ig-embed", "ig-mirror"] as const;
 export type InstagramProviderName = (typeof INSTAGRAM_PROVIDERS)[number];
+export const INSTAGRAM_FALLBACK_PROVIDERS = ["ig-web-fallback"] as const;
+export type InstagramFallbackProviderName = (typeof INSTAGRAM_FALLBACK_PROVIDERS)[number];
+const ALLOWED_WINNER_PROVIDERS: readonly string[] = [
+  ...INSTAGRAM_PROVIDERS,
+  ...INSTAGRAM_FALLBACK_PROVIDERS,
+];
 
 export type InstagramMediaTypeHint = "reel" | "post" | "tv" | "share" | "unknown";
 
@@ -108,6 +114,7 @@ export type InstagramRequestStage =
   | "short_url_resolve"
   | "cache_lookup"
   | "provider_race"
+  | "fallback_resolve"
   | "completed";
 
 export type InstagramResolutionReason =
@@ -229,6 +236,109 @@ export interface InstagramProviderSummarySnapshot {
   attemptCount: number;
 }
 
+export type InstagramFallbackAttemptName =
+  | "page_crawler"
+  | "page_browser"
+  | "ruling_check"
+  | "polaris_graphql"
+  | "graphql_with_tokens"
+  | "reel_embed";
+
+export type InstagramFallbackFailureReason =
+  | "disabled_by_env"
+  | "unsafe_url"
+  | "unsafe_redirect_url"
+  | "too_many_redirects"
+  | "login_redirect"
+  | "http_error"
+  | "empty_response"
+  | "json_parse_error"
+  | "login_required"
+  | "restricted_content"
+  | "no_valid_media_items"
+  | "skipped_no_tokens"
+  | "timeout"
+  | "budget_exceeded"
+  | "request_deadline_timeout"
+  | "aborted"
+  | "network_error";
+
+export interface InstagramFallbackPageInspection {
+  sjsScriptCount: number;
+  hasPolarisMedia: boolean;
+  hasIfNotGated: boolean;
+  hasWebInfoItem: boolean;
+  hasShortcodeMedia: boolean;
+  hasVideoVersions: boolean;
+  hasVideoUrl: boolean;
+  hasDashManifest: boolean;
+  hasOgVideo: boolean;
+  hasTwitterPlayerStream: boolean;
+  hasMp4ReferenceInHtml: boolean;
+  hasLsd: boolean;
+  hasCsrf: boolean;
+}
+
+export interface InstagramFallbackAttemptDiagnostic {
+  attempt: InstagramFallbackAttemptName;
+  ok: boolean;
+  durationMs: number;
+  httpStatus: number | null;
+  contentType: string | null;
+  responseBytes: number | null;
+  redirectHops: number;
+  redirectedToLogin: boolean;
+  loginWallHint: boolean;
+  isRestricted: boolean;
+  hasLsd: boolean;
+  hasCsrf: boolean;
+  timedOut: boolean;
+  aborted: boolean;
+  abortSource: InstagramAbortSource | null;
+  failureReason: InstagramFallbackFailureReason | null;
+  errorName: string | null;
+  errorCode: string | null;
+  inspection?: InstagramFallbackPageInspection;
+}
+
+export interface InstagramFallbackDiagnostic {
+  provider: InstagramFallbackProviderName;
+  enabled: boolean;
+  attempted: boolean;
+  ok: boolean;
+  winningAttempt: InstagramFallbackAttemptName | null;
+  durationMs: number;
+  attemptCount: number;
+  isRestricted: boolean;
+  failureReason: InstagramFallbackFailureReason | null;
+  itemCount: number | null;
+  hasVideo: boolean | null;
+  attempts: InstagramFallbackAttemptDiagnostic[];
+}
+
+export interface InstagramFallbackSummarySnapshot {
+  provider: InstagramFallbackProviderName;
+  enabled: boolean;
+  attempted: boolean;
+  ok: boolean;
+  winningAttempt: InstagramFallbackAttemptName | null;
+  durationMs: number;
+  attemptCount: number;
+  isRestricted: boolean;
+  failureReason: InstagramFallbackFailureReason | null;
+  itemCount: number | null;
+  hasVideo: boolean | null;
+}
+
+export interface InstagramFallbackLogEvent extends InstagramFallbackDiagnostic {
+  event: "instagram_fallback_result";
+  at: string;
+  correlationId: string;
+  platform: "instagram";
+  mediaTypeHint: InstagramMediaTypeHint;
+  mediaHash: string | null;
+}
+
 export interface InstagramRequestSummaryLogEvent {
   event: "instagram_request_summary";
   at: string;
@@ -248,6 +358,7 @@ export interface InstagramRequestSummaryLogEvent {
   finalFailureReason: InstagramFinalFailureReason | null;
   shortUrl: InstagramShortUrlDiagnostic | null;
   providers: Record<InstagramProviderName, InstagramProviderSummarySnapshot> | null;
+  fallback: InstagramFallbackSummarySnapshot | null;
 }
 
 const SAFE_ERROR_NAME_RE = /^[A-Za-z][A-Za-z0-9_]{0,39}$/;
@@ -571,7 +682,10 @@ function elapsedMs(since: number): number {
 
 function emitDiagnostic(
   level: "info" | "warn",
-  payload: InstagramProviderLogEvent | InstagramRequestSummaryLogEvent
+  payload:
+    | InstagramProviderLogEvent
+    | InstagramFallbackLogEvent
+    | InstagramRequestSummaryLogEvent
 ) {
   try {
     const line = JSON.stringify(payload);
@@ -813,6 +927,7 @@ export class InstagramDiagnosticsSession {
   stage: InstagramRequestStage = "init";
   deadlineExceeded = false;
   shortUrl: InstagramShortUrlDiagnostic | null = null;
+  fallback: InstagramFallbackSummarySnapshot | null = null;
 
   private raceStartedAt: number | null = null;
   private raceWindowMs: number | null = null;
@@ -864,6 +979,45 @@ export class InstagramDiagnosticsSession {
       durationMs: Math.max(0, Math.round(diag.durationMs)),
       httpStatus: safeHttpStatus(diag.httpStatus),
     };
+  }
+
+  recordFallback(diag: InstagramFallbackDiagnostic) {
+    const normalizedAttempts = diag.attempts.map((a) => ({
+      ...a,
+      durationMs: Math.max(0, Math.round(a.durationMs)),
+      httpStatus: safeHttpStatus(a.httpStatus),
+    }));
+    const normalized: InstagramFallbackDiagnostic = {
+      ...diag,
+      durationMs: Math.max(0, Math.round(diag.durationMs)),
+      attemptCount: normalizedAttempts.length,
+      attempts: normalizedAttempts,
+    };
+    this.fallback = {
+      provider: normalized.provider,
+      enabled: normalized.enabled,
+      attempted: normalized.attempted,
+      ok: normalized.ok,
+      winningAttempt: normalized.winningAttempt,
+      durationMs: normalized.durationMs,
+      attemptCount: normalized.attemptCount,
+      isRestricted: normalized.isRestricted,
+      failureReason: normalized.failureReason,
+      itemCount: normalized.itemCount,
+      hasVideo: normalized.hasVideo,
+    };
+    if (normalized.attempted) {
+      const event: InstagramFallbackLogEvent = {
+        event: "instagram_fallback_result",
+        at: new Date().toISOString(),
+        correlationId: this.correlationId,
+        platform: "instagram",
+        mediaTypeHint: this.mediaTypeHint,
+        mediaHash: this.mediaHash,
+        ...normalized,
+      };
+      emitDiagnostic(normalized.ok ? "info" : "warn", event);
+    }
   }
 
   startRace(raceWindowMs: number) {
@@ -967,7 +1121,7 @@ export class InstagramDiagnosticsSession {
         ? params.winnerProvider
         : this.winnerProvider;
     const winnerProvider =
-      rawWinner && (INSTAGRAM_PROVIDERS as readonly string[]).includes(rawWinner)
+      rawWinner && ALLOWED_WINNER_PROVIDERS.includes(rawWinner)
         ? rawWinner
         : null;
 
@@ -990,12 +1144,16 @@ export class InstagramDiagnosticsSession {
       finalFailureReason: params.finalFailureReason,
       shortUrl: this.shortUrl ? { ...this.shortUrl } : null,
       providers: this.providerSnapshots,
+      fallback: this.fallback ? { ...this.fallback } : null,
     };
 
     emitDiagnostic(params.outcome === "failed" ? "warn" : "info", event);
   }
 
-  emitSummaryFromRace(resolutionReason: "resolved" | "media_not_found") {
+  emitSummaryFromRace(
+    resolutionReason: "resolved" | "media_not_found",
+    winnerOverride?: string | null
+  ) {
     this.emitSummary({
       outcome: resolutionReason === "resolved" ? "resolved" : "failed",
       resolutionReason,
@@ -1003,7 +1161,10 @@ export class InstagramDiagnosticsSession {
         resolutionReason === "resolved"
           ? null
           : this.raceFinalFailureReason ?? "all_providers_failed",
-      winnerProvider: resolutionReason === "resolved" ? this.winnerProvider : null,
+      winnerProvider:
+        resolutionReason === "resolved"
+          ? (winnerOverride ?? this.winnerProvider)
+          : null,
     });
   }
 

@@ -48,6 +48,11 @@ function doFetch(input: string, init?: RequestInit) {
   return fn(input, init);
 }
 
+/** اشتراک fetch قابل‌تست دانلودر با ماژول‌های کمکی داخلی */
+export function downloaderFetch(input: string, init?: RequestInit) {
+  return doFetch(input, init);
+}
+
 const safeUrl = (value: unknown): string | undefined =>
   typeof value === "string" && isSafeHttpUrl(value) ? value : undefined;
 

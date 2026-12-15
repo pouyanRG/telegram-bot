@@ -10,6 +10,7 @@ import {
   createInstagramPipelineDiagnostics,
   type InstagramDiagnosticsSession,
 } from "./instagramDiagnostics";
+import { fetchInstagramWebFallback } from "./instagramFallback";
 import {
   fetchTikTokOembed,
   resolveMultiProviderMediaWithDiagnostics,
@@ -153,11 +154,20 @@ async function resolveDownloaderInternal(
   }
 
   const typedLink = link as ParsedDownloaderLink & { kind: typeof platform };
-  const media = await resolveMultiProviderMediaWithDiagnostics(
+  let media = await resolveMultiProviderMediaWithDiagnostics(
     typedLink,
     signal,
     igSession
   );
+  if (!media && typedLink.kind === "instagram") {
+    media = await fetchInstagramWebFallback(
+      typedLink.url,
+      mediaId,
+      typedLink.mediaTypeHint,
+      signal,
+      igSession
+    );
+  }
   if (!media) {
     igSession?.emitSummaryFromRace("media_not_found");
     return {
@@ -167,7 +177,7 @@ async function resolveDownloaderInternal(
       pageUrl: link.url,
     };
   }
-  igSession?.emitSummaryFromRace("resolved");
+  igSession?.emitSummaryFromRace("resolved", media.provider);
 
   // تکمیل کپشن تیک‌تاک اگر منبع اصلی کپشن نداشت (oEmbed رسمی)
   if (platform === "tiktok" && !media.caption) {
