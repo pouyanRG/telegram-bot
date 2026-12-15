@@ -1,3 +1,10 @@
+import {
+  classifyFetchError,
+  notifyDiagnostic,
+  responseContentType,
+  type VideoProviderObserver,
+  type VideoProviderTrace,
+} from "./spotifyMusicVideoDiagnostics";
 import { isSafeHttpUrl, type SourcedMp3 } from "./types";
 
 const COBALT_TIMEOUT_MS = 10_000;
@@ -55,7 +62,8 @@ type CobaltApiResponse = {
 function extractCobaltMediaUrl(
   payload: CobaltApiResponse,
   endpoint: string,
-  type: "audio" | "video"
+  type: "audio" | "video",
+  trace?: VideoProviderTrace
 ): string | null {
   let rawUrl: string | undefined;
   if (
@@ -74,8 +82,11 @@ function extractCobaltMediaUrl(
   if (!rawUrl) return null;
   try {
     const resolved = new URL(rawUrl, endpoint).toString();
-    return isSafeHttpUrl(resolved) ? resolved : null;
+    const valid = isSafeHttpUrl(resolved);
+    if (!valid && trace) trace.sawInvalidOutputUrl = true;
+    return valid ? resolved : null;
   } catch {
+    if (trace) trace.sawInvalidOutputUrl = true;
     return null;
   }
 }
@@ -158,49 +169,90 @@ export async function fetchCobaltMp3(youtubeUrl: string): Promise<SourcedMp3 | n
 }
 
 /** Resolve a YouTube video to a direct downloadable video URL (targeting 480p for Telegram upload). */
-export async function fetchCobaltVideoUrl(youtubeUrl: string): Promise<string | null> {
-  if (!isSafeHttpUrl(youtubeUrl)) return null;
-
-  const doFetch: FetchLike = _fetchOverride ?? ((u, init) => fetch(u, init));
-  const apiKey = process.env.COBALT_API_KEY?.trim();
-  const hasCustomEndpoints = getConfiguredCobaltEndpoints().length > 0;
-
-  for (const endpoint of getCobaltEndpoints()) {
-    const isUnauthDefault =
-      !_fetchOverride && !apiKey && !hasCustomEndpoints && endpoint === "https://api.cobalt.tools/";
-    try {
-      const headers: Record<string, string> = {
-        Accept: "application/json",
-        "Content-Type": "application/json",
-        "User-Agent": "TelegramMusicBot/1.0 (+https://cobalt.tools)",
-      };
-      if (apiKey) headers.Authorization = `Api-Key ${apiKey}`;
-      const isLegacyApiJson = /\/api\/json\/?$/i.test(new URL(endpoint).pathname);
-      const bodyPayload = isLegacyApiJson
-        ? { url: youtubeUrl, isAudioOnly: false, vQuality: "480" }
-        : { url: youtubeUrl, downloadMode: "auto", videoQuality: "480", filenameStyle: "basic" };
-      const res = await doFetch(endpoint, {
-        method: "POST",
-        headers,
-        body: JSON.stringify(bodyPayload),
-        signal: AbortSignal.timeout(isUnauthDefault ? COBALT_UNAUTH_DEFAULT_TIMEOUT_MS : COBALT_TIMEOUT_MS),
-      });
-      if (!res.ok) {
-        console.warn(`cobalt video HTTP ${res.status} from ${new URL(endpoint).hostname}`);
-        continue;
-      }
-      const payload = (await res.json()) as CobaltApiResponse;
-      if (!payload || typeof payload !== "object") continue;
-      if (payload.status === "error") {
-        const code = typeof payload.error === "object" && payload.error !== null ? payload.error.code : payload.error;
-        console.warn("cobalt video API error:", code ?? "unknown");
-        continue;
-      }
-      const resolved = extractCobaltMediaUrl(payload, endpoint, "video");
-      if (resolved) return resolved;
-    } catch (err) {
-      console.warn("cobalt video request error:", err instanceof Error ? err.message : "unknown");
+export async function fetchCobaltVideoUrl(
+  youtubeUrl: string,
+  observer?: VideoProviderObserver
+): Promise<string | null> {
+  const trace: VideoProviderTrace = { attempts: [] };
+  try {
+    if (!isSafeHttpUrl(youtubeUrl)) {
+      trace.attempts.push({ attempt: "validate", status: "empty", failureReason: "invalid_youtube_url" });
+      return null;
     }
+
+    const doFetch: FetchLike = _fetchOverride ?? ((u, init) => fetch(u, init));
+    const apiKey = process.env.COBALT_API_KEY?.trim();
+    const hasCustomEndpoints = getConfiguredCobaltEndpoints().length > 0;
+    const endpoints = getCobaltEndpoints();
+
+    for (let index = 0; index < endpoints.length; index++) {
+      const endpoint = endpoints[index];
+      const attempt = `endpoint_${index + 1}`;
+      const isUnauthDefault =
+        !_fetchOverride && !apiKey && !hasCustomEndpoints && endpoint === "https://api.cobalt.tools/";
+      try {
+        const headers: Record<string, string> = {
+          Accept: "application/json",
+          "Content-Type": "application/json",
+          "User-Agent": "TelegramMusicBot/1.0 (+https://cobalt.tools)",
+        };
+        if (apiKey) headers.Authorization = `Api-Key ${apiKey}`;
+        const isLegacyApiJson = /\/api\/json\/?$/i.test(new URL(endpoint).pathname);
+        const bodyPayload = isLegacyApiJson
+          ? { url: youtubeUrl, isAudioOnly: false, vQuality: "480" }
+          : { url: youtubeUrl, downloadMode: "auto", videoQuality: "480", filenameStyle: "basic" };
+        const res = await doFetch(endpoint, {
+          method: "POST",
+          headers,
+          body: JSON.stringify(bodyPayload),
+          signal: AbortSignal.timeout(isUnauthDefault ? COBALT_UNAUTH_DEFAULT_TIMEOUT_MS : COBALT_TIMEOUT_MS),
+        });
+        if (!res.ok) {
+          trace.attempts.push({ attempt, status: "failure", failureReason: "http_error", httpStatus: res.status, contentType: responseContentType(res) });
+          if (!observer) console.warn(`cobalt video HTTP ${res.status} from ${new URL(endpoint).hostname}`);
+          continue;
+        }
+        let payload: CobaltApiResponse | null;
+        try {
+          payload = (await res.json()) as CobaltApiResponse | null;
+        } catch (error) {
+          const safe = classifyFetchError(error);
+          trace.attempts.push({ attempt: `${attempt}_json`, status: "failure", failureReason: "json_parse_error", httpStatus: res.status, errorName: safe.errorName, errorCode: safe.errorCode });
+          continue;
+        }
+        if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+          trace.attempts.push({ attempt, status: "empty", failureReason: "invalid_json_payload", httpStatus: res.status });
+          continue;
+        }
+        if (payload.status === "error") {
+          const code = typeof payload.error === "object" && payload.error !== null ? payload.error.code : payload.error;
+          trace.attempts.push({ attempt, status: "failure", failureReason: "provider_api_error", httpStatus: res.status, providerErrorCode: typeof code === "string" ? code : null });
+          if (!observer) console.warn("cobalt video API error:", code ?? "unknown");
+          continue;
+        }
+        const resolved = extractCobaltMediaUrl(payload, endpoint, "video", trace);
+        if (resolved) {
+          trace.attempts.push({ attempt, status: "success", httpStatus: res.status });
+          return resolved;
+        }
+        trace.attempts.push({
+          attempt,
+          status: trace.sawInvalidOutputUrl ? "failure" : "empty",
+          failureReason: trace.sawInvalidOutputUrl ? "invalid_output_url" : "missing_media_url",
+          httpStatus: res.status,
+        });
+      } catch (err) {
+        const safe = classifyFetchError(err);
+        trace.attempts.push({ attempt, status: "failure", failureReason: safe.failureReason, errorName: safe.errorName, errorCode: safe.errorCode, httpStatus: safe.httpStatus });
+        if (!observer) console.warn("cobalt video request error:", err instanceof Error ? err.message : "unknown");
+      }
+    }
+    return null;
+  } catch (error) {
+    const safe = classifyFetchError(error);
+    trace.attempts.push({ attempt: "resolver", status: "failure", failureReason: safe.failureReason, errorName: safe.errorName, errorCode: safe.errorCode });
+    throw error;
+  } finally {
+    notifyDiagnostic(observer, trace);
   }
-  return null;
 }

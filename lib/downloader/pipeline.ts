@@ -200,6 +200,25 @@ export type DownloadedMedia = {
   buffer: Buffer;
   contentType: string;
   size: number;
+  /** Actual upstream status; optional for backwards-compatible structural typing. */
+  httpStatus?: number;
+};
+
+/** Optional, fail-open transport telemetry used by Spotify Music Video diagnostics. */
+export type DownloadMediaItemObserver = {
+  onResponse?: (trace: {
+    httpStatus: number;
+    contentType: string | null;
+    declaredBytes: number | null;
+  }) => void | Promise<void>;
+  onFailure?: (trace: {
+    httpStatus: number | null;
+    contentType: string | null;
+    declaredBytes: number | null;
+    receivedBytes: number;
+    failureReason: string;
+    cause?: unknown;
+  }) => void | Promise<void>;
 };
 
 const MEDIA_FETCH_TIMEOUT_MS = 22_000;
@@ -275,10 +294,40 @@ function isBogusPayload(head: Uint8Array, contentType: string): boolean {
  */
 export async function downloadMediaItem(
   item: DownloaderMediaItem,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  observer?: DownloadMediaItemObserver
 ): Promise<DownloadedMedia> {
-  if (!isSafeHttpUrl(item.url)) throw new Error("unsafe media url");
+  const report = (work: () => void | Promise<void>) => {
+    try {
+      const pending = work();
+      if (pending && typeof pending.then === "function") void Promise.resolve(pending).catch(() => {});
+    } catch { /* telemetry is always fail-open, including async observers */ }
+  };
+  const safeMime = (value: string): string | null => {
+    const essence = value.split(";", 1)[0]?.trim().toLowerCase() ?? "";
+    return essence.length <= 80 && /^[a-z0-9.+-]+\/[a-z0-9.+-]+$/.test(essence) ? essence : null;
+  };
+  let httpStatus: number | null = null;
+  let diagnosticContentType: string | null = null;
+  let declaredBytes: number | null = null;
+  let receivedBytes = 0;
+  const reportFailure = (failureReason: string, cause?: unknown) => {
+    report(() => observer?.onFailure?.({
+      httpStatus,
+      contentType: diagnosticContentType,
+      declaredBytes,
+      receivedBytes,
+      failureReason,
+      cause,
+    }));
+  };
+
+  if (!isSafeHttpUrl(item.url)) {
+    reportFailure("unsafe_url");
+    throw new Error("unsafe media url");
+  }
   const maxBytes = item.type === "video" ? MAX_DOWNLOADER_OUTPUT_BYTES : 10 * 1024 * 1024;
+  const effectiveSignal = signal ?? AbortSignal.timeout(MEDIA_FETCH_TIMEOUT_MS);
 
   const res = await fetch(item.url, {
     redirect: "follow",
@@ -287,16 +336,45 @@ export async function downloadMediaItem(
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
       ...(item.headers ?? {}),
     },
-    signal: signal ?? AbortSignal.timeout(MEDIA_FETCH_TIMEOUT_MS),
-  }).catch(() => {
+    signal: effectiveSignal,
+  }).catch((cause: unknown) => {
+    const name = cause && typeof cause === "object" && "name" in cause
+      ? String((cause as { name?: unknown }).name)
+      : "";
+    const signalReason = effectiveSignal.aborted && effectiveSignal.reason && typeof effectiveSignal.reason === "object"
+      ? String((effectiveSignal.reason as { name?: unknown }).name ?? "")
+      : "";
+    const reason = name === "TimeoutError" || signalReason === "TimeoutError"
+      ? "timeout"
+      : name === "AbortError" || effectiveSignal.aborted
+        ? "aborted"
+        : "network_error";
+    reportFailure(reason, cause);
     throw new Error("media fetch failed");
   });
 
-  if (!res.ok || !res.body) throw new Error(`media fetch failed (${res.status})`);
+  httpStatus = res.status;
+  diagnosticContentType = safeMime(res.headers.get("content-type") ?? "");
+  const contentLengthHeader = res.headers.get("content-length");
+  const declaredHeader = Number(contentLengthHeader ?? 0);
+  declaredBytes = contentLengthHeader !== null && Number.isSafeInteger(declaredHeader) && declaredHeader >= 0
+    ? declaredHeader
+    : null;
+  report(() => observer?.onResponse?.({
+    httpStatus: res.status,
+    contentType: diagnosticContentType,
+    declaredBytes,
+  }));
+
+  if (!res.ok || !res.body) {
+    reportFailure(res.ok ? "missing_response_body" : "http_error");
+    throw new Error(`media fetch failed (${res.status})`);
+  }
 
   const contentType = (res.headers.get("content-type") ?? "").toLowerCase();
-  const declared = Number(res.headers.get("content-length") ?? 0);
+  const declared = declaredBytes ?? 0;
   if (declared > maxBytes) {
+    reportFailure("file_too_large");
     await res.body.cancel().catch(() => {});
     throw new UserError("📦 حجم این فایل از سقف تلگرام بیشتره.");
   }
@@ -305,6 +383,7 @@ export async function downloadMediaItem(
   const chunks: Buffer[] = [];
   let total = 0;
   let firstChunk: Uint8Array | null = null;
+  let failureAlreadyReported = false;
 
   try {
     while (true) {
@@ -313,27 +392,40 @@ export async function downloadMediaItem(
       if (!value || value.byteLength === 0) continue;
       if (!firstChunk) {
         firstChunk = value;
+        receivedBytes = value.byteLength;
         if (isBogusPayload(value, contentType)) {
+          failureAlreadyReported = true;
+          reportFailure("non_media_payload");
           throw new Error("upstream returned HTML/JSON instead of media");
         }
       }
       total += value.byteLength;
+      receivedBytes = total;
       if (total > maxBytes) {
+        failureAlreadyReported = true;
+        reportFailure("file_too_large");
         throw new UserError("📦 حجم این فایل از سقف تلگرام بیشتره.");
       }
       chunks.push(Buffer.from(value));
     }
+  } catch (cause) {
+    if (!failureAlreadyReported) reportFailure("stream_read_error", cause);
+    throw cause;
   } finally {
     await reader.cancel().catch(() => {});
   }
 
-  if (!total) throw new Error("empty media payload");
+  if (!total) {
+    reportFailure("empty_response");
+    throw new Error("empty media payload");
+  }
 
   return {
     item,
     buffer: Buffer.concat(chunks, total),
     contentType,
     size: total,
+    httpStatus: res.status,
   };
 }
 

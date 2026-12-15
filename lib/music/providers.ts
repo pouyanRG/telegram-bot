@@ -1,6 +1,16 @@
 import { createDecipheriv, createHmac } from "node:crypto";
 import { getRedis } from "../rateLimit";
 import {
+  classifyFetchError,
+  notifyDiagnostic,
+  responseContentType,
+  type DiagnosticAttempt,
+  type SpotifyMetadataObserver,
+  type SpotifyMetadataTrace,
+  type VideoProviderObserver,
+  type VideoProviderTrace,
+} from "./spotifyMusicVideoDiagnostics";
+import {
   buildTrackCacheKey,
   classifyUserInput,
   cleanMediaTitle,
@@ -53,6 +63,64 @@ function getFetch(): FetchLike {
 function sleep(ms: number): Promise<void> {
   if (ms <= 0) return Promise.resolve();
   return new Promise((r) => setTimeout(r, ms));
+}
+
+function musicVideoErrorAttempt(attempt: string, error: unknown): DiagnosticAttempt {
+  const safe = classifyFetchError(error);
+  return {
+    attempt,
+    status: "failure",
+    failureReason: safe.failureReason,
+    errorName: safe.errorName,
+    errorCode: safe.errorCode,
+    httpStatus: safe.httpStatus,
+  };
+}
+
+function musicVideoHttpAttempt(
+  attempt: string,
+  response: Response,
+  failureReason = "http_error"
+): DiagnosticAttempt {
+  return {
+    attempt,
+    status: "failure",
+    failureReason,
+    httpStatus: response.status,
+    contentType: responseContentType(response),
+  };
+}
+
+async function withMusicVideoProviderTrace(
+  observer: VideoProviderObserver | undefined,
+  work: (trace: VideoProviderTrace) => Promise<string | null>
+): Promise<string | null> {
+  const trace: VideoProviderTrace = { attempts: [] };
+  try {
+    const result = await work(trace);
+    notifyDiagnostic(observer, trace);
+    return result;
+  } catch (error) {
+    trace.attempts.push(musicVideoErrorAttempt("resolver", error));
+    notifyDiagnostic(observer, trace);
+    throw error;
+  }
+}
+
+async function withSpotifyMetadataTrace(
+  observer: SpotifyMetadataObserver | undefined,
+  work: (trace: SpotifyMetadataTrace) => Promise<IdentifiedTrack | null>
+): Promise<IdentifiedTrack | null> {
+  const trace: SpotifyMetadataTrace = { attempts: [] };
+  try {
+    const result = await work(trace);
+    notifyDiagnostic(observer, trace);
+    return result;
+  } catch (error) {
+    trace.attempts.push(musicVideoErrorAttempt("metadata_resolver", error));
+    notifyDiagnostic(observer, trace);
+    throw error;
+  }
 }
 
 function extractTokens(text: string): string[] {
@@ -278,70 +346,128 @@ export async function fetchSaveTubeMp3(youtubeUrl: string): Promise<SourcedMp3 |
 }
 
 /** Resolve a reasonably sized MP4 rendition through SaveTube for Telegram upload. */
-export async function fetchSaveTubeVideoUrl(youtubeUrl: string): Promise<string | null> {
-  const videoId = extractYoutubeVideoId(youtubeUrl);
-  if (!videoId) return null;
-  const canonicalUrl = `https://www.youtube.com/watch?v=${videoId}`;
-  const doFetch = getFetch();
-  const cdnCandidates: string[] = [];
-  try {
-    const cdnRes = await doFetch("https://media.savetube.vip/api/random-cdn", {
-      headers: { Accept: "application/json", "User-Agent": BROWSER_UA },
-      signal: AbortSignal.timeout(3_000),
-    });
-    if (cdnRes.ok) {
-      const cdnData = (await cdnRes.json()) as { cdn?: string };
-      if (isSafeCdnHostname(cdnData?.cdn)) cdnCandidates.push(cdnData.cdn.trim().toLowerCase());
+export async function fetchSaveTubeVideoUrl(
+  youtubeUrl: string,
+  observer?: VideoProviderObserver
+): Promise<string | null> {
+  return withMusicVideoProviderTrace(observer, async (trace) => {
+    const videoId = extractYoutubeVideoId(youtubeUrl);
+    if (!videoId) {
+      trace.attempts.push({ attempt: "validate", status: "empty", failureReason: "invalid_youtube_url" });
+      return null;
     }
-  } catch {
-    // Use fallback CDNs below.
-  }
-  for (const fallback of SAVETUBE_FALLBACK_CDNS) {
-    if (!cdnCandidates.includes(fallback)) cdnCandidates.push(fallback);
-  }
-
-  const headers = {
-    Accept: "application/json, */*",
-    "Content-Type": "application/json",
-    Origin: "https://yt.savetube.me",
-    Referer: "https://yt.savetube.me/",
-    "User-Agent": BROWSER_UA,
-  };
-  for (const cdn of cdnCandidates.slice(0, 1)) {
+    const canonicalUrl = `https://www.youtube.com/watch?v=${videoId}`;
+    const doFetch = getFetch();
+    const cdnCandidates: string[] = [];
     try {
-      const infoRes = await doFetch(`https://${cdn}/v2/info`, {
-        method: "POST",
-        headers,
-        body: JSON.stringify({ url: canonicalUrl }),
-        signal: AbortSignal.timeout(4_500),
+      const cdnRes = await doFetch("https://media.savetube.vip/api/random-cdn", {
+        headers: { Accept: "application/json", "User-Agent": BROWSER_UA },
+        signal: AbortSignal.timeout(3_000),
       });
-      if (!infoRes.ok) continue;
-      const infoJson = (await infoRes.json()) as { data?: string };
-      if (typeof infoJson?.data !== "string" || !infoJson.data) continue;
-      const meta = decryptSaveTubePayload(infoJson.data);
-      if (!meta?.key) continue;
+      if (cdnRes.ok) {
+        const cdnData = (await cdnRes.json()) as { cdn?: string };
+        if (isSafeCdnHostname(cdnData?.cdn)) cdnCandidates.push(cdnData.cdn.trim().toLowerCase());
+      } else {
+        trace.attempts.push({ ...musicVideoHttpAttempt("random_cdn", cdnRes), optional: true });
+      }
+    } catch (error) {
+      trace.attempts.push({ ...musicVideoErrorAttempt("random_cdn", error), optional: true });
+      // Use fallback CDNs below.
+    }
+    for (const fallback of SAVETUBE_FALLBACK_CDNS) {
+      if (!cdnCandidates.includes(fallback)) cdnCandidates.push(fallback);
+    }
 
-      for (const quality of ["480"] as const) {
-        const downloadRes = await doFetch(`https://${cdn}/download`, {
+    const headers = {
+      Accept: "application/json, */*",
+      "Content-Type": "application/json",
+      Origin: "https://yt.savetube.me",
+      Referer: "https://yt.savetube.me/",
+      "User-Agent": BROWSER_UA,
+    };
+    for (const cdn of cdnCandidates.slice(0, 1)) {
+      try {
+        const infoRes = await doFetch(`https://${cdn}/v2/info`, {
           method: "POST",
           headers,
-          body: JSON.stringify({ downloadType: "video", quality, key: meta.key }),
-          signal: AbortSignal.timeout(5_000),
+          body: JSON.stringify({ url: canonicalUrl }),
+          signal: AbortSignal.timeout(4_500),
         });
-        if (!downloadRes.ok) continue;
-        const payload = (await downloadRes.json().catch(() => null)) as {
-          data?: { downloadUrl?: string; url?: string };
-          downloadUrl?: string;
-          url?: string;
-        } | null;
-        const directUrl = payload?.data?.downloadUrl || payload?.data?.url || payload?.downloadUrl || payload?.url;
-        if (isSafeHttpUrl(directUrl)) return directUrl;
+        if (!infoRes.ok) {
+          trace.attempts.push(musicVideoHttpAttempt("video_info", infoRes));
+          continue;
+        }
+        let infoJson: { data?: string };
+        try {
+          infoJson = (await infoRes.json()) as { data?: string };
+        } catch (error) {
+          trace.attempts.push({
+            ...musicVideoErrorAttempt("video_info_json", error),
+            failureReason: "json_parse_error",
+            httpStatus: infoRes.status,
+          });
+          continue;
+        }
+        if (typeof infoJson?.data !== "string" || !infoJson.data) {
+          trace.attempts.push({ attempt: "video_info", status: "empty", failureReason: "missing_encrypted_info", httpStatus: infoRes.status });
+          continue;
+        }
+        const meta = decryptSaveTubePayload(infoJson.data);
+        if (!meta) {
+          trace.attempts.push({ attempt: "decrypt_info", status: "failure", failureReason: "decrypt_failed", httpStatus: infoRes.status });
+          continue;
+        }
+        if (!meta.key) {
+          trace.attempts.push({ attempt: "decrypt_info", status: "empty", failureReason: "missing_download_key", httpStatus: infoRes.status });
+          continue;
+        }
+
+        for (const quality of ["480"] as const) {
+          const downloadRes = await doFetch(`https://${cdn}/download`, {
+            method: "POST",
+            headers,
+            body: JSON.stringify({ downloadType: "video", quality, key: meta.key }),
+            signal: AbortSignal.timeout(5_000),
+          });
+          if (!downloadRes.ok) {
+            trace.attempts.push(musicVideoHttpAttempt("video_download_url", downloadRes));
+            continue;
+          }
+          let jsonFailed = false;
+          const payload = (await downloadRes.json().catch((error: unknown) => {
+            jsonFailed = true;
+            trace.attempts.push({
+              ...musicVideoErrorAttempt("video_download_json", error),
+              failureReason: "json_parse_error",
+              httpStatus: downloadRes.status,
+            });
+            return null;
+          })) as {
+            data?: { downloadUrl?: string; url?: string };
+            downloadUrl?: string;
+            url?: string;
+          } | null;
+          const directUrl = payload?.data?.downloadUrl || payload?.data?.url || payload?.downloadUrl || payload?.url;
+          if (isSafeHttpUrl(directUrl)) {
+            trace.attempts.push({ attempt: "video_download_url", status: "success", httpStatus: downloadRes.status });
+            return directUrl;
+          }
+          if (!jsonFailed) {
+            if (directUrl) {
+              trace.sawInvalidOutputUrl = true;
+              trace.attempts.push({ attempt: "video_download_url", status: "failure", failureReason: "invalid_output_url", httpStatus: downloadRes.status });
+            } else {
+              trace.attempts.push({ attempt: "video_download_url", status: "empty", failureReason: "missing_download_url", httpStatus: downloadRes.status });
+            }
+          }
+        }
+      } catch (err) {
+        trace.attempts.push(musicVideoErrorAttempt("video_resolver", err));
+        if (!observer) console.warn("savetube video error:", err instanceof Error ? err.message : "unknown");
       }
-    } catch (err) {
-      console.warn("savetube video error:", err instanceof Error ? err.message : "unknown");
     }
-  }
-  return null;
+    return null;
+  });
 }
 
 // ============================================================================
@@ -1311,35 +1437,87 @@ export async function fetchSoundCloudMp3(
 // ۴) Direct YouTube Converters & Piped / InnerTube Audio Streams
 // ============================================================================
 
-export async function fetchOceanSaverVideoUrl(canonicalYtUrl: string): Promise<string | null> {
-  if (!extractYoutubeVideoId(canonicalYtUrl)) return null;
-  const doFetch = getFetch();
-  try {
-    const initUrl = `https://p.oceansaver.in/ajax/download.php?format=480&url=${encodeURIComponent(canonicalYtUrl)}&api=dfcb6d76f2f6a9894gjkege8a4ab232222`;
-    const initRes = await doFetch(initUrl, {
-      headers: { "User-Agent": BROWSER_UA, Referer: "https://ddownr.com/", Accept: "application/json" },
-      signal: AbortSignal.timeout(3_500),
-    });
-    if (!initRes.ok) return null;
-    const initJson = (await initRes.json()) as { success?: boolean | number; id?: string };
-    if (!initJson?.id || initJson.success === false || initJson.success === 0) return null;
-
-    const progressUrl = `https://p.oceansaver.in/ajax/progress.php?id=${encodeURIComponent(initJson.id)}`;
-    for (let i = 0; i < 5; i++) {
-      if (i > 0) await sleep(Math.min(_oceanSaverPollDelayMs, 700));
-      const progressRes = await doFetch(progressUrl, {
-        headers: { "User-Agent": BROWSER_UA, Accept: "application/json" },
-        signal: AbortSignal.timeout(2_500),
-      });
-      if (!progressRes.ok) break;
-      const progress = (await progressRes.json()) as { success?: number; download_url?: string; text?: string };
-      if (progress.success === 1 && isSafeHttpUrl(progress.download_url)) return progress.download_url;
-      if (typeof progress.text === "string" && /\b(?:error|fail|unavailable)\b/i.test(progress.text)) break;
+export async function fetchOceanSaverVideoUrl(
+  canonicalYtUrl: string,
+  observer?: VideoProviderObserver
+): Promise<string | null> {
+  return withMusicVideoProviderTrace(observer, async (trace) => {
+    if (!extractYoutubeVideoId(canonicalYtUrl)) {
+      trace.attempts.push({ attempt: "validate", status: "empty", failureReason: "invalid_youtube_url" });
+      return null;
     }
-  } catch (err) {
-    console.warn("oceansaver video resolver failed:", err instanceof Error ? err.message : "unknown");
-  }
-  return null;
+    const doFetch = getFetch();
+    try {
+      const initUrl = `https://p.oceansaver.in/ajax/download.php?format=480&url=${encodeURIComponent(canonicalYtUrl)}&api=dfcb6d76f2f6a9894gjkege8a4ab232222`;
+      const initRes = await doFetch(initUrl, {
+        headers: { "User-Agent": BROWSER_UA, Referer: "https://ddownr.com/", Accept: "application/json" },
+        signal: AbortSignal.timeout(3_500),
+      });
+      if (!initRes.ok) {
+        trace.attempts.push(musicVideoHttpAttempt("initialize", initRes));
+        return null;
+      }
+      let initJson: { success?: boolean | number; id?: string };
+      try {
+        initJson = (await initRes.json()) as { success?: boolean | number; id?: string };
+      } catch (error) {
+        trace.attempts.push({ ...musicVideoErrorAttempt("initialize_json", error), failureReason: "json_parse_error", httpStatus: initRes.status });
+        return null;
+      }
+      if (initJson?.success === false || initJson?.success === 0) {
+        trace.attempts.push({ attempt: "initialize", status: "failure", failureReason: "provider_rejected_request", httpStatus: initRes.status });
+        return null;
+      }
+      if (!initJson?.id) {
+        trace.attempts.push({ attempt: "initialize", status: "empty", failureReason: "missing_job_id", httpStatus: initRes.status });
+        return null;
+      }
+      trace.attempts.push({ attempt: "initialize", status: "success", httpStatus: initRes.status });
+
+      const progressUrl = `https://p.oceansaver.in/ajax/progress.php?id=${encodeURIComponent(initJson.id)}`;
+      for (let i = 0; i < 5; i++) {
+        if (i > 0) await sleep(Math.min(_oceanSaverPollDelayMs, 700));
+        const progressRes = await doFetch(progressUrl, {
+          headers: { "User-Agent": BROWSER_UA, Accept: "application/json" },
+          signal: AbortSignal.timeout(2_500),
+        });
+        if (!progressRes.ok) {
+          trace.attempts.push(musicVideoHttpAttempt(`progress_${i + 1}`, progressRes));
+          break;
+        }
+        let progress: { success?: number; download_url?: string; text?: string };
+        try {
+          progress = (await progressRes.json()) as { success?: number; download_url?: string; text?: string };
+        } catch (error) {
+          trace.attempts.push({ ...musicVideoErrorAttempt(`progress_${i + 1}_json`, error), failureReason: "json_parse_error", httpStatus: progressRes.status });
+          break;
+        }
+        if (progress.success === 1 && isSafeHttpUrl(progress.download_url)) {
+          trace.attempts.push({ attempt: `progress_${i + 1}`, status: "success", httpStatus: progressRes.status });
+          return progress.download_url;
+        }
+        if (progress.success === 1 && progress.download_url) {
+          trace.sawInvalidOutputUrl = true;
+          trace.attempts.push({ attempt: `progress_${i + 1}`, status: "failure", failureReason: "invalid_output_url", httpStatus: progressRes.status });
+        } else {
+          trace.attempts.push({
+            attempt: `progress_${i + 1}`,
+            status: "empty",
+            failureReason: progress.success === 1 ? "missing_download_url" : "conversion_pending",
+            httpStatus: progressRes.status,
+          });
+        }
+        if (typeof progress.text === "string" && /\b(?:error|fail|unavailable)\b/i.test(progress.text)) {
+          trace.attempts.push({ attempt: `progress_${i + 1}_status`, status: "failure", failureReason: "provider_reported_error", httpStatus: progressRes.status });
+          break;
+        }
+      }
+    } catch (err) {
+      trace.attempts.push(musicVideoErrorAttempt("video_resolver", err));
+      if (!observer) console.warn("oceansaver video resolver failed:", err instanceof Error ? err.message : "unknown");
+    }
+    return null;
+  });
 }
 
 export async function fetchOceanSaverMp3(canonicalYtUrl: string): Promise<SourcedMp3 | null> {
@@ -1615,77 +1793,115 @@ async function fetchJsonConverterMp3(canonicalYtUrl: string): Promise<SourcedMp3
 }
 
 /** Direct progressive MP4 YouTube rendition (video + audio in one stream), when available. */
-export async function fetchYoutubeProgressiveVideoUrl(videoId: string): Promise<string | null> {
-  if (!/^[A-Za-z0-9_-]{11}$/.test(videoId)) return null;
-  const doFetch = getFetch();
-  const clients = [
-    {
-      clientName: "ANDROID_VR",
-      clientVersion: "1.60.19",
-      deviceMake: "Oculus",
-      deviceModel: "Quest 3",
-      androidSdkVersion: 32,
-      ua: "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
-    },
-    {
-      clientName: "IOS",
-      clientVersion: "19.45.4",
-      deviceMake: "Apple",
-      deviceModel: "iPhone16,2",
-      ua: "com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iPhone OS 18_1_0 like Mac OS X;)",
-    },
-  ];
-
-  for (const client of clients) {
-    try {
-      const res = await doFetch("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "User-Agent": client.ua,
-          Origin: "https://www.youtube.com",
-        },
-        body: JSON.stringify({
-          videoId,
-          contentCheckOk: true,
-          racyCheckOk: true,
-          context: { client: {
-            clientName: client.clientName,
-            clientVersion: client.clientVersion,
-            deviceMake: client.deviceMake,
-            deviceModel: client.deviceModel,
-            ...(client.androidSdkVersion ? { androidSdkVersion: client.androidSdkVersion } : {}),
-            hl: "en",
-            gl: "US",
-          } },
-        }),
-        signal: AbortSignal.timeout(3_500),
-      });
-      if (!res.ok) continue;
-      const data = (await res.json()) as {
-        streamingData?: {
-          formats?: { itag?: number; url?: string; mimeType?: string; qualityLabel?: string; bitrate?: number }[];
-        };
-      };
-      const candidates = (data.streamingData?.formats ?? [])
-        .filter((format) => {
-          const mime = (format.mimeType ?? "").toLowerCase();
-          const hasAacAudio = /mp4a/.test(mime);
-          const lowResolution = !format.qualityLabel || !/^(720|1080|1440|2160)p/i.test(format.qualityLabel);
-          return isSafeHttpUrl(format.url) && mime.startsWith("video/mp4") && lowResolution && (hasAacAudio || format.itag === 18);
-        })
-        .sort((a, b) => {
-          const height = (value?: string) => Number(/^(\d+)p/i.exec(value ?? "")?.[1] ?? 0);
-          return height(b.qualityLabel) - height(a.qualityLabel) || (b.bitrate ?? 0) - (a.bitrate ?? 0);
-        });
-      const best = candidates[0];
-      if (best?.url && isSafeHttpUrl(best.url)) return best.url;
-    } catch (err) {
-      console.warn("youtube progressive video resolver failed:", err instanceof Error ? err.message : "unknown");
-      continue;
+export async function fetchYoutubeProgressiveVideoUrl(
+  videoId: string,
+  observer?: VideoProviderObserver
+): Promise<string | null> {
+  return withMusicVideoProviderTrace(observer, async (trace) => {
+    if (!/^[A-Za-z0-9_-]{11}$/.test(videoId)) {
+      trace.attempts.push({ attempt: "validate", status: "empty", failureReason: "invalid_youtube_id" });
+      return null;
     }
-  }
-  return null;
+    const doFetch = getFetch();
+    const clients = [
+      {
+        clientName: "ANDROID_VR",
+        clientVersion: "1.60.19",
+        deviceMake: "Oculus",
+        deviceModel: "Quest 3",
+        androidSdkVersion: 32,
+        ua: "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+      },
+      {
+        clientName: "IOS",
+        clientVersion: "19.45.4",
+        deviceMake: "Apple",
+        deviceModel: "iPhone16,2",
+        ua: "com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iPhone OS 18_1_0 like Mac OS X;)",
+      },
+    ];
+
+    for (const client of clients) {
+      try {
+        const res = await doFetch("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "User-Agent": client.ua,
+            Origin: "https://www.youtube.com",
+          },
+          body: JSON.stringify({
+            videoId,
+            contentCheckOk: true,
+            racyCheckOk: true,
+            context: { client: {
+              clientName: client.clientName,
+              clientVersion: client.clientVersion,
+              deviceMake: client.deviceMake,
+              deviceModel: client.deviceModel,
+              ...(client.androidSdkVersion ? { androidSdkVersion: client.androidSdkVersion } : {}),
+              hl: "en",
+              gl: "US",
+            } },
+          }),
+          signal: AbortSignal.timeout(3_500),
+        });
+        if (!res.ok) {
+          trace.attempts.push(musicVideoHttpAttempt(client.clientName, res));
+          continue;
+        }
+        let data: {
+          streamingData?: {
+            formats?: { itag?: number; url?: string; mimeType?: string; qualityLabel?: string; bitrate?: number }[];
+          };
+        } | null;
+        try {
+          data = (await res.json()) as typeof data;
+        } catch (error) {
+          trace.attempts.push({ ...musicVideoErrorAttempt(`${client.clientName}_json`, error), failureReason: "json_parse_error", httpStatus: res.status });
+          continue;
+        }
+        const formats = Array.isArray(data?.streamingData?.formats) ? data.streamingData.formats : [];
+        if (formats.length === 0) {
+          trace.attempts.push({ attempt: client.clientName, status: "empty", failureReason: "no_progressive_formats", httpStatus: res.status });
+          continue;
+        }
+        for (const format of formats) {
+          const mime = (format.mimeType ?? "").toLowerCase();
+          const lowResolution = !format.qualityLabel || !/^(720|1080|1440|2160)p/i.test(format.qualityLabel);
+          const otherwiseCompatible = mime.startsWith("video/mp4") && lowResolution && (/mp4a/.test(mime) || format.itag === 18);
+          if (otherwiseCompatible && format.url && !isSafeHttpUrl(format.url)) trace.sawInvalidOutputUrl = true;
+        }
+        const candidates = formats
+          .filter((format) => {
+            const mime = (format.mimeType ?? "").toLowerCase();
+            const hasAacAudio = /mp4a/.test(mime);
+            const lowResolution = !format.qualityLabel || !/^(720|1080|1440|2160)p/i.test(format.qualityLabel);
+            return isSafeHttpUrl(format.url) && mime.startsWith("video/mp4") && lowResolution && (hasAacAudio || format.itag === 18);
+          })
+          .sort((a, b) => {
+            const height = (value?: string) => Number(/^(\d+)p/i.exec(value ?? "")?.[1] ?? 0);
+            return height(b.qualityLabel) - height(a.qualityLabel) || (b.bitrate ?? 0) - (a.bitrate ?? 0);
+          });
+        const best = candidates[0];
+        if (best?.url && isSafeHttpUrl(best.url)) {
+          trace.attempts.push({ attempt: client.clientName, status: "success", httpStatus: res.status });
+          return best.url;
+        }
+        trace.attempts.push({
+          attempt: client.clientName,
+          status: trace.sawInvalidOutputUrl ? "failure" : "empty",
+          failureReason: trace.sawInvalidOutputUrl ? "invalid_output_url" : "no_compatible_mp4_format",
+          httpStatus: res.status,
+        });
+      } catch (err) {
+        trace.attempts.push(musicVideoErrorAttempt(client.clientName, err));
+        if (!observer) console.warn("youtube progressive video resolver failed:", err instanceof Error ? err.message : "unknown");
+        continue;
+      }
+    }
+    return null;
+  });
 }
 
 async function fetchYoutubeInnerTubeM4a(videoId: string): Promise<SourcedMp3 | null> {
@@ -2075,105 +2291,141 @@ function parseSpotifyEmbedHtml(html: string): {
 }
 
 export async function resolveSpotifyLinkMeta(
-  link: Extract<ParsedMusicLink, { kind: "spotify" }>
+  link: Extract<ParsedMusicLink, { kind: "spotify" }>,
+  observer?: SpotifyMetadataObserver
 ): Promise<IdentifiedTrack | null> {
-  const doFetch = getFetch();
-  let trackId = link.trackId;
+  return withSpotifyMetadataTrace(observer, async (trace) => {
+    const doFetch = getFetch();
+    let trackId = link.trackId;
 
-  // Resolve shortlinks like spotify.link/... or spoti.fi/...
-  if (!trackId) {
-    try {
-      const res = await doFetch(link.url, {
-        headers: { "User-Agent": BROWSER_UA, Accept: "text/html" },
-        redirect: "follow",
-        signal: AbortSignal.timeout(5_500),
-      });
-      if (res.url && isSafeHttpUrl(res.url)) {
-        const m = res.url.match(/\/track\/([A-Za-z0-9]{22})/i);
-        if (m?.[1]) trackId = m[1];
+    // Resolve shortlinks like spotify.link/... or spoti.fi/...
+    if (!trackId) {
+      try {
+        const res = await doFetch(link.url, {
+          headers: { "User-Agent": BROWSER_UA, Accept: "text/html" },
+          redirect: "follow",
+          signal: AbortSignal.timeout(5_500),
+        });
+        if (res.url && isSafeHttpUrl(res.url)) {
+          const m = res.url.match(/\/track\/([A-Za-z0-9]{22})/i);
+          if (m?.[1]) trackId = m[1];
+        }
+        if (!trackId && res.ok) {
+          const html = await res.text();
+          const m = html.match(/open\.spotify\.com\/(?:intl-[a-z0-9-]+\/)?track\/([A-Za-z0-9]{22})/i);
+          if (m?.[1]) trackId = m[1];
+        }
+        trace.attempts.push(trackId
+          ? { attempt: "shortlink", status: "success", httpStatus: res.status }
+          : { attempt: "shortlink", status: "empty", failureReason: "track_id_not_found", httpStatus: res.status });
+      } catch (error) {
+        trace.attempts.push(musicVideoErrorAttempt("shortlink", error));
+        return null;
       }
-      if (!trackId && res.ok) {
-        const html = await res.text();
-        const m = html.match(/open\.spotify\.com\/(?:intl-[a-z0-9-]+\/)?track\/([A-Za-z0-9]{22})/i);
-        if (m?.[1]) trackId = m[1];
-      }
-    } catch {
+    }
+
+    if (!trackId) {
+      trace.attempts.push({ attempt: "validate", status: "empty", failureReason: "missing_track_id" });
       return null;
     }
-  }
 
-  if (!trackId) return null;
+    const canonicalUrl = `https://open.spotify.com/track/${trackId}`;
+    const oembedUrl = `https://open.spotify.com/oembed?url=${encodeURIComponent(canonicalUrl)}`;
+    const embedUrl = `https://open.spotify.com/embed/track/${trackId}`;
 
-  const canonicalUrl = `https://open.spotify.com/track/${trackId}`;
-  const oembedUrl = `https://open.spotify.com/oembed?url=${encodeURIComponent(canonicalUrl)}`;
-  const embedUrl = `https://open.spotify.com/embed/track/${trackId}`;
-
-  const [oembedRes, embedRes] = await Promise.allSettled([
-    doFetch(oembedUrl, {
-      headers: { Accept: "application/json", "User-Agent": BROWSER_UA },
-      signal: AbortSignal.timeout(4_500),
-    }),
-    doFetch(embedUrl, {
-      headers: { Accept: "text/html", "User-Agent": BROWSER_UA },
-      signal: AbortSignal.timeout(5_500),
-    }),
-  ]);
-
-  let oembedTitle = "";
-  let oembedCover: string | undefined;
-  if (oembedRes.status === "fulfilled" && oembedRes.value.ok) {
-    const oj = (await oembedRes.value.json().catch(() => null)) as {
-      title?: string;
-      thumbnail_url?: string;
-    } | null;
-    if (oj?.title) oembedTitle = normalizeMusicText(oj.title);
-    if (isSafeHttpUrl(oj?.thumbnail_url)) oembedCover = oj.thumbnail_url;
-  }
-
-  let embedMeta: ReturnType<typeof parseSpotifyEmbedHtml> = {};
-  if (embedRes.status === "fulfilled" && embedRes.value.ok) {
-    embedMeta = parseSpotifyEmbedHtml(await embedRes.value.text());
-  }
-
-  // Fallback to canonical open.spotify.com/track page meta tags if artist is still unknown
-  if (!embedMeta.artist || !embedMeta.title) {
-    try {
-      const pageRes = await doFetch(canonicalUrl, {
+    const [oembedRes, embedRes] = await Promise.allSettled([
+      doFetch(oembedUrl, {
+        headers: { Accept: "application/json", "User-Agent": BROWSER_UA },
+        signal: AbortSignal.timeout(4_500),
+      }),
+      doFetch(embedUrl, {
         headers: { Accept: "text/html", "User-Agent": BROWSER_UA },
-        signal: AbortSignal.timeout(5_000),
-      });
-      if (pageRes.ok) {
-        const pageMeta = parseSpotifyEmbedHtml(await pageRes.text());
-        embedMeta = {
-          title: embedMeta.title || pageMeta.title,
-          artist: embedMeta.artist || pageMeta.artist,
-          durationSec: embedMeta.durationSec ?? pageMeta.durationSec,
-          coverUrl: embedMeta.coverUrl || pageMeta.coverUrl,
-          releaseDate: embedMeta.releaseDate || pageMeta.releaseDate,
-        };
+        signal: AbortSignal.timeout(5_500),
+      }),
+    ]);
+
+    let oembedTitle = "";
+    let oembedCover: string | undefined;
+    if (oembedRes.status === "rejected") {
+      trace.attempts.push(musicVideoErrorAttempt("oembed", oembedRes.reason));
+    } else if (!oembedRes.value.ok) {
+      trace.attempts.push(musicVideoHttpAttempt("oembed", oembedRes.value));
+    } else {
+      let parseFailed = false;
+      const oj = (await oembedRes.value.json().catch((error: unknown) => {
+        parseFailed = true;
+        trace.attempts.push({ ...musicVideoErrorAttempt("oembed_json", error), failureReason: "json_parse_error", httpStatus: oembedRes.status === "fulfilled" ? oembedRes.value.status : null });
+        return null;
+      })) as { title?: string; thumbnail_url?: string } | null;
+      if (oj?.title) oembedTitle = normalizeMusicText(oj.title);
+      if (isSafeHttpUrl(oj?.thumbnail_url)) oembedCover = oj.thumbnail_url;
+      if (!parseFailed) {
+        trace.attempts.push(oj?.title
+          ? { attempt: "oembed", status: "success", httpStatus: oembedRes.value.status }
+          : { attempt: "oembed", status: "empty", failureReason: "missing_oembed_title", httpStatus: oembedRes.value.status });
       }
-    } catch {
-      // ignore
     }
-  }
 
-  const finalTitle = cleanMediaTitle(embedMeta.title || oembedTitle) || embedMeta.title || oembedTitle;
-  const finalArtist = embedMeta.artist || "Unknown Artist";
-  if (!finalTitle) return null;
+    let embedMeta: ReturnType<typeof parseSpotifyEmbedHtml> = {};
+    if (embedRes.status === "rejected") {
+      trace.attempts.push(musicVideoErrorAttempt("embed", embedRes.reason));
+    } else if (!embedRes.value.ok) {
+      trace.attempts.push(musicVideoHttpAttempt("embed", embedRes.value));
+    } else {
+      embedMeta = parseSpotifyEmbedHtml(await embedRes.value.text());
+      trace.attempts.push(embedMeta.title || embedMeta.artist
+        ? { attempt: "embed", status: "success", httpStatus: embedRes.value.status, contentType: responseContentType(embedRes.value) }
+        : { attempt: "embed", status: "empty", failureReason: "missing_embed_metadata", httpStatus: embedRes.value.status, contentType: responseContentType(embedRes.value) });
+    }
 
-  return {
-    title: finalTitle,
-    artist: finalArtist,
-    cacheKey: buildTrackCacheKey(finalArtist, finalTitle, undefined, trackId),
-    isPersian: isLikelyPersianTrack(finalArtist, finalTitle),
-    spotifyId: trackId,
-    durationSec: embedMeta.durationSec,
-    coverUrl: embedMeta.coverUrl || oembedCover,
-    coverThumbUrl: toSmallCoverUrl(embedMeta.coverUrl || oembedCover),
-    releaseDate: embedMeta.releaseDate,
-    identifiedBy: "spotify",
-    confidence: "high",
-  };
+    // Fallback to canonical open.spotify.com/track page meta tags if artist is still unknown
+    if (!embedMeta.artist || !embedMeta.title) {
+      try {
+        const pageRes = await doFetch(canonicalUrl, {
+          headers: { Accept: "text/html", "User-Agent": BROWSER_UA },
+          signal: AbortSignal.timeout(5_000),
+        });
+        if (pageRes.ok) {
+          const pageMeta = parseSpotifyEmbedHtml(await pageRes.text());
+          embedMeta = {
+            title: embedMeta.title || pageMeta.title,
+            artist: embedMeta.artist || pageMeta.artist,
+            durationSec: embedMeta.durationSec ?? pageMeta.durationSec,
+            coverUrl: embedMeta.coverUrl || pageMeta.coverUrl,
+            releaseDate: embedMeta.releaseDate || pageMeta.releaseDate,
+          };
+          trace.attempts.push(pageMeta.title || pageMeta.artist
+            ? { attempt: "canonical_page", status: "success", httpStatus: pageRes.status }
+            : { attempt: "canonical_page", status: "empty", failureReason: "missing_page_metadata", httpStatus: pageRes.status });
+        } else {
+          trace.attempts.push(musicVideoHttpAttempt("canonical_page", pageRes));
+        }
+      } catch (error) {
+        trace.attempts.push(musicVideoErrorAttempt("canonical_page", error));
+      }
+    }
+
+    const finalTitle = cleanMediaTitle(embedMeta.title || oembedTitle) || embedMeta.title || oembedTitle;
+    const finalArtist = embedMeta.artist || "Unknown Artist";
+    if (!finalTitle) {
+      trace.attempts.push({ attempt: "identity", status: "empty", failureReason: "missing_track_title" });
+      return null;
+    }
+
+    return {
+      title: finalTitle,
+      artist: finalArtist,
+      cacheKey: buildTrackCacheKey(finalArtist, finalTitle, undefined, trackId),
+      isPersian: isLikelyPersianTrack(finalArtist, finalTitle),
+      spotifyId: trackId,
+      durationSec: embedMeta.durationSec,
+      coverUrl: embedMeta.coverUrl || oembedCover,
+      coverThumbUrl: toSmallCoverUrl(embedMeta.coverUrl || oembedCover),
+      releaseDate: embedMeta.releaseDate,
+      identifiedBy: "spotify",
+      confidence: "high",
+    };
+  });
 }
 
 export async function resolveSoundCloudLinkTrack(

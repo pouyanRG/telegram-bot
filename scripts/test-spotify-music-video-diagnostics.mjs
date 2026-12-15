@@ -1,0 +1,1192 @@
+/**
+ * Unit + integration tests for Spotify Music Video Diagnostic Logging.
+ *
+ * Run: npm run test:music-video-diagnostics
+ *
+ * Uses the real callback orchestration, Spotify metadata parser, YouTube
+ * scorer, all four video resolvers, downloader, two-layer cache and Grammy
+ * error type. Only outbound HTTP, YouTube search, Redis/DB and Telegram Context
+ * are mocked; no external credentials or network access are required.
+ */
+import assert from "node:assert/strict";
+import { createCipheriv, createHash, randomBytes } from "node:crypto";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { build } from "esbuild";
+
+const root = process.cwd();
+const dir = mkdtempSync(join(root, ".spotify-mv-diag-test-"));
+const TRACK_ID = "4cOdK2wGLETKBW3PvgPWqT";
+const TRACK_HASH = createHash("sha256").update(TRACK_ID).digest("hex");
+const CACHE_KEY = `music:video:spotify:${TRACK_ID}`;
+const YT_ID = "dQw4w9WgXcQ";
+const YT_URL = `https://www.youtube.com/watch?v=${YT_ID}`;
+const SECRET_TOKEN = "secret_bot_token_1234567890abcdef";
+const SECRET_API_KEY = "AIzaSy_TEST_SECRET_KEY_1234567890";
+const SECRET_SIGNATURE = "signed_secret_signature_987654321";
+const HARDCODED_PROVIDER_KEY = "dfcb6d76f2f6a9894gjkege8a4ab232222";
+const CACHED_FILE_ID = "BAAC_secret_cached_telegram_file_id_123456";
+const NEW_FILE_ID = "BAAC_new_secret_telegram_file_id_987654";
+const URLS = {
+  progressive: `https://media.example.test/progressive.mp4?sig=${SECRET_SIGNATURE}&token=${SECRET_TOKEN}`,
+  ocean: `https://media.example.test/ocean.mp4?X-Amz-Signature=${SECRET_SIGNATURE}`,
+  savetube: `https://media.example.test/savetube.mp4?api_key=${SECRET_API_KEY}`,
+  cobalt: `https://media.example.test/cobalt.mp4?signature=${SECRET_SIGNATURE}`,
+};
+const FORBIDDEN_LOG_VALUES = [
+  TRACK_ID,
+  YT_ID,
+  "aaaaaaaaaaa",
+  "bbbbbbbbbbb",
+  "ccccccccccc",
+  "ddddddddddd",
+  SECRET_TOKEN,
+  SECRET_API_KEY,
+  SECRET_SIGNATURE,
+  HARDCODED_PROVIDER_KEY,
+  CACHED_FILE_ID,
+  NEW_FILE_ID,
+  ...Object.values(URLS),
+  "https://",
+  "http://",
+];
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const REQUIRED_FIELDS = ["event", "correlationId", "stage", "status", "timestamp", "elapsedMs", "failureReason"];
+
+let failures = 0;
+let passed = 0;
+let m;
+const originalFetch = globalThis.fetch;
+
+function box(type, payload = Buffer.alloc(0)) {
+  const out = Buffer.alloc(8 + payload.length);
+  out.writeUInt32BE(out.length, 0);
+  out.write(type, 4, 4, "ascii");
+  payload.copy(out, 8);
+  return out;
+}
+
+const MP4 = Buffer.concat([
+  box("ftyp", Buffer.from("isom\0\0\x02\0isomiso2", "ascii")),
+  box("moov"),
+  box("mdat", Buffer.from([0, 0, 0, 1, 9, 16, 1, 2, 3, 4])),
+]);
+const ALT_MP4 = Buffer.concat([MP4, Buffer.from([1, 2, 3])]);
+const WEBM = Buffer.concat([Buffer.from([0x1a, 0x45, 0xdf, 0xa3]), Buffer.alloc(32, 7)]);
+const HTML = Buffer.from(`<!doctype html><html>token=${SECRET_TOKEN}</html>`);
+
+function jsonRes(data, status = 200, headers = {}) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { "content-type": "application/json", ...headers },
+  });
+}
+
+function mediaRes(body, contentType = "video/mp4", status = 200, extraHeaders = {}) {
+  const size = body?.byteLength ?? body?.length ?? 0;
+  return new Response(body, {
+    status,
+    headers: { "content-type": contentType, "content-length": String(size), ...extraHeaders },
+  });
+}
+
+function encryptSaveTube(value) {
+  const iv = randomBytes(16);
+  const key = Buffer.from("C5D58EF67A7584E4A29F6C35BBC4EB12", "hex");
+  const cipher = createCipheriv("aes-128-cbc", key, iv);
+  return Buffer.concat([iv, cipher.update(JSON.stringify(value), "utf8"), cipher.final()]).toString("base64");
+}
+
+const OFFICIAL_VIDEO = {
+  id: YT_ID,
+  title: "M83 - Midnight City (Official Music Video)",
+  url: YT_URL,
+  duration: 240_000,
+  live: false,
+  shorts: false,
+  views: 900_000_000,
+  channel: { name: "M83", verified: true },
+  music: [{ title: "Midnight City", artist: "M83" }],
+};
+const DEFAULT_SEARCH_RESULTS = [
+  OFFICIAL_VIDEO,
+  {
+    ...OFFICIAL_VIDEO,
+    id: "aaaaaaaaaaa",
+    title: "M83 - Midnight City",
+    url: "https://www.youtube.com/watch?v=aaaaaaaaaaa",
+  },
+  {
+    ...OFFICIAL_VIDEO,
+    id: "bbbbbbbbbbb",
+    title: "M83 - Midnight City (Official Audio)",
+    channel: { name: "M83 - Topic", verified: false },
+  },
+  {
+    ...OFFICIAL_VIDEO,
+    id: "ccccccccccc",
+    title: "Other Artist - Another Song (Official Music Video)",
+    channel: { name: "Other Artist", verified: true },
+    music: [{ title: "Another Song", artist: "Other Artist" }],
+  },
+  {
+    ...OFFICIAL_VIDEO,
+    id: "ddddddddddd",
+    title: "M83 - Midnight City (Extended Live Version)",
+    duration: 600_000,
+  },
+];
+
+function spotifyEmbedHtml() {
+  const data = {
+    props: { pageProps: { state: { data: { entity: {
+      name: "Midnight City",
+      artists: [{ name: "M83" }],
+      duration: 240_000,
+    } } } } },
+  };
+  return `<html><script id="__NEXT_DATA__" type="application/json">${JSON.stringify(data)}</script></html>`;
+}
+
+function createCache(options = {}) {
+  const redisValues = new Map(options.redisValues ?? []);
+  const dbValues = new Map(options.dbValues ?? []);
+  const calls = { redisGet: 0, redisSet: 0, redisDel: 0, dbRead: 0, dbWrite: 0, dbDelete: 0 };
+  const failure = (fallback) => Object.assign(new Error(`secret=${SECRET_TOKEN} url=${URLS.progressive}`), {
+    code: "ECONNRESET",
+    ...fallback,
+  });
+  const redis = options.noRedis ? null : {
+    async get(key) {
+      calls.redisGet++;
+      if (options.redisGetError) throw failure({ name: "RedisError" });
+      return redisValues.get(key) ?? null;
+    },
+    async set(key, value) {
+      calls.redisSet++;
+      if (options.redisSetError) throw failure({ name: "RedisError" });
+      redisValues.set(key, value);
+      return "OK";
+    },
+    async del(key) {
+      calls.redisDel++;
+      if (options.redisDelError) throw failure({ name: "RedisError" });
+      redisValues.delete(key);
+      return 1;
+    },
+  };
+  const db = {
+    select() {
+      return {
+        from() {
+          return {
+            where() {
+              return {
+                async limit() {
+                  calls.dbRead++;
+                  if (options.dbReadError) throw failure({ name: "DatabaseError", code: "XX000" });
+                  const row = dbValues.get(CACHE_KEY);
+                  return row ? [row] : [];
+                },
+              };
+            },
+          };
+        },
+      };
+    },
+    insert() {
+      return {
+        values(value) {
+          return {
+            async onConflictDoUpdate({ set }) {
+              calls.dbWrite++;
+              if (options.dbWriteError) throw failure({ name: "DatabaseError", code: "XX000" });
+              dbValues.set(CACHE_KEY, { key: CACHE_KEY, data: set.data, updatedAt: set.updatedAt });
+            },
+          };
+        },
+      };
+    },
+    delete() {
+      return {
+        async where() {
+          calls.dbDelete++;
+          if (options.dbDeleteError) throw failure({ name: "DatabaseError", code: "XX000" });
+          dbValues.delete(CACHE_KEY);
+        },
+      };
+    },
+  };
+  m.setRedisForTests(redis);
+  m.setDbForTests(db);
+  return {
+    calls,
+    redisValues,
+    dbValues,
+    seedRedis(value) { redisValues.set(CACHE_KEY, value); },
+    seedDb(data, updatedAt = new Date()) { dbValues.set(CACHE_KEY, { key: CACHE_KEY, data, updatedAt }); },
+  };
+}
+
+function providerMode(config, fallbackUrl) {
+  return config ?? { kind: "success", url: fallbackUrl };
+}
+
+function installNetwork(options = {}) {
+  const calls = { provider: [], cobalt: [], search: [], downloads: [], providerStarts: [] };
+  const providers = options.providers ?? {};
+  const progressive = providerMode(providers["youtube-progressive"], URLS.progressive);
+  const ocean = providerMode(providers.oceansaver, URLS.ocean);
+  const savetube = providerMode(providers.savetube, URLS.savetube);
+  const cobalt = providerMode(providers.cobalt, URLS.cobalt);
+
+  async function respondProvider(name, config, emptyResponse, invalidUrl, successUrl) {
+    if (config.delayMs) await new Promise((resolve) => setTimeout(resolve, config.delayMs));
+    switch (config.kind) {
+      case "throw": {
+        throw Object.assign(new TypeError(`fetch failed for ${URLS.progressive}`), { code: "ECONNRESET" });
+      }
+      case "timeout": {
+        const error = new Error(`timeout ${SECRET_TOKEN}`);
+        error.name = "TimeoutError";
+        throw error;
+      }
+      case "http": return jsonRes({ error: SECRET_TOKEN, url: successUrl }, config.status ?? 503);
+      case "invalid-json": return new Response(`{"token":"${SECRET_TOKEN}"`, { status: 200, headers: { "content-type": "application/json" } });
+      case "empty": return emptyResponse();
+      case "invalid": return invalidUrl();
+      default: return successUrl(config.url);
+    }
+  }
+
+  m.setProviderFetchForTests(async (url, init) => {
+    calls.provider.push(url);
+    if (url.startsWith("https://open.spotify.com/")) {
+      const mode = options.metadata ?? "success";
+      if (mode === "network") throw Object.assign(new TypeError(`connection ${URLS.progressive}`), { code: "ECONNREFUSED" });
+      if (mode === "http") return jsonRes({ error: SECRET_TOKEN }, 503);
+      if (url.startsWith("https://open.spotify.com/oembed")) {
+        return mode === "empty" ? jsonRes({}) : jsonRes({ title: "Midnight City" });
+      }
+      return new Response(mode === "empty" ? "<html></html>" : spotifyEmbedHtml(), {
+        status: 200,
+        headers: { "content-type": "text/html" },
+      });
+    }
+    if (url === "https://www.youtube.com/youtubei/v1/player?prettyPrint=false") {
+      calls.providerStarts.push("youtube-progressive");
+      return respondProvider(
+        "youtube-progressive",
+        progressive,
+        () => jsonRes({ streamingData: { formats: [] } }),
+        () => jsonRes({ streamingData: { formats: [{ itag: 18, qualityLabel: "360p", mimeType: "video/mp4; codecs=\"avc1, mp4a\"", url: "http://127.0.0.1/private.mp4" }] } }),
+        (mediaUrl) => jsonRes({ streamingData: { formats: [{ itag: 18, qualityLabel: "360p", mimeType: "video/mp4; codecs=\"avc1, mp4a\"", url: mediaUrl, bitrate: 500000 }] } })
+      );
+    }
+    if (url.startsWith("https://p.oceansaver.in/ajax/download.php")) {
+      calls.providerStarts.push("oceansaver");
+      return respondProvider(
+        "oceansaver",
+        ocean,
+        () => jsonRes({ success: true }),
+        () => jsonRes({ success: true, id: "ocean_job" }),
+        () => jsonRes({ success: true, id: "ocean_job" })
+      );
+    }
+    if (url.startsWith("https://p.oceansaver.in/ajax/progress.php")) {
+      if (ocean.kind === "invalid") return jsonRes({ success: 1, download_url: `http://127.0.0.1/ocean.mp4?sig=${SECRET_SIGNATURE}` });
+      if (ocean.kind === "pending") return jsonRes({ success: 0, progress: 500 });
+      return jsonRes({ success: 1, download_url: ocean.url ?? URLS.ocean });
+    }
+    if (url === "https://media.savetube.vip/api/random-cdn") {
+      calls.providerStarts.push("savetube");
+      if (savetube.kind === "throw" || savetube.kind === "timeout") {
+        return respondProvider("savetube", savetube, jsonRes, jsonRes, jsonRes);
+      }
+      return jsonRes({ cdn: "cdn51.savetube.su" });
+    }
+    if (url === "https://cdn51.savetube.su/v2/info") {
+      if (savetube.kind === "http" || savetube.kind === "invalid-json") {
+        return respondProvider("savetube", savetube, jsonRes, jsonRes, jsonRes);
+      }
+      return jsonRes({ data: encryptSaveTube(savetube.kind === "empty" ? {} : { key: "video_key" }) });
+    }
+    if (url === "https://cdn51.savetube.su/download") {
+      if (savetube.kind === "invalid") return jsonRes({ data: { downloadUrl: `http://127.0.0.1/save.mp4?token=${SECRET_TOKEN}` } });
+      return jsonRes({ data: { downloadUrl: savetube.url ?? URLS.savetube } });
+    }
+    throw new Error(`Unexpected provider request: ${url} ${String(init?.method ?? "GET")}`);
+  });
+
+  m.setCobaltFetchForTests(async (_url, init) => {
+    calls.cobalt.push(init);
+    calls.providerStarts.push("cobalt");
+    return respondProvider(
+      "cobalt",
+      cobalt,
+      () => jsonRes({ status: "tunnel" }),
+      () => jsonRes({ status: "tunnel", url: `http://127.0.0.1/cobalt.mp4?sig=${SECRET_SIGNATURE}` }),
+      (mediaUrl) => jsonRes({ status: "tunnel", url: mediaUrl })
+    );
+  });
+
+  m.setYoutubeSearchForTests(async (query, searchOptions) => {
+    calls.search.push({ query, safeSearch: searchOptions?.safeSearch });
+    if (typeof options.search === "function") return options.search(query);
+    if (Array.isArray(options.search)) return options.search;
+    return DEFAULT_SEARCH_RESULTS;
+  });
+
+  globalThis.fetch = async (url, init) => {
+    const key = String(url);
+    calls.downloads.push(key);
+    const configured = options.downloads?.[key] ?? MP4;
+    if (typeof configured === "function") return configured(init);
+    if (configured && configured.kind === "http") {
+      return mediaRes(Buffer.from("upstream error"), "text/plain", configured.status ?? 502, { "content-length": "123" });
+    }
+    if (configured && configured.kind === "html") return mediaRes(HTML, "text/html");
+    if (configured && configured.kind === "webm") return mediaRes(WEBM, "video/webm");
+    if (configured && configured.kind === "empty") return mediaRes(Buffer.alloc(0), "video/mp4");
+    return mediaRes(configured, "video/mp4");
+  };
+  return calls;
+}
+
+function createTelegram(options = {}) {
+  const calls = { replies: [], edits: [], deletes: 0, actions: [], videos: [] };
+  let videoAttempt = 0;
+  const ctx = {
+    chat: { id: 42 },
+    async reply(text) {
+      calls.replies.push(text);
+      if (options.replyError) throw options.replyError;
+      return { message_id: 777 };
+    },
+    api: {
+      async editMessageText(_chatId, _messageId, text) { calls.edits.push(text); return true; },
+      async deleteMessage() { calls.deletes++; return true; },
+    },
+    async replyWithChatAction(action) { calls.actions.push(action); return true; },
+    async replyWithVideo(file, extra) {
+      videoAttempt++;
+      calls.videos.push({ file, extra });
+      if (options.onVideo) await options.onVideo(file, videoAttempt);
+      return { message_id: 778, video: { file_id: NEW_FILE_ID, file_size: MP4.length } };
+    },
+  };
+  return { ctx, calls };
+}
+
+function grammyError(code, description) {
+  return new m.GrammyError(
+    `Telegram ${code}: ${description}; token=${SECRET_TOKEN}; track=${TRACK_ID}; url=${URLS.progressive}`,
+    { ok: false, error_code: code, description },
+    "sendVideo",
+    { file: URLS.progressive }
+  );
+}
+
+function collectDiagnostics() {
+  const events = [];
+  const lines = [];
+  const sink = (line, level) => {
+    lines.push(line);
+    events.push({ ...JSON.parse(line), __level: level, __line: line });
+  };
+  return { events, lines, sink };
+}
+
+function byEvent(events, name) {
+  return events.filter((event) => event.event === name);
+}
+
+function oneEvent(events, name) {
+  const found = byEvent(events, name);
+  assert.equal(found.length, 1, `expected exactly one ${name}, got ${found.length}`);
+  return found[0];
+}
+
+function assertNoSensitiveValues(lines, extra = []) {
+  const all = lines.join("\n");
+  for (const value of [...FORBIDDEN_LOG_VALUES, ...extra]) {
+    assert.ok(value && !all.includes(value), `sensitive value leaked to diagnostics: ${value.slice(0, 28)}…`);
+  }
+}
+
+function assertEnvelope(events, { summary = true, correlationId, extraSecrets = [] } = {}) {
+  assert.ok(events.length > 0, "expected diagnostic events");
+  const id = correlationId ?? events[0].correlationId;
+  assert.match(id, UUID_RE);
+  for (const event of events) {
+    for (const field of REQUIRED_FIELDS) assert.ok(Object.hasOwn(event, field), `${event.event} missing ${field}`);
+    assert.equal(event.correlationId, id, `${event.event} changed correlationId`);
+    assert.equal(event.trackHash, TRACK_HASH);
+    assert.ok(Number.isInteger(event.elapsedMs) && event.elapsedMs >= 0);
+    assert.equal(new Date(event.timestamp).toISOString(), event.timestamp);
+    assert.ok(event.failureReason === null || /^[a-z][a-z0-9_.-]{0,95}$/.test(event.failureReason));
+  }
+  const summaries = byEvent(events, "spotify_music_video_summary");
+  if (summary) {
+    assert.equal(summaries.length, 1, "each request must emit exactly one summary");
+    const final = summaries[0];
+    assert.equal(final.stage, "summary");
+    assert.equal(final.elapsedMs, final.totalElapsedMs);
+    for (const field of ["finalStage", "finalFailureReason", "successfulProviders", "failedProviders", "telegramUpload", "cacheStatus"]) {
+      assert.ok(Object.hasOwn(final, field), `summary missing ${field}`);
+    }
+  } else {
+    assert.equal(summaries.length, 0);
+  }
+  assertNoSensitiveValues(events.map((event) => event.__line), extraSecrets);
+  return id;
+}
+
+async function runFlow(options = {}) {
+  const cache = options.cache ?? createCache(options.cacheOptions);
+  const network = installNetwork(options.network);
+  const telegram = createTelegram(options.telegram);
+  const diagnostic = collectDiagnostics();
+  const sink = options.throwingSink
+    ? (line, level) => { diagnostic.sink(line, level); throw new Error(`sink failed ${SECRET_TOKEN}`); }
+    : options.asyncRejectingSink
+      ? async (line, level) => { diagnostic.sink(line, level); throw new Error(`async sink failed ${SECRET_TOKEN}`); }
+      : diagnostic.sink;
+  await m.runSpotifyMusicVideo(telegram.ctx, options.trackId ?? TRACK_ID, 101, { diagnosticSink: sink });
+  if (options.asyncRejectingSink) await new Promise((resolve) => setImmediate(resolve));
+  const correlationId = assertEnvelope(diagnostic.events);
+  return { ...diagnostic, correlationId, cache, network, telegram, summary: oneEvent(diagnostic.events, "spotify_music_video_summary") };
+}
+
+async function test(name, fn) {
+  try {
+    await fn();
+    passed++;
+    console.log(`  ✅ ${name}`);
+  } catch (error) {
+    failures++;
+    console.error(`  ❌ ${name}\n     ${error?.stack || error}`);
+  } finally {
+    m.setProviderFetchForTests(null);
+    m.setCobaltFetchForTests(null);
+    m.setYoutubeSearchForTests(null);
+    m.setRedisForTests(null);
+    m.setDbForTests(null);
+    globalThis.fetch = originalFetch;
+  }
+}
+
+try {
+  const entry = join(dir, "entry.ts");
+  writeFileSync(entry, [
+    `export * from ${JSON.stringify(join(root, "lib/music/spotifyMusicVideoDiagnostics"))};`,
+    `export * from ${JSON.stringify(join(root, "lib/music/spotifyMusicVideo"))};`,
+    `export * from ${JSON.stringify(join(root, "lib/music/providers"))};`,
+    `export * from ${JSON.stringify(join(root, "lib/music/cobalt"))};`,
+    `export * from ${JSON.stringify(join(root, "lib/music/youtube"))};`,
+    `export * from ${JSON.stringify(join(root, "lib/music/cache"))};`,
+    `export * from ${JSON.stringify(join(root, "lib/downloader/pipeline"))};`,
+    `export { setDbForTests } from ${JSON.stringify(join(root, "lib/db"))};`,
+    `export { setRedisForTests } from ${JSON.stringify(join(root, "lib/rateLimit"))};`,
+    `export { UserError } from ${JSON.stringify(join(root, "lib/errors"))};`,
+    `export { GrammyError, InputFile } from "grammy";`,
+  ].join("\n") + "\n", "utf8");
+
+  const bundled = await build({
+    entryPoints: [entry],
+    bundle: true,
+    write: false,
+    format: "esm",
+    platform: "node",
+    target: "node22",
+    absWorkingDir: root,
+    plugins: [{
+      name: "repo-aliases-and-externals",
+      setup(b) {
+        b.onResolve({ filter: /.*/ }, (args) => {
+          const p = args.path;
+          if (p.startsWith("node:")) return { path: p, external: true };
+          if (p.startsWith("@/")) return { path: join(root, p.slice(2)) + ".ts" };
+          if (p.startsWith("/")) return { path: p.endsWith(".ts") ? p : `${p}.ts` };
+          if (p.startsWith(".")) return { path: join(args.resolveDir, p) + (p.endsWith(".ts") ? "" : ".ts") };
+          return { path: p, external: true };
+        });
+      },
+    }],
+  });
+  const outFile = join(dir, "bundle.mjs");
+  writeFileSync(outFile, bundled.outputFiles[0].text, "utf8");
+  m = await import(pathToFileURL(outFile).href);
+  m.setOceanSaverPollDelayForTests(0);
+
+  console.log("\nتست‌های واحد و یکپارچگی Diagnostic Logging موزیک‌ویدیوی اسپاتیفای:\n");
+
+  await test("واحد: hash، استخراج امن خطا و بازرسی ساختار MP4 بدون تغییر gate فعلی", () => {
+    assert.equal(m.hashDiagnosticId(TRACK_ID), TRACK_HASH);
+    assert.equal(m.hashDiagnosticId(TRACK_ID), m.hashDiagnosticId(TRACK_ID));
+    assert.notEqual(m.hashDiagnosticId(TRACK_ID), m.hashDiagnosticId("4cOdK2wGLETKBW3PvgPWqU"));
+    const timeout = m.extractSafeError(Object.assign(new Error(SECRET_TOKEN), { name: "TimeoutError", code: "ETIMEDOUT" }));
+    assert.deepEqual([timeout.failureReason, timeout.errorType, timeout.errorCode], ["timeout", "timeout", "ETIMEDOUT"]);
+    const wrappedTimeout = m.extractSafeError(new TypeError("fetch failed", { cause: new DOMException("slow", "TimeoutError") }));
+    assert.deepEqual([wrappedTimeout.failureReason, wrappedTimeout.errorType], ["timeout", "timeout"]);
+    assert.equal(m.extractSafeError({ status: 503 }).httpStatus, 503);
+    const telegram = m.extractSafeError(grammyError(429, `Too Many Requests ${SECRET_TOKEN}`));
+    assert.deepEqual([telegram.failureReason, telegram.telegramErrorCode, telegram.errorType], ["telegram_rate_limited", 429, "telegram_api"]);
+    const network = m.extractSafeError(Object.assign(new TypeError(SECRET_API_KEY), { code: "ECONNREFUSED" }));
+    assert.deepEqual([network.failureReason, network.errorType, network.errorCode], ["network_error", "network", "ECONNREFUSED"]);
+
+    const valid = m.inspectMp4VideoBuffer(MP4);
+    assert.equal(valid.valid, true);
+    assert.equal(valid.structureValid, true);
+    assert.equal(valid.structureResult, "mp4_structure_complete");
+    assert.deepEqual(valid.topLevelBoxes, ["ftyp", "moov", "mdat"]);
+    assert.equal(m.isMp4VideoBuffer(MP4), valid.valid);
+    const ftypOnly = Buffer.concat([box("ftyp", Buffer.from("isom\0\0\0\0", "ascii"))]);
+    const legacyAccepted = m.inspectMp4VideoBuffer(ftypOnly);
+    assert.equal(legacyAccepted.valid, true, "legacy 12-byte ftyp gate must remain authoritative");
+    assert.equal(legacyAccepted.structureValid, false);
+    assert.equal(legacyAccepted.structureResult, "missing_movie_box");
+    assert.equal(m.inspectMp4VideoBuffer(WEBM).structureResult, "webm_container");
+    assert.equal(m.inspectMp4VideoBuffer(HTML).structureResult, "html_payload");
+    assert.equal(m.inspectMp4VideoBuffer(Buffer.from('{"error":"secret"}')).structureResult, "json_payload");
+  });
+
+  await test("یکپارچه: مسیر کامل موفق با fallback دانلود، رد WebM، آپلود و ذخیرهٔ کش", async () => {
+    const result = await runFlow({
+      network: {
+        downloads: {
+          [URLS.progressive]: { kind: "html" },
+          [URLS.ocean]: { kind: "webm" },
+          [URLS.savetube]: MP4,
+        },
+      },
+    });
+    assert.equal(result.summary.status, "success");
+    assert.equal(result.summary.outcome, "delivered");
+    assert.equal(result.summary.finalStage, "telegram_upload");
+    assert.equal(result.summary.successfulProviders, 4);
+    assert.equal(result.summary.failedProviders, 0);
+    assert.equal(result.summary.emptyProviders, 0);
+    assert.equal(result.summary.winningProvider, "savetube");
+    assert.equal(result.summary.downloadAttempts, 3);
+    assert.equal(result.summary.mp4ValidationAttempts, 2);
+    assert.equal(result.summary.cacheStatus, "miss_saved");
+    assert.deepEqual(result.summary.telegramUpload, { status: "success", attempts: 1, cachedFileIdRejected: false });
+    assert.deepEqual(result.network.downloads, [URLS.progressive, URLS.ocean, URLS.savetube]);
+    assert.equal(result.network.downloads.includes(URLS.cobalt), false, "download stops at first accepted MP4");
+    assert.equal(result.telegram.calls.videos.length, 1);
+    assert.ok(result.telegram.calls.videos[0].file instanceof m.InputFile);
+    assert.equal(result.cache.calls.dbWrite, 1);
+
+    const metadata = oneEvent(result.events, "spotify_music_video_metadata");
+    assert.equal(metadata.status, "success");
+    assert.equal(metadata.hasTitle, true);
+    assert.equal(metadata.hasArtist, true);
+    const search = oneEvent(result.events, "spotify_music_video_youtube_search");
+    assert.equal(search.query, "M83 Midnight City official music video");
+    assert.equal(search.resultCount, 5);
+    assert.equal(search.selected, true);
+    assert.equal(search.rejectedCount, 3);
+    assert.equal(search.notSelectedCount, 1);
+    assert.deepEqual(new Set(search.rejectedCandidates.map((c) => c.reason)), new Set(["lower_match_score", "audio_only_upload", "identity_mismatch", "duration_mismatch"]));
+    const failedDownload = byEvent(result.events, "spotify_music_video_download")[0];
+    assert.equal(failedDownload.status, "failure");
+    assert.equal(failedDownload.failureReason, "non_media_payload");
+    assert.equal(failedDownload.httpStatus, 200);
+    assert.equal(failedDownload.fileSizeBytes, HTML.length);
+    const validations = byEvent(result.events, "spotify_music_video_mp4_validation");
+    assert.deepEqual(validations.map((v) => [v.status, v.structureResult]), [["failure", "webm_container"], ["success", "mp4_structure_complete"]]);
+    const upload = oneEvent(result.events, "spotify_music_video_telegram_upload");
+    assert.equal(upload.source, "buffer");
+    assert.equal(upload.fileSizeBytes, MP4.length);
+    assert.equal(upload.uploadedFileSizeBytes, MP4.length);
+    const cacheEvents = byEvent(result.events, "spotify_music_video_cache");
+    assert.deepEqual(cacheEvents.map((event) => [event.operation, event.status]), [["lookup", "miss"], ["save", "success"]]);
+  });
+
+  await test("یکپارچه: شکست Spotify metadata با HTTP status و زمان‌سنجی دقیق", async () => {
+    const result = await runFlow({ network: { metadata: "http" } });
+    const event = oneEvent(result.events, "spotify_music_video_metadata");
+    assert.equal(event.status, "failure");
+    assert.equal(event.failureReason, "metadata_http_error");
+    assert.equal(event.httpStatus, 503);
+    assert.ok(event.attempts.length >= 3);
+    assert.ok(event.attempts.filter((attempt) => attempt.attempt !== "identity").every((attempt) => attempt.httpStatus === 503));
+    assert.equal(result.summary.finalStage, "spotify_metadata");
+    assert.equal(result.summary.finalFailureReason, "metadata_http_error");
+    assert.equal(result.summary.providersAttempted, 0);
+    assert.equal(result.summary.telegramUpload.status, "not_attempted");
+    assert.equal(result.summary.cacheStatus, "not_attempted");
+    assert.equal(result.network.search.length ?? 0, 0);
+  });
+
+  await test("یکپارچه: خطای شبکه/خالی بودن metadata علت متفاوت و دقیق ثبت می‌کند", async () => {
+    const networkFailure = await runFlow({ network: { metadata: "network" } });
+    const event = oneEvent(networkFailure.events, "spotify_music_video_metadata");
+    assert.equal(event.failureReason, "network_error");
+    assert.equal(event.errorCode, "ECONNREFUSED");
+    assert.equal(networkFailure.summary.finalFailureReason, "network_error");
+
+    const empty = await runFlow({ network: { metadata: "empty" } });
+    const emptyEvent = oneEvent(empty.events, "spotify_music_video_metadata");
+    assert.equal(emptyEvent.status, "empty");
+    assert.equal(emptyEvent.failureReason, "metadata_missing_title");
+    assert.equal(empty.summary.finalStage, "spotify_metadata");
+  });
+
+  await test("یکپارچه: صفر نتیجهٔ YouTube بدون ورود به providerها", async () => {
+    const result = await runFlow({ network: { search: [] } });
+    const event = oneEvent(result.events, "spotify_music_video_youtube_search");
+    assert.equal(event.status, "empty");
+    assert.equal(event.resultCount, 0);
+    assert.equal(event.rejectedCount, 0);
+    assert.equal(event.failureReason, "no_results");
+    assert.equal(event.selectionReason, "no_results");
+    assert.equal(result.summary.finalStage, "youtube_search");
+    assert.equal(result.summary.finalFailureReason, "no_results");
+    assert.equal(byEvent(result.events, "spotify_music_video_provider").length, 0);
+    assert.equal(result.summary.cacheStatus, "miss");
+  });
+
+  await test("یکپارچه: رد شدن تمام کاندیداها با علت مستقل برای هر کاندید", async () => {
+    const candidates = [DEFAULT_SEARCH_RESULTS[2], DEFAULT_SEARCH_RESULTS[3], DEFAULT_SEARCH_RESULTS[4]];
+    const result = await runFlow({ network: { search: candidates } });
+    const event = oneEvent(result.events, "spotify_music_video_youtube_search");
+    assert.equal(event.status, "empty");
+    assert.equal(event.resultCount, 3);
+    assert.equal(event.rejectedCount, 3);
+    assert.equal(event.selected, false);
+    assert.equal(event.selectedVideoHash, null);
+    assert.equal(event.selectionReason, "all_candidates_rejected");
+    assert.deepEqual(event.rejectedCandidates.map((c) => c.reason), ["audio_only_upload", "identity_mismatch", "duration_mismatch"]);
+    assert.ok(event.rejectedCandidates.every((c) => /^[a-f0-9]{64}$/.test(c.candidateHash)));
+    assert.equal(result.summary.finalStage, "youtube_search");
+    assert.equal(result.summary.finalFailureReason, "all_candidates_rejected");
+  });
+
+  await test("یکپارچه: خطای جستجوی YouTube به‌جای null مبهم ثبت می‌شود", async () => {
+    const result = await runFlow({
+      network: {
+        search: () => { throw Object.assign(new TypeError(`blocked ${URLS.progressive}`), { code: "ECONNRESET" }); },
+      },
+    });
+    const event = oneEvent(result.events, "spotify_music_video_youtube_search");
+    assert.equal(event.status, "failure");
+    assert.equal(event.failureReason, "network_error");
+    assert.equal(event.errorCode, "ECONNRESET");
+    assert.equal(event.selectionReason, "search_request_failed");
+    assert.equal(result.summary.finalFailureReason, "network_error");
+  });
+
+  const providerCalls = {
+    "youtube-progressive": (observer) => m.fetchYoutubeProgressiveVideoUrl(YT_ID, observer),
+    oceansaver: (observer) => m.fetchOceanSaverVideoUrl(YT_URL, observer),
+    savetube: (observer) => m.fetchSaveTubeVideoUrl(YT_URL, observer),
+    cobalt: (observer) => m.fetchCobaltVideoUrl(YT_URL, observer),
+  };
+
+  for (const [provider, invoke] of Object.entries(providerCalls)) {
+    await test(`Provider ${provider}: failure، empty و unsafe URL با URL Validity مستقل`, async () => {
+      for (const mode of ["http", "empty", "invalid"]) {
+        createCache();
+        installNetwork({ providers: { [provider]: { kind: mode } } });
+        const diagnostic = collectDiagnostics();
+        const logger = m.createSpotifyMusicVideoDiagnostics({ trackId: TRACK_ID, sink: diagnostic.sink });
+        let trace;
+        const startedAt = Date.now();
+        const value = await invoke((valueTrace) => { trace = valueTrace; });
+        assert.equal(value, null);
+        logger.recordProviderResolutions([{
+          provider,
+          result: value,
+          elapsedMs: Date.now() - startedAt,
+          trace,
+          selectedForDownload: false,
+          candidateRank: null,
+          duplicateUrl: false,
+        }]);
+        logger.fail("provider_resolution", mode === "empty" ? "provider_empty" : "provider_failed");
+        assertEnvelope(diagnostic.events);
+        const event = oneEvent(diagnostic.events, "spotify_music_video_provider");
+        assert.equal(event.provider, provider);
+        assert.equal(event.urlValid, false);
+        assert.equal(event.selectedForDownload, false);
+        assert.ok(event.elapsedMs >= 0);
+        if (mode === "http") {
+          assert.equal(event.status, "failure");
+          assert.equal(event.failureReason, "http_error");
+          assert.equal(event.httpStatus, 503);
+          assert.equal(event.urlStatus, "missing");
+        } else if (mode === "empty") {
+          assert.equal(event.status, "empty");
+          assert.equal(event.urlStatus, "missing");
+          assert.ok(event.failureReason, "empty provider needs a precise reason");
+        } else {
+          assert.equal(event.status, "failure");
+          assert.equal(event.failureReason, "invalid_output_url");
+          assert.equal(event.urlStatus, "invalid");
+        }
+      }
+    });
+  }
+
+  await test("یکپارچه: شکست HTTP هر چهار Provider در Summary تجمیع می‌شود", async () => {
+    const modes = Object.fromEntries(Object.keys(providerCalls).map((name) => [name, { kind: "http" }]));
+    const result = await runFlow({ network: { providers: modes } });
+    const events = byEvent(result.events, "spotify_music_video_provider");
+    assert.deepEqual(events.map((event) => event.provider), Object.keys(providerCalls));
+    assert.ok(events.every((event) => event.status === "failure" && event.failureReason === "http_error"));
+    assert.equal(result.summary.finalStage, "provider_resolution");
+    assert.equal(result.summary.finalFailureReason, "all_providers_http_error");
+    assert.equal(result.summary.successfulProviders, 0);
+    assert.equal(result.summary.failedProviders, 4);
+    assert.equal(result.summary.emptyProviders, 0);
+    assert.equal(result.summary.downloadAttempts, 0);
+  });
+
+  await test("یکپارچه: پاسخ خالی هر چهار Provider از failure قابل تمایز است", async () => {
+    const modes = Object.fromEntries(Object.keys(providerCalls).map((name) => [name, { kind: "empty" }]));
+    const result = await runFlow({ network: { providers: modes } });
+    const events = byEvent(result.events, "spotify_music_video_provider");
+    assert.ok(events.every((event) => event.status === "empty" && event.urlStatus === "missing"));
+    assert.equal(result.summary.finalStage, "provider_resolution");
+    assert.equal(result.summary.finalFailureReason, "all_providers_empty");
+    assert.equal(result.summary.failedProviders, 0);
+    assert.equal(result.summary.emptyProviders, 4);
+    assert.equal(result.summary.unsuccessfulProviders, 4);
+  });
+
+  await test("رفتار Providerها حفظ شده: اجرای هم‌زمان، اولویت آرایه و حذف URL تکراری", async () => {
+    createCache();
+    const network = installNetwork({
+      providers: {
+        "youtube-progressive": { kind: "success", url: URLS.progressive, delayMs: 25 },
+        oceansaver: { kind: "success", url: URLS.progressive, delayMs: 1 },
+        savetube: { kind: "success", url: URLS.savetube, delayMs: 2 },
+        cobalt: { kind: "success", url: URLS.progressive, delayMs: 1 },
+      },
+      downloads: { [URLS.progressive]: ALT_MP4 },
+    });
+    const diagnostic = collectDiagnostics();
+    const logger = m.createSpotifyMusicVideoDiagnostics({ trackId: TRACK_ID, sink: diagnostic.sink });
+    const output = await m.downloadYoutubeMusicVideo(YT_ID, YT_URL, logger);
+    logger.succeed("delivered");
+    assertEnvelope(diagnostic.events);
+    assert.deepEqual(output, ALT_MP4);
+    assert.deepEqual(new Set(network.providerStarts), new Set(Object.keys(providerCalls)));
+    assert.deepEqual(network.downloads, [URLS.progressive], "slower first provider must retain priority and duplicates are skipped");
+    const providerEvents = byEvent(diagnostic.events, "spotify_music_video_provider");
+    assert.deepEqual(providerEvents.map((event) => [event.provider, event.selectedForDownload, event.duplicateUrl]), [
+      ["youtube-progressive", true, false],
+      ["oceansaver", false, true],
+      ["savetube", true, false],
+      ["cobalt", false, true],
+    ]);
+  });
+
+  await test("یکپارچه: شکست دانلود با HTTP status، Content-Type و byte count", async () => {
+    const emptyOthers = { oceansaver: { kind: "empty" }, savetube: { kind: "empty" }, cobalt: { kind: "empty" } };
+    const result = await runFlow({
+      network: { providers: emptyOthers, downloads: { [URLS.progressive]: { kind: "http", status: 502 } } },
+    });
+    const event = oneEvent(result.events, "spotify_music_video_download");
+    assert.equal(event.status, "failure");
+    assert.equal(event.failureReason, "http_error");
+    assert.equal(event.errorType, "http");
+    assert.equal(event.httpStatus, 502);
+    assert.equal(event.contentType, "text/plain");
+    assert.equal(event.declaredBytes, 123);
+    assert.equal(event.fileSizeBytes, 0);
+    assert.equal(result.summary.finalStage, "video_download");
+    assert.equal(result.summary.finalFailureReason, "all_downloads_http_error");
+    assert.equal(byEvent(result.events, "spotify_music_video_mp4_validation").length, 0);
+  });
+
+  await test("دانلودر: timeout و stream failure بایت‌های دریافتی را حفظ می‌کنند و observer خطاگیر نیست", async () => {
+    globalThis.fetch = (_url, init) => new Promise((_resolve, reject) => {
+      const signal = init.signal;
+      if (signal.aborted) reject(signal.reason);
+      else signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+    });
+    let timeoutTrace;
+    const timeoutController = new AbortController();
+    // Keep a referenced timer in this standalone script; AbortSignal.timeout's
+    // internal timer is unref'ed and would otherwise let Node exit mid-await.
+    const timeoutTimer = setTimeout(() => timeoutController.abort(new DOMException("timed out", "TimeoutError")), 5);
+    try {
+      await assert.rejects(
+        m.downloadMediaItem({ type: "video", url: URLS.progressive }, timeoutController.signal, {
+          onFailure(trace) { timeoutTrace = trace; throw new Error("observer must be ignored"); },
+        }),
+        /media fetch failed/
+      );
+    } finally {
+      clearTimeout(timeoutTimer);
+    }
+    assert.equal(timeoutTrace.failureReason, "timeout");
+    assert.equal(timeoutTrace.receivedBytes, 0);
+
+    const partialError = Object.assign(new TypeError(`socket ${SECRET_TOKEN}`), { code: "ECONNRESET" });
+    let partialStreamSent = false;
+    globalThis.fetch = async () => new Response(new ReadableStream({
+      pull(controller) {
+        if (!partialStreamSent) {
+          partialStreamSent = true;
+          controller.enqueue(new Uint8Array([1, 2, 3, 4, 5]));
+        } else {
+          controller.error(partialError);
+        }
+      },
+    }), { status: 200, headers: { "content-type": "application/octet-stream", "content-length": "100" } });
+    let streamTrace;
+    await assert.rejects(
+      m.downloadMediaItem({ type: "video", url: URLS.progressive }, undefined, {
+        onResponse() { throw new Error("response observer ignored"); },
+        onFailure(trace) { streamTrace = trace; },
+      }),
+      /socket/
+    );
+    assert.equal(streamTrace.failureReason, "stream_read_error");
+    assert.equal(streamTrace.receivedBytes, 5);
+    assert.equal(streamTrace.declaredBytes, 100);
+
+    const diagnostic = collectDiagnostics();
+    const logger = m.createSpotifyMusicVideoDiagnostics({ trackId: TRACK_ID, sink: diagnostic.sink });
+    logger.recordVideoDownload({ provider: "youtube-progressive", attempt: 1, startedAt: Date.now(), trace: streamTrace });
+    logger.fail("video_download", "stream_read_error");
+    assertEnvelope(diagnostic.events);
+    const event = oneEvent(diagnostic.events, "spotify_music_video_download");
+    assert.equal(event.fileSizeBytes, 5);
+    assert.equal(event.failureReason, "stream_read_error");
+    assert.equal(event.errorType, "network");
+    assert.equal(event.errorCode, "ECONNRESET");
+
+    globalThis.fetch = async () => mediaRes(MP4);
+    const success = await m.downloadMediaItem({ type: "video", url: URLS.progressive }, undefined, {
+      async onResponse() { throw new Error("async observer must not break successful download"); },
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(success.buffer, MP4);
+    assert.equal(success.httpStatus, 200);
+  });
+
+  await test("یکپارچه: payload غیر MP4 در مرحلهٔ MP4 Validation رد و ساختارش ثبت می‌شود", async () => {
+    const emptyOthers = { oceansaver: { kind: "empty" }, savetube: { kind: "empty" }, cobalt: { kind: "empty" } };
+    const result = await runFlow({
+      network: { providers: emptyOthers, downloads: { [URLS.progressive]: { kind: "webm" } } },
+    });
+    const download = oneEvent(result.events, "spotify_music_video_download");
+    assert.equal(download.status, "success");
+    assert.equal(download.fileSizeBytes, WEBM.length);
+    const validation = oneEvent(result.events, "spotify_music_video_mp4_validation");
+    assert.equal(validation.status, "failure");
+    assert.equal(validation.valid, false);
+    assert.equal(validation.structureValid, false);
+    assert.equal(validation.structureResult, "webm_container");
+    assert.equal(validation.failureReason, "webm_container");
+    assert.equal(result.summary.finalStage, "mp4_validation");
+    assert.equal(result.summary.finalFailureReason, "all_candidates_invalid_mp4");
+  });
+
+  await test("یکپارچه: شکست Telegram upload با کد/نوع خطا و حجم تلاش‌شده", async () => {
+    const result = await runFlow({
+      telegram: { onVideo: () => { throw grammyError(429, "Too Many Requests: retry after 3"); } },
+    });
+    const event = oneEvent(result.events, "spotify_music_video_telegram_upload");
+    assert.equal(event.status, "failure");
+    assert.equal(event.failureReason, "telegram_rate_limited");
+    assert.equal(event.telegramErrorCode, 429);
+    assert.equal(event.errorCode, 429);
+    assert.equal(event.errorName, "GrammyError");
+    assert.equal(event.errorType, "telegram_api");
+    assert.equal(event.fileSizeBytes, MP4.length);
+    assert.equal(event.uploadedFileSizeBytes, null);
+    assert.equal(result.summary.finalStage, "telegram_upload");
+    assert.equal(result.summary.finalFailureReason, "telegram_rate_limited");
+    assert.equal(result.summary.telegramUpload.status, "failure");
+    assert.equal(result.cache.calls.dbWrite, 0);
+  });
+
+  await test("یکپارچه: Cache hit فقط metadata + cache + Telegram را اجرا می‌کند", async () => {
+    const cache = createCache();
+    cache.seedRedis(CACHED_FILE_ID);
+    const result = await runFlow({ cache });
+    assert.equal(result.summary.status, "success");
+    assert.equal(result.summary.outcome, "cache_hit");
+    assert.equal(result.summary.cacheStatus, "hit");
+    assert.equal(result.summary.providersAttempted, 0);
+    assert.equal(result.summary.downloadAttempts, 0);
+    assert.equal(result.network.search.length, 0);
+    assert.equal(result.telegram.calls.videos[0].file, CACHED_FILE_ID);
+    const cacheEvent = oneEvent(result.events, "spotify_music_video_cache");
+    assert.equal(cacheEvent.status, "hit");
+    assert.equal(cacheEvent.cacheSource, "redis");
+    assert.equal(cache.calls.dbRead, 0);
+    const upload = oneEvent(result.events, "spotify_music_video_telegram_upload");
+    assert.equal(upload.source, "cache");
+    assert.equal(upload.status, "success");
+    assert.equal(upload.attemptedBytes, 0);
+    assert.equal(upload.uploadedFileSizeBytes, 0);
+    assert.equal(upload.remoteFileSizeBytes, MP4.length);
+  });
+
+  await test("کش: Redis miss → DB hit، expiry legacy/JSON و payload نامعتبر", async () => {
+    const cases = [
+      {
+        name: "database_hit_with_warm_failure",
+        cache: { redisSetError: true, dbValues: [[CACHE_KEY, { key: CACHE_KEY, data: { fileId: CACHED_FILE_ID, expiresAt: Date.now() + 60_000 }, updatedAt: new Date() }]] },
+        expected: { value: CACHED_FILE_ID, status: "hit", degraded: true, source: "database" },
+      },
+      {
+        name: "expired_json",
+        cache: { dbValues: [[CACHE_KEY, { key: CACHE_KEY, data: { fileId: CACHED_FILE_ID, expiresAt: Date.now() - 1_000 }, updatedAt: new Date(Date.now() - 100_000) }]] },
+        expected: { value: null, status: "invalid", reason: "expired_cache_entry", missReason: "expired" },
+      },
+      {
+        name: "expired_legacy_string",
+        cache: { dbValues: [[CACHE_KEY, { key: CACHE_KEY, data: CACHED_FILE_ID, updatedAt: new Date(Date.now() - 31 * 86_400_000) }]] },
+        expected: { value: null, status: "invalid", reason: "expired_cache_entry", missReason: "expired" },
+      },
+      {
+        name: "invalid_payload",
+        cache: { redisValues: [[CACHE_KEY, { unexpected: SECRET_TOKEN }]] },
+        expected: { value: null, status: "invalid", reason: "invalid_cache_payload", missReason: "invalid_payload" },
+      },
+    ];
+    for (const item of cases) {
+      createCache(item.cache);
+      const diagnostic = collectDiagnostics();
+      const logger = m.createSpotifyMusicVideoDiagnostics({ trackId: TRACK_ID, sink: diagnostic.sink });
+      const startedAt = Date.now();
+      let observed;
+      const value = await m.lookupYoutubeMusicVideoFile(TRACK_ID, (trace) => {
+        observed = trace;
+        logger.recordCache(startedAt, trace);
+        throw new Error("cache observer must be fail-open");
+      });
+      assert.ok(observed);
+      assertEnvelope(diagnostic.events, { summary: false });
+      const event = oneEvent(diagnostic.events, "spotify_music_video_cache");
+      assert.equal(value, item.expected.value, item.name);
+      assert.equal(event.status, item.expected.status, item.name);
+      if (item.expected.degraded !== undefined) assert.equal(event.degraded, item.expected.degraded);
+      if (item.expected.source) assert.equal(event.cacheSource, item.expected.source);
+      if (item.expected.reason) assert.equal(event.failureReason, item.expected.reason);
+      if (item.expected.missReason) assert.equal(event.missReason, item.expected.missReason);
+    }
+  });
+
+  await test("کش: read/write/invalidation failure و partial success دقیق و fail-open است", async () => {
+    async function captureOperation(cacheOptions, operation) {
+      createCache(cacheOptions);
+      const diagnostic = collectDiagnostics();
+      const logger = m.createSpotifyMusicVideoDiagnostics({ trackId: TRACK_ID, sink: diagnostic.sink });
+      const startedAt = Date.now();
+      const observer = (trace) => {
+        logger.recordCache(startedAt, trace);
+        throw new Error("observer failure must not escape");
+      };
+      if (operation === "lookup") await m.lookupYoutubeMusicVideoFile(TRACK_ID, observer);
+      if (operation === "save") await m.saveYoutubeMusicVideoFile(TRACK_ID, NEW_FILE_ID, observer);
+      if (operation === "invalidate") await m.invalidateYoutubeMusicVideoFile(TRACK_ID, observer);
+      assertEnvelope(diagnostic.events, { summary: false });
+      return oneEvent(diagnostic.events, "spotify_music_video_cache");
+    }
+
+    const readFailure = await captureOperation({ redisGetError: true, dbReadError: true }, "lookup");
+    assert.equal(readFailure.status, "failure");
+    assert.equal(readFailure.failureReason, "redis_read_failed");
+    assert.equal(readFailure.cacheHit, null);
+    assert.equal(readFailure.readStatus, "failed");
+    assert.ok(readFailure.layers.some((layer) => layer.layer === "database" && layer.failureReason === "database_read_failed"));
+
+    const partialWrite = await captureOperation({ redisSetError: true }, "save");
+    assert.equal(partialWrite.status, "partial_failure");
+    assert.equal(partialWrite.failureReason, "redis_write_failed");
+    const failedWrite = await captureOperation({ redisSetError: true, dbWriteError: true }, "save");
+    assert.equal(failedWrite.status, "failure");
+    assert.equal(failedWrite.layers.find((layer) => layer.layer === "database").failureReason, "database_write_failed");
+
+    const partialInvalidate = await captureOperation({ redisDelError: true }, "invalidate");
+    assert.equal(partialInvalidate.status, "partial_failure");
+    assert.equal(partialInvalidate.failureReason, "redis_invalidate_failed");
+    const failedInvalidate = await captureOperation({ redisDelError: true, dbDeleteError: true }, "invalidate");
+    assert.equal(failedInvalidate.status, "failure");
+    assert.equal(failedInvalidate.layers.find((layer) => layer.layer === "database").failureReason, "database_invalidate_failed");
+  });
+
+  await test("یکپارچه: خرابی خواندن/نوشتن کش نباید تحویل موزیک‌ویدیو را fail کند", async () => {
+    const readFailure = await runFlow({ cacheOptions: { redisGetError: true, dbReadError: true } });
+    const readEvent = byEvent(readFailure.events, "spotify_music_video_cache")[0];
+    assert.equal(readEvent.status, "failure");
+    assert.equal(readFailure.summary.status, "success");
+    assert.equal(readFailure.summary.cacheStatus, "read_failed");
+    assert.equal(readFailure.summary.cache.save, "success");
+
+    const writeFailure = await runFlow({ cacheOptions: { redisSetError: true, dbWriteError: true } });
+    const saveEvent = byEvent(writeFailure.events, "spotify_music_video_cache").at(-1);
+    assert.equal(saveEvent.operation, "save");
+    assert.equal(saveEvent.status, "failure");
+    assert.equal(writeFailure.summary.status, "success");
+    assert.equal(writeFailure.summary.telegramUpload.status, "success");
+    assert.equal(writeFailure.summary.cacheStatus, "miss_save_failed");
+  });
+
+  await test("یکپارچه: Telegram file_id منقضی/نامعتبر invalidate و سپس بازیافت می‌شود", async () => {
+    const cache = createCache();
+    cache.seedRedis(CACHED_FILE_ID);
+    const result = await runFlow({
+      cache,
+      telegram: {
+        onVideo: (file) => {
+          if (typeof file === "string") throw grammyError(400, "Bad Request: wrong file identifier specified");
+        },
+      },
+    });
+    assert.equal(result.summary.status, "success");
+    assert.equal(result.summary.outcome, "delivered");
+    assert.deepEqual(result.summary.telegramUpload, { status: "success", attempts: 2, cachedFileIdRejected: true });
+    assert.equal(result.summary.cacheStatus, "stale_invalidated_saved");
+    assert.equal(result.summary.cache.invalidation, "success");
+    assert.equal(cache.calls.redisDel, 1);
+    assert.equal(cache.calls.dbDelete, 1);
+    assert.equal(cache.calls.dbWrite, 1);
+    assert.equal(result.network.search.length > 0, true);
+    assert.equal(result.telegram.calls.videos.length, 2);
+    assert.equal(typeof result.telegram.calls.videos[0].file, "string");
+    assert.ok(result.telegram.calls.videos[1].file instanceof m.InputFile);
+    const cacheEvents = byEvent(result.events, "spotify_music_video_cache");
+    assert.deepEqual(cacheEvents.map((event) => [event.operation, event.status]), [
+      ["lookup", "hit"],
+      ["file_id_validation", "invalid"],
+      ["invalidate", "success"],
+      ["save", "success"],
+    ]);
+    const uploads = byEvent(result.events, "spotify_music_video_telegram_upload");
+    assert.deepEqual(uploads.map((event) => [event.source, event.status]), [["cache", "failure"], ["buffer", "success"]]);
+    assert.equal(uploads[0].failureReason, "telegram_bad_request");
+  });
+
+  await test("یکپارچه: خطای غیر stale روی Cache hit نباید invalidate کند", async () => {
+    const cache = createCache();
+    cache.seedRedis(CACHED_FILE_ID);
+    const result = await runFlow({
+      cache,
+      telegram: { onVideo: () => { throw grammyError(403, "Forbidden: bot was blocked by the user"); } },
+    });
+    assert.equal(result.summary.status, "failure");
+    assert.equal(result.summary.finalStage, "telegram_upload");
+    assert.equal(result.summary.finalFailureReason, "telegram_forbidden");
+    assert.equal(cache.calls.redisDel, 0);
+    assert.equal(cache.calls.dbDelete, 0);
+    assert.equal(result.network.search.length, 0);
+    assert.equal(byEvent(result.events, "spotify_music_video_cache").some((event) => event.operation === "invalidate"), false);
+  });
+
+  await test("امنیت: حذف token، API key، URL امضاشده، file_id و track ID خام از همهٔ رویدادها", async () => {
+    const previousToken = process.env.MUSIC_VIDEO_DIAG_TEST_TOKEN;
+    const previousApiKey = process.env.COBALT_API_KEY;
+    process.env.MUSIC_VIDEO_DIAG_TEST_TOKEN = SECRET_TOKEN;
+    process.env.COBALT_API_KEY = SECRET_API_KEY;
+    try {
+      createCache();
+      installNetwork();
+      let authorizationSeen = false;
+      m.setCobaltFetchForTests(async (_url, init) => {
+        assert.equal(init.headers.Authorization, `Api-Key ${SECRET_API_KEY}`);
+        authorizationSeen = true;
+        return jsonRes({ status: "tunnel", url: URLS.cobalt });
+      });
+      const telegram = createTelegram({
+        onVideo: () => { throw grammyError(400, `invalid URL ${URLS.progressive} Bearer ${SECRET_TOKEN}`); },
+      });
+      const diagnostic = collectDiagnostics();
+      await m.runSpotifyMusicVideo(telegram.ctx, TRACK_ID, 101, { diagnosticSink: diagnostic.sink });
+      assert.equal(authorizationSeen, true);
+      assertEnvelope(diagnostic.events);
+      const unsafeQuery = `M83 ${SECRET_TOKEN} ${TRACK_ID} https://signed.example/v.mp4?sig=${SECRET_SIGNATURE} api_key=${SECRET_API_KEY} Bearer ${SECRET_TOKEN}`;
+      const sanitized = m.sanitizeMusicVideoSearchQuery(unsafeQuery, [TRACK_ID]);
+      assertNoSensitiveValues([sanitized]);
+      assert.ok(!sanitized.includes("signed.example"));
+      const hostile = m.extractSafeError({
+        name: "Error",
+        message: `${SECRET_TOKEN} ${URLS.progressive}`,
+        stack: URLS.savetube,
+        code: SECRET_API_KEY,
+      });
+      assert.equal(hostile.errorCode, null, "API-key-shaped error.code must be dropped");
+      assertNoSensitiveValues([JSON.stringify(hostile)]);
+    } finally {
+      if (previousToken === undefined) delete process.env.MUSIC_VIDEO_DIAG_TEST_TOKEN;
+      else process.env.MUSIC_VIDEO_DIAG_TEST_TOKEN = previousToken;
+      if (previousApiKey === undefined) delete process.env.COBALT_API_KEY;
+      else process.env.COBALT_API_KEY = previousApiKey;
+    }
+  });
+
+  await test("Fail-open: خرابی sink و Provider/Search observer رفتار اصلی را تغییر نمی‌دهد", async () => {
+    const delivered = await runFlow({ throwingSink: true });
+    assert.equal(delivered.summary.status, "success");
+    assert.equal(delivered.telegram.calls.videos.length, 1);
+    const deliveredWithAsyncSink = await runFlow({ asyncRejectingSink: true });
+    assert.equal(deliveredWithAsyncSink.summary.status, "success");
+    assert.equal(deliveredWithAsyncSink.telegram.calls.videos.length, 1);
+
+    createCache();
+    installNetwork();
+    const progressive = await m.fetchYoutubeProgressiveVideoUrl(YT_ID, async () => { throw new Error("async observer down"); });
+    assert.equal(progressive, URLS.progressive);
+    const searched = await m.searchYoutubeTrack("M83 Midnight City official music video", {
+      expectedTitle: "Midnight City",
+      expectedArtist: "M83",
+      expectedDurationSec: 240,
+      preferMusicVideo: true,
+      musicVideoObserver: async () => { throw new Error("async observer down"); },
+    });
+    assert.equal(searched.youtubeId, YT_ID);
+
+    let summaryAttempts = 0;
+    let eventAttempts = 0;
+    const logger = m.createSpotifyMusicVideoDiagnostics({
+      trackId: TRACK_ID,
+      sink: (line) => {
+        eventAttempts++;
+        if (JSON.parse(line).event === "spotify_music_video_summary") summaryAttempts++;
+        throw new Error("broken log destination");
+      },
+    });
+    logger.enterStage("spotify_metadata");
+    logger.recordSpotifyMetadata({ startedAt: Date.now(), track: { title: "Midnight City", artist: "M83" } });
+    logger.succeed("delivered");
+    logger.succeed("delivered");
+    logger.fail("video_download", "duplicate_summary_must_not_emit");
+    assert.equal(summaryAttempts, 1);
+    assert.equal(eventAttempts, 2);
+  });
+
+  await test("Correlation ID در همهٔ مراحل یکسان و بین درخواست‌ها یکتا است", async () => {
+    const first = await runFlow();
+    const second = await runFlow({ network: { search: [] } });
+    assert.match(first.correlationId, UUID_RE);
+    assert.match(second.correlationId, UUID_RE);
+    assert.notEqual(first.correlationId, second.correlationId);
+    assert.ok(first.events.length >= 10);
+    assert.ok(first.events.every((event) => event.correlationId === first.correlationId));
+    assert.ok(second.events.every((event) => event.correlationId === second.correlationId));
+    assert.ok(first.summary.totalElapsedMs >= Math.max(...first.events.filter((e) => e.stage !== "summary").map((e) => e.elapsedMs)));
+  });
+} finally {
+  m?.setOceanSaverPollDelayForTests?.(1500);
+  m?.setProviderFetchForTests?.(null);
+  m?.setCobaltFetchForTests?.(null);
+  m?.setYoutubeSearchForTests?.(null);
+  m?.setRedisForTests?.(null);
+  m?.setDbForTests?.(null);
+  globalThis.fetch = originalFetch;
+  rmSync(dir, { recursive: true, force: true });
+}
+
+console.log(`\nنتیجه: ${passed} تست موفق، ${failures} تست ناموفق.`);
+if (failures > 0) process.exitCode = 1;
+else console.log("همهٔ تست‌های Diagnostic Logging موزیک‌ویدیوی اسپاتیفای سبز شدند. ✅");
