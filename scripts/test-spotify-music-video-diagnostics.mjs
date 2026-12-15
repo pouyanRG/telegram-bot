@@ -10,7 +10,16 @@
  */
 import assert from "node:assert/strict";
 import { createCipheriv, createHash, randomBytes } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  accessSync,
+  chmodSync,
+  constants,
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { addAbortSignal, Readable } from "node:stream";
 import { pathToFileURL } from "node:url";
@@ -687,7 +696,7 @@ try {
     `export { setDbForTests } from ${JSON.stringify(join(root, "lib/db"))};`,
     `export { getRedis, setRedisForTests, REDIS_REQUEST_TIMEOUT_MS } from ${JSON.stringify(join(root, "lib/rateLimit"))};`,
     `export { UserError } from ${JSON.stringify(join(root, "lib/errors"))};`,
-    `export { FfmpegError, runFfmpeg } from ${JSON.stringify(join(root, "lib/ffmpeg"))};`,
+    `export { FfmpegError, ffprobeBinary, runFfmpeg, runFfprobeJson, setFfmpegBinariesForTests } from ${JSON.stringify(join(root, "lib/ffmpeg"))};`,
     `export { GrammyError, InputFile } from "grammy";`,
   ].join("\n") + "\n", "utf8");
 
@@ -1848,6 +1857,36 @@ try {
     assert.equal(recovered.summary.status, "success");
     assert.equal(recovered.telegram.calls.videos.length, 1);
     assert.equal(recovered.cache.dbValues.get(CACHE_KEY)?.data?.actualDurationSec, 240);
+  });
+
+  await test("یکپارچه: FFprobe با mode غیراجرایی و بدون install script در /tmp اجرا و cache می‌شود", async () => {
+    if (process.platform === "win32") return;
+    const source = join(dir, "read-only-ffprobe");
+    const expected = {
+      format: { duration: "2.000000", format_name: "mov,mp4,m4a,3gp,3g2,mj2" },
+      streams: [{ codec_type: "video", codec_name: "h264", nb_frames: "24", nb_read_packets: "24" }],
+    };
+    writeFileSync(source, `#!/bin/sh\nprintf '%s' '${JSON.stringify(expected)}'\n`, { mode: 0o644 });
+    chmodSync(source, 0o644);
+    assert.throws(() => accessSync(source, constants.X_OK));
+
+    const previousEnv = process.env.FFPROBE_PATH;
+    try {
+      process.env.FFPROBE_PATH = source;
+      m.setFfmpegBinariesForTests(null);
+      const resolved = m.ffprobeBinary();
+      assert.ok(resolved, "a private executable copy should be available");
+      assert.notEqual(resolved, source);
+      accessSync(resolved, constants.X_OK);
+      assert.throws(() => accessSync(source, constants.X_OK), "read-only source must not be chmodded");
+      const probed = await m.runFfprobeJson("ignored.mp4", { timeoutMs: 2_000, countPackets: true });
+      assert.deepEqual(probed.json, expected);
+      assert.equal(m.ffprobeBinary(), resolved, "warm invocations should reuse one materialized copy");
+    } finally {
+      if (previousEnv === undefined) delete process.env.FFPROBE_PATH;
+      else process.env.FFPROBE_PATH = previousEnv;
+      m.setFfmpegBinariesForTests(null);
+    }
   });
 
   await test("یکپارچه: FFprobe واقعی MP4 کامل H.264/AAC را می‌پذیرد و مدت کوتاه را رد می‌کند", async () => {

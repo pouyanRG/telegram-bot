@@ -1,6 +1,15 @@
 import installerFfmpeg from "@ffmpeg-installer/ffmpeg";
 import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import {
+  accessSync,
+  chmodSync,
+  constants,
+  copyFileSync,
+  existsSync,
+  mkdtempSync,
+  rmSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import ffmpegPath from "ffmpeg-static";
 
@@ -39,6 +48,7 @@ type Runner = (bin: string, args: string[], timeoutMs: number) => Promise<SpawnR
 let _runner: Runner | null = null;
 let _ffmpegOverride: string | null | undefined;
 let _ffprobeOverride: string | null | undefined;
+let _materializedFfprobe: { source: string; path: string } | null = null;
 
 /** فقط برای تست‌های خودکار */
 export function setFfmpegRunnerForTests(runner: Runner | null) {
@@ -70,18 +80,59 @@ export function ffmpegBinary(): string {
   throw new Error("no bundled FFmpeg binary is available on this platform");
 }
 
+function isExecutable(path: string): boolean {
+  try {
+    accessSync(path, process.platform === "win32" ? constants.F_OK : constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * @ffprobe-installer/linux-x64 ships its binary as 0644 and relies on a
+ * postinstall chmod. Serverless installs may block lifecycle scripts and mount
+ * node_modules read-only. Materialize that trusted binary once in a private
+ * writable directory instead of silently downgrading completeness checks.
+ */
+function executableFfprobe(source: string): string | null {
+  if (!existsSync(source)) return null;
+  if (isExecutable(source)) return source;
+  if (process.platform === "win32") return null;
+  if (_materializedFfprobe?.source === source && isExecutable(_materializedFfprobe.path)) {
+    return _materializedFfprobe.path;
+  }
+
+  let directory: string | null = null;
+  try {
+    directory = mkdtempSync(join(tmpdir(), "telegram-bot-ffprobe-"));
+    const target = join(directory, "ffprobe");
+    copyFileSync(source, target);
+    chmodSync(target, 0o700);
+    if (!isExecutable(target)) throw new Error("materialized ffprobe is not executable");
+    _materializedFfprobe = { source, path: target };
+    return target;
+  } catch {
+    if (directory) rmSync(directory, { recursive: true, force: true });
+    return null;
+  }
+}
+
 /**
  * مسیر ffprobe:
  * ۱) FFPROBE_PATH (اجرای محلی/سرویس‌های دیگر)
- * ۲) بستهٔ @ffprobe-installer برای همین پلتفرم (بدون اسکریپت نصب)
+ * ۲) بستهٔ @ffprobe-installer برای همین پلتفرم (بدون وابستگی به اسکریپت نصب)
  * ۳) ffprobe کنار خود ffmpeg
- * اگر هیچ‌کدام نبود null برمی‌گردد و کد بالادست با استنتاج سبک از خروجی ffmpeg ادامه می‌دهد.
+ * اگر هیچ‌کدام نبود null برمی‌گردد؛ حالت completeness در بالادست fail-closed است.
  */
 export function ffprobeBinary(): string | null {
   if (_ffprobeOverride !== undefined) return _ffprobeOverride;
 
   const fromEnv = process.env.FFPROBE_PATH?.trim();
-  if (fromEnv && isAbsolute(fromEnv)) return fromEnv;
+  if (fromEnv && isAbsolute(fromEnv)) {
+    const executable = executableFfprobe(fromEnv);
+    if (executable) return executable;
+  }
 
   // مسیر بستهٔ @ffprobe-installer (اختیاری). از require سراسری Node استفاده می‌کنیم تا
   // webpack باندلش نکند و نبود پکیج هم بی‌صدا نادیده گرفته شود.
@@ -89,7 +140,10 @@ export function ffprobeBinary(): string | null {
     const req = globalThis.require;
     if (typeof req === "function") {
       const installer = req("@ffprobe-installer/ffprobe") as { path?: string };
-      if (installer?.path && isAbsolute(installer.path)) return installer.path;
+      if (installer?.path && isAbsolute(installer.path)) {
+        const executable = executableFfprobe(installer.path);
+        if (executable) return executable;
+      }
     }
   } catch {
     // نصب نشده؛ سراغ گزینهٔ بعدی می‌رویم
@@ -105,12 +159,13 @@ export function ffprobeBinary(): string | null {
     `${process.platform}-${process.arch}`
   );
   const packagedBinary = join(platformDir, process.platform === "win32" ? "ffprobe.exe" : "ffprobe");
-  if (existsSync(packagedBinary)) return packagedBinary;
+  const packagedExecutable = executableFfprobe(packagedBinary);
+  if (packagedExecutable) return packagedExecutable;
 
   // ffprobe کنار باینری ffmpeg (در نصب‌های محلی رایج است)
   if (!ffmpegPath) return null;
   const adjacentBinary = join(dirname(ffmpegPath), process.platform === "win32" ? "ffprobe.exe" : "ffprobe");
-  return existsSync(adjacentBinary) ? adjacentBinary : null;
+  return executableFfprobe(adjacentBinary);
 }
 
 function spawnCollect(bin: string, args: string[], timeoutMs: number): Promise<SpawnResult> {
