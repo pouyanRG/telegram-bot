@@ -7,11 +7,25 @@ on:
       - "scripts/smoke-youtube-direct.mjs"
       - "lib/music/youtubeDirectVideo.ts"
       - "lib/music/spotifyMusicVideo.ts"
+      - "lib/music/musicVideoMedia.ts"
+      - "lib/music/musicVideoRules.ts"
+      - "lib/mediaProbe.ts"
       - "lib/ffmpeg.ts"
       - "next.config.ts"
       - "package.json"
       - "package-lock.json"
   workflow_dispatch:
+    inputs:
+      video_id:
+        description: "YouTube video ID for the default-client end-to-end media check"
+        required: false
+        default: "dQw4w9WgXcQ"
+        type: string
+      spotify_duration_sec:
+        description: "Optional Spotify duration in seconds for the suitability gate"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
@@ -37,7 +51,8 @@ jobs:
       - name: Download and validate with production client order
         run: node scripts/smoke-youtube-direct.mjs
         env:
-          YOUTUBE_SMOKE_VIDEO_ID: dQw4w9WgXcQ
+          YOUTUBE_SMOKE_VIDEO_ID: ${{ inputs.video_id || 'dQw4w9WgXcQ' }}
+          YOUTUBE_SMOKE_SPOTIFY_DURATION_SEC: ${{ inputs.spotify_duration_sec || '' }}
       - name: Exercise local player-signature worker
         run: node scripts/smoke-youtube-direct.mjs
         env:

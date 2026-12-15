@@ -21,6 +21,7 @@ const bundlePath = join(root, `.arena-youtube-smoke-${process.pid}.mjs`);
 let DirectError = class NeverDirectError extends Error {};
 let phase = "setup";
 let failureDetails = null;
+let failureSummary = null;
 
 function report(result) {
   const json = JSON.stringify(result);
@@ -65,6 +66,7 @@ try {
   await writeFile(entryPath, [
     `export { DirectYoutubeVideoError, downloadDirectYoutubePlan, planDirectYoutubeFormats, resolveDirectYoutubeVideo, setYoutubeDirectVideoForTests } from ${JSON.stringify(join(root, "lib/music/youtubeDirectVideo"))};`,
     `export { isMp4VideoBuffer } from ${JSON.stringify(join(root, "lib/music/spotifyMusicVideo"))};`,
+    `export { verifyMusicVideoBuffer } from ${JSON.stringify(join(root, "lib/music/musicVideoMedia"))};`,
     `export { sanitizeDiagnosticAttempt } from ${JSON.stringify(join(root, "lib/music/spotifyMusicVideoDiagnostics"))};`,
   ].join("\n"));
   const bundled = await build({
@@ -98,6 +100,7 @@ try {
   const startedAt = Date.now();
   const resolution = await direct.resolveDirectYoutubeVideo(videoId);
   if (resolution.plans.length === 0) {
+    failureSummary = "no_direct_plan";
     failureDetails = { attempts: resolution.trace.attempts.map(direct.sanitizeDiagnosticAttempt) };
     throw new Error("no direct plan");
   }
@@ -118,6 +121,33 @@ try {
   assert.ok(downloaded.buffer.length <= 50 * 1024 * 1024, "download exceeded Telegram cap");
   const outputPath = join(directory, "output.mp4");
   await writeFile(outputPath, downloaded.buffer);
+
+  phase = "verify";
+  const expectedDurationRaw = process.env.YOUTUBE_SMOKE_SPOTIFY_DURATION_SEC?.trim();
+  const expectedDurationSec = expectedDurationRaw ? Number(expectedDurationRaw) : undefined;
+  assert.ok(
+    expectedDurationSec === undefined || (Number.isFinite(expectedDurationSec) && expectedDurationSec > 0),
+    "YOUTUBE_SMOKE_SPOTIFY_DURATION_SEC must be a positive number"
+  );
+  // Exercise the exact production fail-closed gate, including full packet reads,
+  // per-stream durations and the install-script-free packaged FFprobe path.
+  const verification = await direct.verifyMusicVideoBuffer(downloaded.buffer, {
+    youtubeDurationSec: resolution.durationSec,
+    expectedDurationSec,
+  });
+  if (!verification.valid) {
+    failureSummary = verification.failureReason ?? "media_verification_failed";
+    failureDetails = {
+      mediaVerified: false,
+      packetStreamVerified: verification.packetStreamVerified,
+      youtubeDurationSeconds: verification.youtubeDurationSec,
+      actualDurationSeconds: verification.actualDurationSec,
+      videoDurationSeconds: verification.videoDurationSec,
+      audioDurationSeconds: verification.audioDurationSec,
+      probeSource: verification.probeSource,
+    };
+    throw new Error("production media verification rejected the download");
+  }
 
   phase = "probe";
   // Some npm mirrors do not preserve the optional ffprobe package's exec bit.
@@ -155,6 +185,12 @@ try {
     bytes: downloaded.buffer.length,
     receivedBytes: downloaded.receivedBytes,
     durationSeconds: Number(probe.format.duration),
+    youtubeDurationSeconds: verification.youtubeDurationSec,
+    videoDurationSeconds: verification.videoDurationSec,
+    audioDurationSeconds: verification.audioDurationSec,
+    mediaVerified: verification.valid,
+    packetStreamVerified: verification.packetStreamVerified,
+    packetProbeSource: verification.probeSource,
     videoCodec: video.codec_name,
     audioCodec: audio.codec_name,
     height: video.height,
@@ -169,8 +205,8 @@ try {
     node: process.version,
     requestedClient,
     phase,
-    failureReason: safe?.failureReason ?? (failureDetails ? "no_direct_plan" : "smoke_assertion_failed"),
-    errorType: safe?.errorType ?? (failureDetails ? "provider" : "validation"),
+    failureReason: safe?.failureReason ?? failureSummary ?? "smoke_assertion_failed",
+    errorType: safe?.errorType ?? (failureSummary === "no_direct_plan" ? "provider" : "validation"),
     errorCode: safe?.code ?? null,
     receivedBytes: safe?.receivedBytes ?? null,
     ...(failureDetails ?? {}),
