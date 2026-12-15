@@ -1,0 +1,40 @@
+name: YouTube direct smoke
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/youtube-direct-smoke.yml"
+      - "scripts/smoke-youtube-direct.mjs"
+      - "lib/music/youtubeDirectVideo.ts"
+      - "lib/music/spotifyMusicVideo.ts"
+      - "lib/ffmpeg.ts"
+      - "next.config.ts"
+      - "package.json"
+      - "package-lock.json"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: youtube-direct-smoke-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  real-youtube:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Build and trace webhook runtime
+        run: npm run build
+      - name: Download and validate a public music video
+        run: node scripts/smoke-youtube-direct.mjs
+        env:
+          YOUTUBE_SMOKE_VIDEO_ID: dQw4w9WgXcQ
