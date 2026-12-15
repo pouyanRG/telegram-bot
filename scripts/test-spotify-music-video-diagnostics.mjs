@@ -164,6 +164,7 @@ function createCache(options = {}) {
     async get(key) {
       calls.redisGet++;
       if (options.redisGetError) throw failure({ name: "RedisError" });
+      if (options.hangRedisGet) return new Promise(() => {});
       return redisValues.get(key) ?? null;
     },
     async set(key, value) {
@@ -189,6 +190,7 @@ function createCache(options = {}) {
                 async limit() {
                   calls.dbRead++;
                   if (options.dbReadError) throw failure({ name: "DatabaseError", code: "XX000" });
+                  if (options.hangDbRead) return new Promise(() => {});
                   const row = dbValues.get(CACHE_KEY);
                   return row ? [row] : [];
                 },
@@ -637,7 +639,7 @@ try {
     `export * from ${JSON.stringify(join(root, "lib/music/cache"))};`,
     `export * from ${JSON.stringify(join(root, "lib/downloader/pipeline"))};`,
     `export { setDbForTests } from ${JSON.stringify(join(root, "lib/db"))};`,
-    `export { setRedisForTests } from ${JSON.stringify(join(root, "lib/rateLimit"))};`,
+    `export { getRedis, setRedisForTests, REDIS_REQUEST_TIMEOUT_MS } from ${JSON.stringify(join(root, "lib/rateLimit"))};`,
     `export { UserError } from ${JSON.stringify(join(root, "lib/errors"))};`,
     `export { FfmpegError } from ${JSON.stringify(join(root, "lib/ffmpeg"))};`,
     `export { GrammyError, InputFile } from "grammy";`,
@@ -1745,6 +1747,66 @@ try {
     const failedInvalidate = await captureOperation({ redisDelError: true, dbDeleteError: true }, "invalidate");
     assert.equal(failedInvalidate.status, "failure");
     assert.equal(failedInvalidate.layers.find((layer) => layer.layer === "database").failureReason, "database_invalidate_failed");
+  });
+
+  await test("کش: Redis/DB معلق timeout می‌شوند، لاگ می‌دهند و Promise باز نمی‌ماند", async () => {
+    const envNames = ["UPSTASH_REDIS_REST_URL", "UPSTASH_REDIS_REST_TOKEN", "KV_REST_API_URL", "KV_REST_API_TOKEN"];
+    const savedEnv = new Map(envNames.map((name) => [name, process.env[name]]));
+    const cache = createCache({ hangDbRead: true });
+    let requestSignal;
+    try {
+      delete process.env.UPSTASH_REDIS_REST_URL;
+      delete process.env.UPSTASH_REDIS_REST_TOKEN;
+      process.env.KV_REST_API_URL = "https://upstash.example.test";
+      process.env.KV_REST_API_TOKEN = "test-token";
+      m.setRedisForTests(undefined);
+      globalThis.fetch = (_input, init) => {
+        requestSignal = init?.signal;
+        return new Promise((_resolve, reject) => {
+          if (requestSignal?.aborted) reject(requestSignal.reason);
+          else requestSignal?.addEventListener("abort", () => reject(requestSignal.reason), { once: true });
+        });
+      };
+
+      const diagnostic = collectDiagnostics();
+      const logger = m.createSpotifyMusicVideoDiagnostics({ trackId: TRACK_ID, sink: diagnostic.sink });
+      const startedAt = Date.now();
+      const value = await m.lookupYoutubeMusicVideoFile(TRACK_ID, (trace) => logger.recordCache(startedAt, trace));
+      const elapsed = Date.now() - startedAt;
+      assert.equal(value, null);
+      assert.ok(requestSignal instanceof AbortSignal);
+      assert.equal(requestSignal.aborted, true);
+      assert.equal(cache.calls.dbRead, 1);
+      assert.ok(elapsed < m.REDIS_REQUEST_TIMEOUT_MS + 3_500 + 1_500, `cache deadlines were too slow: ${elapsed}ms`);
+      const event = oneEvent(diagnostic.events, "spotify_music_video_cache");
+      assert.equal(event.status, "failure");
+      assert.equal(event.readStatus, "failed");
+      for (const layerName of ["redis", "database"]) {
+        const layer = event.layers.find((candidate) => candidate.layer === layerName);
+        assert.equal(layer.status, "failure");
+        assert.equal(layer.errorName, "TimeoutError");
+        assert.equal(layer.errorCode, "ETIMEDOUT");
+      }
+    } finally {
+      for (const [name, value] of savedEnv) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+    }
+  });
+
+  await test("یکپارچه: توقف Redis بعد از metadata نباید موزیک‌ویدیو را بی‌پاسخ بگذارد", async () => {
+    const result = await runFlow({ cacheOptions: { hangRedisGet: true } });
+    const cacheEvent = byEvent(result.events, "spotify_music_video_cache")[0];
+    assert.equal(cacheEvent.status, "miss");
+    assert.equal(cacheEvent.degraded, true);
+    assert.equal(cacheEvent.layers.find((layer) => layer.layer === "redis").errorName, "TimeoutError");
+    assert.equal(result.cache.calls.dbRead, 1);
+    assert.equal(result.network.search.length, 1);
+    assert.equal(result.summary.status, "success");
+    assert.equal(result.summary.outcome, "delivered");
+    assert.equal(result.summary.cacheStatus, "read_degraded_saved");
+    assert.equal(result.summary.telegramUpload.status, "success");
   });
 
   await test("یکپارچه: خرابی خواندن/نوشتن کش نباید تحویل موزیک‌ویدیو را fail کند", async () => {

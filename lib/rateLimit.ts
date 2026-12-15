@@ -4,11 +4,23 @@ import { getAdminRateLimit } from "./adminControls";
 
 let _redis: Redis | null | undefined;
 
+// Upstash fetch has no default deadline. Without a per-request signal a stalled
+// socket can keep an ACK-first webhook alive until Vercel kills the invocation.
+export const REDIS_REQUEST_TIMEOUT_MS = 2_000;
+
 export function getRedis() {
   if (_redis !== undefined) return _redis;
   const url = process.env.UPSTASH_REDIS_REST_URL ?? process.env.KV_REST_API_URL;
   const token = process.env.UPSTASH_REDIS_REST_TOKEN ?? process.env.KV_REST_API_TOKEN;
-  _redis = url && token ? new Redis({ url, token }) : null;
+  _redis = url && token
+    ? new Redis({
+        url,
+        token,
+        // A fresh signal per attempt lets Upstash stop immediately on timeout
+        // instead of sleeping forever or spending its retry budget on aborts.
+        signal: () => AbortSignal.timeout(REDIS_REQUEST_TIMEOUT_MS),
+      })
+    : null;
   return _redis;
 }
 

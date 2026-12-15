@@ -916,6 +916,40 @@ export async function invalidateSpotifyCanvasFile(trackId: string): Promise<void
 
 const youtubeVideoFileCacheKey = (trackId: string) => `music:video:spotify:${trackId}`;
 const YOUTUBE_VIDEO_FILE_TTL_SEC = 30 * 24 * 60 * 60;
+// Keep in sync with the Upstash client's transport deadline. The race also
+// protects injected/custom Redis clients and postgres.js pool waits, neither of
+// which is guaranteed to settle merely because a server statement_timeout exists.
+const VIDEO_CACHE_REDIS_TIMEOUT_MS = 2_000;
+const VIDEO_CACHE_DB_TIMEOUT_MS = 3_500;
+
+class VideoCacheTimeoutError extends Error {
+  readonly code = "ETIMEDOUT";
+
+  constructor(label: string) {
+    super(`${label} exceeded its cache deadline`);
+    this.name = "TimeoutError";
+  }
+}
+
+async function boundedVideoCacheOperation<T>(
+  operation: PromiseLike<T>,
+  timeoutMs: number,
+  label: string
+): Promise<T> {
+  const pending = Promise.resolve(operation);
+  // A timed-out DB query cannot always be cancelled client-side. Attach a
+  // rejection handler so its eventual settlement is never an unhandled rejection.
+  void pending.catch(() => {});
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(new VideoCacheTimeoutError(label)), timeoutMs);
+  });
+  try {
+    return await Promise.race([pending, deadline]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
 
 function parseYoutubeVideoFileId(raw: unknown, legacyExpiresAt?: number): { fileId: string; expiresAt: number } | null {
   if (typeof raw === "string") {
@@ -990,7 +1024,11 @@ export async function lookupYoutubeMusicVideoFile(
       trace.layers.push({ layer: "redis", status: "skipped", failureReason: "not_configured" });
     } else {
       try {
-        const inspected = inspectYoutubeVideoCachePayload(await redis.get(key));
+        const inspected = inspectYoutubeVideoCachePayload(await boundedVideoCacheOperation(
+          redis.get(key),
+          VIDEO_CACHE_REDIS_TIMEOUT_MS,
+          "music video redis lookup"
+        ));
         if (inspected.status === "success" && inspected.fileId) {
           trace.layers.push({ layer: "redis", status: "success", failureReason: null });
           trace.hit = true;
@@ -1007,7 +1045,11 @@ export async function lookupYoutubeMusicVideoFile(
       }
     }
     try {
-      const [row] = await getDb().select().from(cache).where(eq(cache.key, key)).limit(1);
+      const [row] = await boundedVideoCacheOperation(
+        getDb().select().from(cache).where(eq(cache.key, key)).limit(1),
+        VIDEO_CACHE_DB_TIMEOUT_MS,
+        "music video database lookup"
+      );
       if (!row) {
         trace.layers.push({ layer: "database", status: "empty", failureReason: "not_found" });
         trace.missReason = cacheMissReason(trace);
@@ -1032,7 +1074,11 @@ export async function lookupYoutubeMusicVideoFile(
       trace.layers.push({ layer: "database", status: "success", failureReason: null });
       const remaining = Math.floor((inspected.expiresAt - Date.now()) / 1000);
       if (remaining > 0 && redis) {
-        await redis.set(key, inspected.fileId, { ex: remaining }).then(
+        await boundedVideoCacheOperation(
+          redis.set(key, inspected.fileId, { ex: remaining }),
+          VIDEO_CACHE_REDIS_TIMEOUT_MS,
+          "music video redis warm"
+        ).then(
           () => { trace.layers.push({ layer: "redis_warm", status: "success", failureReason: null }); },
           (error: unknown) => { trace.layers.push(cacheLayerFailure("redis_warm", "redis_warm_failed", error)); }
         );
@@ -1068,14 +1114,22 @@ export async function saveYoutubeMusicVideoFile(
     const redis = getRedis();
     if (!redis) trace.layers.push({ layer: "redis", status: "skipped", failureReason: "not_configured" });
     else {
-      await redis.set(key, fileId, { ex: ttl }).then(
+      await boundedVideoCacheOperation(
+        redis.set(key, fileId, { ex: ttl }),
+        VIDEO_CACHE_REDIS_TIMEOUT_MS,
+        "music video redis save"
+      ).then(
         () => { trace.layers.push({ layer: "redis", status: "success", failureReason: null }); },
         (error: unknown) => { trace.layers.push(cacheLayerFailure("redis", "redis_write_failed", error)); }
       );
     }
     try {
-      await getDb().insert(cache).values({ key, data })
-        .onConflictDoUpdate({ target: cache.key, set: { data, updatedAt: new Date() } });
+      await boundedVideoCacheOperation(
+        getDb().insert(cache).values({ key, data })
+          .onConflictDoUpdate({ target: cache.key, set: { data, updatedAt: new Date() } }),
+        VIDEO_CACHE_DB_TIMEOUT_MS,
+        "music video database save"
+      );
       trace.layers.push({ layer: "database", status: "success", failureReason: null });
     } catch (error) {
       trace.layers.push(cacheLayerFailure("database", "database_write_failed", error));
@@ -1099,13 +1153,21 @@ export async function invalidateYoutubeMusicVideoFile(
     const redis = getRedis();
     if (!redis) trace.layers.push({ layer: "redis", status: "skipped", failureReason: "not_configured" });
     else {
-      await redis.del(key).then(
+      await boundedVideoCacheOperation(
+        redis.del(key),
+        VIDEO_CACHE_REDIS_TIMEOUT_MS,
+        "music video redis invalidation"
+      ).then(
         () => { trace.layers.push({ layer: "redis", status: "success", failureReason: null }); },
         (error: unknown) => { trace.layers.push(cacheLayerFailure("redis", "redis_invalidate_failed", error)); }
       );
     }
     try {
-      await getDb().delete(cache).where(eq(cache.key, key));
+      await boundedVideoCacheOperation(
+        getDb().delete(cache).where(eq(cache.key, key)),
+        VIDEO_CACHE_DB_TIMEOUT_MS,
+        "music video database invalidation"
+      );
       trace.layers.push({ layer: "database", status: "success", failureReason: null });
     } catch (error) {
       trace.layers.push(cacheLayerFailure("database", "database_invalidate_failed", error));
