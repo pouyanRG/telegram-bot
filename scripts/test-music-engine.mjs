@@ -41,6 +41,7 @@ await writeFile(
     `export * from ${JSON.stringify(join(root, "lib/music/cobalt"))};`,
     `export * from ${JSON.stringify(join(root, "lib/music/providers"))};`,
     `export * from ${JSON.stringify(join(root, "lib/music/youtube"))};`,
+    `export * from ${JSON.stringify(join(root, "lib/music/musicVideoRules"))};`,
     `export * from ${JSON.stringify(join(root, "lib/music/shazam"))};`,
     `export * from ${JSON.stringify(join(root, "lib/music/cache"))};`,
     `export * from ${JSON.stringify(join(root, "lib/music/pipeline"))};`,
@@ -420,6 +421,109 @@ await test("YouTube music-video preference ranks the official video above audio 
     preferMusicVideo: true,
   }), null, "audio-only uploads must not be sent as music videos");
   m.setYoutubeSearchForTests(null);
+});
+
+await test("Music Video selection rejects shortened/variant uploads and prefers a complete cinematic cut", async () => {
+  const candidate = (id, durationSec, title = "M83 - Midnight City (Official Music Video)", patch = {}) => ({
+    id,
+    title,
+    url: `https://www.youtube.com/watch?v=${id}`,
+    duration: durationSec * 1000,
+    live: false,
+    shorts: false,
+    views: 1_000_000,
+    channel: { name: "M83", verified: true },
+    music: [{ title: "Midnight City", artist: "M83" }],
+    ...patch,
+  });
+  const results = [
+    // Spotify is 3:00. This 2:00 upload was the regression case.
+    candidate("short000001", 120),
+    candidate("radio000001", 120, "M83 - Midnight City (Radio Edit)"),
+    candidate("teaser00001", 180, "M83 - Midnight City (Official Teaser)"),
+    candidate("cover000001", 180, "M83 - Midnight City (Cover)"),
+    candidate("shorts00001", 180, "M83 - Midnight City", { shorts: true }),
+    candidate("wrong000001", 180, "Other Artist - Another Song (Official Video)", {
+      channel: { name: "Other Artist", verified: true },
+      music: [{ title: "Another Song", artist: "Other Artist" }],
+    }),
+    candidate("unknown0001", 0),
+    // A slightly shorter encode is eligible, but the full 3:45 film cut wins.
+    candidate("trimmed0001", 174),
+    candidate("cinema00001", 225),
+  ];
+  let trace;
+  m.setYoutubeSearchForTests(async (_query, options) => {
+    assert.equal(options.limit, 10, "MV search should inspect enough candidates to skip short edits");
+    return results;
+  });
+  const selected = await m.searchYoutubeTrack("M83 Midnight City official music video", {
+    expectedTitle: "Midnight City",
+    expectedArtist: "M83",
+    expectedDurationSec: 180,
+    preferMusicVideo: true,
+    musicVideoObserver: (value) => { trace = value; },
+  });
+  assert.equal(selected?.youtubeId, "cinema00001");
+  const rejected = Object.fromEntries(trace.candidates
+    .filter((item) => item.disposition === "rejected")
+    .map((item) => [item.youtubeId, item.rejectionReason]));
+  assert.equal(trace.candidates.length, results.length);
+  assert.deepEqual(rejected, {
+    short000001: "duration_too_short",
+    radio000001: "variant_short_edit",
+    teaser00001: "variant_preview",
+    cover000001: "variant_cover",
+    shorts00001: "shorts_upload",
+    wrong000001: "identity_mismatch",
+    unknown0001: "missing_duration",
+  });
+  assert.equal(trace.candidates.find((item) => item.disposition === "selected")?.youtubeId, "cinema00001");
+  assert.equal(trace.candidates.find((item) => item.youtubeId === "trimmed0001")?.rejectionReason, "lower_match_score");
+
+  m.setYoutubeSearchForTests(async () => results.slice(0, 7));
+  assert.equal(await m.searchYoutubeTrack("M83 Midnight City official music video", {
+    expectedTitle: "Midnight City",
+    expectedArtist: "M83",
+    expectedDurationSec: 180,
+    preferMusicVideo: true,
+  }), null, "a short or wrong version must fail closed rather than become the fallback");
+  m.setYoutubeSearchForTests(null);
+});
+
+await test("Music Video shared rules preserve requested variants and asymmetric duration bounds", async () => {
+  assert.equal(m.musicVideoDurationRejection(120, 180), "duration_too_short");
+  assert.equal(m.musicVideoDurationRejection(173, 180), null, "normal mastering/padding tolerance remains bounded");
+  assert.equal(m.musicVideoDurationRejection(172, 180), "duration_too_short");
+  assert.equal(m.musicVideoDurationRejection(280, 180), null, "a bounded cinematic intro/outro is allowed");
+  assert.equal(m.musicVideoDurationRejection(289, 180), "duration_too_long");
+  assert.equal(m.musicVideoDurationRejection(null, undefined), "missing_duration");
+  assert.equal(m.isCompleteMusicVideoDuration(237, 240), true);
+  assert.equal(m.isCompleteMusicVideoDuration(236, 240), false);
+  assert.equal(m.validateMusicVideoCandidate({
+    title: "M83 - Midnight City (Official Video)",
+    channelName: "M83",
+    durationSec: 240,
+  }, { title: "Midnight City", artist: "M83", durationSec: 180 }), null);
+  assert.equal(m.validateMusicVideoCandidate({
+    title: "M83 - Midnight City (Live)",
+    channelName: "M83",
+    durationSec: 240,
+  }, { title: "Midnight City", artist: "M83", durationSec: 180 }), "variant_live");
+  assert.equal(m.musicVideoVariantRejection("M83 - Midnight City Live", "Midnight City"), "variant_live");
+  assert.equal(m.musicVideoVariantRejection("M83 - Midnight City (Edit)", "Midnight City"), "variant_short_edit");
+  assert.equal(m.musicVideoVariantRejection("M83 - Live Forever (Official Video)", "Live Forever"), null);
+  assert.equal(m.validateMusicVideoCandidate({
+    title: "M83 - Live (Official Video)",
+    channelName: "M83",
+    durationSec: 240,
+  }, { title: "Live", artist: "M83", durationSec: 240 }), null);
+  assert.equal(m.validateMusicVideoCandidate({
+    title: "M83 - Midnight City (Acoustic)",
+    channelName: "M83",
+    durationSec: 240,
+  }, { title: "Midnight City (Acoustic)", artist: "M83", durationSec: 240 }), null,
+  "an explicitly requested recording variant must not be mistaken for an unrequested edit");
 });
 
 await test("YouTube direct resolver selects a progressive MP4 with audio under 720p", async () => {

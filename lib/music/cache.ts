@@ -5,6 +5,10 @@ import { getRedis } from "../rateLimit";
 import { cache, musicCache } from "../schema";
 import { pickBestSpotifyTrack } from "./providers";
 import {
+  isCompleteMusicVideoDuration,
+  isMusicVideoDurationAcceptable,
+} from "./musicVideoRules";
+import {
   extractSafeError,
   notifyDiagnostic,
   type CacheLayerTrace,
@@ -951,17 +955,39 @@ async function boundedVideoCacheOperation<T>(
   }
 }
 
-function parseYoutubeVideoFileId(raw: unknown, legacyExpiresAt?: number): { fileId: string; expiresAt: number } | null {
-  if (typeof raw === "string") {
-    if (!raw || raw.length >= 512) return null;
-    return { fileId: raw, expiresAt: legacyExpiresAt ?? Date.now() + YOUTUBE_VIDEO_FILE_TTL_SEC * 1000 };
-  }
+export const YOUTUBE_MUSIC_VIDEO_CACHE_VERSION = 2 as const;
+
+export interface YoutubeMusicVideoVerification {
+  youtubeId: string;
+  youtubeDurationSec: number;
+  actualDurationSec: number;
+  expectedDurationSec?: number;
+}
+
+export interface CachedYoutubeMusicVideo extends YoutubeMusicVideoVerification {
+  version: typeof YOUTUBE_MUSIC_VIDEO_CACHE_VERSION;
+  fileId: string;
+  expiresAt: number;
+}
+
+function positiveCacheDuration(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 && value <= 86_400;
+}
+
+function parseYoutubeMusicVideoVerification(raw: unknown): YoutubeMusicVideoVerification | null {
   if (!raw || typeof raw !== "object") return null;
-  const value = raw as { fileId?: unknown; expiresAt?: unknown };
-  const expiresAt = typeof value.expiresAt === "number" ? value.expiresAt : legacyExpiresAt;
-  if (typeof value.fileId !== "string" || !value.fileId || value.fileId.length >= 512) return null;
-  if (!expiresAt || !Number.isFinite(expiresAt) || expiresAt <= Date.now()) return null;
-  return { fileId: value.fileId, expiresAt };
+  const value = raw as Record<string, unknown>;
+  if (typeof value.youtubeId !== "string" || !/^[A-Za-z0-9_-]{11}$/.test(value.youtubeId)) return null;
+  if (!positiveCacheDuration(value.youtubeDurationSec) || !positiveCacheDuration(value.actualDurationSec)) return null;
+  if (!isCompleteMusicVideoDuration(value.actualDurationSec, value.youtubeDurationSec)) return null;
+  if (value.expectedDurationSec !== undefined && !positiveCacheDuration(value.expectedDurationSec)) return null;
+  if (!isMusicVideoDurationAcceptable(value.actualDurationSec, value.expectedDurationSec as number | undefined)) return null;
+  return {
+    youtubeId: value.youtubeId,
+    youtubeDurationSec: value.youtubeDurationSec,
+    actualDurationSec: value.actualDurationSec,
+    ...(value.expectedDurationSec !== undefined ? { expectedDurationSec: value.expectedDurationSec } : {}),
+  };
 }
 
 function cacheLayerFailure(
@@ -980,38 +1006,75 @@ function cacheLayerFailure(
   };
 }
 
+type YoutubeVideoCacheInspection =
+  | { status: "empty" | "expired"; reason?: undefined; entry?: undefined }
+  | { status: "invalid"; reason: "invalid_cache_payload" | "unverified_cache_entry" | "cache_duration_mismatch"; entry?: undefined }
+  | { status: "success"; reason?: undefined; entry: CachedYoutubeMusicVideo };
+
 function inspectYoutubeVideoCachePayload(
   raw: unknown,
-  legacyExpiresAt?: number
-): { status: "empty" | "invalid" | "expired" | "success"; fileId?: string; expiresAt?: number } {
-  if (typeof raw === "string" && raw.length > 0 && raw.length < 512 &&
-      typeof legacyExpiresAt === "number" && Number.isFinite(legacyExpiresAt) && legacyExpiresAt <= Date.now()) {
-    return { status: "expired" };
-  }
-  const parsed = parseYoutubeVideoFileId(raw, legacyExpiresAt);
-  if (parsed) return { status: "success", fileId: parsed.fileId, expiresAt: parsed.expiresAt };
+  legacyExpiresAt?: number,
+  expectedDurationSec?: number
+): YoutubeVideoCacheInspection {
   if (raw === null || raw === undefined) return { status: "empty" };
-  if (typeof raw === "object") {
-    const value = raw as { fileId?: unknown; expiresAt?: unknown };
-    const expiresAt = typeof value.expiresAt === "number" ? value.expiresAt : legacyExpiresAt;
-    const validFileId = typeof value.fileId === "string" && value.fileId.length > 0 && value.fileId.length < 512;
-    if (validFileId && typeof expiresAt === "number" && Number.isFinite(expiresAt) && expiresAt <= Date.now()) {
+  if (typeof raw === "string") {
+    if (typeof legacyExpiresAt === "number" && Number.isFinite(legacyExpiresAt) && legacyExpiresAt <= Date.now()) {
       return { status: "expired" };
     }
+    // Legacy bare file_ids carry no verified YouTube identity or media duration.
+    return { status: "invalid", reason: "unverified_cache_entry" };
   }
-  return { status: "invalid" };
+  if (typeof raw !== "object") return { status: "invalid", reason: "invalid_cache_payload" };
+
+  const value = raw as Record<string, unknown>;
+  const expiresAt = typeof value.expiresAt === "number" ? value.expiresAt : legacyExpiresAt;
+  const validFileId = typeof value.fileId === "string" && value.fileId.length > 0 && value.fileId.length < 512;
+  if (validFileId && typeof expiresAt === "number" && Number.isFinite(expiresAt) && expiresAt <= Date.now()) {
+    return { status: "expired" };
+  }
+  if (!validFileId || !expiresAt || !Number.isFinite(expiresAt)) {
+    return { status: "invalid", reason: "invalid_cache_payload" };
+  }
+  if (value.version !== YOUTUBE_MUSIC_VIDEO_CACHE_VERSION) {
+    return { status: "invalid", reason: "unverified_cache_entry" };
+  }
+  const verification = parseYoutubeMusicVideoVerification(value);
+  if (!verification) {
+    return { status: "invalid", reason: "cache_duration_mismatch" };
+  }
+  if (!isMusicVideoDurationAcceptable(verification.actualDurationSec, expectedDurationSec)) {
+    return { status: "invalid", reason: "cache_duration_mismatch" };
+  }
+  return {
+    status: "success",
+    entry: {
+      version: YOUTUBE_MUSIC_VIDEO_CACHE_VERSION,
+      fileId: value.fileId as string,
+      expiresAt,
+      ...verification,
+    },
+  };
 }
 
 function cacheMissReason(trace: YoutubeVideoCacheTrace): YoutubeVideoCacheTrace["missReason"] {
   if (trace.layers.some((layer) => layer.status === "expired")) return "expired";
+  if (trace.layers.some((layer) => layer.failureReason === "cache_duration_mismatch")) return "duration_mismatch";
+  if (trace.layers.some((layer) => layer.failureReason === "unverified_cache_entry")) return "unverified_entry";
   if (trace.layers.some((layer) => layer.status === "invalid")) return "invalid_payload";
   return "not_found";
 }
 
 export async function lookupYoutubeMusicVideoFile(
   trackId: string,
-  observer?: YoutubeVideoCacheObserver
-): Promise<string | null> {
+  expectedDurationSecOrObserver?: number | YoutubeVideoCacheObserver,
+  maybeObserver?: YoutubeVideoCacheObserver
+): Promise<CachedYoutubeMusicVideo | null> {
+  const expectedDurationSec = typeof expectedDurationSecOrObserver === "number"
+    ? expectedDurationSecOrObserver
+    : undefined;
+  const observer = typeof expectedDurationSecOrObserver === "function"
+    ? expectedDurationSecOrObserver
+    : maybeObserver;
   const trace: YoutubeVideoCacheTrace = { operation: "lookup", hit: false, source: null, layers: [] };
   try {
     if (!/^[A-Za-z0-9]{22}$/.test(trackId)) {
@@ -1028,17 +1091,19 @@ export async function lookupYoutubeMusicVideoFile(
           redis.get(key),
           VIDEO_CACHE_REDIS_TIMEOUT_MS,
           "music video redis lookup"
-        ));
-        if (inspected.status === "success" && inspected.fileId) {
+        ), undefined, expectedDurationSec);
+        if (inspected.status === "success") {
           trace.layers.push({ layer: "redis", status: "success", failureReason: null });
           trace.hit = true;
           trace.source = "redis";
-          return inspected.fileId;
+          return inspected.entry;
         }
         trace.layers.push({
           layer: "redis",
-          status: inspected.status === "success" ? "empty" : inspected.status,
-          failureReason: inspected.status === "expired" ? "expired_cache_entry" : inspected.status === "invalid" ? "invalid_cache_payload" : "not_found",
+          status: inspected.status,
+          failureReason: inspected.status === "expired"
+            ? "expired_cache_entry"
+            : inspected.status === "invalid" ? inspected.reason : "not_found",
         });
       } catch (error) {
         trace.layers.push(cacheLayerFailure("redis", "redis_read_failed", error));
@@ -1061,21 +1126,27 @@ export async function lookupYoutubeMusicVideoFile(
         trace.missReason = "invalid_payload";
         return null;
       }
-      const inspected = inspectYoutubeVideoCachePayload(row.data, updated + YOUTUBE_VIDEO_FILE_TTL_SEC * 1000);
-      if (inspected.status !== "success" || !inspected.fileId || inspected.expiresAt === undefined) {
+      const inspected = inspectYoutubeVideoCachePayload(
+        row.data,
+        updated + YOUTUBE_VIDEO_FILE_TTL_SEC * 1000,
+        expectedDurationSec
+      );
+      if (inspected.status !== "success") {
         trace.layers.push({
           layer: "database",
           status: inspected.status === "empty" ? "invalid" : inspected.status,
-          failureReason: inspected.status === "expired" ? "expired_cache_entry" : "invalid_cache_payload",
+          failureReason: inspected.status === "expired"
+            ? "expired_cache_entry"
+            : inspected.status === "invalid" ? inspected.reason : "invalid_cache_payload",
         });
         trace.missReason = cacheMissReason(trace);
         return null;
       }
       trace.layers.push({ layer: "database", status: "success", failureReason: null });
-      const remaining = Math.floor((inspected.expiresAt - Date.now()) / 1000);
+      const remaining = Math.floor((inspected.entry.expiresAt - Date.now()) / 1000);
       if (remaining > 0 && redis) {
         await boundedVideoCacheOperation(
-          redis.set(key, inspected.fileId, { ex: remaining }),
+          redis.set(key, inspected.entry, { ex: remaining }),
           VIDEO_CACHE_REDIS_TIMEOUT_MS,
           "music video redis warm"
         ).then(
@@ -1085,7 +1156,7 @@ export async function lookupYoutubeMusicVideoFile(
       }
       trace.hit = true;
       trace.source = "database";
-      return inspected.fileId;
+      return inspected.entry;
     } catch (error) {
       trace.layers.push(cacheLayerFailure("database", "database_read_failed", error));
       trace.missReason = cacheMissReason(trace);
@@ -1100,22 +1171,29 @@ export async function lookupYoutubeMusicVideoFile(
 export async function saveYoutubeMusicVideoFile(
   trackId: string,
   fileId: string,
+  verification: YoutubeMusicVideoVerification,
   observer?: YoutubeVideoCacheObserver
 ): Promise<void> {
   const trace: YoutubeVideoCacheTrace = { operation: "save", layers: [] };
   try {
-    if (!/^[A-Za-z0-9]{22}$/.test(trackId) || !fileId || fileId.length >= 512) {
+    const parsedVerification = parseYoutubeMusicVideoVerification(verification);
+    if (!/^[A-Za-z0-9]{22}$/.test(trackId) || !fileId || fileId.length >= 512 || !parsedVerification) {
       trace.layers.push({ layer: "database", status: "failure", failureReason: "invalid_cache_input" });
       return;
     }
     const key = youtubeVideoFileCacheKey(trackId);
     const ttl = YOUTUBE_VIDEO_FILE_TTL_SEC;
-    const data = { fileId, expiresAt: Date.now() + ttl * 1000 };
+    const data: CachedYoutubeMusicVideo = {
+      version: YOUTUBE_MUSIC_VIDEO_CACHE_VERSION,
+      fileId,
+      expiresAt: Date.now() + ttl * 1000,
+      ...parsedVerification,
+    };
     const redis = getRedis();
     if (!redis) trace.layers.push({ layer: "redis", status: "skipped", failureReason: "not_configured" });
     else {
       await boundedVideoCacheOperation(
-        redis.set(key, fileId, { ex: ttl }),
+        redis.set(key, data, { ex: ttl }),
         VIDEO_CACHE_REDIS_TIMEOUT_MS,
         "music video redis save"
       ).then(

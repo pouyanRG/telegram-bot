@@ -75,7 +75,26 @@ const MP4 = Buffer.concat([
   box("moov"),
   box("mdat", Buffer.from([0, 0, 0, 1, 9, 16, 1, 2, 3, 4])),
 ]);
-const ALT_MP4 = Buffer.concat([MP4, Buffer.from([1, 2, 3])]);
+const ALT_MP4 = Buffer.concat([
+  MP4.subarray(0, 24),
+  box("moov"),
+  box("mdat", Buffer.from([0, 0, 0, 1, 9, 16, 4, 3, 2, 1, 9, 8, 7])),
+]);
+const VERIFIED_CACHE = {
+  youtubeId: YT_ID,
+  youtubeDurationSec: 240,
+  actualDurationSec: 240,
+  expectedDurationSec: 240,
+};
+function verifiedCacheEntry(patch = {}) {
+  return {
+    version: 2,
+    fileId: CACHED_FILE_ID,
+    expiresAt: Date.now() + 60_000,
+    ...VERIFIED_CACHE,
+    ...patch,
+  };
+}
 const WEBM = Buffer.concat([Buffer.from([0x1a, 0x45, 0xdf, 0xa3]), Buffer.alloc(32, 7)]);
 const HTML = Buffer.from(`<!doctype html><html>token=${SECRET_TOKEN}</html>`);
 
@@ -284,9 +303,16 @@ function directAdaptivePair({ sabr = false, videoBytes, audioBytes } = {}) {
   ];
 }
 
-function directInfo(formats, client = "visionos") {
+function directInfo(formats, client = "visionos", details = {}) {
   return {
-    videoDetails: { id: YT_ID, lengthSeconds: 240, title: "Midnight City", isLive: false },
+    videoDetails: {
+      id: YT_ID,
+      lengthSeconds: 240,
+      title: "M83 - Midnight City (Official Music Video)",
+      isLive: false,
+      ...details,
+      author: { name: "M83", verified: true, ...(details.author ?? {}) },
+    },
     relatedVideos: [],
     playerResponse: { playabilityStatus: { status: "OK" } },
     formats,
@@ -312,7 +338,7 @@ function installDirectYoutube(options, calls) {
       signal?.throwIfAborted();
       assert.equal(videoId, YT_ID);
       if (direct.getInfoError) throw direct.getInfoError;
-      return directInfo(formats, direct.client ?? "visionos");
+      return directInfo(formats, direct.client ?? "visionos", direct.videoDetails);
     },
     download(_info, { format, signal } = {}) {
       calls.direct.downloads.push(format.itag);
@@ -355,6 +381,23 @@ function installDirectYoutube(options, calls) {
     writeFileSync(outputPath, output);
   };
   m.setYoutubeDirectVideoForTests({ client, mux });
+  const mediaProbe = options.mediaProbe ?? direct.mediaProbe;
+  m.setMusicVideoMediaProbeForTests(async (buffer) => {
+    if (typeof mediaProbe === "function") return mediaProbe(buffer);
+    if (mediaProbe instanceof Error) throw mediaProbe;
+    return {
+      durationSec: 240,
+      durationIsEstimate: false,
+      packetStreamVerified: true,
+      videoDurationSec: 240,
+      audioDurationSec: 240,
+      videoCodec: "h264",
+      hasAudio: true,
+      audioCodec: "aac",
+      probeSource: "ffprobe",
+      ...(mediaProbe && typeof mediaProbe === "object" ? mediaProbe : {}),
+    };
+  });
 }
 
 function installNetwork(options = {}) {
@@ -621,6 +664,7 @@ async function test(name, fn) {
     m.setCobaltFetchForTests(null);
     m.setYoutubeSearchForTests(null);
     m.setYoutubeDirectVideoForTests(null);
+    m.setMusicVideoMediaProbeForTests(null);
     m.setRedisForTests(null);
     m.setDbForTests(null);
     globalThis.fetch = originalFetch;
@@ -637,11 +681,13 @@ try {
     `export * from ${JSON.stringify(join(root, "lib/music/youtube"))};`,
     `export * from ${JSON.stringify(join(root, "lib/music/youtubeDirectVideo"))};`,
     `export * from ${JSON.stringify(join(root, "lib/music/cache"))};`,
+    `export * from ${JSON.stringify(join(root, "lib/music/musicVideoMedia"))};`,
+    `export * from ${JSON.stringify(join(root, "lib/music/musicVideoRules"))};`,
     `export * from ${JSON.stringify(join(root, "lib/downloader/pipeline"))};`,
     `export { setDbForTests } from ${JSON.stringify(join(root, "lib/db"))};`,
     `export { getRedis, setRedisForTests, REDIS_REQUEST_TIMEOUT_MS } from ${JSON.stringify(join(root, "lib/rateLimit"))};`,
     `export { UserError } from ${JSON.stringify(join(root, "lib/errors"))};`,
-    `export { FfmpegError } from ${JSON.stringify(join(root, "lib/ffmpeg"))};`,
+    `export { FfmpegError, runFfmpeg } from ${JSON.stringify(join(root, "lib/ffmpeg"))};`,
     `export { GrammyError, InputFile } from "grammy";`,
   ].join("\n") + "\n", "utf8");
 
@@ -837,7 +883,7 @@ try {
     assert.equal(search.selected, true);
     assert.equal(search.rejectedCount, 3);
     assert.equal(search.notSelectedCount, 1);
-    assert.deepEqual(new Set(search.rejectedCandidates.map((c) => c.reason)), new Set(["lower_match_score", "audio_only_upload", "identity_mismatch", "duration_mismatch"]));
+    assert.deepEqual(new Set(search.rejectedCandidates.map((c) => c.reason)), new Set(["lower_match_score", "audio_only_upload", "identity_mismatch", "variant_live"]));
     const provider = oneEvent(result.events, "spotify_music_video_provider");
     assert.equal(provider.provider, "youtube-direct");
     assert.equal(provider.urlStatus, "not_applicable");
@@ -848,6 +894,16 @@ try {
     assert.equal(downloads[1].audioItag, 140);
     const validations = byEvent(result.events, "spotify_music_video_mp4_validation");
     assert.deepEqual(validations.map((v) => [v.status, v.structureResult]), [["failure", "webm_container"], ["success", "mp4_structure_complete"]]);
+    assert.equal(validations[1].mediaVerified, true);
+    assert.equal(validations[1].youtubeDurationSec, 240);
+    assert.equal(validations[1].actualDurationSec, 240);
+    assert.equal(validations[1].videoCodec, "h264");
+    assert.equal(validations[1].audioCodec, "aac");
+    const saved = result.cache.dbValues.get(CACHE_KEY)?.data;
+    assert.equal(saved?.version, 2);
+    assert.equal(saved?.youtubeDurationSec, 240);
+    assert.equal(saved?.actualDurationSec, 240);
+    assert.equal(saved?.expectedDurationSec, 240);
     const upload = oneEvent(result.events, "spotify_music_video_telegram_upload");
     assert.equal(upload.source, "buffer");
     assert.equal(upload.fileSizeBytes, MP4.length);
@@ -910,7 +966,7 @@ try {
     assert.equal(event.selected, false);
     assert.equal(event.selectedVideoHash, null);
     assert.equal(event.selectionReason, "all_candidates_rejected");
-    assert.deepEqual(event.rejectedCandidates.map((c) => c.reason), ["audio_only_upload", "identity_mismatch", "duration_mismatch"]);
+    assert.deepEqual(event.rejectedCandidates.map((c) => c.reason), ["audio_only_upload", "identity_mismatch", "variant_live"]);
     assert.ok(event.rejectedCandidates.every((c) => /^[a-f0-9]{64}$/.test(c.candidateHash)));
     assert.equal(result.summary.finalStage, "youtube_search");
     assert.equal(result.summary.finalFailureReason, "all_candidates_rejected");
@@ -1494,6 +1550,82 @@ try {
     assert.equal(result.summary.unsuccessfulProviders, 1);
   });
 
+  await test("یکپارچه: Player metadata دوباره ID، هویت، نسخه و مدت کاندیدای جستجو را تأیید می‌کند", async () => {
+    const cases = [
+      { patch: { id: "eeeeeeeeeee" }, reason: "youtube_id_mismatch" },
+      { patch: { title: "Other Artist - Midnight City (Official Video)", author: { name: "Other Artist" } }, reason: "identity_mismatch" },
+      { patch: { title: "M83 - Midnight City (Radio Edit)" }, reason: "variant_short_edit" },
+      { patch: { title: "M83 - Midnight City (Official Audio)" }, reason: "audio_only_upload" },
+      { patch: { lengthSeconds: 120 }, reason: "duration_too_short" },
+    ];
+    for (const item of cases) {
+      const result = await runFlow({ network: { direct: { videoDetails: item.patch } } });
+      assert.equal(result.summary.status, "failure", item.reason);
+      assert.equal(result.summary.finalStage, "provider_resolution", item.reason);
+      assert.equal(result.summary.finalFailureReason, item.reason);
+      const provider = oneEvent(result.events, "spotify_music_video_provider");
+      assert.equal(provider.attempts[0].attempt, "player_metadata_validation");
+      assert.equal(result.network.direct.downloads.length, 0, `${item.reason} must fail before media download`);
+      assert.equal(result.telegram.calls.videos.length, 0);
+      assert.equal(result.cache.calls.dbWrite, 0);
+    }
+
+    for (const [playerDuration, expectedPlans] of [[237, 1], [236, 0], [244, 0]]) {
+      createCache();
+      installNetwork({ direct: { videoDetails: { lengthSeconds: playerDuration } } });
+      const resolution = await m.resolveDirectYoutubeVideo(YT_ID, undefined, {
+        title: "Midnight City",
+        artist: "M83",
+        // Deliberately no Spotify duration: search-to-player equality still applies.
+        selectedDurationSec: 240,
+      });
+      assert.equal(resolution.plans.length, expectedPlans, `player duration ${playerDuration}`);
+      if (!expectedPlans) {
+        assert.equal(resolution.trace.attempts[0].failureReason, "player_duration_mismatch");
+      }
+    }
+  });
+
+  await test("یکپارچه: declared bytes ناقص Progressive/Adaptive رد می‌شود و Fallback سالم تحویل می‌شود", async () => {
+    const audioBytes = Buffer.byteLength("test-aac-audio");
+    const incompleteAdaptive = await runFlow({
+      network: {
+        direct: {
+          formats: directAdaptivePair({ videoBytes: MP4.length + 7, audioBytes }),
+        },
+      },
+    });
+    const failedDownload = oneEvent(incompleteAdaptive.events, "spotify_music_video_download");
+    assert.equal(failedDownload.failureReason, "incomplete_download");
+    assert.equal(failedDownload.receivedBytes, MP4.length + audioBytes);
+    assert.equal(incompleteAdaptive.summary.finalStage, "video_download");
+    assert.equal(incompleteAdaptive.summary.finalFailureReason, "incomplete_download");
+    assert.equal(incompleteAdaptive.network.direct.mux.length, 0, "incomplete streams must never reach FFmpeg");
+    assert.equal(incompleteAdaptive.telegram.calls.videos.length, 0);
+    assert.equal(incompleteAdaptive.cache.calls.dbWrite, 0);
+
+    const recovered = await runFlow({
+      network: {
+        direct: {
+          formats: [
+            directFormat({ itag: 18, contentLength: MP4.length + 7 }),
+            ...directAdaptivePair({ videoBytes: MP4.length, audioBytes }),
+          ],
+        },
+      },
+    });
+    const attempts = byEvent(recovered.events, "spotify_music_video_download");
+    assert.deepEqual(attempts.map((event) => [event.status, event.failureReason]), [
+      ["failure", "incomplete_download"],
+      ["success", null],
+    ]);
+    assert.equal(recovered.network.direct.mux.length, 1);
+    assert.equal(recovered.summary.status, "success");
+    assert.equal(recovered.summary.outcome, "delivered");
+    assert.equal(recovered.telegram.calls.videos.length, 1);
+    assert.equal(recovered.cache.dbValues.get(CACHE_KEY)?.data?.version, 2);
+  });
+
   await test("رفتار مستقیم: اولویت Progressive حفظ می‌شود و هیچ سرویس جانبی صدا زده نمی‌شود", async () => {
     createCache();
     const formats = [
@@ -1507,7 +1639,9 @@ try {
     const output = await m.downloadYoutubeMusicVideo(YT_ID, YT_URL, logger);
     logger.succeed("delivered");
     assertEnvelope(diagnostic.events);
-    assert.deepEqual(output, ALT_MP4);
+    assert.deepEqual(output.buffer, ALT_MP4);
+    assert.equal(output.verification.valid, true);
+    assert.equal(output.verification.actualDurationSec, 240);
     assert.deepEqual(network.providerStarts, ["youtube-direct"]);
     assert.deepEqual(network.direct.downloads, [18], "adaptive fallback must not run after valid progressive MP4");
     assert.deepEqual(network.downloads, [URLS.progressive]);
@@ -1622,6 +1756,138 @@ try {
     assert.equal(result.summary.finalFailureReason, "all_candidates_invalid_mp4");
   });
 
+  await test("واحد: Media gate ساختار، codec، مدت واقعی و تخمینی را fail-closed بررسی می‌کند", async () => {
+    const facts = {
+      durationSec: 240,
+      durationIsEstimate: false,
+      packetStreamVerified: true,
+      videoDurationSec: 240,
+      audioDurationSec: 240,
+      videoCodec: "h264",
+      hasAudio: true,
+      audioCodec: "aac",
+      probeSource: "ffprobe",
+    };
+    const cases = [
+      { name: "packet_mismatch", probe: { packetStreamVerified: false }, reason: "unverified_media_packet_stream" },
+      { name: "short_container", probe: { durationSec: 120, videoDurationSec: 120, audioDurationSec: 120 }, reason: "incomplete_video_duration" },
+      { name: "long_container", probe: { durationSec: 245, videoDurationSec: 245, audioDurationSec: 245 }, reason: "video_duration_mismatch" },
+      { name: "short_video_stream", probe: { videoDurationSec: 120 }, reason: "incomplete_video_stream" },
+      { name: "short_audio_stream", probe: { audioDurationSec: 120 }, reason: "incomplete_audio_stream" },
+      { name: "estimated_duration", probe: { durationIsEstimate: true }, reason: "estimated_media_duration" },
+      { name: "missing_duration", probe: { durationSec: null }, reason: "missing_media_duration" },
+      { name: "wrong_video_codec", probe: { videoCodec: "hev1" }, reason: "unsupported_video_codec" },
+      { name: "missing_audio", probe: { hasAudio: false, audioCodec: null }, reason: "missing_audio_stream" },
+      { name: "wrong_audio_codec", probe: { audioCodec: "opus" }, reason: "unsupported_audio_codec" },
+    ];
+    for (const item of cases) {
+      m.setMusicVideoMediaProbeForTests(async () => ({ ...facts, ...item.probe }));
+      const verified = await m.verifyMusicVideoBuffer(MP4, { youtubeDurationSec: 240, expectedDurationSec: 180 });
+      assert.equal(verified.valid, false, item.name);
+      assert.equal(verified.failureReason, item.reason, item.name);
+    }
+    m.setMusicVideoMediaProbeForTests(async () => { throw new Error(`private ${SECRET_TOKEN}`); });
+    assert.equal((await m.verifyMusicVideoBuffer(MP4, { youtubeDurationSec: 240 })).failureReason, "media_probe_failed");
+    const probeDeadline = new AbortController();
+    probeDeadline.abort(new DOMException("deadline", "TimeoutError"));
+    assert.equal((await m.verifyMusicVideoBuffer(MP4, {
+      youtubeDurationSec: 240,
+      signal: probeDeadline.signal,
+    })).failureReason, "media_probe_timeout");
+
+    let probeCalls = 0;
+    m.setMusicVideoMediaProbeForTests(async () => { probeCalls++; return facts; });
+    const headerOnly = await m.verifyMusicVideoBuffer(MP4.subarray(0, 24), { youtubeDurationSec: 240 });
+    assert.equal(headerOnly.inspection.valid, true, "legacy signature and box structure are distinct facts");
+    assert.equal(headerOnly.valid, false);
+    assert.equal(headerOnly.failureReason, "missing_movie_box");
+    assert.equal((await m.verifyMusicVideoBuffer(MP4.subarray(0, -2), { youtubeDurationSec: 240 })).failureReason, "truncated_or_malformed_boxes");
+    assert.equal((await m.verifyMusicVideoBuffer(MP4, { youtubeDurationSec: 120, expectedDurationSec: 180 })).failureReason, "duration_too_short");
+    assert.equal(probeCalls, 0, "invalid structure/declared duration must not invoke media probing");
+    const complete = await m.verifyMusicVideoBuffer(MP4, { youtubeDurationSec: 240, expectedDurationSec: 180 });
+    assert.equal(complete.valid, true);
+    assert.equal(complete.actualDurationSec, 240);
+  });
+
+  await test("یکپارچه: مدت کوتاه پس از دانلود هرگز به Telegram یا Cache نمی‌رسد", async () => {
+    const rejected = await runFlow({
+      network: {
+        mediaProbe: { durationSec: 120, videoDurationSec: 120, audioDurationSec: 120 },
+      },
+    });
+    const validation = oneEvent(rejected.events, "spotify_music_video_mp4_validation");
+    assert.equal(validation.status, "failure");
+    assert.equal(validation.mediaVerified, false);
+    assert.equal(validation.youtubeDurationSec, 240);
+    assert.equal(validation.actualDurationSec, 120);
+    assert.equal(rejected.summary.finalStage, "mp4_validation");
+    assert.equal(rejected.summary.finalFailureReason, "incomplete_video_duration");
+    assert.equal(rejected.telegram.calls.videos.length, 0);
+    assert.equal(rejected.cache.calls.dbWrite, 0);
+    assert.equal(rejected.cache.calls.redisSet, 0);
+
+    let probes = 0;
+    const recovered = await runFlow({
+      network: {
+        direct: { formats: [directFormat({ itag: 18 }), ...directAdaptivePair()] },
+        mediaProbe: async () => {
+          probes++;
+          const durationSec = probes === 1 ? 120 : 240;
+          return {
+            durationSec, videoDurationSec: durationSec, audioDurationSec: durationSec,
+            packetStreamVerified: true,
+            videoCodec: "h264", hasAudio: true, audioCodec: "aac", probeSource: "ffprobe",
+          };
+        },
+      },
+    });
+    assert.equal(probes, 2);
+    assert.deepEqual(byEvent(recovered.events, "spotify_music_video_mp4_validation").map((event) => event.failureReason), [
+      "incomplete_video_duration", null,
+    ]);
+    assert.equal(recovered.summary.status, "success");
+    assert.equal(recovered.telegram.calls.videos.length, 1);
+    assert.equal(recovered.cache.dbValues.get(CACHE_KEY)?.data?.actualDurationSec, 240);
+  });
+
+  await test("یکپارچه: FFprobe واقعی MP4 کامل H.264/AAC را می‌پذیرد و مدت کوتاه را رد می‌کند", async () => {
+    m.setMusicVideoMediaProbeForTests(null);
+    const output = join(dir, "real-two-second-mv.mp4");
+    await m.runFfmpeg([
+      "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=12",
+      "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100",
+      "-t", "2", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+      "-c:a", "aac", "-movflags", "+faststart", output,
+    ], { timeoutMs: 10_000 });
+    const bytes = readFileSync(output);
+    const complete = await m.verifyMusicVideoBuffer(bytes, { youtubeDurationSec: 2, expectedDurationSec: 2 });
+    assert.equal(complete.valid, true, complete.failureReason ?? "expected real MP4 verification");
+    assert.equal(complete.videoCodec, "h264");
+    assert.equal(complete.audioCodec, "aac");
+    assert.equal(complete.packetStreamVerified, true);
+    assert.equal(complete.probeSource, "ffprobe");
+    assert.ok(Math.abs(complete.actualDurationSec - 2) <= 0.1);
+    const short = await m.verifyMusicVideoBuffer(bytes, { youtubeDurationSec: 6, expectedDurationSec: 2 });
+    assert.equal(short.valid, false);
+    assert.equal(short.failureReason, "incomplete_video_duration");
+
+    // Keep moov and the original 2s header intact, make mdat extend to EOF, and
+    // remove media bytes cleanly. Box/header checks alone accept this fixture;
+    // only a full packet read can prove that most of the video is absent.
+    const partialBytes = Buffer.from(bytes.subarray(0, Math.floor(bytes.length * 0.65)));
+    const mdatTypeOffset = partialBytes.indexOf(Buffer.from("mdat", "ascii"));
+    assert.ok(mdatTypeOffset >= 4);
+    partialBytes.writeUInt32BE(0, mdatTypeOffset - 4);
+    assert.equal(m.inspectMp4VideoBuffer(partialBytes).structureValid, true);
+    const partial = await m.verifyMusicVideoBuffer(partialBytes, { youtubeDurationSec: 2, expectedDurationSec: 2 });
+    assert.equal(partial.valid, false);
+    assert.ok(["media_probe_failed", "unverified_media_packet_stream"].includes(partial.failureReason));
+
+    const truncated = await m.verifyMusicVideoBuffer(bytes.subarray(0, -32), { youtubeDurationSec: 2 });
+    assert.equal(truncated.valid, false);
+    assert.equal(truncated.failureReason, "truncated_or_malformed_boxes");
+  });
+
   await test("یکپارچه: شکست Telegram upload با کد/نوع خطا و حجم تلاش‌شده", async () => {
     const result = await runFlow({
       telegram: { onVideo: () => { throw grammyError(429, "Too Many Requests: retry after 3"); } },
@@ -1643,7 +1909,7 @@ try {
 
   await test("یکپارچه: Cache hit فقط metadata + cache + Telegram را اجرا می‌کند", async () => {
     const cache = createCache();
-    cache.seedRedis(CACHED_FILE_ID);
+    cache.seedRedis(verifiedCacheEntry());
     const result = await runFlow({ cache });
     assert.equal(result.summary.status, "success");
     assert.equal(result.summary.outcome, "cache_hit");
@@ -1664,22 +1930,70 @@ try {
     assert.equal(upload.remoteFileSizeBytes, MP4.length);
   });
 
+  await test("یکپارچه: Cache قدیمی کوتاه/تأییدنشده نادیده گرفته و با نسخهٔ تأییدشده جایگزین می‌شود", async () => {
+    const cache = createCache();
+    cache.seedRedis(CACHED_FILE_ID); // Production entries before v2 were bare file_ids.
+    const refreshed = await runFlow({ cache });
+    const lookup = byEvent(refreshed.events, "spotify_music_video_cache")[0];
+    assert.equal(lookup.status, "invalid");
+    assert.equal(lookup.missReason, "unverified_entry");
+    assert.equal(lookup.failureReason, "unverified_cache_entry");
+    assert.equal(refreshed.network.search.length, 1);
+    assert.equal(refreshed.telegram.calls.videos.length, 1);
+    assert.ok(refreshed.telegram.calls.videos[0].file instanceof m.InputFile);
+    assert.equal(refreshed.summary.outcome, "delivered");
+    const replacement = cache.redisValues.get(CACHE_KEY);
+    assert.equal(replacement?.version, 2);
+    assert.equal(replacement?.fileId, NEW_FILE_ID);
+    assert.equal(replacement?.actualDurationSec, 240);
+
+    const reused = await runFlow({ cache });
+    assert.equal(reused.summary.outcome, "cache_hit");
+    assert.equal(reused.network.search.length, 0);
+    assert.equal(reused.network.direct.getInfo, 0);
+    assert.equal(reused.telegram.calls.videos[0].file, NEW_FILE_ID);
+    assert.equal(cache.calls.dbWrite, 1, "verified replacement should be reused without another upload/save");
+  });
+
   await test("کش: Redis miss → DB hit، expiry legacy/JSON و payload نامعتبر", async () => {
     const cases = [
       {
         name: "database_hit_with_warm_failure",
-        cache: { redisSetError: true, dbValues: [[CACHE_KEY, { key: CACHE_KEY, data: { fileId: CACHED_FILE_ID, expiresAt: Date.now() + 60_000 }, updatedAt: new Date() }]] },
+        cache: { redisSetError: true, dbValues: [[CACHE_KEY, { key: CACHE_KEY, data: verifiedCacheEntry(), updatedAt: new Date() }]] },
         expected: { value: CACHED_FILE_ID, status: "hit", degraded: true, source: "database" },
       },
       {
         name: "expired_json",
-        cache: { dbValues: [[CACHE_KEY, { key: CACHE_KEY, data: { fileId: CACHED_FILE_ID, expiresAt: Date.now() - 1_000 }, updatedAt: new Date(Date.now() - 100_000) }]] },
+        cache: { dbValues: [[CACHE_KEY, { key: CACHE_KEY, data: verifiedCacheEntry({ expiresAt: Date.now() - 1_000 }), updatedAt: new Date(Date.now() - 100_000) }]] },
         expected: { value: null, status: "invalid", reason: "expired_cache_entry", missReason: "expired" },
       },
       {
         name: "expired_legacy_string",
         cache: { dbValues: [[CACHE_KEY, { key: CACHE_KEY, data: CACHED_FILE_ID, updatedAt: new Date(Date.now() - 31 * 86_400_000) }]] },
         expected: { value: null, status: "invalid", reason: "expired_cache_entry", missReason: "expired" },
+      },
+      {
+        name: "legacy_string_quarantined",
+        cache: { redisValues: [[CACHE_KEY, CACHED_FILE_ID]] },
+        expected: { value: null, status: "invalid", reason: "unverified_cache_entry", missReason: "unverified_entry" },
+      },
+      {
+        name: "unversioned_json_quarantined",
+        cache: { redisValues: [[CACHE_KEY, { fileId: CACHED_FILE_ID, expiresAt: Date.now() + 60_000 }]] },
+        expected: { value: null, status: "invalid", reason: "unverified_cache_entry", missReason: "unverified_entry" },
+      },
+      {
+        name: "short_verification_rejected",
+        cache: { redisValues: [[CACHE_KEY, verifiedCacheEntry({ youtubeDurationSec: 120, actualDurationSec: 120 })]] },
+        expected: { value: null, status: "invalid", reason: "cache_duration_mismatch", missReason: "duration_mismatch" },
+      },
+      {
+        name: "current_spotify_duration_rechecked",
+        cache: { redisValues: [[CACHE_KEY, verifiedCacheEntry({
+          youtubeDurationSec: 120, actualDurationSec: 120, expectedDurationSec: 120,
+        })]] },
+        expectedDurationSec: 180,
+        expected: { value: null, status: "invalid", reason: "cache_duration_mismatch", missReason: "duration_mismatch" },
       },
       {
         name: "invalid_payload",
@@ -1693,15 +2007,18 @@ try {
       const logger = m.createSpotifyMusicVideoDiagnostics({ trackId: TRACK_ID, sink: diagnostic.sink });
       const startedAt = Date.now();
       let observed;
-      const value = await m.lookupYoutubeMusicVideoFile(TRACK_ID, (trace) => {
+      const observer = (trace) => {
         observed = trace;
         logger.recordCache(startedAt, trace);
         throw new Error("cache observer must be fail-open");
-      });
+      };
+      const value = item.expectedDurationSec === undefined
+        ? await m.lookupYoutubeMusicVideoFile(TRACK_ID, observer)
+        : await m.lookupYoutubeMusicVideoFile(TRACK_ID, item.expectedDurationSec, observer);
       assert.ok(observed);
       assertEnvelope(diagnostic.events, { summary: false });
       const event = oneEvent(diagnostic.events, "spotify_music_video_cache");
-      assert.equal(value, item.expected.value, item.name);
+      assert.equal(value?.fileId ?? value, item.expected.value, item.name);
       assert.equal(event.status, item.expected.status, item.name);
       if (item.expected.degraded !== undefined) assert.equal(event.degraded, item.expected.degraded);
       if (item.expected.source) assert.equal(event.cacheSource, item.expected.source);
@@ -1721,7 +2038,7 @@ try {
         throw new Error("observer failure must not escape");
       };
       if (operation === "lookup") await m.lookupYoutubeMusicVideoFile(TRACK_ID, observer);
-      if (operation === "save") await m.saveYoutubeMusicVideoFile(TRACK_ID, NEW_FILE_ID, observer);
+      if (operation === "save") await m.saveYoutubeMusicVideoFile(TRACK_ID, NEW_FILE_ID, VERIFIED_CACHE, observer);
       if (operation === "invalidate") await m.invalidateYoutubeMusicVideoFile(TRACK_ID, observer);
       assertEnvelope(diagnostic.events, { summary: false });
       return oneEvent(diagnostic.events, "spotify_music_video_cache");
@@ -1740,6 +2057,15 @@ try {
     const failedWrite = await captureOperation({ redisSetError: true, dbWriteError: true }, "save");
     assert.equal(failedWrite.status, "failure");
     assert.equal(failedWrite.layers.find((layer) => layer.layer === "database").failureReason, "database_write_failed");
+
+    const invalidCache = createCache();
+    await m.saveYoutubeMusicVideoFile(TRACK_ID, NEW_FILE_ID, {
+      ...VERIFIED_CACHE,
+      youtubeDurationSec: 120,
+      actualDurationSec: 120,
+    });
+    assert.equal(invalidCache.calls.redisSet, 0, "short/unverified media must not enter Redis");
+    assert.equal(invalidCache.calls.dbWrite, 0, "short/unverified media must not enter the database");
 
     const partialInvalidate = await captureOperation({ redisDelError: true }, "invalidate");
     assert.equal(partialInvalidate.status, "partial_failure");
@@ -1828,7 +2154,7 @@ try {
 
   await test("یکپارچه: Telegram file_id منقضی/نامعتبر invalidate و سپس بازیافت می‌شود", async () => {
     const cache = createCache();
-    cache.seedRedis(CACHED_FILE_ID);
+    cache.seedRedis(verifiedCacheEntry());
     const result = await runFlow({
       cache,
       telegram: {
@@ -1863,7 +2189,7 @@ try {
 
   await test("یکپارچه: خطای غیر stale روی Cache hit نباید invalidate کند", async () => {
     const cache = createCache();
-    cache.seedRedis(CACHED_FILE_ID);
+    cache.seedRedis(verifiedCacheEntry());
     const result = await runFlow({
       cache,
       telegram: { onVideo: () => { throw grammyError(403, "Forbidden: bot was blocked by the user"); } },
@@ -1978,6 +2304,7 @@ try {
   m?.setCobaltFetchForTests?.(null);
   m?.setYoutubeSearchForTests?.(null);
   m?.setYoutubeDirectVideoForTests?.(null);
+  m?.setMusicVideoMediaProbeForTests?.(null);
   m?.setRedisForTests?.(null);
   m?.setDbForTests?.(null);
   globalThis.fetch = originalFetch;

@@ -12,7 +12,6 @@ import {
   createSpotifyMusicVideoDiagnostics,
   diagnosticElapsedMs,
   extractSafeError,
-  inspectMp4VideoBuffer,
   type MediaDownloadTrace,
   type SpotifyMetadataTrace,
   type SpotifyMusicVideoDiagnosticSink,
@@ -20,14 +19,29 @@ import {
 } from "./spotifyMusicVideoDiagnostics";
 import { searchYoutubeTrack } from "./youtube";
 import {
+  isVerifiedMusicVideoMedia,
+  verifyMusicVideoBuffer,
+  type VerifiedMusicVideoMedia,
+} from "./musicVideoMedia";
+import type { MusicVideoExpectation } from "./musicVideoRules";
+import {
   DirectYoutubeVideoError,
   downloadDirectYoutubePlan,
   resolveDirectYoutubeVideo,
 } from "./youtubeDirectVideo";
 
-/** Existing format gate, intentionally unchanged. Box inspection is diagnostic-only. */
+/**
+ * Legacy low-level signature check. Spotify delivery deliberately uses
+ * verifyMusicVideoBuffer instead: a ftyp box alone does not prove an MP4 is
+ * complete, playable, or contains the full music video.
+ */
 export function isMp4VideoBuffer(buffer: Buffer): boolean {
   return buffer.length >= 12 && buffer.toString("ascii", 4, 8) === "ftyp";
+}
+
+export interface DownloadedYoutubeMusicVideo {
+  buffer: Buffer;
+  verification: VerifiedMusicVideoMedia;
 }
 
 export function isStaleTelegramVideoFileId(error: unknown): boolean {
@@ -46,12 +60,13 @@ export function isStaleTelegramVideoFileId(error: unknown): boolean {
 export async function downloadYoutubeMusicVideo(
   videoId: string,
   _youtubeUrl: string,
-  diagnostics?: SpotifyMusicVideoDiagnostics
-): Promise<Buffer | null> {
+  diagnostics?: SpotifyMusicVideoDiagnostics,
+  expectation?: MusicVideoExpectation
+): Promise<DownloadedYoutubeMusicVideo | null> {
   const resolutionStartedAt = Date.now();
   let resolution: Awaited<ReturnType<typeof resolveDirectYoutubeVideo>>;
   try {
-    resolution = await resolveDirectYoutubeVideo(videoId);
+    resolution = await resolveDirectYoutubeVideo(videoId, undefined, expectation);
     diagnostics?.recordDirectYoutubeResolution({
       ready: resolution.plans.length > 0,
       deliveryMode: resolution.plans[0]?.mode ?? null,
@@ -125,16 +140,21 @@ export async function downloadYoutubeMusicVideo(
 
     diagnostics?.enterStage("mp4_validation");
     const validationStartedAt = Date.now();
-    const inspection = inspectMp4VideoBuffer(videoBuffer);
+    const verification = await verifyMusicVideoBuffer(videoBuffer, {
+      youtubeDurationSec: resolution.durationSec,
+      expectedDurationSec: expectation?.durationSec,
+      signal: downloadDeadline,
+    });
     diagnostics?.recordMp4Validation({
       provider: "youtube-direct",
       attempt,
       startedAt: validationStartedAt,
       fileSizeBytes: videoBuffer.length,
-      inspection,
+      inspection: verification.inspection,
+      mediaVerification: verification,
     });
-    if (!isMp4VideoBuffer(videoBuffer)) continue;
-    return videoBuffer;
+    if (!isVerifiedMusicVideoMedia(verification)) continue;
+    return { buffer: videoBuffer, verification };
   }
   if (lastSizeError) throw lastSizeError;
   return null;
@@ -223,15 +243,16 @@ export async function runSpotifyMusicVideo(
     const caption = `🎬 ${track.title} — ${track.artist}`.slice(0, 900);
     diagnostics.enterStage("cache");
     const cacheStartedAt = Date.now();
-    const cachedFileId = await lookupYoutubeMusicVideoFile(
+    const cachedVideo = await lookupYoutubeMusicVideoFile(
       trackId,
+      track.durationSec,
       (trace) => diagnostics.recordCache(cacheStartedAt, trace)
     );
-    if (cachedFileId) {
+    if (cachedVideo) {
       diagnostics.enterStage("telegram_upload");
       const uploadStartedAt = Date.now();
       try {
-        const sent = await ctx.replyWithVideo(cachedFileId, {
+        const sent = await ctx.replyWithVideo(cachedVideo.fileId, {
           caption,
           reply_parameters: { message_id: replyToId },
           supports_streaming: true,
@@ -296,20 +317,26 @@ export async function runSpotifyMusicVideo(
 
     diagnostics.enterStage("provider_resolution");
     const youtubeUrl = `https://www.youtube.com/watch?v=${encodeURIComponent(video.youtubeId)}`;
-    let videoBuffer: Buffer | null;
+    let downloadedVideo: DownloadedYoutubeMusicVideo | null;
     try {
-      videoBuffer = await downloadYoutubeMusicVideo(video.youtubeId, youtubeUrl, diagnostics);
+      downloadedVideo = await downloadYoutubeMusicVideo(video.youtubeId, youtubeUrl, diagnostics, {
+        title: track.title,
+        artist: track.artist,
+        durationSec: track.durationSec,
+        selectedDurationSec: video.durationSec,
+      });
     } catch (error) {
       if (error instanceof UserError) diagnostics.fail("video_download", "file_too_large");
       else diagnostics.failFromError(error);
       throw error;
     }
-    if (!videoBuffer) {
+    if (!downloadedVideo) {
       const failure = diagnostics.deriveDownloadFailure();
       diagnostics.fail(failure.stage, failure.reason);
-      await updateStatus("نتونستم فایل موزیک‌ویدیو رو از یوتیوب دریافت کنم؛ بعداً دوباره امتحان کن.");
+      await updateStatus("نتونستم فایل کامل و مطمئن این موزیک‌ویدیو رو از یوتیوب دریافت کنم؛ بعداً دوباره امتحان کن.");
       return;
     }
+    const videoBuffer = downloadedVideo.buffer;
 
     if (status && ctx.chat) await ctx.api.deleteMessage(ctx.chat.id, status.message_id).catch(() => {});
     await ctx.replyWithChatAction("upload_video").catch(() => {});
@@ -347,6 +374,12 @@ export async function runSpotifyMusicVideo(
       await saveYoutubeMusicVideoFile(
         trackId,
         sent.video.file_id,
+        {
+          youtubeId: video.youtubeId,
+          youtubeDurationSec: downloadedVideo.verification.youtubeDurationSec,
+          actualDurationSec: downloadedVideo.verification.actualDurationSec,
+          expectedDurationSec: track.durationSec,
+        },
         (trace) => diagnostics.recordCache(saveStartedAt, trace)
       ).catch(() => {});
     } else {

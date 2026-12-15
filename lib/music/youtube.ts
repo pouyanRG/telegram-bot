@@ -1,6 +1,11 @@
 import { YouTube, type Video } from "youtube-sr";
 import { pickBestSpotifyTrack } from "./providers";
 import {
+  isAudioOnlyMusicVideoUpload,
+  musicVideoDurationRejection,
+  validateMusicVideoCandidate,
+} from "./musicVideoRules";
+import {
   classifyFetchError,
   notifyDiagnostic,
   type YoutubeCandidateTrace,
@@ -52,12 +57,6 @@ export function setYoutubeSearchForTests(fn: YoutubeSearchFn | null) {
   _searchOverride = fn;
 }
 
-function isAudioOnlyYoutubeUpload(video: YoutubeVideoLike): boolean {
-  const title = normalizeMusicText(video.title ?? "").toLowerCase();
-  const channel = normalizeMusicText(video.channel?.name ?? "").toLowerCase();
-  return /official audio|lyrics?|audio only|visuali[sz]er/.test(title) || channel.endsWith("- topic");
-}
-
 function scoreCandidate(
   video: YoutubeVideoLike,
   queryNorm: string,
@@ -88,9 +87,22 @@ function scoreCandidate(
 
   // Duration is neutral unless compared with an independent expected duration.
   // A normal-length video must not pass the acceptance threshold by duration alone.
-  if (expected?.expectedDurationSec && expected.expectedDurationSec > 0) {
+  const candidateDurationSec = durationMs / 1000;
+  if (expected?.preferMusicVideo) {
+    const rejection = musicVideoDurationRejection(candidateDurationSec, expected.expectedDurationSec);
+    if (rejection) return { ...none, score: -5_000, rejectionReason: rejection };
+    if (expected.expectedDurationSec && expected.expectedDurationSec > 0) {
+      const signedDiff = candidateDurationSec - expected.expectedDurationSec;
+      const diff = Math.abs(signedDiff);
+      // Prefer an exact/complete cut. A bounded longer cinematic cut outranks
+      // a slightly shortened upload instead of being punished for its intro.
+      if (diff <= 5) score += 45;
+      else if (signedDiff >= -2 && signedDiff <= 30) score += 30;
+      else if (signedDiff > 30) score += 20;
+      else score += 10;
+    }
+  } else if (expected?.expectedDurationSec && expected.expectedDurationSec > 0) {
     if (durationMs <= 0) return { ...none, score: -5_000, rejectionReason: "missing_duration" };
-    const candidateDurationSec = durationMs / 1000;
     const diff = Math.abs(candidateDurationSec - expected.expectedDurationSec);
     if (!isDurationWithinTolerance(candidateDurationSec, expected.expectedDurationSec, 45, 0.25)) {
       return { ...none, score: -5_000, rejectionReason: "duration_mismatch" };
@@ -107,7 +119,10 @@ function scoreCandidate(
   if (video.channel?.verified) score += 15;
 
   const isOfficialMusicVideo = /official music video|official video|music video/.test(titleLower);
-  const isAudioOnly = isAudioOnlyYoutubeUpload(video);
+  const isAudioOnly = isAudioOnlyMusicVideoUpload({
+    title: video.title,
+    channelName: video.channel?.name,
+  });
   if (expected?.preferMusicVideo) {
     if (isOfficialMusicVideo) score += 70;
     if (isAudioOnly) score -= 60;
@@ -229,11 +244,12 @@ export async function searchYoutubeTrack(
       : cleaned;
 
   let videos: YoutubeVideoLike[] = [];
+  const searchLimit = options?.preferMusicVideo ? 10 : 6;
   try {
     trace.searchAttempts += 1;
     videos = await searchFn(queryForSearch, {
       type: "video",
-      limit: 6,
+      limit: searchLimit,
       safeSearch: false,
       requestOptions: { signal: combineSignals(options?.signal) },
     });
@@ -249,7 +265,7 @@ export async function searchYoutubeTrack(
       trace.searchAttempts += 1;
       videos = await searchFn(cleaned, {
         type: "video",
-        limit: 6,
+        limit: searchLimit,
         safeSearch: false,
         requestOptions: { signal: combineSignals(options?.signal) },
       });
@@ -301,8 +317,34 @@ export async function searchYoutubeTrack(
   }> = [];
 
   for (const video of videos) {
-    if (options?.preferMusicVideo && isAudioOnlyYoutubeUpload(video)) {
+    if (options?.preferMusicVideo && options.expectedTitle) {
+      const rejectionReason = validateMusicVideoCandidate({
+        id: video.id,
+        title: video.title,
+        channelName: video.channel?.name,
+        channelVerified: video.channel?.verified,
+        durationSec: typeof video.duration === "number" ? video.duration / 1000 : null,
+        live: video.live,
+        shorts: video.shorts,
+        music: video.music,
+      }, {
+        title: options.expectedTitle,
+        artist: options.expectedArtist ?? "",
+        durationSec: options.expectedDurationSec,
+      });
+      if (rejectionReason) {
+        evaluations.push({ video, matchedTokens: 0, expectedTitleMatched: 0, rejectionReason });
+        continue;
+      }
+    } else if (options?.preferMusicVideo && isAudioOnlyMusicVideoUpload({
+      title: video.title,
+      channelName: video.channel?.name,
+    })) {
       evaluations.push({ video, matchedTokens: 0, expectedTitleMatched: 0, rejectionReason: "audio_only_upload" });
+      continue;
+    }
+    if (options?.preferMusicVideo && video.shorts) {
+      evaluations.push({ video, matchedTokens: 0, expectedTitleMatched: 0, rejectionReason: "shorts_upload" });
       continue;
     }
     if (options?.expectedTitle && options.expectedArtist && options.expectedArtist !== "Unknown Artist") {

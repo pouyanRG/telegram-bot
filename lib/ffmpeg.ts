@@ -95,9 +95,22 @@ export function ffprobeBinary(): string | null {
     // نصب نشده؛ سراغ گزینهٔ بعدی می‌رویم
   }
 
+  // در ESM و برخی bundleهای serverless مقدار globalThis.require وجود ندارد.
+  // باینری پلتفرم در outputFileTracingIncludes همراه تابع کپی می‌شود، پس مسیر
+  // مستقیم آن را هم مستقل از loader جاوااسکریپت بررسی می‌کنیم.
+  const platformDir = join(
+    process.cwd(),
+    "node_modules",
+    "@ffprobe-installer",
+    `${process.platform}-${process.arch}`
+  );
+  const packagedBinary = join(platformDir, process.platform === "win32" ? "ffprobe.exe" : "ffprobe");
+  if (existsSync(packagedBinary)) return packagedBinary;
+
   // ffprobe کنار باینری ffmpeg (در نصب‌های محلی رایج است)
   if (!ffmpegPath) return null;
-  return join(dirname(ffmpegPath), "ffprobe");
+  const adjacentBinary = join(dirname(ffmpegPath), process.platform === "win32" ? "ffprobe.exe" : "ffprobe");
+  return existsSync(adjacentBinary) ? adjacentBinary : null;
 }
 
 function spawnCollect(bin: string, args: string[], timeoutMs: number): Promise<SpawnResult> {
@@ -163,6 +176,8 @@ async function run(
 export type RunOptions = {
   timeoutMs: number;
   signal?: AbortSignal;
+  /** Demux the entire file and count packets, rather than trusting headers only. */
+  countPackets?: boolean;
 };
 
 /**
@@ -202,13 +217,14 @@ export async function runFfmpeg(args: string[], options: RunOptions): Promise<{ 
 export async function runFfprobeJson(path: string, options: RunOptions): Promise<{ json: unknown; elapsedMs: number }> {
   const bin = ffprobeBinary();
   if (!bin) throw new Error("ffprobe binary is not available");
-  const { stdout, elapsedMs } = await run(
+  const result = await run(
     bin,
     [
       "-hide_banner",
       "-loglevel", "error",
       // توجه: -nostdin مخصوص ffmpeg است و ffprobe آن را نمی‌شناسد
       "-print_format", "json",
+      ...(options.countPackets ? ["-count_packets"] : []),
       "-show_format",
       "-show_streams",
       "-i", path,
@@ -216,10 +232,15 @@ export async function runFfprobeJson(path: string, options: RunOptions): Promise
     options.timeoutMs,
     options.signal
   );
-  const text = stdout.toString("utf8").trim();
+  // FFprobe can exit 0 after a partial-file demux error. In completeness mode,
+  // any error-level output therefore fails closed instead of trusting moov/mvhd.
+  if (options.countPackets && result.stderr.trim()) {
+    throw new FfmpegError("ffprobe reported media packet read errors", 0, result.stderr.slice(-2000));
+  }
+  const text = result.stdout.toString("utf8").trim();
   if (!text) throw new FfmpegError("ffprobe returned no data", 0, "");
   try {
-    return { json: JSON.parse(text), elapsedMs };
+    return { json: JSON.parse(text), elapsedMs: result.elapsedMs };
   } catch {
     throw new FfmpegError("ffprobe returned invalid JSON", 0, text.slice(0, 300));
   }
