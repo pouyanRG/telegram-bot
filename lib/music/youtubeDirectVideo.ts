@@ -17,6 +17,11 @@ import { pipeline } from "node:stream/promises";
 import { MAX_DOWNLOADER_OUTPUT_BYTES } from "../downloader/types";
 import { FfmpegError, FfmpegTimeoutError, runFfmpeg } from "../ffmpeg";
 import {
+  isCompleteMusicVideoDuration,
+  validateMusicVideoCandidate,
+  type MusicVideoExpectation,
+} from "./musicVideoRules";
+import {
   extractSafeError,
   notifyDiagnostic,
   type DiagnosticAttempt,
@@ -64,6 +69,8 @@ export interface DirectYoutubePlan {
 
 export interface DirectYoutubeResolution {
   plans: DirectYoutubePlan[];
+  /** Duration reported by the player for the resolved video ID, never from search ranking. */
+  durationSec: number | null;
   trace: VideoProviderTrace;
 }
 
@@ -345,13 +352,14 @@ function appendLookupFailure(trace: VideoProviderTrace, error: unknown, signal?:
 
 export async function resolveDirectYoutubeVideo(
   videoId: string,
-  observer?: VideoProviderObserver
+  observer?: VideoProviderObserver,
+  musicVideoExpectation?: MusicVideoExpectation
 ): Promise<DirectYoutubeResolution> {
   const trace: VideoProviderTrace = { attempts: [] };
   try {
     if (!/^[A-Za-z0-9_-]{11}$/.test(videoId)) {
       trace.attempts.push({ attempt: "validate", status: "empty", failureReason: "invalid_youtube_id" });
-      return { plans: [], trace };
+      return { plans: [], durationSec: null, trace };
     }
     const client = directClient();
     const signal = AbortSignal.timeout(RESOLUTION_TIMEOUT_MS);
@@ -360,7 +368,36 @@ export async function resolveDirectYoutubeVideo(
       info = await client.getInfo(videoId, { signal });
     } catch (error) {
       appendLookupFailure(trace, error, signal);
-      return { plans: [], trace };
+      return { plans: [], durationSec: null, trace };
+    }
+
+    const rawDurationSec = Number(info.videoDetails.lengthSeconds);
+    const durationSec = Number.isFinite(rawDurationSec) && rawDurationSec > 0 ? rawDurationSec : null;
+    if (musicVideoExpectation) {
+      const details = info.videoDetails;
+      const candidateFailure = validateMusicVideoCandidate({
+        id: details.id,
+        title: details.title,
+        channelName: details.author?.name,
+        channelVerified: details.author?.verified,
+        durationSec: details.lengthSeconds,
+        live: details.isLive,
+      }, musicVideoExpectation);
+      const selectedDurationMismatch = musicVideoExpectation.selectedDurationSec !== undefined &&
+        !isCompleteMusicVideoDuration(details.lengthSeconds, musicVideoExpectation.selectedDurationSec);
+      const metadataFailure = details.id !== videoId
+        ? "youtube_id_mismatch"
+        : candidateFailure ?? (selectedDurationMismatch ? "player_duration_mismatch" : null);
+      if (metadataFailure) {
+        trace.attempts.push({
+          attempt: "player_metadata_validation",
+          status: "empty",
+          failureReason: metadataFailure,
+          playabilityStatus: "OK",
+          streamingDataPresent: info.formats.length > 0 || Boolean(info.sabr),
+        });
+        return { plans: [], durationSec, trace };
+      }
     }
 
     const formatsCount = info.formats.filter((format) => format.hasAudio && format.hasVideo).length;
@@ -383,10 +420,10 @@ export async function resolveDirectYoutubeVideo(
       formatsCount,
       adaptiveFormatsCount,
     });
-    return { plans, trace };
+    return { plans, durationSec, trace };
   } catch (error) {
     appendLookupFailure(trace, error);
-    return { plans: [], trace };
+    return { plans: [], durationSec: null, trace };
   } finally {
     notifyDiagnostic(observer, trace);
   }
@@ -415,16 +452,27 @@ async function writeLimitedStream(
   stream: Readable,
   path: string,
   maxBytes: number,
-  accounting: { receivedBytes: number }
+  accounting: { receivedBytes: number },
+  declaredBytes: number | null
 ): Promise<void> {
+  let streamBytes = 0;
   const limiter = new Transform({
     transform(chunk: Buffer, _encoding, callback) {
+      streamBytes += chunk.length;
       accounting.receivedBytes += chunk.length;
       if (accounting.receivedBytes > maxBytes) callback(sizeLimitError(accounting.receivedBytes, null));
       else callback(null, chunk);
     },
   });
   await pipeline(stream, limiter, createWriteStream(path));
+  if (declaredBytes !== null && streamBytes !== declaredBytes) {
+    throw new DirectYoutubeVideoError(
+      "incomplete_download",
+      "validation",
+      accounting.receivedBytes,
+      declaredBytes
+    );
+  }
 }
 
 export async function downloadDirectYoutubePlan(
@@ -447,6 +495,14 @@ export async function downloadDirectYoutubePlan(
         highWaterMark: 1024 * 1024,
       });
       const buffer = await collectProgressive(stream, maxBytes, (total) => { accounting.receivedBytes = total; });
+      if (plan.declaredBytes !== null && accounting.receivedBytes !== plan.declaredBytes) {
+        throw new DirectYoutubeVideoError(
+          "incomplete_download",
+          "validation",
+          accounting.receivedBytes,
+          plan.declaredBytes
+        );
+      }
       return { buffer, receivedBytes: accounting.receivedBytes };
     }
     if (!plan.audio) throw new DirectYoutubeVideoError("missing_compatible_audio", "validation", 0, null);
@@ -463,12 +519,14 @@ export async function downloadDirectYoutubePlan(
           format: plan.video,
           signal: pairSignal,
           highWaterMark: 1024 * 1024,
-        }), videoPath, maxBytes, accounting),
+        }), videoPath, maxBytes, accounting,
+        Number.isSafeInteger(plan.video.contentLength) ? plan.video.contentLength! : null),
         writeLimitedStream(plan.client.download(plan.info, {
           format: plan.audio,
           signal: pairSignal,
           highWaterMark: 512 * 1024,
-        }), audioPath, maxBytes, accounting),
+        }), audioPath, maxBytes, accounting,
+        Number.isSafeInteger(plan.audio.contentLength) ? plan.audio.contentLength! : null),
       ];
       try {
         await Promise.all(downloads);

@@ -623,6 +623,7 @@ await writeFile(
     `export { setPersianFetchForTests } from ${JSON.stringify(join(root, "lib/music/persian"))};`,
     `export { setCobaltFetchForTests } from ${JSON.stringify(join(root, "lib/music/cobalt"))};`,
     `export { setYoutubeDirectVideoForTests } from ${JSON.stringify(join(root, "lib/music/youtubeDirectVideo"))};`,
+    `export { setMusicVideoMediaProbeForTests } from ${JSON.stringify(join(root, "lib/music/musicVideoMedia"))};`,
     `export { setProviderFetchForTests } from ${JSON.stringify(join(root, "lib/music/providers"))};`,
     `export { setShazamFactoryForTests } from ${JSON.stringify(join(root, "lib/music/shazam"))};`,
     `export { setHandlerFfmpegForTests } from ${JSON.stringify(join(root, "lib/music/handler"))};`,
@@ -926,6 +927,7 @@ const {
   setPersianFetchForTests,
   setCobaltFetchForTests,
   setYoutubeDirectVideoForTests,
+  setMusicVideoMediaProbeForTests,
   setProviderFetchForTests,
   setShazamFactoryForTests,
   setHandlerFfmpegForTests,
@@ -1761,7 +1763,20 @@ await test("موتور موزیک: منبع خراب، استریم webm و کش
   });
   let directMusicVideoLookups = 0;
   let cobaltMusicVideoCalls = 0;
-  const directMp4 = Buffer.from([0x00, 0x00, 0x00, 0x20, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d, 0x00, 0x00, 0x00, 0x00]);
+  let musicVideoPlayerDuration = 213;
+  let musicVideoMediaDuration = 213;
+  const mp4Box = (type, payload = Buffer.alloc(0)) => {
+    const output = Buffer.alloc(8 + payload.length);
+    output.writeUInt32BE(output.length, 0);
+    output.write(type, 4, 4, "ascii");
+    payload.copy(output, 8);
+    return output;
+  };
+  const directMp4 = Buffer.concat([
+    mp4Box("ftyp", Buffer.from([0x69, 0x73, 0x6f, 0x6d, 0, 0, 2, 0, 0x69, 0x73, 0x6f, 0x6d, 0x69, 0x73, 0x6f, 0x32])),
+    mp4Box("moov"),
+    mp4Box("mdat", Buffer.from([0, 0, 0, 1, 9, 16])),
+  ]);
   const directFormat = {
     itag: 18, mimeType: "video/mp4; codecs=\"avc1, mp4a\"", container: "mp4", codecs: "avc1, mp4a",
     videoCodec: "avc1", audioCodec: "mp4a.40.2", audioBitrate: 96, isDrc: false,
@@ -1775,14 +1790,31 @@ await test("موتور موزیک: منبع خراب، استریم webm و کش
         directMusicVideoLookups++;
         assert.equal(videoId, "dQw4w9WgXcQ");
         return {
-          videoDetails: { id: videoId, lengthSeconds: 213 }, formats: [directFormat],
-          relatedVideos: [], captionTracks: [], client: "visionos", playerResponse: {},
-          expiresAt: Date.now() + 60000, playableAt: 0,
+          videoDetails: {
+            id: videoId,
+            lengthSeconds: musicVideoPlayerDuration,
+            title: "Rick Astley - Never Gonna Give You Up (Official Music Video)",
+            author: { name: "Rick Astley", verified: true },
+            isLive: false,
+          },
+          formats: [directFormat], relatedVideos: [], captionTracks: [], client: "visionos",
+          playerResponse: {}, expiresAt: Date.now() + 60000, playableAt: 0,
         };
       },
       download() { return Readable.from([directMp4]); },
     },
   });
+  setMusicVideoMediaProbeForTests(async () => ({
+    durationSec: musicVideoMediaDuration,
+    durationIsEstimate: false,
+    packetStreamVerified: true,
+    videoDurationSec: musicVideoMediaDuration,
+    audioDurationSec: musicVideoMediaDuration,
+    videoCodec: "h264",
+    hasAudio: true,
+    audioCodec: "aac",
+    probeSource: "ffprobe",
+  }));
   setCobaltFetchForTests(async () => {
     cobaltMusicVideoCalls++;
     throw new Error("Cobalt must not be used for Spotify Music Video");
@@ -1801,6 +1833,26 @@ await test("موتور موزیک: منبع خراب، استریم webm و کش
   const cachedMusicVideo = cachedMusicVideoBatch.find(call => call.method === "sendVideo");
   assert.equal(cachedMusicVideo?.body.video, "tg_music_video_file", "ارسال بعدی باید از file_id کش‌شده استفاده کند");
   assert.equal(directMusicVideoLookups, 1, "cache hit نباید دوباره YouTube را صدا بزند");
+
+  const videoCacheKey = `music:video:spotify:${spotifyTrackId}`;
+  assert.equal(mem.cache.delete(videoCacheKey), true);
+  musicVideoPlayerDuration = 120;
+  musicVideoMediaDuration = 120;
+  const mismatchedPlayerBatch = await run(spotifyButtonUpdate("musicvideo"));
+  assert.equal(mismatchedPlayerBatch.some((call) => call.method === "sendVideo"), false,
+    "حتی بدون مدت Spotify، مدت Player باید با کاندیدای ۲۱۳ ثانیه‌ای جستجو برابر باشد");
+  assert.equal(directMusicVideoLookups, 2);
+  assert.equal(mem.cache.has(videoCacheKey), false);
+
+  musicVideoPlayerDuration = 213;
+  musicVideoMediaDuration = 120;
+  const shortenedMediaBatch = await run(spotifyButtonUpdate("musicvideo"));
+  assert.equal(shortenedMediaBatch.some((call) => call.method === "sendVideo"), false,
+    "فایل ۱۲۰ ثانیه‌ای دانلودشده به‌جای ویدیوی ۲۱۳ ثانیه‌ای نباید به کاربر فرستاده شود");
+  assert.equal(directMusicVideoLookups, 3);
+  assert.equal(mem.cache.has(videoCacheKey), false, "فایل ناقص نباید cache شود");
+  assert.equal(cobaltMusicVideoCalls, 0);
+  setMusicVideoMediaProbeForTests(null);
   setYoutubeDirectVideoForTests(null);
   setCobaltFetchForTests(null);
   setYoutubeSearchForTests(null);

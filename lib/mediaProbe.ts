@@ -1,5 +1,5 @@
 import { stat } from "node:fs/promises";
-import { probeHeaderWithFfmpeg, runFfprobeJson, ffprobeBinary, FfmpegError } from "./ffmpeg";
+import { probeHeaderWithFfmpeg, runFfprobeJson, ffprobeBinary, FfmpegError, FfmpegTimeoutError } from "./ffmpeg";
 
 /**
  * شناسایی مشخصات فایل ورودی با FFprobe (یک اجرا برای هر فایل).
@@ -12,6 +12,13 @@ export type MediaInfo = {
   sizeBytes: number;
   /** مدت‌زمان واقعی؛ اگر قابل تشخیص نبود null */
   durationSec: number | null;
+  /** true فقط وقتی مدت از نسبت حجم/بیت‌ریت حدس زده شده، نه متادیتای رسانه. */
+  durationIsEstimate: boolean;
+  /** تمام Packetها خوانده و با تعداد اعلام‌شده در index تطابق دارند. */
+  packetStreamVerified: boolean;
+  /** مدت مستقل هر Stream وقتی FFprobe آن را گزارش کند. */
+  videoDurationSec: number | null;
+  audioDurationSec: number | null;
   containerFormat: string | null;
   videoCodec: string | null;
   pixelFormat: string | null;
@@ -48,6 +55,7 @@ type FfprobeStream = {
   sample_rate?: string;
   channels?: number;
   nb_frames?: string;
+  nb_read_packets?: string;
   disposition?: Record<string, number>;
   tags?: Record<string, string>;
   side_data_list?: Array<{ side_data_type?: string; rotation?: number }>;
@@ -111,7 +119,21 @@ function isImageContainer(info: FfprobeOutput, video: FfprobeStream | undefined)
   return (frames !== null && frames <= 1 && !duration) || (!duration && !video.avg_frame_rate);
 }
 
-function fromFfprobe(path: string, sizeBytes: number, raw: unknown, probeMs: number): MediaInfo {
+function completePacketCount(stream: FfprobeStream | undefined): boolean {
+  if (!stream) return false;
+  const read = num(stream.nb_read_packets);
+  if (read === null || read <= 0) return false;
+  const declared = num(stream.nb_frames);
+  return declared === null || declared === 0 || read === declared;
+}
+
+function fromFfprobe(
+  path: string,
+  sizeBytes: number,
+  raw: unknown,
+  probeMs: number,
+  verifyPacketStream = false
+): MediaInfo {
   const info = raw as FfprobeOutput;
   const streams = info.streams ?? [];
   const videos = streams.filter((s) => s.codec_type === "video");
@@ -132,16 +154,25 @@ function fromFfprobe(path: string, sizeBytes: number, raw: unknown, probeMs: num
       if (own !== null) durationSec = Math.max(durationSec ?? 0, own);
     }
   }
-  // اگر مدت‌زمان در متادیتا نبود، از بیت‌ریت و حجم تخمین می‌زنیم
+  // اگر مدت‌زمان در متادیتا نبود، از بیت‌ریت و حجم تخمین می‌زنیم.
+  // این مقدار برای نمایش/تبدیل مفید است اما اثبات کامل‌بودن ویدیو نیست.
+  let durationIsEstimate = false;
   if (durationSec === null && !image) {
     const bitRate = num(info.format?.bit_rate) ?? num(video?.bit_rate);
-    if (bitRate && bitRate > 0) durationSec = (sizeBytes * 8) / bitRate;
+    if (bitRate && bitRate > 0) {
+      durationSec = (sizeBytes * 8) / bitRate;
+      durationIsEstimate = true;
+    }
   }
 
   return {
     path,
     sizeBytes,
     durationSec: durationSec === null ? null : Number(durationSec.toFixed(3)),
+    durationIsEstimate,
+    packetStreamVerified: verifyPacketStream && completePacketCount(video) && (!audio || completePacketCount(audio)),
+    videoDurationSec: num(video?.duration),
+    audioDurationSec: num(audio?.duration),
     containerFormat: info.format?.format_name ?? null,
     videoCodec: video?.codec_name ?? null,
     pixelFormat: video?.pix_fmt ?? null,
@@ -213,6 +244,10 @@ function fromFfmpegHeader(path: string, sizeBytes: number, stderr: string, probe
     path,
     sizeBytes,
     durationSec: durationSec === null ? null : Number(durationSec.toFixed(3)),
+    durationIsEstimate: false,
+    packetStreamVerified: false,
+    videoDurationSec: null,
+    audioDurationSec: null,
     containerFormat: null,
     videoCodec,
     pixelFormat,
@@ -236,27 +271,37 @@ function fromFfmpegHeader(path: string, sizeBytes: number, stderr: string, probe
  * یک بار برای هر فایل: حجم + مشخصات streamها.
  * اگر فایل ناسازگار باشد FfmpegError پرتاب می‌شود تا بالادست پیام کاربرپسند بسازد.
  */
-export async function probeMedia(path: string, options: { timeoutMs: number; signal?: AbortSignal }): Promise<MediaInfo> {
+export async function probeMedia(
+  path: string,
+  options: { timeoutMs: number; signal?: AbortSignal; verifyCompleteness?: boolean }
+): Promise<MediaInfo> {
   const sizeBytes = (await stat(path)).size;
   const startedAt = Date.now();
+  const probeBinary = ffprobeBinary();
 
-  if (ffprobeBinary()) {
+  if (probeBinary) {
     try {
-      const { json } = await runFfprobeJson(path, { timeoutMs: options.timeoutMs, signal: options.signal });
-      const info = fromFfprobe(path, sizeBytes, json, Date.now() - startedAt);
+      const { json } = await runFfprobeJson(path, {
+        timeoutMs: options.timeoutMs,
+        signal: options.signal,
+        countPackets: options.verifyCompleteness,
+      });
+      const info = fromFfprobe(path, sizeBytes, json, Date.now() - startedAt, options.verifyCompleteness);
       if (info.videoCodec || info.hasAudio) return info;
       throw new FfmpegError("probe: ffprobe found no usable stream", 0, "");
     } catch (error) {
-      if (error instanceof Error && error.name === "FfmpegTimeoutError") throw error;
+      if (options.verifyCompleteness || error instanceof FfmpegTimeoutError) throw error;
       // ffprobe خراب/قدیمی ⟵ با هدر ffmpeg ادامه بده
     }
+  } else if (options.verifyCompleteness) {
+    throw new FfmpegError("probe: full packet verification requires ffprobe", 0, "");
   }
 
   try {
     const stderr = await probeHeaderWithFfmpeg(path, { timeoutMs: options.timeoutMs, signal: options.signal });
     return fromFfmpegHeader(path, sizeBytes, stderr, Date.now() - startedAt);
   } catch (error) {
-    if (error instanceof Error && error.name === "FfmpegTimeoutError") throw error;
+    if (error instanceof FfmpegTimeoutError) throw error;
     throw new FfmpegError(
       `probe: ffmpeg could not read the input header`,
       0,

@@ -199,7 +199,7 @@ export interface YoutubeVideoCacheTrace {
   operation: "lookup" | "save" | "invalidate";
   hit?: boolean;
   source?: "redis" | "database" | null;
-  missReason?: "not_found" | "expired" | "invalid_payload" | "invalid_track_id" | null;
+  missReason?: "not_found" | "expired" | "invalid_payload" | "invalid_track_id" | "unverified_entry" | "duration_mismatch" | null;
   layers: CacheLayerTrace[];
 }
 
@@ -243,6 +243,20 @@ export interface Mp4Inspection {
   hasMdat: boolean;
   hasMoof: boolean;
   truncated: boolean;
+}
+
+export interface MusicVideoMediaVerificationTrace {
+  valid: boolean;
+  failureReason: string | null;
+  youtubeDurationSec: number | null;
+  expectedDurationSec: number | null;
+  actualDurationSec: number | null;
+  packetStreamVerified: boolean;
+  videoDurationSec: number | null;
+  audioDurationSec: number | null;
+  videoCodec: string | null;
+  audioCodec: string | null;
+  probeSource: "ffprobe" | "ffmpeg-header" | null;
 }
 
 export type SpotifyMusicVideoDiagnosticSink = (
@@ -300,6 +314,12 @@ export function safeHttpStatus(value: unknown): number | null {
 export function safeByteCount(value: unknown): number | null {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0
     ? value
+    : null;
+}
+
+function safeDurationSeconds(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 && value <= 86_400
+    ? Number(value.toFixed(3))
     : null;
 }
 
@@ -1298,17 +1318,24 @@ export class SpotifyMusicVideoDiagnostics {
     startedAt: number;
     fileSizeBytes: number;
     inspection: Mp4Inspection;
+    mediaVerification?: MusicVideoMediaVerificationTrace;
   }): void {
     this.guard(() => {
       const inspection = input.inspection;
-      const reason = inspection.valid ? null : inspection.structureResult;
-      this.validations.push({ valid: inspection.valid, reason });
-      if (inspection.valid) this.winningProvider = input.provider;
+      const media = input.mediaVerification;
+      const valid = media
+        ? inspection.valid && inspection.structureValid && media.valid
+        : inspection.valid;
+      const reason = !inspection.valid || (media && !inspection.structureValid)
+        ? inspection.structureResult
+        : safeReason(media?.failureReason);
+      this.validations.push({ valid, reason });
+      if (valid) this.winningProvider = input.provider;
       else this.lastFailureReason = reason;
-      this.emit("spotify_music_video_mp4_validation", "mp4_validation", inspection.valid ? "success" : "failure", diagnosticElapsedMs(input.startedAt), reason, {
+      this.emit("spotify_music_video_mp4_validation", "mp4_validation", valid ? "success" : "failure", diagnosticElapsedMs(input.startedAt), reason, {
         provider: input.provider,
         attempt: input.attempt,
-        valid: inspection.valid,
+        valid,
         structureValid: inspection.structureValid,
         structureResult: inspection.structureResult,
         majorBrand: inspection.majorBrand,
@@ -1319,6 +1346,16 @@ export class SpotifyMusicVideoDiagnostics {
         hasMoof: inspection.hasMoof,
         truncated: inspection.truncated,
         fileSizeBytes: safeByteCount(input.fileSizeBytes),
+        mediaVerified: media ? media.valid : null,
+        youtubeDurationSec: safeDurationSeconds(media?.youtubeDurationSec),
+        expectedDurationSec: safeDurationSeconds(media?.expectedDurationSec),
+        actualDurationSec: safeDurationSeconds(media?.actualDurationSec),
+        packetStreamVerified: media ? media.packetStreamVerified : null,
+        videoDurationSec: safeDurationSeconds(media?.videoDurationSec),
+        audioDurationSec: safeDurationSeconds(media?.audioDurationSec),
+        videoCodec: safeErrorName(media?.videoCodec),
+        audioCodec: safeErrorName(media?.audioCodec),
+        probeSource: media?.probeSource ?? null,
       });
     });
   }
@@ -1429,7 +1466,10 @@ export class SpotifyMusicVideoDiagnostics {
           this.cacheState.lookup = "invalid";
         } else if (expired || invalid) {
           status = "invalid";
-          reason = expired ? "expired_cache_entry" : "invalid_cache_payload";
+          const invalidLayer = trace.layers.find((layer) => layer.status === "invalid");
+          reason = expired
+            ? "expired_cache_entry"
+            : safeReason(invalidLayer?.failureReason, "invalid_cache_payload");
           this.cacheState.lookup = "invalid";
           this.cacheState.read = degraded ? "degraded" : "success";
         } else {
@@ -1469,6 +1509,26 @@ export class SpotifyMusicVideoDiagnostics {
   deriveDownloadFailure(): { stage: "provider_resolution" | "video_download" | "mp4_validation"; reason: string } {
     if (this.providerCandidateCount === 0) {
       const values = [...this.providers.values()];
+      const direct = values.length === 1 && values[0].provider === "youtube-direct" ? values[0] : null;
+      const playerMetadataFailure = direct?.failureReason && (
+        direct.failureReason === "youtube_id_mismatch" ||
+        direct.failureReason === "player_duration_mismatch" ||
+        direct.failureReason === "missing_id_or_title" ||
+        direct.failureReason === "missing_candidate_identity" ||
+        direct.failureReason === "identity_mismatch" ||
+        direct.failureReason === "expected_title_mismatch" ||
+        direct.failureReason === "audio_only_upload" ||
+        direct.failureReason === "live_upload" ||
+        direct.failureReason.startsWith("variant_") ||
+        direct.failureReason === "missing_duration" ||
+        direct.failureReason === "duration_too_short" ||
+        direct.failureReason === "duration_too_long"
+      );
+      if (direct?.failureReason && (direct.status === "failure" || playerMetadataFailure)) {
+        // A single direct source has no provider race to aggregate; preserve the
+        // exact playability or player-metadata rejection.
+        return { stage: "provider_resolution", reason: direct.failureReason };
+      }
       if (values.length > 0 && values.every((p) => p.status === "empty")) {
         return { stage: "provider_resolution", reason: "all_providers_empty" };
       }
@@ -1484,21 +1544,36 @@ export class SpotifyMusicVideoDiagnostics {
       if (values.length > 0 && values.every((p) => p.failureReason === "network_error")) {
         return { stage: "provider_resolution", reason: "all_providers_network_error" };
       }
-      const direct = values.length === 1 && values[0].provider === "youtube-direct" ? values[0] : null;
-      if (direct?.status === "failure" && direct.failureReason) {
-        // There is no provider race to aggregate anymore; retain the exact safe
-        // YouTube failure (bot check, PO token, solver, region, etc.) in summary.
-        return { stage: "provider_resolution", reason: direct.failureReason };
-      }
       return { stage: "provider_resolution", reason: "no_download_candidates" };
     }
     const transportSuccesses = this.downloads.filter((download) => download.ok).length;
     if (transportSuccesses > 0 && this.validations.length === transportSuccesses && this.validations.every((v) => !v.valid)) {
+      const mediaReason = this.validations[0]?.reason;
+      const exactMediaFailure = mediaReason && [
+        "duration_too_short",
+        "duration_too_long",
+        "media_probe_failed",
+        "media_probe_timeout",
+        "unverified_media_packet_stream",
+        "unsupported_video_codec",
+        "missing_audio_stream",
+        "unsupported_audio_codec",
+        "missing_media_duration",
+        "estimated_media_duration",
+        "incomplete_video_duration",
+        "video_duration_mismatch",
+        "incomplete_video_stream",
+        "video_stream_duration_mismatch",
+        "incomplete_audio_stream",
+        "audio_stream_duration_mismatch",
+      ].includes(mediaReason);
       return {
         stage: "mp4_validation",
-        reason: this.downloads.every((download) => download.ok)
-          ? "all_candidates_invalid_mp4"
-          : "all_candidates_failed_download_or_mp4_validation",
+        reason: exactMediaFailure
+          ? mediaReason
+          : this.downloads.every((download) => download.ok)
+            ? "all_candidates_invalid_mp4"
+            : "all_candidates_failed_download_or_mp4_validation",
       };
     }
     const failedDownloads = this.downloads.filter((download) => !download.ok);
@@ -1507,6 +1582,7 @@ export class SpotifyMusicVideoDiagnostics {
       if (only === "http_error") return { stage: "video_download", reason: "all_downloads_http_error" };
       if (only === "timeout") return { stage: "video_download", reason: "all_downloads_timeout" };
       if (only === "network_error") return { stage: "video_download", reason: "all_downloads_network_error" };
+      if (only === "incomplete_download") return { stage: "video_download", reason: "incomplete_download" };
     }
     return { stage: "video_download", reason: "all_download_candidates_failed" };
   }
