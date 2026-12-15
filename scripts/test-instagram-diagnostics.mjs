@@ -960,6 +960,252 @@ try {
     assert.equal(invalid.events.length, 0);
   });
 
+  // 13. ig-embed facebook_preview embedInspection for missing_video_url variants
+  await test("ig-embed (facebook_preview): تشخیص دقیق انواع missing_video_url و مرحلهٔ شکست بدون درخواست اضافه", async () => {
+    const makeEmbedHtml = (gqlData, headExtra = "") =>
+      `<html><head>${headExtra}</head><body><script>{"contextJSON":${JSON.stringify(
+        JSON.stringify({ gql_data: gqlData })
+      )}}</script></body></html>`;
+
+    const variants = [
+      {
+        label: "undefined",
+        node: { is_video: true, display_url: "https://scontent.xx/c.jpg" },
+        hasVideoUrl: false,
+        videoUrlType: "undefined",
+        isSafeHttpUrlResult: false,
+        failedStage: "video_url_missing",
+      },
+      {
+        label: "null",
+        node: { is_video: true, video_url: null },
+        hasVideoUrl: false,
+        videoUrlType: "null",
+        isSafeHttpUrlResult: false,
+        failedStage: "video_url_missing",
+      },
+      {
+        label: "empty_string",
+        node: { is_video: true, video_url: "   " },
+        hasVideoUrl: false,
+        videoUrlType: "empty_string",
+        isSafeHttpUrlResult: false,
+        failedStage: "video_url_empty_string",
+      },
+      {
+        label: "number",
+        node: { is_video: true, video_url: 42 },
+        hasVideoUrl: false,
+        videoUrlType: "number",
+        isSafeHttpUrlResult: false,
+        failedStage: "video_url_not_string",
+      },
+      {
+        label: "object",
+        node: { is_video: true, video_url: { url: "https://scontent.xx/v.mp4?token=SECRET_OBJ" } },
+        hasVideoUrl: false,
+        videoUrlType: "object",
+        isSafeHttpUrlResult: false,
+        failedStage: "video_url_not_string",
+      },
+      {
+        label: "protocol_relative",
+        node: { is_video: true, video_url: "//scontent.xx/v/reel.mp4?token=SECRET_PROTO" },
+        hasVideoUrl: true,
+        videoUrlType: "string",
+        isSafeHttpUrlResult: false,
+        failedStage: "video_url_rejected_by_isSafeHttpUrl",
+      },
+      {
+        label: "private_ip",
+        node: { is_video: true, video_url: "http://127.0.0.1/reel.mp4?token=SECRET_PRIV" },
+        hasVideoUrl: true,
+        videoUrlType: "string",
+        isSafeHttpUrlResult: false,
+        failedStage: "video_url_rejected_by_isSafeHttpUrl",
+      },
+    ];
+
+    for (const v of variants) {
+      let fetchCount = 0;
+      m.setDownloaderFetchForTests(async (_url, init) => {
+        fetchCount++;
+        const ua = String(init?.headers?.["User-Agent"] ?? "");
+        if (ua.startsWith("facebookexternalhit")) {
+          return new Response(makeEmbedHtml({ shortcode_media: v.node }), {
+            status: 200,
+            headers: { "content-type": "text/html" },
+          });
+        }
+        return new Response('<html><a href="/accounts/login/">login</a></html>', {
+          status: 200,
+          headers: { "content-type": "text/html" },
+        });
+      });
+
+      const { value, events } = await captureLogs(() => m.fetchInstagramEmbed("EmbVar1234"));
+      assert.equal(value, null, `${v.label}: خروجی باید null بماند`);
+      assert.equal(fetchCount, 2, `${v.label}: نباید درخواست شبکهٔ اضافه ارسال شود`);
+
+      const ev = byEvent(events, "instagram_provider_result")[0];
+      assert.equal(ev.attempts[0].attempt, "browser");
+      assert.equal(ev.attempts[0].embedInspection, undefined, "browser نباید embedInspection داشته باشد");
+
+      const fb = ev.attempts[1];
+      assert.equal(fb.attempt, "facebook_preview");
+      assert.equal(fb.failureReason, "missing_video_url");
+      const insp = fb.embedInspection;
+      assert.ok(insp, `${v.label}: embedInspection باید ثبت شود`);
+      assert.equal(insp.hasShortcodeMedia, true);
+      assert.equal(insp.mediaNodeKey, "shortcode_media");
+      assert.equal(insp.isVideo, true);
+      assert.equal(insp.hasVideoUrl, v.hasVideoUrl, v.label);
+      assert.equal(insp.videoUrlType, v.videoUrlType, v.label);
+      assert.equal(insp.isSafeHttpUrlResult, v.isSafeHttpUrlResult, v.label);
+      assert.equal(insp.failedStage, v.failedStage, v.label);
+      assert.equal(insp.hasVideoVersions, false);
+      assert.equal(insp.hasDashInfo, false);
+      assert.equal(insp.hasDashManifest, false);
+      assert.equal(insp.hasOgVideo, false);
+      assert.equal(insp.hasTwitterPlayerStream, false);
+      assert.ok(!events[0].raw.includes("SECRET_"), `${v.label}: نشت دادهٔ حساس`);
+      assert.ok(!events[0].raw.includes("127.0.0.1"), `${v.label}: نشت IP`);
+      assert.ok(!events[0].raw.includes("scontent.xx"), `${v.label}: نشت URL`);
+    }
+  });
+
+  // 14. ig-embed facebook_preview alternative fields, meta tags, mp4 refs, and other stages
+  await test("ig-embed (facebook_preview): بررسی video_versions، dash_info، og:video، twitter:player:stream و .mp4 بدون نشت اطلاعات", async () => {
+    const richHtml = `<html><head>
+      <meta content='https://cdn.example.com/v/og_video.mp4?sig=SECRET_OG' property='og:video:secure_url' />
+      <meta name="twitter:player:stream" content="https://cdn.example.com/v/tw_stream.mp4?cookie=SECRET_TW">
+    </head><body><script>{"contextJSON":${JSON.stringify(
+      JSON.stringify({
+        gql_data: {
+          xdt_shortcode_media: {
+            is_video: true,
+            video_url: null,
+            video_versions: [{ url: "https://scontent.example.com/v/alt.mp4?token=SECRET_ALT" }],
+            dash_info: {
+              is_dash_eligible: true,
+              video_dash_manifest: "<MPD>https://scontent.example.com/dash?token=SECRET_DASH</MPD>",
+            },
+          },
+        },
+      })
+    )}}</script></body></html>`;
+
+    m.setDownloaderFetchForTests(async (_url, init) => {
+      const ua = String(init?.headers?.["User-Agent"] ?? "");
+      if (ua.startsWith("facebookexternalhit")) {
+        return new Response(richHtml, { status: 200, headers: { "content-type": "text/html" } });
+      }
+      return new Response("<html>login</html>", { status: 200 });
+    });
+
+    const rich = await captureLogs(() => m.fetchInstagramEmbed("EmbRich123"));
+    assert.equal(rich.value, null);
+    const insp = byEvent(rich.events, "instagram_provider_result")[0].attempts[1].embedInspection;
+    assert.deepEqual(insp, {
+      hasShortcodeMedia: true,
+      mediaNodeKey: "xdt_shortcode_media",
+      isVideo: true,
+      hasVideoUrl: false,
+      videoUrlType: "null",
+      hasVideoVersions: true,
+      hasDashInfo: true,
+      hasDashManifest: true,
+      hasOgVideo: true,
+      hasTwitterPlayerStream: true,
+      hasMp4ReferenceInHtml: true,
+      isSafeHttpUrlResult: false,
+      failedStage: "video_url_missing",
+    });
+    const raw = rich.events[0].raw;
+    for (const secret of ["SECRET_", "https://", "cdn.example.com", "scontent.example.com", "<MPD>"]) {
+      assert.ok(!raw.includes(secret), `نباید در لاگ وجود داشته باشد: ${secret}`);
+    }
+
+    // جلوگیری از مثبت کاذب برای meta خالی، twitter:player (بدون :stream)، video/mp4 و accept=".mp4"
+    const falsePosHtml = `<html><head>
+      <meta property="og:video" content="">
+      <meta name="twitter:player" content="https://example.com/iframe">
+      <meta property="og:video:type" content="video/mp4">
+    </head><body><input type="file" accept=".mp4" /><script>{"contextJSON":${JSON.stringify(
+      JSON.stringify({
+        gql_data: {
+          shortcode_media: {
+            is_video: true,
+            video_versions: [],
+            dash_info: { is_dash_eligible: false, video_dash_manifest: null },
+          },
+        },
+      })
+    )}}</script></body></html>`;
+
+    const fp = m.inspectInstagramEmbedResponse(
+      falsePosHtml,
+      {
+        shortcode_media: {
+          is_video: true,
+          video_versions: [],
+          dash_info: { is_dash_eligible: false, video_dash_manifest: null },
+        },
+      },
+      "missing_video_url"
+    );
+    assert.equal(fp.hasVideoVersions, false);
+    assert.equal(fp.hasDashInfo, true);
+    assert.equal(fp.hasDashManifest, false);
+    assert.equal(fp.hasOgVideo, false);
+    assert.equal(fp.hasTwitterPlayerStream, false);
+    assert.equal(fp.hasMp4ReferenceInHtml, false);
+
+    // شکست در extract_gql_data (gqlData = null) ولی وجود og:video در HTML
+    const noGql = m.inspectInstagramEmbedResponse(
+      '<html><meta property="og:video" content="https://cdn.xx/v.mp4"></html>',
+      null,
+      "missing_context_json"
+    );
+    assert.equal(noGql.hasShortcodeMedia, false);
+    assert.equal(noGql.mediaNodeKey, "none");
+    assert.equal(noGql.hasOgVideo, true);
+    assert.equal(noGql.hasMp4ReferenceInHtml, true);
+    assert.equal(noGql.failedStage, "extract_gql_data");
+
+    // مراحل sidecar، photo و موفقیت
+    assert.equal(
+      m.inspectInstagramEmbedResponse("<html></html>", { shortcode_media: { is_video: false } }, "no_valid_media_items")
+        .failedStage,
+      "map_sidecar_items"
+    );
+    assert.equal(
+      m.inspectInstagramEmbedResponse("<html></html>", { shortcode_media: { is_video: false } }, "missing_display_url")
+        .failedStage,
+      "map_photo_url"
+    );
+
+    const okRun = await captureLogs(async () => {
+      m.setDownloaderFetchForTests(async (_url, init) => {
+        const ua = String(init?.headers?.["User-Agent"] ?? "");
+        if (ua.startsWith("facebookexternalhit")) {
+          return new Response(IG_EMBED_HTML, { status: 200, headers: { "content-type": "text/html" } });
+        }
+        return new Response("<html>login</html>", { status: 200 });
+      });
+      return await m.fetchInstagramEmbed("EmbOk12345");
+    });
+    assert.ok(okRun.value);
+    const okInsp = byEvent(okRun.events, "instagram_provider_result")[0].attempts[1].embedInspection;
+    assert.equal(okInsp.hasShortcodeMedia, true);
+    assert.equal(okInsp.hasVideoUrl, true);
+    assert.equal(okInsp.videoUrlType, "string");
+    assert.equal(okInsp.isSafeHttpUrlResult, true);
+    assert.equal(okInsp.hasMp4ReferenceInHtml, true);
+    assert.equal(okInsp.failedStage, null);
+    assert.ok(!okRun.events[0].raw.includes("SECRET_SUCCESS_SIG"));
+  });
+
   console.log(
     failures === 0
       ? `\n✅ همهٔ ${passed} تست Diagnostic Logging اینستاگرام موفق`

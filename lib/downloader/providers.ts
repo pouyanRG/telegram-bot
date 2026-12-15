@@ -4,6 +4,7 @@ import {
   InstagramDiagnosticsSession,
   classifyInstagramFetchError,
   detectInstagramLoginWallHint,
+  inspectInstagramEmbedResponse,
   runStandaloneInstagramProvider,
   safeContentType,
   safeHttpStatus,
@@ -612,6 +613,7 @@ async function fetchInstagramEmbedWithDiagnostics(
     const extracted = extractInstagramGqlDataDetailed(html);
     const gqlData = extracted.data;
     if (!gqlData) {
+      const reason = extracted.reason ?? "missing_context_json";
       recorder.recordAttempt({
         attempt: label,
         ok: false,
@@ -624,11 +626,14 @@ async function fetchInstagramEmbedWithDiagnostics(
         timedOut: false,
         aborted: false,
         abortSource: null,
-        failureReason: extracted.reason ?? "missing_context_json",
+        failureReason: reason,
         errorName: null,
         errorCode: null,
         ...(extracted.reason === "missing_context_json"
           ? { loginWallHint: detectInstagramLoginWallHint(html) }
+          : {}),
+        ...(label === "facebook_preview"
+          ? { embedInspection: inspectInstagramEmbedResponse(html, null, reason) }
           : {}),
       });
       continue;
@@ -651,10 +656,14 @@ async function fetchInstagramEmbedWithDiagnostics(
         failureReason: null,
         errorName: null,
         errorCode: null,
+        ...(label === "facebook_preview"
+          ? { embedInspection: inspectInstagramEmbedResponse(html, gqlData, null) }
+          : {}),
       });
       return built;
     }
 
+    const missingReason = diagnoseMissingInstagramMedia(gqlData);
     recorder.recordAttempt({
       attempt: label,
       ok: false,
@@ -667,9 +676,12 @@ async function fetchInstagramEmbedWithDiagnostics(
       timedOut: false,
       aborted: false,
       abortSource: null,
-      failureReason: diagnoseMissingInstagramMedia(gqlData),
+      failureReason: missingReason,
       errorName: null,
       errorCode: null,
+      ...(label === "facebook_preview"
+        ? { embedInspection: inspectInstagramEmbedResponse(html, gqlData, missingReason) }
+        : {}),
     });
   }
 
