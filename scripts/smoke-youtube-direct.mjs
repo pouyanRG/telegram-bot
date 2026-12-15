@@ -22,7 +22,12 @@ let phase = "setup";
 let failureDetails = null;
 
 function report(result) {
-  console.log(JSON.stringify(result));
+  const json = JSON.stringify(result);
+  console.log(json);
+  if (process.env.GITHUB_ACTIONS === "true") {
+    const annotation = json.replaceAll("%", "%25").replaceAll("\r", "%0D").replaceAll("\n", "%0A");
+    console.log(`::notice title=YouTube direct smoke::${annotation}`);
+  }
   if (process.env.GITHUB_STEP_SUMMARY) {
     appendFileSync(process.env.GITHUB_STEP_SUMMARY, `### YouTube direct smoke\n\n\`\`\`json\n${JSON.stringify(result, null, 2)}\n\`\`\`\n`);
   }
