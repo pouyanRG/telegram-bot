@@ -5,6 +5,7 @@ on:
     paths:
       - ".github/workflows/youtube-direct-smoke.yml"
       - "scripts/smoke-youtube-direct.mjs"
+      - "scripts/smoke-youtube-fallback.mjs"
       - "lib/music/youtubeDirectVideo.ts"
       - "lib/music/spotifyMusicVideo.ts"
       - "lib/music/musicVideoMedia.ts"
@@ -23,6 +24,26 @@ on:
         type: string
       spotify_duration_sec:
         description: "Optional Spotify duration in seconds for the suitability gate"
+        required: false
+        default: ""
+        type: string
+      external_provider:
+        description: "Set to all to run the opt-in verified external-provider smoke"
+        required: false
+        default: ""
+        type: string
+      youtube_duration_sec:
+        description: "Search-selected YouTube duration for the external-provider smoke"
+        required: false
+        default: ""
+        type: string
+      expected_title:
+        description: "Expected Spotify title for oEmbed identity validation"
+        required: false
+        default: ""
+        type: string
+      expected_artist:
+        description: "Expected Spotify artist for oEmbed identity validation"
         required: false
         default: ""
         type: string
@@ -48,17 +69,30 @@ jobs:
         run: npm ci
       - name: Build and trace webhook runtime
         run: npm run build
+      - name: Verify BOT_CHECK fallback providers (manual opt-in)
+        if: ${{ inputs.external_provider != '' }}
+        run: node scripts/smoke-youtube-fallback.mjs
+        env:
+          YOUTUBE_SMOKE_EXTERNAL_PROVIDER: ${{ inputs.external_provider }}
+          YOUTUBE_SMOKE_VIDEO_ID: ${{ inputs.video_id }}
+          YOUTUBE_SMOKE_YOUTUBE_DURATION_SEC: ${{ inputs.youtube_duration_sec }}
+          YOUTUBE_SMOKE_SPOTIFY_DURATION_SEC: ${{ inputs.spotify_duration_sec }}
+          YOUTUBE_SMOKE_EXPECTED_TITLE: ${{ inputs.expected_title }}
+          YOUTUBE_SMOKE_EXPECTED_ARTIST: ${{ inputs.expected_artist }}
       - name: Download and validate with production client order
+        if: ${{ !inputs.external_provider }}
         run: node scripts/smoke-youtube-direct.mjs
         env:
           YOUTUBE_SMOKE_VIDEO_ID: ${{ inputs.video_id || 'dQw4w9WgXcQ' }}
           YOUTUBE_SMOKE_SPOTIFY_DURATION_SEC: ${{ inputs.spotify_duration_sec || '' }}
       - name: Exercise local player-signature worker
+        if: ${{ !inputs.external_provider }}
         run: node scripts/smoke-youtube-direct.mjs
         env:
           YOUTUBE_SMOKE_VIDEO_ID: dQw4w9WgXcQ
           YOUTUBE_SMOKE_CLIENT: web_embedded
       - name: Exercise PO-token child, SABR, and install-script-free FFmpeg fallback
+        if: ${{ !inputs.external_provider }}
         run: |
           static_bin="node_modules/ffmpeg-static/ffmpeg"
           if [ -f "$static_bin" ]; then
