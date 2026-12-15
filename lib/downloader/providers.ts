@@ -1,5 +1,19 @@
 import { isSafeHttpUrl } from "@/lib/music/types";
 import {
+  INSTAGRAM_PROVIDERS,
+  InstagramDiagnosticsSession,
+  classifyInstagramFetchError,
+  detectInstagramLoginWallHint,
+  runStandaloneInstagramProvider,
+  safeContentType,
+  safeHttpStatus,
+  type InstagramFailureReason,
+  type InstagramLocationKind,
+  type InstagramProviderRecorder,
+  type InstagramRaceEndReason,
+  type InstagramShortUrlFailureReason,
+} from "./instagramDiagnostics";
+import {
   downloaderCacheKey,
   parseDownloaderLink,
   type ParsedDownloaderLink,
@@ -399,21 +413,33 @@ function mapIgNode(node: IgMediaNode): DownloaderMediaItem | null {
  * چون regex نمی‌تواند عمق escape را بشمارد، رشته با یک اسکنر دستی خوانده
  * و سپس تا عمق لازم unescape می‌شود.
  */
-export function extractInstagramGqlData(html: string): AnyJson | null {
+function extractInstagramGqlDataDetailed(html: string): {
+  data: AnyJson | null;
+  reason: InstagramFailureReason | null;
+  parseFailure: boolean;
+} {
   const marker = html.match(/"(contextJSON|gql_data)"\s*:\s*/);
-  if (!marker || marker.index === undefined) return null;
+  if (!marker || marker.index === undefined) {
+    return { data: null, reason: "missing_context_json", parseFailure: true };
+  }
 
   let current: unknown = readJsonValue(html, marker.index + marker[0].length);
-  if (current === null) return null;
+  if (current === null) {
+    return { data: null, reason: "unterminated_json", parseFailure: true };
+  }
 
   for (let depth = 0; depth < 4; depth++) {
     if (current && typeof current === "object") {
       const obj = current as AnyJson;
       const candidate = (obj.gql_data ?? obj) as AnyJson;
-      if (candidate?.shortcode_media || candidate?.xdt_shortcode_media) return candidate;
-      return null;
+      if (candidate?.shortcode_media || candidate?.xdt_shortcode_media) {
+        return { data: candidate, reason: null, parseFailure: false };
+      }
+      return { data: null, reason: "missing_media_node", parseFailure: false };
     }
-    if (typeof current !== "string") return null;
+    if (typeof current !== "string") {
+      return { data: null, reason: "unexpected_json_type", parseFailure: true };
+    }
 
     // یک لایه unescape؛ اگر نشد، شاید از قبل JSON خالص بوده
     let next: unknown;
@@ -423,12 +449,23 @@ export function extractInstagramGqlData(html: string): AnyJson | null {
       try {
         next = JSON.parse(current);
       } catch {
-        return null;
+        return { data: null, reason: "json_parse_error", parseFailure: true };
       }
     }
     current = next;
   }
-  return null;
+  if (typeof current === "string") {
+    try {
+      JSON.parse(current);
+    } catch {
+      return { data: null, reason: "json_parse_error", parseFailure: true };
+    }
+  }
+  return { data: null, reason: "json_unescape_depth_exceeded", parseFailure: true };
+}
+
+export function extractInstagramGqlData(html: string): AnyJson | null {
+  return extractInstagramGqlDataDetailed(html).data;
 }
 
 /**
@@ -476,16 +513,24 @@ function readJsonValue(source: string, start: number): string | null {
   return null;
 }
 
-export async function fetchInstagramEmbed(
+async function fetchInstagramEmbedWithDiagnostics(
   shortcode: string,
-  signal?: AbortSignal
+  signal: AbortSignal | undefined,
+  recorder: InstagramProviderRecorder
 ): Promise<ResolvedDownloaderMedia | null> {
   const url = `https://www.instagram.com/p/${shortcode}/embed/captioned/`;
   // هر UA رفتار متفاوتی می‌گیرد؛ هر دو امتحان می‌شوند تا یکی contextJSON بدهد.
-  const userAgents = [BROWSER_UA, FACEBOOK_PREVIEW_UA];
+  const userAgents = [
+    { label: "browser" as const, ua: BROWSER_UA },
+    { label: "facebook_preview" as const, ua: FACEBOOK_PREVIEW_UA },
+  ];
 
-  for (const ua of userAgents) {
+  for (const { label, ua } of userAgents) {
+    const attemptStart = recorder.startAttempt(label);
+    const ownTimeoutSignal = signal ? undefined : AbortSignal.timeout(7000);
     let html = "";
+    let httpStatus: number | null = null;
+    let contentType: string | null = null;
     try {
       const res = await doFetch(url, {
         headers: {
@@ -493,22 +538,151 @@ export async function fetchInstagramEmbed(
           Accept: "text/html",
           "Accept-Language": "en-US,en;q=0.9",
         },
-        signal: signal ?? AbortSignal.timeout(7000),
+        signal: signal ?? ownTimeoutSignal,
       });
-      if (!res.ok) continue;
+      httpStatus = safeHttpStatus(res.status);
+      contentType = safeContentType(res);
+      if (!res.ok) {
+        recorder.recordAttempt({
+          attempt: label,
+          ok: false,
+          durationMs: Date.now() - attemptStart,
+          httpStatus,
+          contentType,
+          responseBytes: null,
+          emptyResponse: false,
+          parseFailure: false,
+          timedOut: false,
+          aborted: false,
+          abortSource: null,
+          failureReason: "http_error",
+          errorName: null,
+          errorCode: null,
+        });
+        continue;
+      }
       html = await res.text();
-    } catch {
+    } catch (err) {
+      const classified = classifyInstagramFetchError(
+        err,
+        ownTimeoutSignal,
+        signal,
+        recorder.isDeadlineExceeded
+      );
+      recorder.recordAttempt({
+        attempt: label,
+        ok: false,
+        durationMs: Date.now() - attemptStart,
+        httpStatus,
+        contentType,
+        responseBytes: null,
+        emptyResponse: false,
+        parseFailure: false,
+        timedOut: classified.timedOut,
+        aborted: classified.aborted,
+        abortSource: classified.abortSource,
+        failureReason: classified.failureReason,
+        errorName: classified.errorName,
+        errorCode: classified.errorCode,
+      });
       continue;
     }
 
-    const gqlData = extractInstagramGqlData(html);
-    if (!gqlData) continue;
+    const responseBytes = Buffer.byteLength(html, "utf8");
+    if (html.trim().length === 0) {
+      recorder.recordAttempt({
+        attempt: label,
+        ok: false,
+        durationMs: Date.now() - attemptStart,
+        httpStatus,
+        contentType,
+        responseBytes,
+        emptyResponse: true,
+        parseFailure: false,
+        timedOut: false,
+        aborted: false,
+        abortSource: null,
+        failureReason: "empty_response",
+        errorName: null,
+        errorCode: null,
+      });
+      continue;
+    }
+
+    const extracted = extractInstagramGqlDataDetailed(html);
+    const gqlData = extracted.data;
+    if (!gqlData) {
+      recorder.recordAttempt({
+        attempt: label,
+        ok: false,
+        durationMs: Date.now() - attemptStart,
+        httpStatus,
+        contentType,
+        responseBytes,
+        emptyResponse: false,
+        parseFailure: extracted.parseFailure,
+        timedOut: false,
+        aborted: false,
+        abortSource: null,
+        failureReason: extracted.reason ?? "missing_context_json",
+        errorName: null,
+        errorCode: null,
+        ...(extracted.reason === "missing_context_json"
+          ? { loginWallHint: detectInstagramLoginWallHint(html) }
+          : {}),
+      });
+      continue;
+    }
 
     const built = buildInstagramResult(shortcode, gqlData, "ig-embed", 75);
-    if (built) return built;
+    if (built) {
+      recorder.recordAttempt({
+        attempt: label,
+        ok: true,
+        durationMs: Date.now() - attemptStart,
+        httpStatus,
+        contentType,
+        responseBytes,
+        emptyResponse: false,
+        parseFailure: false,
+        timedOut: false,
+        aborted: false,
+        abortSource: null,
+        failureReason: null,
+        errorName: null,
+        errorCode: null,
+      });
+      return built;
+    }
+
+    recorder.recordAttempt({
+      attempt: label,
+      ok: false,
+      durationMs: Date.now() - attemptStart,
+      httpStatus,
+      contentType,
+      responseBytes,
+      emptyResponse: false,
+      parseFailure: false,
+      timedOut: false,
+      aborted: false,
+      abortSource: null,
+      failureReason: diagnoseMissingInstagramMedia(gqlData),
+      errorName: null,
+      errorCode: null,
+    });
   }
 
   return null;
+}
+
+export async function fetchInstagramEmbed(
+  shortcode: string,
+  signal?: AbortSignal
+): Promise<ResolvedDownloaderMedia | null> {
+  return runStandaloneInstagramProvider("ig-embed", shortcode, (recorder) =>
+    fetchInstagramEmbedWithDiagnostics(shortcode, signal, recorder)
+  );
 }
 
 type AnyJson = Record<string, any>;
@@ -549,6 +723,59 @@ function buildInstagramResult(
   });
 }
 
+function diagnoseMissingInstagramMedia(gqlData: AnyJson | null): InstagramFailureReason {
+  const media: IgMediaNode | undefined =
+    gqlData?.shortcode_media ?? gqlData?.xdt_shortcode_media;
+  if (!media) return "missing_media_node";
+
+  const sidecar = media.edge_sidecar_to_children?.edges;
+  if (Array.isArray(sidecar) && sidecar.length > 0) {
+    return "no_valid_media_items";
+  }
+  return media.is_video ? "missing_video_url" : "missing_display_url";
+}
+
+function diagnoseInstagramGraphqlPayload(json: unknown): {
+  reason: InstagramFailureReason;
+  emptyResponse: boolean;
+  parseFailure: boolean;
+  graphqlErrorCount?: number;
+  graphqlErrorCode?: number | null;
+} {
+  if (json === null || json === undefined) {
+    return { reason: "empty_response", emptyResponse: true, parseFailure: false };
+  }
+  if (typeof json !== "object") {
+    return { reason: "unexpected_json_type", emptyResponse: false, parseFailure: true };
+  }
+  const obj = json as AnyJson;
+  if (obj.require_login === true) {
+    return { reason: "login_required", emptyResponse: false, parseFailure: false };
+  }
+  if (obj.message === "checkpoint_required" || Boolean(obj.checkpoint_url)) {
+    return { reason: "checkpoint_required", emptyResponse: false, parseFailure: false };
+  }
+  if (Array.isArray(obj.errors) && obj.errors.length > 0) {
+    const firstCode = obj.errors[0]?.code;
+    return {
+      reason: "graphql_error",
+      emptyResponse: false,
+      parseFailure: false,
+      graphqlErrorCount: obj.errors.length,
+      graphqlErrorCode:
+        typeof firstCode === "number" && Number.isFinite(firstCode) ? firstCode : null,
+    };
+  }
+  if (!obj.data || typeof obj.data !== "object") {
+    return { reason: "missing_data", emptyResponse: false, parseFailure: false };
+  }
+  return {
+    reason: diagnoseMissingInstagramMedia(obj.data as AnyJson),
+    emptyResponse: false,
+    parseFailure: false,
+  };
+}
+
 // ═══════════════════════════════════════════════════════════════════
 // اینستاگرام — منبع ۲: GraphQL وب (بدون کلید، بهترین کیفیت)
 // ═══════════════════════════════════════════════════════════════════
@@ -556,10 +783,12 @@ function buildInstagramResult(
 const IG_WEB_APP_ID = "936619743392459";
 const IG_DEFAULT_DOC_ID = "8845758582119845";
 
-export async function fetchInstagramGraphQL(
+async function fetchInstagramGraphQLWithDiagnostics(
   shortcode: string,
-  signal?: AbortSignal
+  signal: AbortSignal | undefined,
+  recorder: InstagramProviderRecorder
 ): Promise<ResolvedDownloaderMedia | null> {
+  const attemptStart = recorder.startAttempt("graphql");
   const docId = process.env.IG_GRAPHQL_DOC_ID?.trim() || IG_DEFAULT_DOC_ID;
   const body = new URLSearchParams({
     av: "0",
@@ -580,7 +809,11 @@ export async function fetchInstagramGraphQL(
     doc_id: docId,
   });
 
+  const ownTimeoutSignal = signal ? undefined : AbortSignal.timeout(7500);
   let json: AnyJson | null = null;
+  let httpStatus: number | null = null;
+  let contentType: string | null = null;
+  let responseBytes: number | null = null;
   try {
     const res = await doFetch("https://www.instagram.com/graphql/query", {
       method: "POST",
@@ -594,78 +827,433 @@ export async function fetchInstagramGraphQL(
         "User-Agent": BROWSER_UA,
       },
       body: body.toString(),
-      signal: signal ?? AbortSignal.timeout(7500),
+      signal: signal ?? ownTimeoutSignal,
     });
-    if (!res.ok) return null;
-    json = (await res.json().catch(() => null)) as AnyJson | null;
-  } catch {
+    httpStatus = safeHttpStatus(res.status);
+    contentType = safeContentType(res);
+    if (!res.ok) {
+      recorder.recordAttempt({
+        attempt: "graphql",
+        ok: false,
+        durationMs: Date.now() - attemptStart,
+        httpStatus,
+        contentType,
+        responseBytes: null,
+        emptyResponse: false,
+        parseFailure: false,
+        timedOut: false,
+        aborted: false,
+        abortSource: null,
+        failureReason: "http_error",
+        errorName: null,
+        errorCode: null,
+      });
+      return null;
+    }
+    const rawText = await res.text();
+    responseBytes = Buffer.byteLength(rawText, "utf8");
+    const trimmed = rawText.replace(/^\uFEFF/, "").trim();
+    if (!trimmed) {
+      recorder.recordAttempt({
+        attempt: "graphql",
+        ok: false,
+        durationMs: Date.now() - attemptStart,
+        httpStatus,
+        contentType,
+        responseBytes,
+        emptyResponse: true,
+        parseFailure: false,
+        timedOut: false,
+        aborted: false,
+        abortSource: null,
+        failureReason: "empty_response",
+        errorName: null,
+        errorCode: null,
+      });
+      return null;
+    }
+    try {
+      json = JSON.parse(trimmed) as AnyJson | null;
+    } catch {
+      recorder.recordAttempt({
+        attempt: "graphql",
+        ok: false,
+        durationMs: Date.now() - attemptStart,
+        httpStatus,
+        contentType,
+        responseBytes,
+        emptyResponse: false,
+        parseFailure: true,
+        timedOut: false,
+        aborted: false,
+        abortSource: null,
+        failureReason: "json_parse_error",
+        errorName: null,
+        errorCode: null,
+      });
+      return null;
+    }
+  } catch (err) {
+    const classified = classifyInstagramFetchError(
+      err,
+      ownTimeoutSignal,
+      signal,
+      recorder.isDeadlineExceeded
+    );
+    recorder.recordAttempt({
+      attempt: "graphql",
+      ok: false,
+      durationMs: Date.now() - attemptStart,
+      httpStatus,
+      contentType,
+      responseBytes,
+      emptyResponse: false,
+      parseFailure: false,
+      timedOut: classified.timedOut,
+      aborted: classified.aborted,
+      abortSource: classified.abortSource,
+      failureReason: classified.failureReason,
+      errorName: classified.errorName,
+      errorCode: classified.errorCode,
+    });
     return null;
   }
 
-  return buildInstagramResult(shortcode, json?.data ?? null, "ig-graphql", 95);
+  const built = buildInstagramResult(shortcode, json?.data ?? null, "ig-graphql", 95);
+  if (built) {
+    recorder.recordAttempt({
+      attempt: "graphql",
+      ok: true,
+      durationMs: Date.now() - attemptStart,
+      httpStatus,
+      contentType,
+      responseBytes,
+      emptyResponse: false,
+      parseFailure: false,
+      timedOut: false,
+      aborted: false,
+      abortSource: null,
+      failureReason: null,
+      errorName: null,
+      errorCode: null,
+    });
+    return built;
+  }
+
+  const diag = diagnoseInstagramGraphqlPayload(json);
+  recorder.recordAttempt({
+    attempt: "graphql",
+    ok: false,
+    durationMs: Date.now() - attemptStart,
+    httpStatus,
+    contentType,
+    responseBytes,
+    emptyResponse: diag.emptyResponse,
+    parseFailure: diag.parseFailure,
+    timedOut: false,
+    aborted: false,
+    abortSource: null,
+    failureReason: diag.reason,
+    errorName: null,
+    errorCode: null,
+    ...(diag.graphqlErrorCount !== undefined
+      ? {
+          graphqlErrorCount: diag.graphqlErrorCount,
+          graphqlErrorCode: diag.graphqlErrorCode ?? null,
+        }
+      : {}),
+  });
+  return null;
+}
+
+export async function fetchInstagramGraphQL(
+  shortcode: string,
+  signal?: AbortSignal
+): Promise<ResolvedDownloaderMedia | null> {
+  return runStandaloneInstagramProvider("ig-graphql", shortcode, (recorder) =>
+    fetchInstagramGraphQLWithDiagnostics(shortcode, signal, recorder)
+  );
 }
 
 // ═══════════════════════════════════════════════════════════════════
 // اینستاگرام — منبع ۳: آینهٔ عمومی (بدون کلید) برای عبور از ریت‌لیمیت IP
 // ═══════════════════════════════════════════════════════════════════
 
+async function fetchInstagramMirrorWithDiagnostics(
+  shortcode: string,
+  signal: AbortSignal | undefined,
+  recorder: InstagramProviderRecorder
+): Promise<ResolvedDownloaderMedia | null> {
+  // آینه‌ی ddinstagram/InstaFix: ریدایرکت به فایل رسانهٔ اینستاگرام
+  {
+    const attemptStart = recorder.startAttempt("head_probe");
+    const ownTimeoutSignal = signal ? undefined : AbortSignal.timeout(5500);
+    let httpStatus: number | null = null;
+    let contentType: string | null = null;
+    try {
+      const probe = await doFetch(`https://www.instagram.com/p/${shortcode}/`, {
+        method: "HEAD",
+        redirect: "manual",
+        headers: { "User-Agent": "TelegramBot (like TwitterBot)" },
+        signal: signal ?? ownTimeoutSignal,
+      });
+      httpStatus = safeHttpStatus(probe.status);
+      contentType = safeContentType(probe);
+      await probe.body?.cancel().catch(() => {});
+      const location = probe.headers.get("location");
+      const videoUrl = safeUrl(location);
+      if (videoUrl && /\.mp4/i.test(videoUrl)) {
+        const built = makeMedia(
+          "instagram",
+          shortcode,
+          [{ type: "video", url: videoUrl }],
+          {
+            provider: "ig-mirror",
+            rank: 60,
+          }
+        );
+        recorder.recordAttempt({
+          attempt: "head_probe",
+          ok: Boolean(built),
+          durationMs: Date.now() - attemptStart,
+          httpStatus,
+          contentType,
+          responseBytes: null,
+          emptyResponse: false,
+          parseFailure: false,
+          timedOut: false,
+          aborted: false,
+          abortSource: null,
+          failureReason: built ? null : "no_valid_media_items",
+          errorName: null,
+          errorCode: null,
+          locationKind: "mp4",
+        });
+        return built;
+      }
+
+      const locationKind: InstagramLocationKind = !location
+        ? "missing"
+        : !videoUrl
+          ? "unsafe"
+          : "non_mp4";
+      const failureReason: InstagramFailureReason =
+        locationKind === "unsafe"
+          ? "unsafe_redirect_url"
+          : locationKind === "non_mp4"
+            ? "non_mp4_redirect"
+            : httpStatus !== null && httpStatus >= 400
+              ? "http_error"
+              : "no_redirect_location";
+      recorder.recordAttempt({
+        attempt: "head_probe",
+        ok: false,
+        durationMs: Date.now() - attemptStart,
+        httpStatus,
+        contentType,
+        responseBytes: null,
+        emptyResponse: false,
+        parseFailure: false,
+        timedOut: false,
+        aborted: false,
+        abortSource: null,
+        failureReason,
+        errorName: null,
+        errorCode: null,
+        locationKind,
+      });
+    } catch (err) {
+      const classified = classifyInstagramFetchError(
+        err,
+        ownTimeoutSignal,
+        signal,
+        recorder.isDeadlineExceeded
+      );
+      recorder.recordAttempt({
+        attempt: "head_probe",
+        ok: false,
+        durationMs: Date.now() - attemptStart,
+        httpStatus,
+        contentType,
+        responseBytes: null,
+        emptyResponse: false,
+        parseFailure: false,
+        timedOut: classified.timedOut,
+        aborted: classified.aborted,
+        abortSource: classified.abortSource,
+        failureReason: classified.failureReason,
+        errorName: classified.errorName,
+        errorCode: classified.errorCode,
+      });
+      // ادامه با آینهٔ JSON
+    }
+  }
+
+  {
+    const attemptStart = recorder.startAttempt("ddinstagram_api");
+    const ownTimeoutSignal = signal ? undefined : AbortSignal.timeout(6000);
+    let httpStatus: number | null = null;
+    let contentType: string | null = null;
+    let responseBytes: number | null = null;
+    try {
+      const res = await doFetch(
+        `https://api.ddinstagram.com/v1/post/${shortcode}`,
+        {
+          headers: { Accept: "application/json", "User-Agent": BROWSER_UA },
+          signal: signal ?? ownTimeoutSignal,
+        }
+      );
+      httpStatus = safeHttpStatus(res.status);
+      contentType = safeContentType(res);
+      if (res.ok) {
+        const rawText = await res.text();
+        responseBytes = Buffer.byteLength(rawText, "utf8");
+        const trimmed = rawText.replace(/^\uFEFF/, "").trim();
+        if (!trimmed) {
+          recorder.recordAttempt({
+            attempt: "ddinstagram_api",
+            ok: false,
+            durationMs: Date.now() - attemptStart,
+            httpStatus,
+            contentType,
+            responseBytes,
+            emptyResponse: true,
+            parseFailure: false,
+            timedOut: false,
+            aborted: false,
+            abortSource: null,
+            failureReason: "empty_response",
+            errorName: null,
+            errorCode: null,
+          });
+          return null;
+        }
+        let json: AnyJson;
+        try {
+          json = JSON.parse(trimmed) as AnyJson;
+        } catch {
+          recorder.recordAttempt({
+            attempt: "ddinstagram_api",
+            ok: false,
+            durationMs: Date.now() - attemptStart,
+            httpStatus,
+            contentType,
+            responseBytes,
+            emptyResponse: false,
+            parseFailure: true,
+            timedOut: false,
+            aborted: false,
+            abortSource: null,
+            failureReason: "json_parse_error",
+            errorName: null,
+            errorCode: null,
+          });
+          return null;
+        }
+        const items: DownloaderMediaItem[] = [];
+        const push = (url: unknown, type: "video" | "photo") => {
+          const ok = safeUrl(url);
+          if (ok) items.push({ type, url: ok });
+        };
+        for (const v of json?.videos ?? []) push(v?.url ?? v, "video");
+        for (const p of json?.images ?? []) push(p?.url ?? p, "photo");
+        if (items.length) {
+          const built = makeMedia("instagram", shortcode, items, {
+            authorHandle: json?.username,
+            caption: json?.description,
+            coverUrl: safeUrl(json?.thumbnail),
+            provider: "ig-mirror",
+            rank: 70,
+          });
+          recorder.recordAttempt({
+            attempt: "ddinstagram_api",
+            ok: Boolean(built),
+            durationMs: Date.now() - attemptStart,
+            httpStatus,
+            contentType,
+            responseBytes,
+            emptyResponse: false,
+            parseFailure: false,
+            timedOut: false,
+            aborted: false,
+            abortSource: null,
+            failureReason: built ? null : "no_valid_media_items",
+            errorName: null,
+            errorCode: null,
+          });
+          return built;
+        }
+        recorder.recordAttempt({
+          attempt: "ddinstagram_api",
+          ok: false,
+          durationMs: Date.now() - attemptStart,
+          httpStatus,
+          contentType,
+          responseBytes,
+          emptyResponse: json === null,
+          parseFailure: false,
+          timedOut: false,
+          aborted: false,
+          abortSource: null,
+          failureReason: json === null ? "empty_response" : "no_valid_media_items",
+          errorName: null,
+          errorCode: null,
+        });
+      } else {
+        recorder.recordAttempt({
+          attempt: "ddinstagram_api",
+          ok: false,
+          durationMs: Date.now() - attemptStart,
+          httpStatus,
+          contentType,
+          responseBytes: null,
+          emptyResponse: false,
+          parseFailure: false,
+          timedOut: false,
+          aborted: false,
+          abortSource: null,
+          failureReason: "http_error",
+          errorName: null,
+          errorCode: null,
+        });
+      }
+    } catch (err) {
+      const classified = classifyInstagramFetchError(
+        err,
+        ownTimeoutSignal,
+        signal,
+        recorder.isDeadlineExceeded
+      );
+      recorder.recordAttempt({
+        attempt: "ddinstagram_api",
+        ok: false,
+        durationMs: Date.now() - attemptStart,
+        httpStatus,
+        contentType,
+        responseBytes,
+        emptyResponse: false,
+        parseFailure: false,
+        timedOut: classified.timedOut,
+        aborted: classified.aborted,
+        abortSource: classified.abortSource,
+        failureReason: classified.failureReason,
+        errorName: classified.errorName,
+        errorCode: classified.errorCode,
+      });
+      // بدون نتیجه
+    }
+  }
+
+  return null;
+}
+
 export async function fetchInstagramMirror(
   shortcode: string,
   signal?: AbortSignal
 ): Promise<ResolvedDownloaderMedia | null> {
-  // آینه‌ی ddinstagram/InstaFix: ریدایرکت به فایل رسانهٔ اینستاگرام
-  try {
-    const probe = await doFetch(`https://www.instagram.com/p/${shortcode}/`, {
-      method: "HEAD",
-      redirect: "manual",
-      headers: { "User-Agent": "TelegramBot (like TwitterBot)" },
-      signal: signal ?? AbortSignal.timeout(5500),
-    });
-    await probe.body?.cancel().catch(() => {});
-    const location = probe.headers.get("location");
-    const videoUrl = safeUrl(location);
-    if (videoUrl && /\.mp4/i.test(videoUrl)) {
-      return makeMedia("instagram", shortcode, [{ type: "video", url: videoUrl }], {
-        provider: "ig-mirror",
-        rank: 60,
-      });
-    }
-  } catch {
-    // ادامه با آینهٔ JSON
-  }
-
-  try {
-    const res = await doFetch(
-      `https://api.ddinstagram.com/v1/post/${shortcode}`,
-      {
-        headers: { Accept: "application/json", "User-Agent": BROWSER_UA },
-        signal: signal ?? AbortSignal.timeout(6000),
-      }
-    );
-    if (res.ok) {
-      const json = (await res.json()) as AnyJson;
-      const items: DownloaderMediaItem[] = [];
-      const push = (url: unknown, type: "video" | "photo") => {
-        const ok = safeUrl(url);
-        if (ok) items.push({ type, url: ok });
-      };
-      for (const v of json?.videos ?? []) push(v?.url ?? v, "video");
-      for (const p of json?.images ?? []) push(p?.url ?? p, "photo");
-      if (items.length) {
-        return makeMedia("instagram", shortcode, items, {
-          authorHandle: json?.username,
-          caption: json?.description,
-          coverUrl: safeUrl(json?.thumbnail),
-          provider: "ig-mirror",
-          rank: 70,
-        });
-      }
-    }
-  } catch {
-    // بدون نتیجه
-  }
-
-  return null;
+  return runStandaloneInstagramProvider("ig-mirror", shortcode, (recorder) =>
+    fetchInstagramMirrorWithDiagnostics(shortcode, signal, recorder)
+  );
 }
 
 // ═══════════════════════════════════════════════════════════════════
@@ -712,13 +1300,26 @@ function mergeFallbacks(
   };
 }
 
-export async function resolveMultiProviderMedia(
+export async function resolveMultiProviderMediaWithDiagnostics(
   link: ParsedDownloaderLink & { kind: DownloaderPlatform },
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  diagnosticsSession?: InstagramDiagnosticsSession | null
 ): Promise<ResolvedDownloaderMedia | null> {
   const platform = link.kind;
   const mediaId = platform === "instagram" ? link.shortcode : link.videoId;
   if (!mediaId) return null;
+
+  const igSession =
+    platform === "instagram"
+      ? (diagnosticsSession ??
+        new InstagramDiagnosticsSession({
+          mediaTypeHint: link.mediaTypeHint,
+          shortcode: link.shortcode,
+          managedByPipeline: false,
+        }))
+      : null;
+
+  igSession?.startRace(RACE_WINDOW_MS);
 
   const tasks: Promise<ResolvedDownloaderMedia | null>[] =
     platform === "tiktok"
@@ -727,9 +1328,21 @@ export async function resolveMultiProviderMedia(
           fetchTikTokDirectWeb(link.url, mediaId, signal),
         ]
       : [
-          fetchInstagramGraphQL(mediaId, signal),
-          fetchInstagramEmbed(mediaId, signal),
-          fetchInstagramMirror(mediaId, signal),
+          fetchInstagramGraphQLWithDiagnostics(
+            mediaId,
+            signal,
+            igSession!.provider("ig-graphql")
+          ),
+          fetchInstagramEmbedWithDiagnostics(
+            mediaId,
+            signal,
+            igSession!.provider("ig-embed")
+          ),
+          fetchInstagramMirrorWithDiagnostics(
+            mediaId,
+            signal,
+            igSession!.provider("ig-mirror")
+          ),
         ];
 
   // متادیتای تکمیلی تیک‌تاک هم موازی اجرا می‌شود (کپشن/کاور/نویسنده)
@@ -741,20 +1354,28 @@ export async function resolveMultiProviderMedia(
     let settled = 0;
     let done = false;
 
-    const finish = (winner: ResolvedDownloaderMedia | null) => {
+    const finish = (
+      winner: ResolvedDownloaderMedia | null,
+      raceEndReason: InstagramRaceEndReason
+    ) => {
       if (done) return;
       done = true;
       clearTimeout(windowTimer);
+      try {
+        igSession?.finalizeRace(winner?.provider ?? null, results.length, raceEndReason);
+      } catch {
+        // لاگ تشخیصی هرگز نباید مسیر اصلی دانلود را متوقف کند
+      }
       resolve(winner);
     };
 
     const windowTimer = setTimeout(() => {
       if (!results.length) {
-        finish(null);
+        finish(null, "race_window_timeout");
         return;
       }
       const sorted = [...results].sort((a, b) => mediaRank(b) - mediaRank(a));
-      finish(mergeFallbacks(sorted[0], sorted.slice(1)));
+      finish(mergeFallbacks(sorted[0], sorted.slice(1)), "race_window_timeout");
     }, RACE_WINDOW_MS);
 
     void metaTask.then((meta) => {
@@ -767,30 +1388,44 @@ export async function resolveMultiProviderMedia(
       }
     });
 
-    for (const task of tasks) {
+    for (let i = 0; i < tasks.length; i++) {
+      const task = tasks[i];
+      const igRecorder = igSession ? igSession.provider(INSTAGRAM_PROVIDERS[i]) : null;
       void task
         .then((result) => {
+          if (igRecorder) {
+            if (result) igRecorder.markSucceeded(result.items);
+            else igRecorder.markFailed(false);
+          }
           settled++;
           if (!result) {
-            if (settled === tasks.length && !done) finish(null);
+            if (settled === tasks.length && !done) finish(null, "all_settled_last_null");
             return;
           }
           results.push(result);
           if (mediaRank(result) >= EARLY_WIN_RANK) {
-            finish(result);
+            finish(result, "early_win");
           } else if (settled === tasks.length && !done) {
             const sorted = [...results].sort((a, b) => mediaRank(b) - mediaRank(a));
-            finish(mergeFallbacks(sorted[0], sorted.slice(1)));
+            finish(mergeFallbacks(sorted[0], sorted.slice(1)), "all_settled");
           }
         })
         .catch(() => {
+          igRecorder?.markFailed(true);
           settled++;
           if (settled === tasks.length && !done) {
-            finish(results.length ? results[0] : null);
+            finish(results.length ? results[0] : null, "all_settled_after_error");
           }
         });
     }
   });
+}
+
+export async function resolveMultiProviderMedia(
+  link: ParsedDownloaderLink & { kind: DownloaderPlatform },
+  signal?: AbortSignal
+): Promise<ResolvedDownloaderMedia | null> {
+  return resolveMultiProviderMediaWithDiagnostics(link, signal);
 }
 
 /**
@@ -798,44 +1433,127 @@ export async function resolveMultiProviderMedia(
  * در هر هاپ گارد SSRF اجرا می‌شود؛ چون fetch با redirect:"manual" انجام می‌شود،
  * هیچ درخواستی بدون بررسی به مقصد خصوصی/لوکال نمی‌رود.
  */
-export async function resolveShortDownloaderUrl(
+export async function resolveShortDownloaderUrlWithDiagnostics(
   initialUrl: string,
   signal?: AbortSignal,
-  maxHops = 6
+  maxHops = 6,
+  diagnosticsSession?: InstagramDiagnosticsSession | null
 ): Promise<ParsedDownloaderLink | null> {
+  const startedAt = diagnosticsSession ? Date.now() : 0;
+  let hops = 0;
+  let lastStatus: number | null = null;
   let currentUrl = initialUrl;
 
   for (let hop = 0; hop < maxHops; hop++) {
-    if (!isSafeHttpUrl(currentUrl)) return null;
+    if (!isSafeHttpUrl(currentUrl)) {
+      diagnosticsSession?.recordShortUrl({
+        ok: false,
+        durationMs: Date.now() - startedAt,
+        hops,
+        httpStatus: lastStatus,
+        timedOut: false,
+        aborted: false,
+        abortSource: null,
+        failureReason: "unsafe_url",
+        errorName: null,
+        errorCode: null,
+      });
+      return null;
+    }
 
+    const ownTimeoutSignal = signal ? undefined : AbortSignal.timeout(6000);
+    hops++;
     let res: Response;
     try {
       res = await doFetch(currentUrl, {
         method: "GET",
         redirect: "manual",
-        signal: signal ?? AbortSignal.timeout(6000),
+        signal: signal ?? ownTimeoutSignal,
         headers: {
           "User-Agent":
             "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1",
           Accept: "text/html,application/xhtml+xml",
         },
       });
-    } catch {
-      return parseDownloaderLink(currentUrl);
+    } catch (err) {
+      const fallback = parseDownloaderLink(currentUrl);
+      if (diagnosticsSession) {
+        const classified = classifyInstagramFetchError(
+          err,
+          ownTimeoutSignal,
+          signal,
+          diagnosticsSession.deadlineExceeded
+        );
+        const ok = Boolean(fallback?.kind === "instagram" && fallback.shortcode);
+        diagnosticsSession.recordShortUrl({
+          ok,
+          durationMs: Date.now() - startedAt,
+          hops,
+          httpStatus: lastStatus,
+          timedOut: classified.timedOut,
+          aborted: classified.aborted,
+          abortSource: classified.abortSource,
+          failureReason: ok ? null : classified.failureReason,
+          errorName: classified.errorName,
+          errorCode: classified.errorCode,
+        });
+      }
+      return fallback;
     }
 
+    lastStatus = safeHttpStatus(res.status);
     await res.body?.cancel().catch(() => {});
 
     if (res.status >= 300 && res.status < 400) {
       const location = res.headers.get("location");
-      if (!location) break;
+      if (!location) {
+        diagnosticsSession?.recordShortUrl({
+          ok: false,
+          durationMs: Date.now() - startedAt,
+          hops,
+          httpStatus: lastStatus,
+          timedOut: false,
+          aborted: false,
+          abortSource: null,
+          failureReason: "missing_redirect_location",
+          errorName: null,
+          errorCode: null,
+        });
+        break;
+      }
       let nextUrl: string;
       try {
         nextUrl = new URL(location, currentUrl).toString();
       } catch {
+        diagnosticsSession?.recordShortUrl({
+          ok: false,
+          durationMs: Date.now() - startedAt,
+          hops,
+          httpStatus: lastStatus,
+          timedOut: false,
+          aborted: false,
+          abortSource: null,
+          failureReason: "invalid_redirect_url",
+          errorName: null,
+          errorCode: null,
+        });
         break;
       }
-      if (!isSafeHttpUrl(nextUrl)) return null;
+      if (!isSafeHttpUrl(nextUrl)) {
+        diagnosticsSession?.recordShortUrl({
+          ok: false,
+          durationMs: Date.now() - startedAt,
+          hops,
+          httpStatus: lastStatus,
+          timedOut: false,
+          aborted: false,
+          abortSource: null,
+          failureReason: "unsafe_redirect",
+          errorName: null,
+          errorCode: null,
+        });
+        return null;
+      }
       currentUrl = nextUrl;
 
       const parsed = parseDownloaderLink(currentUrl);
@@ -843,6 +1561,18 @@ export async function resolveShortDownloaderUrl(
         (parsed?.kind === "instagram" && parsed.shortcode) ||
         (parsed?.kind === "tiktok" && parsed.videoId)
       ) {
+        diagnosticsSession?.recordShortUrl({
+          ok: true,
+          durationMs: Date.now() - startedAt,
+          hops,
+          httpStatus: lastStatus,
+          timedOut: false,
+          aborted: false,
+          abortSource: null,
+          failureReason: null,
+          errorName: null,
+          errorCode: null,
+        });
         return parsed;
       }
       continue;
@@ -850,5 +1580,38 @@ export async function resolveShortDownloaderUrl(
     break;
   }
 
-  return parseDownloaderLink(currentUrl);
+  const parsed = parseDownloaderLink(currentUrl);
+  if (diagnosticsSession && !diagnosticsSession.shortUrl) {
+    const ok = Boolean(parsed?.kind === "instagram" && parsed.shortcode);
+    const failureReason: InstagramShortUrlFailureReason | null = ok
+      ? null
+      : parsed?.kind === "unsupported_downloader"
+        ? "unsupported_target"
+        : lastStatus !== null && lastStatus >= 400
+          ? "http_error"
+          : hops >= maxHops && lastStatus !== null && lastStatus >= 300 && lastStatus < 400
+            ? "max_hops_exceeded"
+            : "no_shortcode_in_target";
+    diagnosticsSession.recordShortUrl({
+      ok,
+      durationMs: Date.now() - startedAt,
+      hops,
+      httpStatus: lastStatus,
+      timedOut: false,
+      aborted: false,
+      abortSource: null,
+      failureReason,
+      errorName: null,
+      errorCode: null,
+    });
+  }
+  return parsed;
+}
+
+export async function resolveShortDownloaderUrl(
+  initialUrl: string,
+  signal?: AbortSignal,
+  maxHops = 6
+): Promise<ParsedDownloaderLink | null> {
+  return resolveShortDownloaderUrlWithDiagnostics(initialUrl, signal, maxHops);
 }

@@ -7,9 +7,13 @@ import {
   saveDownloaderCache,
 } from "./cache";
 import {
+  createInstagramPipelineDiagnostics,
+  type InstagramDiagnosticsSession,
+} from "./instagramDiagnostics";
+import {
   fetchTikTokOembed,
-  resolveMultiProviderMedia,
-  resolveShortDownloaderUrl,
+  resolveMultiProviderMediaWithDiagnostics,
+  resolveShortDownloaderUrlWithDiagnostics,
 } from "./providers";
 import {
   DOWNLOADER_RESOLVE_DEADLINE_MS,
@@ -46,17 +50,22 @@ export async function resolveDownloaderFromText(
   rawQuery: string,
   options?: { bypassCache?: boolean; deadlineMs?: number }
 ): Promise<DownloaderResolution> {
+  const igDiag = createInstagramPipelineDiagnostics();
   return withDeadline(
-    (signal) => resolveDownloaderInternal(rawQuery, options, signal),
+    (signal) => resolveDownloaderInternal(rawQuery, options, signal, igDiag),
     options?.deadlineMs ?? DOWNLOADER_RESOLVE_DEADLINE_MS,
-    () => ({ kind: "not-found", reason: "timeout" }) as DownloaderResolution
+    () => {
+      igDiag.onDeadlineExceeded();
+      return { kind: "not-found", reason: "timeout" } as DownloaderResolution;
+    }
   );
 }
 
 async function resolveDownloaderInternal(
   rawQuery: string,
   options: { bypassCache?: boolean } | undefined,
-  signal: AbortSignal
+  signal: AbortSignal,
+  igDiag: ReturnType<typeof createInstagramPipelineDiagnostics>
 ): Promise<DownloaderResolution> {
   const bypassCache = Boolean(options?.bypassCache);
 
@@ -67,13 +76,29 @@ async function resolveDownloaderInternal(
     return { kind: "unsupported", reason: link.reason };
   }
 
+  let igSession: InstagramDiagnosticsSession | null =
+    link.kind === "instagram"
+      ? igDiag.activate(link.mediaTypeHint, link.shortcode)
+      : null;
+
   // لینک کوتاه (vt.tiktok / instagram/share) → resolve با گارد SSRF در هر هاپ
   if (
     (link.kind === "tiktok" && !link.videoId) ||
     (link.kind === "instagram" && !link.shortcode)
   ) {
-    const resolved = await resolveShortDownloaderUrl(link.url, signal);
+    igSession?.setStage("short_url_resolve");
+    const resolved = await resolveShortDownloaderUrlWithDiagnostics(
+      link.url,
+      signal,
+      6,
+      igSession
+    );
     if (!resolved || resolved.kind === "unsupported_downloader") {
+      igSession?.emitSummary({
+        outcome: "failed",
+        resolutionReason: "invalid_link",
+        finalFailureReason: "short_url_resolve_failed",
+      });
       return {
         kind: "not-found",
         reason: "invalid_link",
@@ -81,27 +106,60 @@ async function resolveDownloaderInternal(
       };
     }
     link = resolved;
+    if (link.kind === "instagram") {
+      igSession?.updateMedia(link.mediaTypeHint, link.shortcode);
+    } else {
+      igDiag.deactivate();
+      igSession = null;
+    }
   }
 
   const platform = link.kind;
   const mediaId = platform === "instagram" ? link.shortcode : link.videoId;
   if (!mediaId) {
+    igSession?.emitSummary({
+      outcome: "failed",
+      resolutionReason: "invalid_link",
+      finalFailureReason: "short_url_resolve_failed",
+    });
     return { kind: "not-found", reason: "invalid_link", platform };
   }
 
   const cacheKey = downloaderCacheKey(platform, mediaId);
 
   if (!bypassCache) {
+    igSession?.setStage("cache_lookup");
     const aliased = await lookupDownloaderByQueryAlias(rawQuery);
-    if (aliased) return { kind: "cache-hit", entry: aliased, rawQuery };
+    if (aliased) {
+      igSession?.emitSummary({
+        outcome: "cache_hit",
+        resolutionReason: "cache_hit",
+        finalFailureReason: null,
+        winnerProvider: aliased.provider ?? null,
+      });
+      return { kind: "cache-hit", entry: aliased, rawQuery };
+    }
 
     const cached = await lookupDownloaderCache(cacheKey, rawQuery);
-    if (cached) return { kind: "cache-hit", entry: cached, rawQuery };
+    if (cached) {
+      igSession?.emitSummary({
+        outcome: "cache_hit",
+        resolutionReason: "cache_hit",
+        finalFailureReason: null,
+        winnerProvider: cached.provider ?? null,
+      });
+      return { kind: "cache-hit", entry: cached, rawQuery };
+    }
   }
 
   const typedLink = link as ParsedDownloaderLink & { kind: typeof platform };
-  const media = await resolveMultiProviderMedia(typedLink, signal);
+  const media = await resolveMultiProviderMediaWithDiagnostics(
+    typedLink,
+    signal,
+    igSession
+  );
   if (!media) {
+    igSession?.emitSummaryFromRace("media_not_found");
     return {
       kind: "not-found",
       reason: "media_not_found",
@@ -109,6 +167,7 @@ async function resolveDownloaderInternal(
       pageUrl: link.url,
     };
   }
+  igSession?.emitSummaryFromRace("resolved");
 
   // تکمیل کپشن تیک‌تاک اگر منبع اصلی کپشن نداشت (oEmbed رسمی)
   if (platform === "tiktok" && !media.caption) {
