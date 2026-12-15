@@ -20,7 +20,8 @@ const nextConfig: NextConfig = {
       "./node_modules/ffmpeg-static/ffmpeg",
       "./node_modules/ffmpeg-static/ffmpeg.exe",
       "./node_modules/@ffmpeg-installer/linux-x64/ffmpeg",
-      // ffprobe (اختیاری) برای اعتبارسنجی دقیق؛ اگر نصب نباشد کد از هدر ffmpeg استفاده می‌کند
+      // حتی با مسدودبودن install scripts باید همراه تابع باشد؛ در صورت 0644 بودن،
+      // ffmpeg.ts یک کپی اجرایی خصوصی در /tmp می‌سازد و packet verification حفظ می‌شود.
       "./node_modules/@ffprobe-installer/linux-x64/ffprobe",
       "./node_modules/shazamio-core/node/shazamio-core_bg.wasm",
     ],
