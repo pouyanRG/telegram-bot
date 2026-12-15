@@ -16,11 +16,15 @@ const root = process.cwd();
 const require = createRequire(join(root, "package.json"));
 const videoId = process.env.YOUTUBE_SMOKE_VIDEO_ID?.trim() || "dQw4w9WgXcQ";
 const requestedClient = process.env.YOUTUBE_SMOKE_CLIENT?.trim() || "default";
+const sessionMode = process.env.YOUTUBE_SMOKE_SESSION === "1";
+let sessionReport = {};
 const directory = mkdtempSync(join(tmpdir(), "youtube-direct-smoke-"));
 const bundlePath = join(root, `.arena-youtube-smoke-${process.pid}.mjs`);
 let DirectError = class NeverDirectError extends Error {};
 let phase = "setup";
 let failureDetails = null;
+let failureSummary = null;
+let closeSessions = null;
 
 function report(result) {
   const json = JSON.stringify(result);
@@ -45,6 +49,7 @@ function verifyWebhookTrace() {
     "jsdom/lib/api.js",
     "googlevideo",
     "meriyah",
+    "undici/lib/dispatcher/proxy-agent.js",
   ]) {
     assert.ok(files.some((file) => file.includes(required)), `webhook trace is missing ${required}`);
   }
@@ -60,12 +65,26 @@ function verifyWebhookTrace() {
 
 try {
   assert.match(videoId, /^[A-Za-z0-9_-]{11}$/, "YOUTUBE_SMOKE_VIDEO_ID must be a video ID, not a URL");
+  if (sessionMode) {
+    assert.equal(requestedClient, "default", "YOUTUBE_SMOKE_SESSION uses the production resolver, not a client override");
+    assert.ok(
+      Boolean(process.env.YOUTUBE_COOKIE?.trim() || process.env.YOUTUBE_PROXY_URL?.trim()),
+      "YOUTUBE_SMOKE_SESSION=1 needs YOUTUBE_COOKIE and/or YOUTUBE_PROXY_URL in the environment"
+    );
+    sessionReport = {
+      sessionMode: true,
+      cookieConfigured: Boolean(process.env.YOUTUBE_COOKIE?.trim()),
+      proxyConfigured: Boolean(process.env.YOUTUBE_PROXY_URL?.trim()),
+    };
+  }
   const tracedFiles = verifyWebhookTrace();
   const entryPath = join(directory, "entry.ts");
   await writeFile(entryPath, [
     `export { DirectYoutubeVideoError, downloadDirectYoutubePlan, planDirectYoutubeFormats, resolveDirectYoutubeVideo, setYoutubeDirectVideoForTests } from ${JSON.stringify(join(root, "lib/music/youtubeDirectVideo"))};`,
     `export { isMp4VideoBuffer } from ${JSON.stringify(join(root, "lib/music/spotifyMusicVideo"))};`,
+    `export { verifyMusicVideoBuffer } from ${JSON.stringify(join(root, "lib/music/musicVideoMedia"))};`,
     `export { sanitizeDiagnosticAttempt } from ${JSON.stringify(join(root, "lib/music/spotifyMusicVideoDiagnostics"))};`,
+    `export { closeYoutubeSessionsForTests } from ${JSON.stringify(join(root, "lib/music/youtubeSession"))};`,
   ].join("\n"));
   const bundled = await build({
     entryPoints: [entryPath],
@@ -80,6 +99,7 @@ try {
   await writeFile(bundlePath, bundled.outputFiles[0].text);
   const direct = await import(bundlePath);
   DirectError = direct.DirectYoutubeVideoError;
+  closeSessions = direct.closeYoutubeSessionsForTests;
   if (requestedClient !== "default") {
     const { Client, Ytdl } = await import("@distube/ytdl-core");
     const clients = {
@@ -97,7 +117,18 @@ try {
   phase = "resolve";
   const startedAt = Date.now();
   const resolution = await direct.resolveDirectYoutubeVideo(videoId);
+  if (sessionMode) {
+    const winning = resolution.trace.attempts.find((attempt) => attempt.status === "success");
+    sessionReport = {
+      ...sessionReport,
+      sessionEscalated: Boolean(winning?.youtubeTransport || winning?.youtubeAuth),
+      sessionTransport: winning?.youtubeTransport ?? "direct",
+      sessionAuth: winning?.youtubeAuth ?? "anonymous",
+      resolutionAttempts: resolution.trace.attempts.map(direct.sanitizeDiagnosticAttempt),
+    };
+  }
   if (resolution.plans.length === 0) {
+    failureSummary = "no_direct_plan";
     failureDetails = { attempts: resolution.trace.attempts.map(direct.sanitizeDiagnosticAttempt) };
     throw new Error("no direct plan");
   }
@@ -118,6 +149,33 @@ try {
   assert.ok(downloaded.buffer.length <= 50 * 1024 * 1024, "download exceeded Telegram cap");
   const outputPath = join(directory, "output.mp4");
   await writeFile(outputPath, downloaded.buffer);
+
+  phase = "verify";
+  const expectedDurationRaw = process.env.YOUTUBE_SMOKE_SPOTIFY_DURATION_SEC?.trim();
+  const expectedDurationSec = expectedDurationRaw ? Number(expectedDurationRaw) : undefined;
+  assert.ok(
+    expectedDurationSec === undefined || (Number.isFinite(expectedDurationSec) && expectedDurationSec > 0),
+    "YOUTUBE_SMOKE_SPOTIFY_DURATION_SEC must be a positive number"
+  );
+  // Exercise the exact production fail-closed gate, including full packet reads,
+  // per-stream durations and the install-script-free packaged FFprobe path.
+  const verification = await direct.verifyMusicVideoBuffer(downloaded.buffer, {
+    youtubeDurationSec: resolution.durationSec,
+    expectedDurationSec,
+  });
+  if (!verification.valid) {
+    failureSummary = verification.failureReason ?? "media_verification_failed";
+    failureDetails = {
+      mediaVerified: false,
+      packetStreamVerified: verification.packetStreamVerified,
+      youtubeDurationSeconds: verification.youtubeDurationSec,
+      actualDurationSeconds: verification.actualDurationSec,
+      videoDurationSeconds: verification.videoDurationSec,
+      audioDurationSeconds: verification.audioDurationSec,
+      probeSource: verification.probeSource,
+    };
+    throw new Error("production media verification rejected the download");
+  }
 
   phase = "probe";
   // Some npm mirrors do not preserve the optional ffprobe package's exec bit.
@@ -144,6 +202,7 @@ try {
   report({
     ok: true,
     videoId,
+    ...sessionReport,
     node: process.version,
     requestedClient,
     ffmpegVariant: process.env.YOUTUBE_SMOKE_FFMPEG ?? "auto",
@@ -155,6 +214,12 @@ try {
     bytes: downloaded.buffer.length,
     receivedBytes: downloaded.receivedBytes,
     durationSeconds: Number(probe.format.duration),
+    youtubeDurationSeconds: verification.youtubeDurationSec,
+    videoDurationSeconds: verification.videoDurationSec,
+    audioDurationSeconds: verification.audioDurationSec,
+    mediaVerified: verification.valid,
+    packetStreamVerified: verification.packetStreamVerified,
+    packetProbeSource: verification.probeSource,
     videoCodec: video.codec_name,
     audioCodec: audio.codec_name,
     height: video.height,
@@ -166,17 +231,19 @@ try {
   report({
     ok: false,
     videoId,
+    ...sessionReport,
     node: process.version,
     requestedClient,
     phase,
-    failureReason: safe?.failureReason ?? (failureDetails ? "no_direct_plan" : "smoke_assertion_failed"),
-    errorType: safe?.errorType ?? (failureDetails ? "provider" : "validation"),
+    failureReason: safe?.failureReason ?? failureSummary ?? "smoke_assertion_failed",
+    errorType: safe?.errorType ?? (failureSummary === "no_direct_plan" ? "provider" : "validation"),
     errorCode: safe?.code ?? null,
     receivedBytes: safe?.receivedBytes ?? null,
     ...(failureDetails ?? {}),
   });
   process.exitCode = 1;
 } finally {
+  await closeSessions?.().catch(() => {});
   rmSync(directory, { recursive: true, force: true });
   rmSync(bundlePath, { force: true });
 }

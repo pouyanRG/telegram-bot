@@ -7,6 +7,7 @@ const nextConfig: NextConfig = {
     "ffmpeg-static",
     "node-shazam",
     "shazamio-core",
+    "undici",
     "youtube-sr",
   ],
   outputFileTracingIncludes: {

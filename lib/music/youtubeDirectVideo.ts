@@ -1,5 +1,4 @@
 import {
-  Client,
   Quality,
   Ytdl,
   YtdlErrorCode,
@@ -29,6 +28,17 @@ import {
   type VideoProviderObserver,
   type VideoProviderTrace,
 } from "./spotifyMusicVideoDiagnostics";
+import {
+  ANONYMOUS_YOUTUBE_CLIENTS,
+  YoutubeSessionConfigError,
+  createYoutubeSessionClient,
+  hasYoutubeSession,
+  readYoutubeSessionConfig,
+  youtubeEscalationSteps,
+  type YoutubeEscalationTrigger,
+  type YoutubeSessionConfig,
+  type YoutubeSessionStep,
+} from "./youtubeSession";
 
 /**
  * Self-contained YouTube delivery for Spotify Music Video.
@@ -37,12 +47,19 @@ import {
  * by @distube/ytdl-core; when progressive MP4 is unavailable, separate H.264
  * and AAC streams are remuxed locally with the already-bundled FFmpeg binary.
  * No Cobalt instance, converter API, VPS or remote solver is involved.
+ *
+ * Optional YOUTUBE_PROXY_URL / YOUTUBE_COOKIE identities (see youtubeSession.ts)
+ * are consulted only after a playability BOT_CHECK/AGE_RESTRICTED refusal, inside
+ * the same resolution deadline; identity, duration, byte and packet gates do not change.
  */
 
 const RESOLUTION_TIMEOUT_MS = 16_000;
 const DOWNLOAD_TIMEOUT_MS = 25_000;
 const MUX_TIMEOUT_MS = 12_000;
 const YTDL_REQUEST_TIMEOUT_MS = 8_000;
+// Escalation shares the 16s resolution signal; do not start a new network
+// identity when too little of that single budget remains.
+const MIN_SESSION_ESCALATION_MS = 2_000;
 const MAX_VIDEO_HEIGHT = 480;
 const MAX_MUX_HEADROOM_BYTES = 128 * 1024;
 const MAX_PLANS_PER_MODE = 2;
@@ -85,16 +102,34 @@ export type DirectYoutubeMux = (
   options: { timeoutMs: number; signal?: AbortSignal }
 ) => Promise<void>;
 
+export type YoutubeSessionClientFactory = (
+  step: YoutubeSessionStep,
+  config: YoutubeSessionConfig
+) => YoutubeDirectClient;
+
 let sharedClient: YoutubeDirectClient | null = null;
 let clientOverride: YoutubeDirectClient | null = null;
 let muxOverride: DirectYoutubeMux | null = null;
+let sessionOverride: YoutubeSessionConfig | null = null;
+let sessionFactoryOverride: YoutubeSessionClientFactory | null = null;
+let nowOverride: (() => number) | null = null;
 
 /** Test-only seam; production always uses the local Ytdl + FFmpeg implementation. */
 export function setYoutubeDirectVideoForTests(
-  hooks: { client?: YoutubeDirectClient | null; mux?: DirectYoutubeMux | null } | null
+  hooks: {
+    client?: YoutubeDirectClient | null;
+    mux?: DirectYoutubeMux | null;
+    /** Explicit session config for escalation tests; mocked clients default to none. */
+    session?: YoutubeSessionConfig | null;
+    sessionClientFactory?: YoutubeSessionClientFactory | null;
+    now?: (() => number) | null;
+  } | null
 ): void {
   clientOverride = hooks?.client ?? null;
   muxOverride = hooks?.mux ?? null;
+  sessionOverride = hooks?.session ?? null;
+  sessionFactoryOverride = hooks?.sessionClientFactory ?? null;
+  nowOverride = hooks?.now ?? null;
 }
 
 function directClient(): YoutubeDirectClient {
@@ -104,11 +139,18 @@ function directClient(): YoutubeDirectClient {
     // neither helps a zero-config music-video request. Mweb remains as the
     // locally-attested fallback when the URL-yielding clients are unavailable.
     sharedClient = new Ytdl({
-      clients: [Client.VisionOS, Client.WebEmbedded, Client.Tv, Client.Mweb],
+      clients: ANONYMOUS_YOUTUBE_CLIENTS,
       timeoutMs: YTDL_REQUEST_TIMEOUT_MS,
     });
   }
   return sharedClient;
+}
+
+function sessionConfig(): YoutubeSessionConfig {
+  if (sessionOverride) return sessionOverride;
+  // A mocked primary client must never inherit developer/production secrets.
+  if (clientOverride) return {};
+  return readYoutubeSessionConfig();
 }
 
 async function defaultMux(input: DirectYoutubeMuxInput, options: { timeoutMs: number; signal?: AbortSignal }): Promise<void> {
@@ -313,7 +355,18 @@ export function planDirectYoutubeFormats(
   return oversize.toSorted((a, b) => (a.estimatedBytes ?? Number.MAX_SAFE_INTEGER) - (b.estimatedBytes ?? Number.MAX_SAFE_INTEGER)).slice(0, 1);
 }
 
-function appendLookupFailure(trace: VideoProviderTrace, error: unknown, signal?: AbortSignal): void {
+type SessionAttemptFields = Pick<DiagnosticAttempt, "youtubeTransport" | "youtubeAuth">;
+
+function sessionAttemptFields(step: YoutubeSessionStep): SessionAttemptFields {
+  return { youtubeTransport: step.transport, youtubeAuth: step.auth };
+}
+
+function appendLookupFailure(
+  trace: VideoProviderTrace,
+  error: unknown,
+  signal?: AbortSignal,
+  session?: SessionAttemptFields
+): void {
   const rawAttempts = objectField(error, "attempts");
   if (Array.isArray(rawAttempts)) {
     for (const raw of rawAttempts.slice(-12)) {
@@ -328,6 +381,10 @@ function appendLookupFailure(trace: VideoProviderTrace, error: unknown, signal?:
           : step === "playability"
             ? `playability_${code.toLowerCase()}`
             : reasonForYtdlCode(code);
+      // A cookie-capable client also tries anonymous rungs; record which rung failed.
+      const rungFields = session?.youtubeAuth === "cookie"
+        ? { ...session, youtubeAuth: objectField(raw, "signedIn") === true ? "cookie" as const : "anonymous" as const }
+        : session;
       trace.attempts.push({
         attempt: client,
         status: "failure",
@@ -335,6 +392,7 @@ function appendLookupFailure(trace: VideoProviderTrace, error: unknown, signal?:
         errorName: "YtdlError",
         errorCode: code,
         providerErrorCode: code,
+        ...rungFields,
       });
     }
   }
@@ -347,7 +405,98 @@ function appendLookupFailure(trace: VideoProviderTrace, error: unknown, signal?:
     errorName: code ? "YtdlError" : extractSafeError(error).errorName,
     errorCode: safe.code ?? extractSafeError(error).errorCode,
     syscall: extractSafeError(error).syscall,
+    ...session,
   });
+}
+
+/**
+ * Only a proven playability refusal may spend proxy/account identity. Network
+ * errors, timeouts, format gaps and metadata rejections never escalate, so a
+ * configured session can neither mask them nor multiply their latency.
+ */
+function escalationTrigger(error: unknown): YoutubeEscalationTrigger | null {
+  const code = ytdlCode(error);
+  if (code === "BOT_CHECK") return "bot_check";
+  if (code === "AGE_RESTRICTED") return "age_restricted";
+  if (code && code !== "REQUEST_FAILED") return null;
+  const attempts = objectField(error, "attempts");
+  if (
+    Array.isArray(attempts) && attempts.length > 0 &&
+    attempts.every((raw) => objectField(raw, "step") === "playability" && objectField(raw, "code") === "BOT_CHECK")
+  ) {
+    return "bot_check";
+  }
+  return null;
+}
+
+interface LookupOutcome {
+  info: VideoInfo | null;
+  client: YoutubeDirectClient;
+  session: SessionAttemptFields | null;
+}
+
+async function lookupWithSessionEscalation(
+  videoId: string,
+  client: YoutubeDirectClient,
+  signal: AbortSignal,
+  trace: VideoProviderTrace
+): Promise<LookupOutcome> {
+  const now = nowOverride ?? Date.now;
+  const deadlineAt = now() + RESOLUTION_TIMEOUT_MS;
+  try {
+    return { info: await client.getInfo(videoId, { signal }), client, session: null };
+  } catch (error) {
+    appendLookupFailure(trace, error, signal);
+    const config = sessionConfig();
+    const trigger = hasYoutubeSession(config) ? escalationTrigger(error) : null;
+    if (!trigger) return { info: null, client, session: null };
+
+    for (const step of youtubeEscalationSteps(config, trigger)) {
+      const fields = sessionAttemptFields(step);
+      if (signal.aborted || deadlineAt - now() < MIN_SESSION_ESCALATION_MS) {
+        // Optional annotation: keep the real BOT_CHECK as the summary failure.
+        trace.attempts.push({
+          attempt: `${step.id}_escalation`,
+          status: "empty",
+          failureReason: "session_budget_exhausted",
+          optional: true,
+          ...fields,
+        });
+        break;
+      }
+      let sessionClient: YoutubeDirectClient;
+      try {
+        sessionClient = sessionFactoryOverride
+          ? sessionFactoryOverride(step, config)
+          : createYoutubeSessionClient(step, config, YTDL_REQUEST_TIMEOUT_MS);
+      } catch (factoryError) {
+        trace.attempts.push({
+          attempt: `${step.id}_config`,
+          status: "failure",
+          failureReason: factoryError instanceof YoutubeSessionConfigError
+            ? factoryError.failureReason
+            : "session_client_init_failed",
+          ...fields,
+        });
+        break;
+      }
+      try {
+        const info = await sessionClient.getInfo(videoId, { signal });
+        // Playability succeeded here: earlier refused identities are history, not
+        // the verdict. Keep them visible but optional so a subsequent metadata or
+        // format rejection is summarized by its own reason, never as BOT_CHECK.
+        for (const attempt of trace.attempts) attempt.optional = true;
+        // The winning client stays on the plan so media bytes use the same IP/session.
+        return { info, client: sessionClient, session: fields };
+      } catch (sessionError) {
+        appendLookupFailure(trace, sessionError, signal, fields);
+        // AUTH_FAILED (rejected cookie) and transport failures stop the chain;
+        // any remaining step only applies to a subsequent playability refusal.
+        if (!escalationTrigger(sessionError)) break;
+      }
+    }
+    return { info: null, client, session: null };
+  }
 }
 
 export async function resolveDirectYoutubeVideo(
@@ -363,13 +512,10 @@ export async function resolveDirectYoutubeVideo(
     }
     const client = directClient();
     const signal = AbortSignal.timeout(RESOLUTION_TIMEOUT_MS);
-    let info: VideoInfo;
-    try {
-      info = await client.getInfo(videoId, { signal });
-    } catch (error) {
-      appendLookupFailure(trace, error, signal);
-      return { plans: [], durationSec: null, trace };
-    }
+    const lookup = await lookupWithSessionEscalation(videoId, client, signal, trace);
+    const info = lookup.info;
+    if (!info) return { plans: [], durationSec: null, trace };
+    const session = lookup.session;
 
     const rawDurationSec = Number(info.videoDetails.lengthSeconds);
     const durationSec = Number.isFinite(rawDurationSec) && rawDurationSec > 0 ? rawDurationSec : null;
@@ -395,6 +541,7 @@ export async function resolveDirectYoutubeVideo(
           failureReason: metadataFailure,
           playabilityStatus: "OK",
           streamingDataPresent: info.formats.length > 0 || Boolean(info.sabr),
+          ...session,
         });
         return { plans: [], durationSec, trace };
       }
@@ -402,7 +549,7 @@ export async function resolveDirectYoutubeVideo(
 
     const formatsCount = info.formats.filter((format) => format.hasAudio && format.hasVideo).length;
     const adaptiveFormatsCount = info.formats.filter((format) => format.hasAudio !== format.hasVideo).length;
-    const plans = planDirectYoutubeFormats(client, info);
+    const plans = planDirectYoutubeFormats(lookup.client, info);
     const hasCompatibleVideo = info.formats.some((format) => isUsable(format) && format.hasVideo && isMp4H264(format));
     const failureReason = !hasCompatibleVideo
       ? "no_compatible_mp4_format"
@@ -419,6 +566,7 @@ export async function resolveDirectYoutubeVideo(
       streamingDataPresent: info.formats.length > 0 || Boolean(info.sabr),
       formatsCount,
       adaptiveFormatsCount,
+      ...session,
     });
     return { plans, durationSec, trace };
   } catch (error) {

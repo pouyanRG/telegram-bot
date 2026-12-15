@@ -20,6 +20,8 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
+import { createServer } from "node:http";
+import { connect as netConnect } from "node:net";
 import { join } from "node:path";
 import { addAbortSignal, Readable } from "node:stream";
 import { pathToFileURL } from "node:url";
@@ -335,6 +337,53 @@ function directInfo(formats, client = "visionos", details = {}) {
   };
 }
 
+function ytdlLookupError(code, attempts = []) {
+  return Object.assign(new Error(`private lookup failure ${SECRET_TOKEN} ${URLS.progressive}`), {
+    name: "YtdlError",
+    code,
+    attempts,
+  });
+}
+
+function botCheckLookupError() {
+  return ytdlLookupError("BOT_CHECK", [
+    { client: "visionos", signedIn: false, step: "playability", code: "BOT_CHECK" },
+    { client: "web_embedded", signedIn: false, step: "playability", code: "BOT_CHECK" },
+  ]);
+}
+
+function sessionMockClient({ clientName = "web_embedded", formats, details, getInfoError, onGetInfo } = {}) {
+  const calls = { getInfo: 0, downloads: [], signals: [] };
+  return {
+    calls,
+    async getInfo(videoId, { signal } = {}) {
+      calls.getInfo++;
+      calls.signals.push(signal);
+      signal?.throwIfAborted();
+      assert.equal(videoId, YT_ID);
+      onGetInfo?.(signal);
+      if (getInfoError) throw getInfoError;
+      return directInfo(formats ?? [directFormat({ client: clientName })], clientName, details);
+    },
+    download(_info, { format, signal } = {}) {
+      calls.downloads.push(format.itag);
+      const stream = Readable.from((async function* () {
+        signal?.throwIfAborted();
+        yield MP4;
+      })());
+      return signal ? addAbortSignal(signal, stream) : stream;
+    },
+  };
+}
+
+async function listen(server) {
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => { server.off("error", reject); resolve(); });
+  });
+  return server.address().port;
+}
+
 function installDirectYoutube(options, calls) {
   const direct = options.direct ?? {};
   const formats = direct.formats ?? [directFormat()];
@@ -389,7 +438,13 @@ function installDirectYoutube(options, calls) {
     if (output instanceof Error) throw output;
     writeFileSync(outputPath, output);
   };
-  m.setYoutubeDirectVideoForTests({ client, mux });
+  m.setYoutubeDirectVideoForTests({
+    client,
+    mux,
+    ...(direct.session ? { session: direct.session } : {}),
+    ...(direct.sessionClientFactory ? { sessionClientFactory: direct.sessionClientFactory } : {}),
+    ...(direct.now ? { now: direct.now } : {}),
+  });
   const mediaProbe = options.mediaProbe ?? direct.mediaProbe;
   m.setMusicVideoMediaProbeForTests(async (buffer) => {
     if (typeof mediaProbe === "function") return mediaProbe(buffer);
@@ -689,6 +744,7 @@ try {
     `export * from ${JSON.stringify(join(root, "lib/music/cobalt"))};`,
     `export * from ${JSON.stringify(join(root, "lib/music/youtube"))};`,
     `export * from ${JSON.stringify(join(root, "lib/music/youtubeDirectVideo"))};`,
+    `export * from ${JSON.stringify(join(root, "lib/music/youtubeSession"))};`,
     `export * from ${JSON.stringify(join(root, "lib/music/cache"))};`,
     `export * from ${JSON.stringify(join(root, "lib/music/musicVideoMedia"))};`,
     `export * from ${JSON.stringify(join(root, "lib/music/musicVideoRules"))};`,
@@ -1545,6 +1601,302 @@ try {
     assert.equal(result.summary.downloadAttempts, 0);
   });
 
+  const PROXY_PASSWORD = "proxy_secret_password_987654";
+  const PROXY_URL = `http://proxyuser:${PROXY_PASSWORD}@127.0.0.1:8080`;
+  const COOKIE_VALUE = "SAPISID=secret_sapisid_value_abcdef123456; __Secure-3PAPISID=secret_sapisid_value_abcdef123456";
+
+  await test("Session اختیاری: BOT_CHECK به Proxy و Cookie escalate می‌شود و Plan همان Client را نگه می‌دارد", async () => {
+    const steps = [];
+    const proxyClient = sessionMockClient({ clientName: "visionos", getInfoError: botCheckLookupError() });
+    const cookieClient = sessionMockClient({ clientName: "web_embedded" });
+    const result = await runFlow({
+      network: {
+        direct: {
+          getInfoError: botCheckLookupError(),
+          session: { proxyUrl: PROXY_URL, cookie: COOKIE_VALUE },
+          sessionClientFactory: (step, config) => {
+            steps.push(step);
+            assert.equal(config.proxyUrl, PROXY_URL);
+            assert.equal(config.cookie, COOKIE_VALUE);
+            return step.id === "proxy" ? proxyClient : cookieClient;
+          },
+        },
+      },
+    });
+    assert.deepEqual(steps, [
+      { id: "proxy", transport: "proxy", auth: "anonymous" },
+      { id: "cookie", transport: "proxy", auth: "cookie" },
+    ]);
+    assert.equal(result.summary.status, "success");
+    assert.equal(result.network.direct.getInfo, 1, "anonymous direct lookup must run exactly once");
+    assert.equal(result.network.direct.downloads.length, 0, "media must not download through the refused identity");
+    assert.deepEqual(cookieClient.calls.downloads, [18], "the winning cookie client must own the plan");
+    assert.equal(proxyClient.calls.signals[0], cookieClient.calls.signals[0], "all escalations share one deadline signal");
+    assert.equal(result.telegram.calls.videos.length, 1);
+    assert.equal(result.cache.calls.dbWrite, 1, "cache v2 write path must stay intact");
+    const provider = oneEvent(result.events, "spotify_music_video_provider");
+    const finalAttempt = provider.attempts.at(-1);
+    assert.equal(finalAttempt.status, "success");
+    assert.equal(finalAttempt.youtubeTransport, "proxy");
+    assert.equal(finalAttempt.youtubeAuth, "cookie");
+    assertNoSensitiveValues(result.lines, [PROXY_URL, PROXY_PASSWORD, COOKIE_VALUE, "proxyuser"]);
+  });
+
+  await test("Session اختیاری: موفقیت ناشناس یا Proxy نیازی به مصرف Cookie ندارد", async () => {
+    let factoryCalls = 0;
+    createCache();
+    installNetwork({
+      direct: {
+        session: { proxyUrl: PROXY_URL, cookie: COOKIE_VALUE },
+        sessionClientFactory: () => { factoryCalls++; throw new Error("must not escalate a healthy lookup"); },
+      },
+    });
+    const healthy = await m.resolveDirectYoutubeVideo(YT_ID);
+    assert.equal(healthy.plans.length, 1);
+    assert.equal(factoryCalls, 0);
+    assert.equal(Object.hasOwn(healthy.trace.attempts.at(-1), "youtubeTransport"), false, "zero-config trace shape must not change");
+
+    createCache();
+    const proxyClient = sessionMockClient({ clientName: "tv" });
+    const steps = [];
+    installNetwork({
+      direct: {
+        getInfoError: botCheckLookupError(),
+        session: { proxyUrl: PROXY_URL, cookie: COOKIE_VALUE },
+        sessionClientFactory: (step) => { steps.push(step); return proxyClient; },
+      },
+    });
+    const viaProxy = await m.resolveDirectYoutubeVideo(YT_ID);
+    assert.deepEqual(steps, [{ id: "proxy", transport: "proxy", auth: "anonymous" }]);
+    assert.equal(viaProxy.plans[0].client, proxyClient);
+    assert.equal(viaProxy.trace.attempts.at(-1).youtubeAuth, "anonymous");
+    assert.equal(viaProxy.trace.attempts.at(-1).youtubeTransport, "proxy");
+  });
+
+  await test("Session اختیاری: خطاهای دیگر و gate متادیتا هرگز دور زده نمی‌شوند", async () => {
+    for (const { error, expected } of [
+      { error: ytdlLookupError("REQUEST_FAILED"), expected: "network_error" },
+      { error: ytdlLookupError("NO_FORMAT"), expected: "all_providers_empty" },
+      { error: ytdlLookupError("PRIVATE"), expected: "youtube_private" },
+      { error: ytdlLookupError("AUTH_FAILED"), expected: "youtube_auth_failed" },
+      { error: ytdlLookupError("AGE_RESTRICTED"), expected: "youtube_age_restricted" },
+    ]) {
+      let calls = 0;
+      const result = await runFlow({
+        network: {
+          direct: {
+            getInfoError: error,
+            // Proxy alone can never lift an age restriction or a network failure.
+            session: { proxyUrl: PROXY_URL },
+            sessionClientFactory: () => { calls++; return sessionMockClient(); },
+          },
+        },
+      });
+      assert.equal(calls, 0, `${error.code} must not escalate`);
+      assert.equal(result.summary.finalFailureReason, expected, error.code);
+    }
+
+    const restrictedSteps = [];
+    const cookieClient = sessionMockClient();
+    createCache();
+    installNetwork({
+      direct: {
+        getInfoError: ytdlLookupError("AGE_RESTRICTED"),
+        session: { proxyUrl: PROXY_URL, cookie: COOKIE_VALUE },
+        sessionClientFactory: (step) => { restrictedSteps.push(step); return cookieClient; },
+      },
+    });
+    const ageResolved = await m.resolveDirectYoutubeVideo(YT_ID);
+    assert.equal(ageResolved.plans.length, 1);
+    assert.deepEqual(restrictedSteps, [{ id: "cookie", transport: "proxy", auth: "cookie" }]);
+
+    const rejected = await runFlow({
+      network: {
+        direct: {
+          getInfoError: botCheckLookupError(),
+          session: { cookie: COOKIE_VALUE },
+          sessionClientFactory: () => sessionMockClient({ details: { lengthSeconds: 120 } }),
+        },
+      },
+    });
+    assert.equal(rejected.summary.finalFailureReason, "duration_too_short");
+    const metadataAttempt = oneEvent(rejected.events, "spotify_music_video_provider").attempts.at(-1);
+    assert.equal(metadataAttempt.attempt, "player_metadata_validation");
+    assert.equal(metadataAttempt.youtubeAuth, "cookie");
+    assert.equal(rejected.network.direct.downloads.length, 0);
+    assert.equal(rejected.telegram.calls.videos.length, 0);
+    assert.equal(rejected.cache.calls.dbWrite, 0);
+
+    const noFormats = await runFlow({
+      network: {
+        direct: {
+          getInfoError: botCheckLookupError(),
+          session: { cookie: COOKIE_VALUE },
+          sessionClientFactory: () => sessionMockClient({ formats: [] }),
+        },
+      },
+    });
+    assert.equal(oneEvent(noFormats.events, "spotify_music_video_provider").status, "empty");
+    assert.equal(noFormats.summary.finalFailureReason, "all_providers_empty");
+  });
+
+  await test("Session اختیاری: Cookie ردشده با AUTH_FAILED متوقف و بدون نشت گزارش می‌شود", async () => {
+    const rejectedCookie = ytdlLookupError("AUTH_FAILED", [
+      { client: "web_embedded", signedIn: false, step: "playability", code: "BOT_CHECK" },
+      { client: "web_embedded", signedIn: true, step: "playability", code: "AUTH_FAILED" },
+    ]);
+    const result = await runFlow({
+      network: {
+        direct: {
+          getInfoError: botCheckLookupError(),
+          session: { cookie: COOKIE_VALUE },
+          sessionClientFactory: () => sessionMockClient({ getInfoError: rejectedCookie }),
+        },
+      },
+    });
+    assert.equal(result.summary.finalStage, "provider_resolution");
+    assert.equal(result.summary.finalFailureReason, "youtube_auth_failed");
+    const attempts = oneEvent(result.events, "spotify_music_video_provider").attempts;
+    const anonymousRung = attempts.find((attempt) => attempt.attempt === "web_embedded" && attempt.youtubeAuth === "anonymous");
+    const signedRung = attempts.find((attempt) => attempt.attempt === "web_embedded" && attempt.youtubeAuth === "cookie");
+    assert.equal(anonymousRung.failureReason, "playability_bot_check");
+    assert.equal(signedRung.failureReason, "playability_auth_failed");
+    assert.equal(attempts.at(-1).youtubeTransport, "direct");
+    assertNoSensitiveValues(result.lines, [COOKIE_VALUE, "secret_sapisid_value_abcdef123456"]);
+  });
+
+  await test("Session اختیاری: خرابی شبکهٔ Proxy زنجیره را متوقف می‌کند", async () => {
+    const steps = [];
+    const result = await runFlow({
+      network: {
+        direct: {
+          getInfoError: botCheckLookupError(),
+          session: { proxyUrl: PROXY_URL, cookie: COOKIE_VALUE },
+          sessionClientFactory: (step) => {
+            steps.push(step.id);
+            return sessionMockClient({ getInfoError: ytdlLookupError("REQUEST_FAILED") });
+          },
+        },
+      },
+    });
+    assert.deepEqual(steps, ["proxy"], "a broken proxy must not trigger signed-in traffic through the same proxy");
+    assert.equal(result.summary.finalFailureReason, "network_error");
+    assert.equal(oneEvent(result.events, "spotify_music_video_provider").attempts.at(-1).youtubeTransport, "proxy");
+    assertNoSensitiveValues(result.lines, [PROXY_URL, PROXY_PASSWORD, COOKIE_VALUE]);
+  });
+
+  await test("Session اختیاری: تنظیمات نامعتبر بدون شبکه و با کد امن گزارش می‌شوند", async () => {
+    assert.deepEqual(m.readYoutubeSessionConfig({ YOUTUBE_COOKIE: `  ${COOKIE_VALUE}\n`, YOUTUBE_PROXY_URL: "   " }), {
+      cookie: COOKIE_VALUE,
+      proxyUrl: undefined,
+    });
+    assert.deepEqual(m.readYoutubeSessionConfig({}), { cookie: undefined, proxyUrl: undefined });
+    for (const invalid of ["not-a-url", "ftp://127.0.0.1:21", "http://127.0.0.1:notaport", "socks5://127.0.0.1:1080"]) {
+      assert.throws(() => m.createYoutubeProxyTransport(invalid), (error) => error?.failureReason === "invalid_youtube_proxy_url");
+    }
+
+    const badProxy = await runFlow({
+      network: { direct: { getInfoError: botCheckLookupError(), session: { proxyUrl: "http://127.0.0.1:notaport" } } },
+    });
+    assert.equal(badProxy.summary.finalFailureReason, "invalid_youtube_proxy_url");
+    assert.equal(oneEvent(badProxy.events, "spotify_music_video_provider").attempts.at(-1).attempt, "proxy_config");
+
+    const badCookie = await runFlow({
+      network: { direct: { getInfoError: botCheckLookupError(), session: { cookie: "foo=bar" } } },
+    });
+    assert.equal(badCookie.summary.finalFailureReason, "invalid_youtube_cookie");
+    assert.equal(oneEvent(badCookie.events, "spotify_music_video_provider").attempts.at(-1).attempt, "cookie_config");
+    assertNoSensitiveValues([...badProxy.lines, ...badCookie.lines], ["foo=bar"]);
+  });
+
+  await test("Session اختیاری: بودجهٔ مشترک Resolution سرریز نمی‌شود", async () => {
+    let calls = 0;
+    const result = await runFlow({
+      network: {
+        direct: {
+          getInfoError: botCheckLookupError(),
+          session: { proxyUrl: PROXY_URL, cookie: COOKIE_VALUE },
+          sessionClientFactory: () => { calls++; return sessionMockClient(); },
+          now: (() => {
+            let tick = 0;
+            return () => (++tick === 1 ? 1_000 : 15_500);
+          })(),
+        },
+      },
+    });
+    assert.equal(calls, 0, "escalation must not start with <2s of the shared budget left");
+    assert.equal(result.summary.finalFailureReason, "youtube_bot_check");
+    const annotation = oneEvent(result.events, "spotify_music_video_provider").attempts
+      .find((attempt) => attempt.failureReason === "session_budget_exhausted");
+    assert.equal(annotation.optional, true);
+    assert.equal(annotation.youtubeTransport, "proxy");
+  });
+
+  await test("Transport پروکسی: CONNECT، جداسازی اعتبارنامه، Headerها و Abort سالم کار می‌کنند", async () => {
+    const sockets = new Set();
+    const track = (socket) => { sockets.add(socket); socket.on("close", () => sockets.delete(socket)); };
+    const originSeen = [];
+    const origin = createServer((req, res) => {
+      originSeen.push({ url: req.url, cookie: req.headers.cookie ?? null, test: req.headers["x-test"] ?? null, proxyAuth: req.headers["proxy-authorization"] ?? null });
+      if (req.url === "/slow") return; // deliberately never answer; the caller must abort
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ ok: true }));
+    });
+    origin.on("connection", track);
+    const tunnels = [];
+    const proxy = createServer((req, res) => { res.writeHead(405); res.end(); });
+    proxy.on("connection", track);
+    proxy.on("connect", (req, clientSocket, head) => {
+      track(clientSocket);
+      tunnels.push({ authority: req.url, auth: req.headers["proxy-authorization"] ?? null });
+      const [host, port] = req.url.split(":");
+      const upstream = netConnect(Number(port), host, () => {
+        clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+        if (head.length > 0) upstream.write(head);
+        upstream.pipe(clientSocket);
+        clientSocket.pipe(upstream);
+      });
+      track(upstream);
+      upstream.on("error", () => clientSocket.destroy());
+      clientSocket.on("error", () => upstream.destroy());
+    });
+
+    let transport;
+    try {
+      const originPort = await listen(origin);
+      const proxyPort = await listen(proxy);
+      const proxyUrl = `http://proxyuser:${PROXY_PASSWORD}@127.0.0.1:${proxyPort}`;
+      transport = m.createYoutubeProxyTransport(proxyUrl);
+      // Same shape ytdl hands down after its timed(consented(...)) wrappers.
+      const response = await transport.fetch(`http://127.0.0.1:${originPort}/echo`, {
+        headers: new Headers({ Cookie: COOKIE_VALUE, "X-Test": "present" }),
+      });
+      assert.equal(response.status, 200);
+      assert.deepEqual(await response.json(), { ok: true });
+      assert.equal(tunnels.length, 1);
+      assert.equal(tunnels[0].authority, `127.0.0.1:${originPort}`);
+      assert.equal(tunnels[0].auth, `Basic ${Buffer.from(`proxyuser:${PROXY_PASSWORD}`).toString("base64")}`);
+      assert.equal(originSeen[0].cookie, COOKIE_VALUE, "Headers instance must survive the undici boundary");
+      assert.equal(originSeen[0].test, "present");
+      assert.equal(originSeen[0].proxyAuth, null, "proxy credentials must never reach the origin server");
+
+      await assert.rejects(
+        transport.fetch(`http://127.0.0.1:${originPort}/slow`, { signal: AbortSignal.timeout(200) }),
+        (error) => error?.name === "TimeoutError" || error?.cause?.name === "TimeoutError"
+      );
+      // Reuse through the production cache path: one pool per network identity.
+      const first = m.createYoutubeSessionClient({ id: "proxy", transport: "proxy", auth: "anonymous" }, { proxyUrl }, 5_000);
+      const second = m.createYoutubeSessionClient({ id: "proxy", transport: "proxy", auth: "anonymous" }, { proxyUrl }, 5_000);
+      assert.equal(first, second);
+    } finally {
+      await m.closeYoutubeSessionsForTests();
+      await transport?.agent.close().catch(() => {});
+      for (const socket of sockets) socket.destroy();
+      await new Promise((resolve) => proxy.close(resolve));
+      await new Promise((resolve) => origin.close(resolve));
+    }
+  });
+
   await test("یکپارچه: نبود Format مستقیم از failure قابل تمایز است", async () => {
     const result = await runFlow({ network: { direct: { formats: [] } } });
     const events = byEvent(result.events, "spotify_music_video_provider");
@@ -2338,6 +2690,7 @@ try {
     assert.ok(first.summary.totalElapsedMs >= Math.max(...first.events.filter((e) => e.stage !== "summary").map((e) => e.elapsedMs)));
   });
 } finally {
+  await m?.closeYoutubeSessionsForTests?.();
   m?.setOceanSaverPollDelayForTests?.(1500);
   m?.setProviderFetchForTests?.(null);
   m?.setCobaltFetchForTests?.(null);
