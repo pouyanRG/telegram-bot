@@ -12,6 +12,7 @@
     "test:bot": "node scripts/test-bot-integration.mjs",
     "test:music": "node scripts/test-music-engine.mjs",
     "test:music-video-diagnostics": "node scripts/test-spotify-music-video-diagnostics.mjs",
+    "smoke:youtube-direct": "node scripts/smoke-youtube-direct.mjs",
     "commands:set": "node --env-file=.env.local scripts/set-commands.mjs",
     "commands:set:proxy": "cross-env HTTP_PROXY=http://127.0.0.1:10808 HTTPS_PROXY=http://127.0.0.1:10808 NO_PROXY= node --use-env-proxy --env-file=.env.local scripts/set-commands.mjs",
     "test:voice": "node scripts/test-voice.mjs && node scripts/test-voice-pipeline.mjs",
@@ -20,6 +21,7 @@
     "test:news": "node scripts/test-news-engine.mjs && node scripts/test-news-db.mjs"
   },
   "dependencies": {
+    "@distube/ytdl-core": "^5.2.3",
     "@upstash/ratelimit": "^2.2.0",
     "@upstash/redis": "^1.39.0",
     "cheerio": "^1.2.0",

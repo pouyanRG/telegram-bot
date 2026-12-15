@@ -1,33 +1,29 @@
 import { GrammyError, InputFile, type Context } from "grammy";
-import { downloadMediaItem, type DownloadMediaItemObserver } from "../downloader/pipeline";
 import { UserError } from "../errors";
 import {
   invalidateYoutubeMusicVideoFile,
   lookupYoutubeMusicVideoFile,
   saveYoutubeMusicVideoFile,
 } from "./cache";
-import { fetchCobaltVideoUrl } from "./cobalt";
-import {
-  fetchOceanSaverVideoUrl,
-  fetchSaveTubeVideoUrl,
-  fetchYoutubeProgressiveVideoUrl,
-  resolveSpotifyLinkMeta,
-} from "./providers";
+import { resolveSpotifyLinkMeta } from "./providers";
 import {
   SpotifyMusicVideoDiagnostics,
   classifyFetchError,
   createSpotifyMusicVideoDiagnostics,
+  diagnosticElapsedMs,
   extractSafeError,
   inspectMp4VideoBuffer,
   type MediaDownloadTrace,
   type SpotifyMetadataTrace,
   type SpotifyMusicVideoDiagnosticSink,
-  type SpotifyMusicVideoProvider,
-  type VideoProviderTrace,
   type YoutubeSearchTrace,
 } from "./spotifyMusicVideoDiagnostics";
-import { isSafeHttpUrl } from "./types";
 import { searchYoutubeTrack } from "./youtube";
+import {
+  DirectYoutubeVideoError,
+  downloadDirectYoutubePlan,
+  resolveDirectYoutubeVideo,
+} from "./youtubeDirectVideo";
 
 /** Existing format gate, intentionally unchanged. Box inspection is diagnostic-only. */
 export function isMp4VideoBuffer(buffer: Buffer): boolean {
@@ -40,133 +36,105 @@ export function isStaleTelegramVideoFileId(error: unknown): boolean {
 }
 
 /**
- * Resolve all four existing providers concurrently and download candidates in
- * the original provider/dedup order. Diagnostics observes this algorithm; it
- * does not rank, filter or choose candidates itself.
+ * Download only from YouTube inside this function's own runtime.
+ *
+ * ytdl-core solves player signatures/SABR locally. Progressive MP4 is preferred;
+ * separate H.264/AAC formats are remuxed locally with bundled FFmpeg when needed.
+ * The legacy URL parameter remains for call-site compatibility, but no external
+ * converter, Cobalt endpoint or self-hosted service is consulted.
  */
 export async function downloadYoutubeMusicVideo(
   videoId: string,
-  youtubeUrl: string,
+  _youtubeUrl: string,
   diagnostics?: SpotifyMusicVideoDiagnostics
 ): Promise<Buffer | null> {
-  const providers: Array<{
-    name: SpotifyMusicVideoProvider;
-    resolve: (observer?: (trace: VideoProviderTrace) => void) => Promise<string | null>;
-  }> = [
-    { name: "youtube-progressive", resolve: (observer) => fetchYoutubeProgressiveVideoUrl(videoId, observer) },
-    { name: "oceansaver", resolve: (observer) => fetchOceanSaverVideoUrl(youtubeUrl, observer) },
-    { name: "savetube", resolve: (observer) => fetchSaveTubeVideoUrl(youtubeUrl, observer) },
-    { name: "cobalt", resolve: (observer) => fetchCobaltVideoUrl(youtubeUrl, observer) },
-  ];
-  const executions = providers.map((provider) => ({
-    provider,
-    startedAt: Date.now(),
-    finishedAt: undefined as number | undefined,
-    trace: undefined as VideoProviderTrace | undefined,
-  }));
-  const resolved = await Promise.allSettled(executions.map((execution) =>
-    execution.provider.resolve((trace) => { execution.trace = trace; }).finally(() => {
-      execution.finishedAt = Date.now();
-    })
-  ));
-
-  const candidates: { url: string; provider: SpotifyMusicVideoProvider }[] = [];
-  const seen = new Set<string>();
-  const diagnosticRecords: Parameters<SpotifyMusicVideoDiagnostics["recordProviderResolutions"]>[0] = [];
-  resolved.forEach((result, index) => {
-    const execution = executions[index];
-    const rawUrl = result.status === "fulfilled" ? result.value : null;
-    const urlValid = isSafeHttpUrl(rawUrl);
-    const duplicateUrl = Boolean(urlValid && rawUrl && seen.has(rawUrl));
-    let candidateRank: number | null = null;
-    if (urlValid && rawUrl && !seen.has(rawUrl)) {
-      seen.add(rawUrl);
-      candidates.push({ url: rawUrl, provider: execution.provider.name });
-      candidateRank = candidates.length - 1;
-    }
-    const trace = rawUrl && !urlValid
-      ? { ...(execution.trace ?? { attempts: [] }), sawInvalidOutputUrl: true }
-      : execution.trace;
-    diagnosticRecords.push({
-      provider: execution.provider.name,
-      result: urlValid ? rawUrl : null,
-      elapsedMs: Math.max(0, (execution.finishedAt ?? Date.now()) - execution.startedAt),
-      trace,
-      thrown: result.status === "rejected" ? result.reason : undefined,
-      selectedForDownload: candidateRank !== null,
-      candidateRank,
-      duplicateUrl,
+  const resolutionStartedAt = Date.now();
+  let resolution: Awaited<ReturnType<typeof resolveDirectYoutubeVideo>>;
+  try {
+    resolution = await resolveDirectYoutubeVideo(videoId);
+    diagnostics?.recordDirectYoutubeResolution({
+      ready: resolution.plans.length > 0,
+      deliveryMode: resolution.plans[0]?.mode ?? null,
+      planCount: resolution.plans.length,
+      elapsedMs: diagnosticElapsedMs(resolutionStartedAt),
+      trace: resolution.trace,
     });
-  });
-  diagnostics?.recordProviderResolutions(diagnosticRecords);
+  } catch (error) {
+    diagnostics?.recordDirectYoutubeResolution({
+      ready: false,
+      deliveryMode: null,
+      planCount: 0,
+      elapsedMs: diagnosticElapsedMs(resolutionStartedAt),
+      thrown: error,
+    });
+    return null;
+  }
 
   let lastSizeError: UserError | null = null;
-  for (let index = 0; index < candidates.length; index++) {
-    const candidate = candidates[index];
+  const downloadDeadline = AbortSignal.timeout(25_000);
+  for (let index = 0; index < resolution.plans.length; index++) {
+    const plan = resolution.plans[index];
     const attempt = index + 1;
     diagnostics?.enterStage("video_download");
     const startedAt = Date.now();
     const trace: MediaDownloadTrace = {
       httpStatus: null,
-      contentType: null,
-      declaredBytes: null,
+      contentType: "video/mp4",
+      declaredBytes: plan.declaredBytes,
       receivedBytes: 0,
       failureReason: null,
-    };
-    const observer: DownloadMediaItemObserver = {
-      onResponse: (response) => {
-        trace.httpStatus = response.httpStatus;
-        trace.contentType = response.contentType;
-        trace.declaredBytes = response.declaredBytes;
-      },
-      onFailure: (failure) => {
-        trace.httpStatus = failure.httpStatus;
-        trace.contentType = failure.contentType;
-        trace.declaredBytes = failure.declaredBytes;
-        trace.receivedBytes = failure.receivedBytes;
-        trace.failureReason = failure.failureReason;
-        trace.cause = failure.cause;
-      },
+      deliveryMode: plan.mode,
+      estimatedBytes: plan.estimatedBytes,
+      videoItag: plan.video.itag,
+      audioItag: plan.audio?.itag ?? null,
+      usesSabr: plan.usesSabr,
     };
 
-    let media: Awaited<ReturnType<typeof downloadMediaItem>>;
+    let videoBuffer: Buffer;
     try {
-      media = await downloadMediaItem(
-        { type: "video", url: candidate.url },
-        AbortSignal.timeout(15_000),
-        observer
-      );
+      const downloaded = await downloadDirectYoutubePlan(plan, undefined, downloadDeadline);
+      videoBuffer = downloaded.buffer;
+      trace.receivedBytes = downloaded.receivedBytes;
       diagnostics?.recordVideoDownload({
-        provider: candidate.provider,
+        provider: "youtube-direct",
         attempt,
         startedAt,
-        media,
+        media: { size: videoBuffer.length, contentType: "video/mp4" },
         trace,
       });
     } catch (error) {
+      const directError = error instanceof DirectYoutubeVideoError ? error : null;
+      const safe = directError ?? extractSafeError(error, "direct_download_failed");
+      trace.receivedBytes = directError?.receivedBytes ?? 0;
+      trace.failureReason = safe.failureReason;
+      trace.errorType = safe.errorType;
+      trace.cause = directError?.cause ?? error;
       diagnostics?.recordVideoDownload({
-        provider: candidate.provider,
+        provider: "youtube-direct",
         attempt,
         startedAt,
         trace,
         thrown: error,
       });
       if (error instanceof UserError) lastSizeError = error;
+      else if (directError?.failureReason === "file_too_large") {
+        lastSizeError = new UserError("📦 حجم این فایل از سقف تلگرام بیشتره.");
+      }
       continue;
     }
 
     diagnostics?.enterStage("mp4_validation");
     const validationStartedAt = Date.now();
-    const inspection = inspectMp4VideoBuffer(media.buffer);
+    const inspection = inspectMp4VideoBuffer(videoBuffer);
     diagnostics?.recordMp4Validation({
-      provider: candidate.provider,
+      provider: "youtube-direct",
       attempt,
       startedAt: validationStartedAt,
-      fileSizeBytes: media.size,
+      fileSizeBytes: videoBuffer.length,
       inspection,
     });
-    if (!isMp4VideoBuffer(media.buffer)) continue;
-    return media.buffer;
+    if (!isMp4VideoBuffer(videoBuffer)) continue;
+    return videoBuffer;
   }
   if (lastSizeError) throw lastSizeError;
   return null;

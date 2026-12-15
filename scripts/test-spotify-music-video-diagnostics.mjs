@@ -10,8 +10,9 @@
  */
 import assert from "node:assert/strict";
 import { createCipheriv, createHash, randomBytes } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { addAbortSignal, Readable } from "node:stream";
 import { pathToFileURL } from "node:url";
 import { build } from "esbuild";
 
@@ -33,6 +34,8 @@ const URLS = {
   ocean: `https://media.example.test/ocean.mp4?X-Amz-Signature=${SECRET_SIGNATURE}`,
   savetube: `https://media.example.test/savetube.mp4?api_key=${SECRET_API_KEY}`,
   cobalt: `https://media.example.test/cobalt.mp4?signature=${SECRET_SIGNATURE}`,
+  directVideo: `https://media.example.test/direct-video.mp4?sig=${SECRET_SIGNATURE}`,
+  directAudio: `https://media.example.test/direct-audio.m4a?sig=${SECRET_SIGNATURE}`,
 };
 const FORBIDDEN_LOG_VALUES = [
   TRACK_ID,
@@ -233,6 +236,125 @@ function providerMode(config, fallbackUrl) {
   return config ?? { kind: "success", url: fallbackUrl };
 }
 
+function directFormat(patch = {}) {
+  const hasAudio = patch.hasAudio ?? true;
+  const hasVideo = patch.hasVideo ?? true;
+  return {
+    itag: 18,
+    mimeType: hasVideo ? "video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"" : "audio/mp4; codecs=\"mp4a.40.2\"",
+    container: "mp4",
+    codecs: hasVideo ? "avc1.42001E, mp4a.40.2" : "mp4a.40.2",
+    videoCodec: hasVideo ? "avc1.42001E" : undefined,
+    audioCodec: hasAudio ? "mp4a.40.2" : undefined,
+    audioBitrate: hasAudio ? 128 : undefined,
+    isDrc: false,
+    hasAudio,
+    hasVideo,
+    isLive: false,
+    isHLS: false,
+    isDrm: false,
+    isOtf: false,
+    client: "visionos",
+    bitrate: 500_000,
+    averageBitrate: 500_000,
+    width: hasVideo ? 640 : undefined,
+    height: hasVideo ? 360 : undefined,
+    qualityLabel: hasVideo ? "360p" : undefined,
+    approxDurationMs: 240_000,
+    url: URLS.progressive,
+    ...patch,
+  };
+}
+
+function directAdaptivePair({ sabr = false, videoBytes, audioBytes } = {}) {
+  return [
+    directFormat({
+      itag: 135, hasAudio: false, hasVideo: true, audioCodec: undefined, audioBitrate: undefined,
+      width: 854, height: 480, qualityLabel: "480p", bitrate: 900_000, averageBitrate: 900_000,
+      contentLength: videoBytes, url: sabr ? undefined : URLS.directVideo,
+    }),
+    directFormat({
+      itag: 140, hasAudio: true, hasVideo: false, videoCodec: undefined,
+      width: undefined, height: undefined, qualityLabel: undefined,
+      bitrate: 128_000, averageBitrate: 128_000,
+      contentLength: audioBytes, url: sabr ? undefined : URLS.directAudio,
+    }),
+  ];
+}
+
+function directInfo(formats, client = "visionos") {
+  return {
+    videoDetails: { id: YT_ID, lengthSeconds: 240, title: "Midnight City", isLive: false },
+    relatedVideos: [],
+    playerResponse: { playabilityStatus: { status: "OK" } },
+    formats,
+    captionTracks: [],
+    client,
+    expiresAt: Date.now() + 300_000,
+    playableAt: 0,
+    sabr: formats.some((format) => format.url === undefined)
+      ? { url: `https://sabr.example.test/stream?sig=${SECRET_SIGNATURE}`, config: "safe-test-config" }
+      : undefined,
+  };
+}
+
+function installDirectYoutube(options, calls) {
+  const direct = options.direct ?? {};
+  const formats = direct.formats ?? [directFormat()];
+  calls.direct = { getInfo: 0, downloads: [], downloadSignals: [], mux: [], formats };
+  const muxOutputs = [...(direct.muxOutputs ?? [])];
+  const client = {
+    async getInfo(videoId, { signal } = {}) {
+      calls.direct.getInfo++;
+      calls.providerStarts.push("youtube-direct");
+      signal?.throwIfAborted();
+      assert.equal(videoId, YT_ID);
+      if (direct.getInfoError) throw direct.getInfoError;
+      return directInfo(formats, direct.client ?? "visionos");
+    },
+    download(_info, { format, signal } = {}) {
+      calls.direct.downloads.push(format.itag);
+      calls.direct.downloadSignals.push(signal);
+      const mediaKey = format.url ?? `sabr:${format.itag}`;
+      calls.downloads.push(mediaKey);
+      const configured = Object.hasOwn(direct.payloads ?? {}, format.itag)
+        ? direct.payloads[format.itag]
+        : format.url && Object.hasOwn(options.downloads ?? {}, format.url)
+          ? options.downloads[format.url]
+          : format.hasVideo ? MP4 : Buffer.from("test-aac-audio");
+      const attachSignal = (stream) => signal ? addAbortSignal(signal, stream) : stream;
+      if (configured instanceof Readable) return attachSignal(configured);
+      if (configured && typeof configured !== "string" && typeof configured[Symbol.asyncIterator] === "function") {
+        return attachSignal(Readable.from(configured));
+      }
+      return attachSignal(Readable.from((async function* () {
+        signal?.throwIfAborted();
+        if (configured instanceof Error) throw configured;
+        if (configured?.kind === "http") {
+          throw Object.assign(new Error(`HTTP ${configured.status ?? 502} ${SECRET_TOKEN}`), {
+            name: "YtdlError",
+            code: "REQUEST_FAILED",
+          });
+        }
+        if (configured?.kind === "empty") return;
+        if (configured?.kind === "html") { yield HTML; return; }
+        if (configured?.kind === "webm") { yield WEBM; return; }
+        yield Buffer.isBuffer(configured) ? configured : MP4;
+      })()));
+    },
+  };
+  const mux = async ({ videoPath, audioPath, outputPath }) => {
+    const video = readFileSync(videoPath);
+    const audio = readFileSync(audioPath);
+    assert.ok(video.length > 0 && audio.length > 0, "both local adaptive inputs must reach ffmpeg");
+    calls.direct.mux.push({ directory: join(videoPath, ".."), videoBytes: video.length, audioBytes: audio.length });
+    const output = muxOutputs.length > 0 ? muxOutputs.shift() : direct.muxOutput ?? MP4;
+    if (output instanceof Error) throw output;
+    writeFileSync(outputPath, output);
+  };
+  m.setYoutubeDirectVideoForTests({ client, mux });
+}
+
 function installNetwork(options = {}) {
   const calls = { provider: [], cobalt: [], search: [], downloads: [], providerStarts: [] };
   const providers = options.providers ?? {};
@@ -351,6 +473,7 @@ function installNetwork(options = {}) {
     if (configured && configured.kind === "empty") return mediaRes(Buffer.alloc(0), "video/mp4");
     return mediaRes(configured, "video/mp4");
   };
+  installDirectYoutube(options, calls);
   return calls;
 }
 
@@ -443,6 +566,30 @@ function assertEnvelope(events, { summary = true, correlationId, extraSecrets = 
   return id;
 }
 
+async function captureProviderDiagnostic(provider, invoke, extraSecrets = []) {
+  const diagnostic = collectDiagnostics();
+  const logger = m.createSpotifyMusicVideoDiagnostics({ trackId: TRACK_ID, sink: diagnostic.sink });
+  let trace;
+  const startedAt = Date.now();
+  const value = await invoke((providerTrace) => { trace = providerTrace; });
+  logger.recordProviderResolutions([{
+    provider,
+    result: value,
+    elapsedMs: Date.now() - startedAt,
+    trace,
+    selectedForDownload: Boolean(value),
+    candidateRank: value ? 0 : null,
+    duplicateUrl: false,
+  }]);
+  assertEnvelope(diagnostic.events, { summary: false, extraSecrets });
+  return {
+    value,
+    trace,
+    ...diagnostic,
+    event: oneEvent(diagnostic.events, "spotify_music_video_provider"),
+  };
+}
+
 async function runFlow(options = {}) {
   const cache = options.cache ?? createCache(options.cacheOptions);
   const network = installNetwork(options.network);
@@ -471,6 +618,7 @@ async function test(name, fn) {
     m.setProviderFetchForTests(null);
     m.setCobaltFetchForTests(null);
     m.setYoutubeSearchForTests(null);
+    m.setYoutubeDirectVideoForTests(null);
     m.setRedisForTests(null);
     m.setDbForTests(null);
     globalThis.fetch = originalFetch;
@@ -485,11 +633,13 @@ try {
     `export * from ${JSON.stringify(join(root, "lib/music/providers"))};`,
     `export * from ${JSON.stringify(join(root, "lib/music/cobalt"))};`,
     `export * from ${JSON.stringify(join(root, "lib/music/youtube"))};`,
+    `export * from ${JSON.stringify(join(root, "lib/music/youtubeDirectVideo"))};`,
     `export * from ${JSON.stringify(join(root, "lib/music/cache"))};`,
     `export * from ${JSON.stringify(join(root, "lib/downloader/pipeline"))};`,
     `export { setDbForTests } from ${JSON.stringify(join(root, "lib/db"))};`,
     `export { setRedisForTests } from ${JSON.stringify(join(root, "lib/rateLimit"))};`,
     `export { UserError } from ${JSON.stringify(join(root, "lib/errors"))};`,
+    `export { FfmpegError } from ${JSON.stringify(join(root, "lib/ffmpeg"))};`,
     `export { GrammyError, InputFile } from "grammy";`,
   ].join("\n") + "\n", "utf8");
 
@@ -552,29 +702,125 @@ try {
     assert.equal(m.inspectMp4VideoBuffer(Buffer.from('{"error":"secret"}')).structureResult, "json_payload");
   });
 
-  await test("یکپارچه: مسیر کامل موفق با fallback دانلود، رد WebM، آپلود و ذخیرهٔ کش", async () => {
-    const result = await runFlow({
-      network: {
-        downloads: {
-          [URLS.progressive]: { kind: "html" },
-          [URLS.ocean]: { kind: "webm" },
-          [URLS.savetube]: MP4,
-        },
+  await test("واحد: JSON shape فقط کلید/نوع امن و code ماشینی بدون مقدار حساس ثبت می‌کند", () => {
+    const encryptedValue = `ENCRYPTED_${SECRET_TOKEN}_PAYLOAD`;
+    const rawMessage = `private upstream message ${SECRET_TOKEN} ${URLS.progressive}`;
+    const shape = m.inspectSafeJsonResponseShape({
+      data: encryptedValue,
+      error: { code: "error.api.rate_limit", message: rawMessage },
+      count: 2,
+      ok: false,
+      nested: { secret: SECRET_API_KEY },
+      list: [SECRET_TOKEN],
+      nil: null,
+      accessToken: SECRET_TOKEN,
+      private_key: SECRET_API_KEY,
+      [SECRET_API_KEY]: "key-shaped-secret",
+      [URLS.savetube]: "url-shaped-key",
+    });
+    assert.equal(shape.rootType, "object");
+    assert.equal(shape.keyCount, 11);
+    assert.equal(shape.redactedKeyCount, 4);
+    assert.deepEqual(Object.fromEntries(shape.keys.map((entry) => [entry.key, entry.type])), {
+      data: "string",
+      error: "object",
+      count: "number",
+      ok: "boolean",
+      nested: "object",
+      list: "array",
+      nil: "null",
+    });
+    const sanitizedAttempt = m.sanitizeDiagnosticAttempt({
+      attempt: "video_info",
+      status: "empty",
+      responseShape: {
+        ...shape,
+        keys: [...shape.keys, { key: SECRET_TOKEN, type: "string" }],
       },
+    });
+    assert.equal(sanitizedAttempt.responseShape.redactedKeyCount, 5);
+    assertNoSensitiveValues([JSON.stringify(shape), JSON.stringify(sanitizedAttempt)], [encryptedValue, rawMessage]);
+
+    assert.equal(m.sanitizePlayabilityStatus("login_required"), "LOGIN_REQUIRED");
+    assert.equal(m.sanitizePlayabilityStatus("Video unavailable: " + SECRET_TOKEN), null);
+    assert.equal(m.sanitizePlayabilityStatus(URLS.progressive), null);
+    assert.equal(m.extractSafeProviderErrorCode({ error: { code: "error.api.turnstile", message: rawMessage } }), "error.api.turnstile");
+    assert.equal(m.extractSafeProviderErrorCode({ code: "provider_limit" }), "provider_limit");
+    assert.equal(m.extractSafeProviderErrorCode({ error: { code: SECRET_API_KEY, message: rawMessage } }), null);
+    assert.equal(m.extractSafeProviderErrorCode({ message: rawMessage }), null);
+  });
+
+  await test("واحد: Format Planner مستقیم کیفیت Telegram-safe، H.264/AAC و Adaptive-only را انتخاب می‌کند", () => {
+    const mb = 1024 * 1024;
+    const [video480, audio] = directAdaptivePair({ videoBytes: 47 * mb, audioBytes: 4 * mb });
+    const video360 = directFormat({
+      ...video480,
+      itag: 134, width: 640, height: 360, qualityLabel: "360p", contentLength: 10 * mb, url: URLS.directVideo,
+    });
+    const drcAudio = directFormat({ ...audio, isDrc: true });
+    const formats = [
+      directFormat({ itag: 22, height: 720, width: 1280, qualityLabel: "720p" }),
+      directFormat({ ...video480, itag: 247, container: "webm", mimeType: "video/webm", videoCodec: "vp09" }),
+      video480,
+      video360,
+      drcAudio,
+      audio,
+      directFormat({ itag: 18, contentLength: 8 * mb }),
+    ];
+    const plans = m.planDirectYoutubeFormats({}, directInfo(formats), 50 * mb);
+    assert.equal(plans[0].mode, "progressive");
+    assert.equal(plans[0].video.itag, 18);
+    const adaptive = plans.find((plan) => plan.mode === "adaptive_mux");
+    assert.equal(adaptive.video.itag, 134, "oversize 480p pair must fall back to 360p");
+    assert.equal(adaptive.audio.isDrc, false, "normal audio must beat DRC");
+    assert.ok(plans.every((plan) => plan.video.height <= 480 && plan.video.container === "mp4"));
+
+    const adaptiveOnly = m.planDirectYoutubeFormats({}, directInfo([video480, video360, audio]), 50 * mb);
+    assert.equal(adaptiveOnly[0].mode, "adaptive_mux");
+    assert.equal(adaptiveOnly[0].video.itag, 134);
+    const [sabrVideo, sabrAudio] = directAdaptivePair({ sabr: true });
+    const sabrPlans = m.planDirectYoutubeFormats({}, directInfo([sabrVideo, sabrAudio]));
+    assert.equal(sabrPlans[0].usesSabr, true, "URL-less SABR formats are valid local plans");
+    const unusable = m.planDirectYoutubeFormats({}, directInfo([
+      directFormat({ itag: 22, height: 720 }),
+      directFormat({ itag: 18, isDrm: true }),
+      directFormat({ itag: 17, isLive: true }),
+    ]));
+    assert.equal(unusable.length, 0);
+  });
+
+  await test("یکپارچه: مسیر کاملاً مستقیم با رد WebM، fallback به Adaptive+Mux و ذخیرهٔ کش", async () => {
+    const formats = [
+      directFormat({ itag: 18 }),
+      directFormat({
+        itag: 135, hasAudio: false, hasVideo: true, audioCodec: undefined, audioBitrate: undefined,
+        width: 854, height: 480, qualityLabel: "480p", bitrate: 900_000, averageBitrate: 900_000, url: URLS.directVideo,
+      }),
+      directFormat({
+        itag: 140, hasAudio: true, hasVideo: false, videoCodec: undefined,
+        width: undefined, height: undefined, qualityLabel: undefined,
+        bitrate: 128_000, averageBitrate: 128_000, url: URLS.directAudio,
+      }),
+    ];
+    const result = await runFlow({
+      network: { direct: { formats }, downloads: { [URLS.progressive]: { kind: "webm" } } },
     });
     assert.equal(result.summary.status, "success");
     assert.equal(result.summary.outcome, "delivered");
     assert.equal(result.summary.finalStage, "telegram_upload");
-    assert.equal(result.summary.successfulProviders, 4);
+    assert.equal(result.summary.providersAttempted, 1);
+    assert.equal(result.summary.successfulProviders, 1);
     assert.equal(result.summary.failedProviders, 0);
     assert.equal(result.summary.emptyProviders, 0);
-    assert.equal(result.summary.winningProvider, "savetube");
-    assert.equal(result.summary.downloadAttempts, 3);
+    assert.equal(result.summary.winningProvider, "youtube-direct");
+    assert.equal(result.summary.downloadAttempts, 2);
     assert.equal(result.summary.mp4ValidationAttempts, 2);
     assert.equal(result.summary.cacheStatus, "miss_saved");
     assert.deepEqual(result.summary.telegramUpload, { status: "success", attempts: 1, cachedFileIdRejected: false });
-    assert.deepEqual(result.network.downloads, [URLS.progressive, URLS.ocean, URLS.savetube]);
-    assert.equal(result.network.downloads.includes(URLS.cobalt), false, "download stops at first accepted MP4");
+    assert.deepEqual(result.network.downloads, [URLS.progressive, URLS.directVideo, URLS.directAudio]);
+    assert.deepEqual(result.network.providerStarts, ["youtube-direct"]);
+    assert.equal(result.network.cobalt.length, 0, "Cobalt must never be called");
+    assert.equal(result.network.provider.some((url) => /oceansaver|savetube|youtubei\/v1\/player/.test(url)), false);
     assert.equal(result.telegram.calls.videos.length, 1);
     assert.ok(result.telegram.calls.videos[0].file instanceof m.InputFile);
     assert.equal(result.cache.calls.dbWrite, 1);
@@ -590,11 +836,14 @@ try {
     assert.equal(search.rejectedCount, 3);
     assert.equal(search.notSelectedCount, 1);
     assert.deepEqual(new Set(search.rejectedCandidates.map((c) => c.reason)), new Set(["lower_match_score", "audio_only_upload", "identity_mismatch", "duration_mismatch"]));
-    const failedDownload = byEvent(result.events, "spotify_music_video_download")[0];
-    assert.equal(failedDownload.status, "failure");
-    assert.equal(failedDownload.failureReason, "non_media_payload");
-    assert.equal(failedDownload.httpStatus, 200);
-    assert.equal(failedDownload.fileSizeBytes, HTML.length);
+    const provider = oneEvent(result.events, "spotify_music_video_provider");
+    assert.equal(provider.provider, "youtube-direct");
+    assert.equal(provider.urlStatus, "not_applicable");
+    assert.equal(provider.planCount, 2);
+    const downloads = byEvent(result.events, "spotify_music_video_download");
+    assert.deepEqual(downloads.map((event) => [event.status, event.deliveryMode]), [["success", "progressive"], ["success", "adaptive_mux"]]);
+    assert.equal(downloads[1].videoItag, 135);
+    assert.equal(downloads[1].audioItag, 140);
     const validations = byEvent(result.events, "spotify_music_video_mp4_validation");
     assert.deepEqual(validations.map((v) => [v.status, v.structureResult]), [["failure", "webm_container"], ["success", "mp4_structure_complete"]]);
     const upload = oneEvent(result.events, "spotify_music_video_telegram_upload");
@@ -731,75 +980,558 @@ try {
     });
   }
 
-  await test("یکپارچه: شکست HTTP هر چهار Provider در Summary تجمیع می‌شود", async () => {
-    const modes = Object.fromEntries(Object.keys(providerCalls).map((name) => [name, { kind: "http" }]));
-    const result = await runFlow({ network: { providers: modes } });
-    const events = byEvent(result.events, "spotify_music_video_provider");
-    assert.deepEqual(events.map((event) => event.provider), Object.keys(providerCalls));
-    assert.ok(events.every((event) => event.status === "failure" && event.failureReason === "http_error"));
+  await test("YouTube Progressive: playability امن، شمارش formatها و علت دقیق نبود progressive stream", async () => {
+    const rawReason = `Sign in to continue ${SECRET_TOKEN} ${URLS.progressive}`;
+    const cases = [
+      {
+        name: "playability_restricted",
+        payload: { playabilityStatus: { status: "LOGIN_REQUIRED", reason: rawReason } },
+        status: "failure",
+        reason: "playability_login_required",
+        playabilityStatus: "LOGIN_REQUIRED",
+        streamingDataPresent: false,
+        adaptiveCount: 0,
+      },
+      {
+        name: "adaptive_only",
+        payload: { playabilityStatus: { status: "OK" }, streamingData: { formats: [], adaptiveFormats: [{}, {}, {}] } },
+        status: "empty",
+        reason: "adaptive_formats_only",
+        playabilityStatus: "OK",
+        streamingDataPresent: true,
+        adaptiveCount: 3,
+      },
+      {
+        name: "empty_format_lists",
+        payload: { playabilityStatus: { status: "OK" }, streamingData: { formats: [], adaptiveFormats: [] } },
+        status: "empty",
+        reason: "empty_format_lists",
+        playabilityStatus: "OK",
+        streamingDataPresent: true,
+        adaptiveCount: 0,
+      },
+      {
+        name: "missing_streaming_data",
+        payload: { playabilityStatus: { status: "OK" } },
+        status: "empty",
+        reason: "missing_streaming_data",
+        playabilityStatus: "OK",
+        streamingDataPresent: false,
+        adaptiveCount: 0,
+      },
+    ];
+    for (const item of cases) {
+      let calls = 0;
+      m.setProviderFetchForTests(async () => { calls++; return jsonRes(item.payload); });
+      const result = await captureProviderDiagnostic(
+        "youtube-progressive",
+        (observer) => m.fetchYoutubeProgressiveVideoUrl(YT_ID, observer),
+        [rawReason]
+      );
+      assert.equal(result.value, null, item.name);
+      assert.equal(calls, 2, "both existing clients must still be attempted");
+      assert.equal(result.event.status, item.status, item.name);
+      assert.equal(result.event.failureReason, item.reason, item.name);
+      assert.equal(result.event.attempts.length, 2);
+      for (const attempt of result.event.attempts) {
+        assert.equal(attempt.playabilityStatus, item.playabilityStatus);
+        assert.equal(attempt.streamingDataPresent, item.streamingDataPresent);
+        assert.equal(attempt.formatsCount, 0);
+        assert.equal(attempt.adaptiveFormatsCount, item.adaptiveCount);
+        assert.equal(attempt.failureReason, item.reason);
+        assert.equal(attempt.playabilityReasonCode, null);
+        assert.equal(Object.hasOwn(attempt, "reason"), false, "raw playability reason must not be copied");
+      }
+    }
+
+    let successCalls = 0;
+    m.setProviderFetchForTests(async () => {
+      successCalls++;
+      return jsonRes({
+        playabilityStatus: { status: "OK" },
+        streamingData: {
+          formats: [{ itag: 18, qualityLabel: "360p", mimeType: "video/mp4; codecs=\"avc1, mp4a\"", url: URLS.progressive }],
+          adaptiveFormats: [{}, {}],
+        },
+      });
+    });
+    const success = await captureProviderDiagnostic("youtube-progressive", (observer) => m.fetchYoutubeProgressiveVideoUrl(YT_ID, observer));
+    assert.equal(success.value, URLS.progressive);
+    assert.equal(successCalls, 1, "first successful client must still win");
+    assert.equal(success.event.status, "success");
+    assert.equal(success.event.attempts[0].playabilityStatus, "OK");
+    assert.equal(success.event.attempts[0].formatsCount, 1);
+    assert.equal(success.event.attempts[0].adaptiveFormatsCount, 2);
+  });
+
+  await test("Cobalt: استخراج امن error.code از HTTP 400 و ثبت presence flagهای تنظیمات", async () => {
+    const saved = {
+      COBALT_API_URL: process.env.COBALT_API_URL,
+      COBALT_API_URLS: process.env.COBALT_API_URLS,
+      COBALT_API_KEY: process.env.COBALT_API_KEY,
+    };
+    const rawMessage = `private cobalt error ${SECRET_TOKEN} ${URLS.cobalt}`;
+    const customEndpoint = `https://cobalt-private-${SECRET_SIGNATURE}.example.test`;
+    try {
+      delete process.env.COBALT_API_URL;
+      delete process.env.COBALT_API_URLS;
+      delete process.env.COBALT_API_KEY;
+      let defaultCalls = 0;
+      m.setCobaltFetchForTests(async () => {
+        defaultCalls++;
+        return jsonRes({
+          status: "error",
+          error: { code: "error.api.auth.turnstile", message: rawMessage, url: URLS.cobalt },
+        }, 400);
+      });
+      const unconfigured = await captureProviderDiagnostic(
+        "cobalt",
+        (observer) => m.fetchCobaltVideoUrl(YT_URL, observer),
+        [rawMessage]
+      );
+      assert.equal(unconfigured.value, null);
+      assert.equal(defaultCalls, 1);
+      assert.deepEqual(unconfigured.event.configuration, {
+        apiUrlConfigured: false,
+        apiUrlsConfigured: false,
+        apiKeyConfigured: false,
+        customEndpointConfigured: false,
+      });
+      assert.equal(unconfigured.event.providerErrorCode, "error.api.auth.turnstile");
+      assert.equal(unconfigured.event.attempts[0].http400Inspection, "json_code_found");
+      assert.equal(unconfigured.event.attempts[0].endpointSource, "default");
+      assert.equal(unconfigured.event.attempts[0].httpStatus, 400);
+
+      process.env.COBALT_API_URL = customEndpoint;
+      process.env.COBALT_API_KEY = SECRET_API_KEY;
+      let authorizationSeen = false;
+      m.setCobaltFetchForTests(async (_url, init) => {
+        assert.equal(init.headers.Authorization, `Api-Key ${SECRET_API_KEY}`);
+        authorizationSeen = true;
+        return jsonRes({ error: { code: SECRET_API_KEY, message: rawMessage }, url: URLS.cobalt }, 400);
+      });
+      const configured = await captureProviderDiagnostic(
+        "cobalt",
+        (observer) => m.fetchCobaltVideoUrl(YT_URL, observer),
+        [rawMessage, customEndpoint]
+      );
+      assert.equal(authorizationSeen, true);
+      assert.deepEqual(configured.event.configuration, {
+        apiUrlConfigured: true,
+        apiUrlsConfigured: false,
+        apiKeyConfigured: true,
+        customEndpointConfigured: true,
+      });
+      assert.equal(configured.event.providerErrorCode ?? null, null, "credential-shaped provider code must be dropped");
+      assert.equal(configured.event.attempts[0].providerErrorCode, null);
+      assert.equal(configured.event.attempts[0].http400Inspection, "json_without_safe_code");
+      assert.equal(configured.event.attempts[0].endpointSource, "configured");
+
+      m.setCobaltFetchForTests(async () => new Response(`{"error":"${SECRET_TOKEN}"`, {
+        status: 400,
+        headers: { "content-type": "application/json" },
+      }));
+      const malformed = await captureProviderDiagnostic("cobalt", (observer) => m.fetchCobaltVideoUrl(YT_URL, observer));
+      assert.equal(malformed.event.attempts[0].http400Inspection, "json_parse_failed");
+      assert.equal(malformed.event.attempts[0].providerErrorCode, null);
+
+      m.setCobaltFetchForTests(async () => new Response(rawMessage, {
+        status: 400,
+        headers: { "content-type": "text/plain" },
+      }));
+      const nonJson = await captureProviderDiagnostic(
+        "cobalt",
+        (observer) => m.fetchCobaltVideoUrl(YT_URL, observer),
+        [rawMessage, customEndpoint]
+      );
+      assert.equal(nonJson.event.attempts[0].http400Inspection, "non_json_response");
+
+      process.env.COBALT_API_URL = " https://api.cobalt.tools ";
+      process.env.COBALT_API_URLS = customEndpoint;
+      const requested = [];
+      m.setCobaltFetchForTests(async (url) => {
+        requested.push(url);
+        if (requested.length < 3) {
+          return jsonRes({ error: { code: "error.api.auth.turnstile", message: rawMessage } }, 400);
+        }
+        return jsonRes({ status: "tunnel", url: URLS.cobalt });
+      });
+      const fallback = await captureProviderDiagnostic(
+        "cobalt",
+        (observer) => m.fetchCobaltVideoUrl(YT_URL, observer),
+        [rawMessage, customEndpoint]
+      );
+      assert.equal(fallback.value, URLS.cobalt, "existing endpoint fallback and winning URL must be unchanged");
+      assert.deepEqual(requested, ["https://api.cobalt.tools", customEndpoint, "https://api.cobalt.tools/"]);
+      assert.deepEqual(fallback.event.attempts.map((attempt) => attempt.endpointSource), ["configured", "configured", "default"]);
+      assert.deepEqual(fallback.event.attempts.map((attempt) => attempt.status), ["failure", "failure", "success"]);
+      assert.equal(fallback.event.status, "success");
+    } finally {
+      for (const [key, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+  });
+
+  await test("SaveTube: ثبت کلید/نوع JSON و تفکیک دقیق missing_encrypted_info بدون تغییر CDN", async () => {
+    const rawMessage = `savetube private ${SECRET_TOKEN} ${URLS.savetube}`;
+    async function runPayload(payload, extraSecrets = [rawMessage]) {
+      const requests = [];
+      m.setProviderFetchForTests(async (url) => {
+        requests.push(url);
+        if (url === "https://media.savetube.vip/api/random-cdn") return jsonRes({ cdn: "cdn51.savetube.su" });
+        if (url === "https://cdn51.savetube.su/v2/info") return jsonRes(payload);
+        if (url === "https://cdn51.savetube.su/download") return jsonRes({ data: { downloadUrl: URLS.savetube } });
+        throw new Error(`unexpected SaveTube request ${url}`);
+      });
+      const result = await captureProviderDiagnostic(
+        "savetube",
+        (observer) => m.fetchSaveTubeVideoUrl(YT_URL, observer),
+        extraSecrets
+      );
+      assert.equal(requests.filter((url) => url.endsWith("/v2/info")).length, 1, "CDN selection/fallback must remain unchanged");
+      return result;
+    }
+
+    const errorPayload = {
+      success: false,
+      error: { code: "quota_exceeded", message: rawMessage },
+      callback: URLS.savetube,
+      flag: true,
+      count: 1,
+      [SECRET_API_KEY]: SECRET_TOKEN,
+    };
+    const providerError = await runPayload(errorPayload);
+    assert.equal(providerError.value, null);
+    assert.equal(providerError.event.status, "failure");
+    assert.equal(providerError.event.failureReason, "provider_error_response");
+    assert.equal(providerError.event.providerErrorCode, "quota_exceeded");
+    const errorShape = providerError.event.attempts[0].responseShape;
+    assert.equal(errorShape.keyCount, 6);
+    assert.equal(errorShape.redactedKeyCount, 1);
+    assert.deepEqual(Object.fromEntries(errorShape.keys.map((entry) => [entry.key, entry.type])), {
+      success: "boolean",
+      error: "object",
+      callback: "string",
+      flag: "boolean",
+      count: "number",
+    });
+
+    const cases = [
+      { payload: { data: { ciphertext: SECRET_TOKEN }, status: "ok" }, reason: "invalid_encrypted_info_type", rootType: "object", dataType: "object" },
+      { payload: { data: null }, reason: "null_encrypted_info", rootType: "object", dataType: "null" },
+      { payload: { data: "" }, reason: "empty_encrypted_info", rootType: "object", dataType: "string" },
+      { payload: {}, reason: "empty_video_info_object", rootType: "object" },
+      { payload: { status: "ok" }, reason: "missing_data_field", rootType: "object" },
+      { payload: null, reason: "null_video_info_response", rootType: "null" },
+      { payload: [], reason: "array_video_info_response", rootType: "array" },
+      { payload: SECRET_TOKEN, reason: "invalid_video_info_root", rootType: "string" },
+    ];
+    for (const item of cases) {
+      const result = await runPayload(item.payload);
+      assert.equal(result.value, null, item.reason);
+      assert.equal(result.event.status, "empty", item.reason);
+      assert.equal(result.event.failureReason, item.reason, item.reason);
+      const shape = result.event.attempts[0].responseShape;
+      assert.equal(shape.rootType, item.rootType);
+      if (item.dataType) assert.equal(shape.keys.find((entry) => entry.key === "data")?.type, item.dataType);
+    }
+
+    const encrypted = encryptSaveTube({ key: "video_key" });
+    const success = await runPayload({ data: encrypted, status: "ok" }, [rawMessage, encrypted]);
+    assert.equal(success.value, URLS.savetube);
+    const infoAttempt = success.event.attempts.find((attempt) => attempt.attempt === "video_info");
+    assert.equal(infoAttempt.status, "success");
+    assert.deepEqual(infoAttempt.responseShape.keys, [
+      { key: "data", type: "string" },
+      { key: "status", type: "string" },
+    ]);
+  });
+
+  await test("OceanSaver: syscall/code/errorName، مدت شکست و فاز قبل/بعد از HTTP Response", async () => {
+    m.setProviderFetchForTests(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      const cause = Object.assign(new Error(`busy ${SECRET_TOKEN} ${URLS.ocean}`), { code: "EBUSY", syscall: "connect" });
+      throw new TypeError(`fetch failed ${SECRET_TOKEN}`, { cause });
+    });
+    const beforeResponse = await captureProviderDiagnostic("oceansaver", (observer) => m.fetchOceanSaverVideoUrl(YT_URL, observer));
+    assert.equal(beforeResponse.value, null);
+    assert.equal(beforeResponse.event.failureReason, "network_error");
+    assert.equal(beforeResponse.event.responsePhase, "before_response");
+    assert.equal(beforeResponse.event.errorType, "network");
+    assert.equal(beforeResponse.event.syscall, "connect");
+    const networkAttempt = beforeResponse.event.attempts[0];
+    assert.equal(networkAttempt.attempt, "initialize");
+    assert.equal(networkAttempt.errorName, "TypeError");
+    assert.equal(networkAttempt.errorCode, "EBUSY");
+    assert.equal(networkAttempt.syscall, "connect");
+    assert.equal(networkAttempt.responsePhase, "before_response");
+    assert.equal(networkAttempt.httpStatus, null);
+    assert.ok(networkAttempt.elapsedMs >= 10, `expected measured failure duration, got ${networkAttempt.elapsedMs}`);
+    assert.equal(beforeResponse.event.failedAttemptElapsedMs, networkAttempt.elapsedMs);
+    assert.ok(beforeResponse.event.elapsedMs >= networkAttempt.elapsedMs);
+
+    m.setProviderFetchForTests(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      throw new DOMException(`timed out ${SECRET_TOKEN}`, "TimeoutError");
+    });
+    const timeout = await captureProviderDiagnostic("oceansaver", (observer) => m.fetchOceanSaverVideoUrl(YT_URL, observer));
+    assert.equal(timeout.event.failureReason, "timeout");
+    assert.equal(timeout.event.errorType, "timeout");
+    assert.equal(timeout.event.responsePhase, "before_response");
+    assert.equal(timeout.event.attempts[0].errorName, "TimeoutError");
+    assert.ok(timeout.event.attempts[0].elapsedMs >= 0);
+
+    m.setProviderFetchForTests(async () => jsonRes({ error: SECRET_TOKEN }, 503));
+    const httpFailure = await captureProviderDiagnostic("oceansaver", (observer) => m.fetchOceanSaverVideoUrl(YT_URL, observer));
+    assert.equal(httpFailure.event.attempts[0].responsePhase, "after_response");
+    assert.equal(httpFailure.event.attempts[0].httpStatus, 503);
+    assert.equal(httpFailure.event.attempts[0].failureReason, "http_error");
+    assert.ok(Number.isInteger(httpFailure.event.attempts[0].elapsedMs));
+
+    m.setProviderFetchForTests(async () => new Response(`{"id":"${SECRET_TOKEN}"`, {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    }));
+    const parseFailure = await captureProviderDiagnostic("oceansaver", (observer) => m.fetchOceanSaverVideoUrl(YT_URL, observer));
+    assert.equal(parseFailure.event.attempts[0].attempt, "initialize_json");
+    assert.equal(parseFailure.event.attempts[0].responsePhase, "after_response");
+    assert.equal(parseFailure.event.attempts[0].httpStatus, 200);
+    assert.equal(parseFailure.event.attempts[0].failureReason, "json_parse_error");
+    assert.equal(parseFailure.event.errorType, "parse");
+
+    m.setProviderFetchForTests(async () => new Response(new ReadableStream({
+      pull(controller) {
+        const cause = Object.assign(new Error(`body reset ${SECRET_TOKEN}`), { code: "ECONNRESET", syscall: "read" });
+        controller.error(new TypeError("body fetch failed", { cause }));
+      },
+    }), { status: 200, headers: { "content-type": "application/json" } }));
+    const bodyFailure = await captureProviderDiagnostic("oceansaver", (observer) => m.fetchOceanSaverVideoUrl(YT_URL, observer));
+    assert.equal(bodyFailure.event.responsePhase, "after_response");
+    assert.equal(bodyFailure.event.errorType, "network");
+    assert.equal(bodyFailure.event.attempts[0].httpStatus, 200);
+    assert.equal(bodyFailure.event.attempts[0].errorCode, "ECONNRESET");
+    assert.equal(bodyFailure.event.attempts[0].syscall, "read");
+
+    m.setProviderFetchForTests(async (url) => {
+      if (url.startsWith("https://p.oceansaver.in/ajax/download.php")) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        return jsonRes({ success: true, id: "job_safe" });
+      }
+      const cause = Object.assign(new Error(`reset ${SECRET_TOKEN}`), { code: "ECONNRESET", syscall: "read" });
+      throw new TypeError("fetch failed", { cause });
+    });
+    const progressFailure = await captureProviderDiagnostic("oceansaver", (observer) => m.fetchOceanSaverVideoUrl(YT_URL, observer));
+    assert.equal(progressFailure.event.attempts.length, 2);
+    assert.equal(progressFailure.event.attempts[0].status, "success");
+    assert.equal(progressFailure.event.attempts[0].responsePhase, "after_response");
+    assert.equal(progressFailure.event.attempts[1].attempt, "progress_1");
+    assert.equal(progressFailure.event.attempts[1].responsePhase, "before_response");
+    assert.equal(progressFailure.event.attempts[1].errorCode, "ECONNRESET");
+    assert.equal(progressFailure.event.attempts[1].syscall, "read");
+    assert.ok(progressFailure.event.attempts[0].elapsedMs >= 0);
+  });
+
+  await test("یکپارچه: SABR بدون URL با Mux محلی تحویل می‌شود و فایل‌های موقت پاک می‌شوند", async () => {
+    const result = await runFlow({ network: { direct: { formats: directAdaptivePair({ sabr: true }), muxOutput: ALT_MP4 } } });
+    assert.equal(result.summary.status, "success");
+    assert.equal(result.summary.winningProvider, "youtube-direct");
+    assert.deepEqual(result.network.downloads, ["sabr:135", "sabr:140"]);
+    assert.equal(result.network.direct.mux.length, 1);
+    assert.equal(existsSync(result.network.direct.mux[0].directory), false, "temporary mux directory must be removed");
+    assert.equal(result.network.cobalt.length, 0);
+    const provider = oneEvent(result.events, "spotify_music_video_provider");
+    assert.equal(provider.deliveryMode, "adaptive_mux");
+    assert.equal(provider.attempts[0].streamingDataPresent, true);
+    const download = oneEvent(result.events, "spotify_music_video_download");
+    assert.equal(download.deliveryMode, "adaptive_mux");
+    assert.equal(download.usesSabr, true);
+    assert.equal(download.fileSizeBytes, ALT_MP4.length);
+    assertNoSensitiveValues(result.lines, [`https://sabr.example.test/stream?sig=${SECRET_SIGNATURE}`]);
+  });
+
+  await test("یکپارچه: خطای غیرساخت‌یافتهٔ حل Player مبهم نمی‌شود و جریان ادامه پیدا می‌کند", async () => {
+    const result = await runFlow({ network: { direct: { getInfoError: new Error("worker missing internal token") } } });
+    assert.equal(result.summary.status, "failure");
     assert.equal(result.summary.finalStage, "provider_resolution");
-    assert.equal(result.summary.finalFailureReason, "all_providers_http_error");
+    assert.equal(result.summary.finalFailureReason, "direct_download_failed");
+    const event = oneEvent(result.events, "spotify_music_video_provider");
+    assert.equal(event.failureReason, "direct_download_failed");
+    assert.equal(event.errorType, "provider");
+    assert.equal(result.network.cobalt.length, 0);
+  });
+
+  await test("یکپارچه: مهلت مشترک بین همهٔ Planهای Fallback ریست نمی‌شود", async () => {
+    createCache();
+    // A real socket keeps Node alive. Mirror that handle in this standalone script;
+    // AbortSignal.timeout itself is unref'd and cannot keep a mocked-only test alive.
+    const stalledStream = () => {
+      const stream = new Readable({ read() {} });
+      const keepAlive = setInterval(() => {}, 1_000);
+      stream.once("close", () => clearInterval(keepAlive));
+      return stream;
+    };
+    const network = installNetwork({
+      direct: {
+        formats: [directFormat({ itag: 18, height: 360, contentLength: 10 }), directFormat({ itag: 22, height: 480, contentLength: 10 })],
+        payloads: { 22: stalledStream() },
+      },
+    });
+    const diagnostic = collectDiagnostics();
+    const logger = m.createSpotifyMusicVideoDiagnostics({ trackId: TRACK_ID, sink: diagnostic.sink });
+    const startedAt = Date.now();
+    const buffer = await m.downloadYoutubeMusicVideo(YT_ID, YT_URL, logger);
+    const elapsed = Date.now() - startedAt;
+    assert.equal(buffer, null);
+    assert.ok(elapsed >= 24_500 && elapsed < 29_000, `shared deadline should expire once around 25s, got ${elapsed}ms`);
+    assert.deepEqual(network.direct.downloads, [22], "expired shared deadline must not start another network request");
+    const failures = diagnostic.events.filter((event) => event.event === "spotify_music_video_download");
+    assert.equal(failures.length, 2);
+    assert.ok(failures.every((event) => event.failureReason === "timeout"), JSON.stringify(failures.map((event) => ({ reason: event.failureReason, type: event.errorType, name: event.errorName }))));
+    assert.ok(network.direct.downloadSignals.every((signal) => signal?.aborted));
+  });
+
+  await test("یکپارچه: Direct Stream بایت‌های قبل از ECONNRESET و سقف حجم را دقیق حفظ می‌کند", async () => {
+    const partialError = Object.assign(new TypeError(`socket ${SECRET_TOKEN} ${URLS.progressive}`), { code: "ECONNRESET" });
+    const partialPayload = (async function* () {
+      yield Buffer.from([1, 2, 3, 4, 5]);
+      throw partialError;
+    })();
+    createCache();
+    installNetwork({ direct: { payloads: { 18: partialPayload } } });
+    const partialDiagnostic = collectDiagnostics();
+    const partialLogger = m.createSpotifyMusicVideoDiagnostics({ trackId: TRACK_ID, sink: partialDiagnostic.sink });
+    const partial = await m.downloadYoutubeMusicVideo(YT_ID, YT_URL, partialLogger);
+    assert.equal(partial, null);
+    const partialFailure = partialLogger.deriveDownloadFailure();
+    partialLogger.fail(partialFailure.stage, partialFailure.reason);
+    assertEnvelope(partialDiagnostic.events);
+    const partialEvent = oneEvent(partialDiagnostic.events, "spotify_music_video_download");
+    assert.equal(partialEvent.failureReason, "network_error");
+    assert.equal(partialEvent.errorCode, "ECONNRESET");
+    assert.equal(partialEvent.receivedBytes, 5);
+
+    createCache();
+    const oversizeNetwork = installNetwork({ direct: { formats: [directFormat({ contentLength: 60 * 1024 * 1024 })] } });
+    const sizeDiagnostic = collectDiagnostics();
+    const sizeLogger = m.createSpotifyMusicVideoDiagnostics({ trackId: TRACK_ID, sink: sizeDiagnostic.sink });
+    await assert.rejects(m.downloadYoutubeMusicVideo(YT_ID, YT_URL, sizeLogger), /سقف تلگرام/);
+    sizeLogger.fail("video_download", "file_too_large");
+    assertEnvelope(sizeDiagnostic.events);
+    assert.equal(oversizeNetwork.direct.downloads.length, 0, "known oversize media must not be downloaded");
+    const sizeEvent = oneEvent(sizeDiagnostic.events, "spotify_music_video_download");
+    assert.equal(sizeEvent.failureReason, "file_too_large");
+    assert.equal(sizeEvent.errorType, "size_limit");
+    assert.equal(sizeEvent.receivedBytes, 0);
+
+    createCache();
+    installNetwork({
+      direct: {
+        formats: [directFormat({ contentLength: undefined, bitrate: undefined, averageBitrate: undefined, approxDurationMs: undefined })],
+      },
+    });
+    const resolved = await m.resolveDirectYoutubeVideo(YT_ID);
+    assert.equal(resolved.plans[0].estimatedBytes, null);
+    await assert.rejects(
+      m.downloadDirectYoutubePlan(resolved.plans[0], 8),
+      (error) => error?.failureReason === "file_too_large" && error.receivedBytes > 8
+    );
+  });
+
+  await test("یکپارچه: شکست FFmpeg محلی بدون نشت stderr و با Cleanup گزارش می‌شود", async () => {
+    const ffmpegError = new m.FfmpegError(`private mux ${SECRET_TOKEN}`, 1, `stderr ${URLS.directVideo}`);
+    const result = await runFlow({ network: { direct: { formats: directAdaptivePair(), muxOutput: ffmpegError } } });
+    assert.equal(result.summary.status, "failure");
+    const event = oneEvent(result.events, "spotify_music_video_download");
+    assert.equal(event.failureReason, "mux_failed");
+    assert.equal(event.errorType, "provider");
+    assert.equal(result.network.direct.mux.length, 1);
+    assert.equal(existsSync(result.network.direct.mux[0].directory), false);
+    assertNoSensitiveValues(result.lines, [ffmpegError.message, ffmpegError.stderr]);
+  });
+
+  await test("یکپارچه: شکست Clientهای مستقیم YouTube امن و بدون پیام خام ثبت می‌شود", async () => {
+    const rawReason = `bot check private ${SECRET_TOKEN} ${URLS.progressive}`;
+    const getInfoError = Object.assign(new Error(rawReason), {
+      name: "YtdlError",
+      code: "BOT_CHECK",
+      attempts: [
+        { client: "visionos", step: "playability", code: "BOT_CHECK", reason: rawReason },
+        { client: "mweb", step: "po-token", code: "REQUEST_FAILED", reason: rawReason },
+      ],
+    });
+    const result = await runFlow({ network: { direct: { getInfoError } } });
+    const events = byEvent(result.events, "spotify_music_video_provider");
+    assert.equal(events.length, 1);
+    assert.equal(events[0].provider, "youtube-direct");
+    assert.equal(events[0].status, "failure");
+    assert.equal(events[0].failureReason, "youtube_bot_check");
+    assert.equal(events[0].errorType, "provider");
+    assert.deepEqual(events[0].attempts.map((attempt) => attempt.failureReason), ["playability_bot_check", "po_token_failed", "youtube_bot_check"]);
+    assertNoSensitiveValues(result.lines, [rawReason]);
+    assert.equal(result.summary.finalStage, "provider_resolution");
+    assert.equal(result.summary.finalFailureReason, "youtube_bot_check");
     assert.equal(result.summary.successfulProviders, 0);
-    assert.equal(result.summary.failedProviders, 4);
+    assert.equal(result.summary.failedProviders, 1);
     assert.equal(result.summary.emptyProviders, 0);
     assert.equal(result.summary.downloadAttempts, 0);
   });
 
-  await test("یکپارچه: پاسخ خالی هر چهار Provider از failure قابل تمایز است", async () => {
-    const modes = Object.fromEntries(Object.keys(providerCalls).map((name) => [name, { kind: "empty" }]));
-    const result = await runFlow({ network: { providers: modes } });
+  await test("یکپارچه: نبود Format مستقیم از failure قابل تمایز است", async () => {
+    const result = await runFlow({ network: { direct: { formats: [] } } });
     const events = byEvent(result.events, "spotify_music_video_provider");
-    assert.ok(events.every((event) => event.status === "empty" && event.urlStatus === "missing"));
+    assert.equal(events.length, 1);
+    assert.equal(events[0].status, "empty");
+    assert.equal(events[0].urlStatus, "not_applicable");
+    assert.equal(events[0].failureReason, "no_compatible_mp4_format");
     assert.equal(result.summary.finalStage, "provider_resolution");
     assert.equal(result.summary.finalFailureReason, "all_providers_empty");
     assert.equal(result.summary.failedProviders, 0);
-    assert.equal(result.summary.emptyProviders, 4);
-    assert.equal(result.summary.unsuccessfulProviders, 4);
+    assert.equal(result.summary.emptyProviders, 1);
+    assert.equal(result.summary.unsuccessfulProviders, 1);
   });
 
-  await test("رفتار Providerها حفظ شده: اجرای هم‌زمان، اولویت آرایه و حذف URL تکراری", async () => {
+  await test("رفتار مستقیم: اولویت Progressive حفظ می‌شود و هیچ سرویس جانبی صدا زده نمی‌شود", async () => {
     createCache();
-    const network = installNetwork({
-      providers: {
-        "youtube-progressive": { kind: "success", url: URLS.progressive, delayMs: 25 },
-        oceansaver: { kind: "success", url: URLS.progressive, delayMs: 1 },
-        savetube: { kind: "success", url: URLS.savetube, delayMs: 2 },
-        cobalt: { kind: "success", url: URLS.progressive, delayMs: 1 },
-      },
-      downloads: { [URLS.progressive]: ALT_MP4 },
-    });
+    const formats = [
+      directFormat({ itag: 18 }),
+      directFormat({ itag: 135, hasAudio: false, hasVideo: true, audioCodec: undefined, url: URLS.directVideo }),
+      directFormat({ itag: 140, hasAudio: true, hasVideo: false, videoCodec: undefined, height: undefined, url: URLS.directAudio }),
+    ];
+    const network = installNetwork({ direct: { formats }, downloads: { [URLS.progressive]: ALT_MP4 } });
     const diagnostic = collectDiagnostics();
     const logger = m.createSpotifyMusicVideoDiagnostics({ trackId: TRACK_ID, sink: diagnostic.sink });
     const output = await m.downloadYoutubeMusicVideo(YT_ID, YT_URL, logger);
     logger.succeed("delivered");
     assertEnvelope(diagnostic.events);
     assert.deepEqual(output, ALT_MP4);
-    assert.deepEqual(new Set(network.providerStarts), new Set(Object.keys(providerCalls)));
-    assert.deepEqual(network.downloads, [URLS.progressive], "slower first provider must retain priority and duplicates are skipped");
+    assert.deepEqual(network.providerStarts, ["youtube-direct"]);
+    assert.deepEqual(network.direct.downloads, [18], "adaptive fallback must not run after valid progressive MP4");
+    assert.deepEqual(network.downloads, [URLS.progressive]);
+    assert.equal(network.cobalt.length, 0);
+    assert.equal(network.provider.some((url) => /oceansaver|savetube|youtubei\/v1\/player/.test(url)), false);
     const providerEvents = byEvent(diagnostic.events, "spotify_music_video_provider");
     assert.deepEqual(providerEvents.map((event) => [event.provider, event.selectedForDownload, event.duplicateUrl]), [
-      ["youtube-progressive", true, false],
-      ["oceansaver", false, true],
-      ["savetube", true, false],
-      ["cobalt", false, true],
+      ["youtube-direct", true, false],
     ]);
   });
 
-  await test("یکپارچه: شکست دانلود با HTTP status، Content-Type و byte count", async () => {
-    const emptyOthers = { oceansaver: { kind: "empty" }, savetube: { kind: "empty" }, cobalt: { kind: "empty" } };
+  await test("یکپارچه: شکست جریان مستقیم YouTube با نوع خطا و byte count", async () => {
     const result = await runFlow({
-      network: { providers: emptyOthers, downloads: { [URLS.progressive]: { kind: "http", status: 502 } } },
+      network: { downloads: { [URLS.progressive]: { kind: "http", status: 502 } } },
     });
     const event = oneEvent(result.events, "spotify_music_video_download");
     assert.equal(event.status, "failure");
-    assert.equal(event.failureReason, "http_error");
-    assert.equal(event.errorType, "http");
-    assert.equal(event.httpStatus, 502);
-    assert.equal(event.contentType, "text/plain");
-    assert.equal(event.declaredBytes, 123);
+    assert.equal(event.failureReason, "network_error");
+    assert.equal(event.errorType, "network");
+    assert.equal(event.httpStatus, null, "ytdl-core owns low-level range responses");
+    assert.equal(event.contentType, "video/mp4");
+    assert.equal(event.declaredBytes, null);
     assert.equal(event.fileSizeBytes, 0);
+    assert.equal(event.deliveryMode, "progressive");
     assert.equal(result.summary.finalStage, "video_download");
-    assert.equal(result.summary.finalFailureReason, "all_downloads_http_error");
+    assert.equal(result.summary.finalFailureReason, "all_downloads_network_error");
     assert.equal(byEvent(result.events, "spotify_music_video_mp4_validation").length, 0);
   });
 
@@ -872,9 +1604,8 @@ try {
   });
 
   await test("یکپارچه: payload غیر MP4 در مرحلهٔ MP4 Validation رد و ساختارش ثبت می‌شود", async () => {
-    const emptyOthers = { oceansaver: { kind: "empty" }, savetube: { kind: "empty" }, cobalt: { kind: "empty" } };
     const result = await runFlow({
-      network: { providers: emptyOthers, downloads: { [URLS.progressive]: { kind: "webm" } } },
+      network: { downloads: { [URLS.progressive]: { kind: "webm" } } },
     });
     const download = oneEvent(result.events, "spotify_music_video_download");
     assert.equal(download.status, "success");
@@ -1092,10 +1823,9 @@ try {
     try {
       createCache();
       installNetwork();
-      let authorizationSeen = false;
-      m.setCobaltFetchForTests(async (_url, init) => {
-        assert.equal(init.headers.Authorization, `Api-Key ${SECRET_API_KEY}`);
-        authorizationSeen = true;
+      let cobaltCalled = false;
+      m.setCobaltFetchForTests(async () => {
+        cobaltCalled = true;
         return jsonRes({ status: "tunnel", url: URLS.cobalt });
       });
       const telegram = createTelegram({
@@ -1103,7 +1833,7 @@ try {
       });
       const diagnostic = collectDiagnostics();
       await m.runSpotifyMusicVideo(telegram.ctx, TRACK_ID, 101, { diagnosticSink: diagnostic.sink });
-      assert.equal(authorizationSeen, true);
+      assert.equal(cobaltCalled, false, "Music Video must not call Cobalt even when its env key exists");
       assertEnvelope(diagnostic.events);
       const unsafeQuery = `M83 ${SECRET_TOKEN} ${TRACK_ID} https://signed.example/v.mp4?sig=${SECRET_SIGNATURE} api_key=${SECRET_API_KEY} Bearer ${SECRET_TOKEN}`;
       const sanitized = m.sanitizeMusicVideoSearchQuery(unsafeQuery, [TRACK_ID]);
@@ -1137,6 +1867,10 @@ try {
     installNetwork();
     const progressive = await m.fetchYoutubeProgressiveVideoUrl(YT_ID, async () => { throw new Error("async observer down"); });
     assert.equal(progressive, URLS.progressive);
+    const directResolution = await m.resolveDirectYoutubeVideo(YT_ID, async () => { throw new Error("async observer down"); });
+    assert.equal(directResolution.plans.length, 1);
+    const directDownload = await m.downloadDirectYoutubePlan(directResolution.plans[0]);
+    assert.deepEqual(directDownload.buffer, MP4);
     const searched = await m.searchYoutubeTrack("M83 Midnight City official music video", {
       expectedTitle: "Midnight City",
       expectedArtist: "M83",
@@ -1171,7 +1905,7 @@ try {
     assert.match(first.correlationId, UUID_RE);
     assert.match(second.correlationId, UUID_RE);
     assert.notEqual(first.correlationId, second.correlationId);
-    assert.ok(first.events.length >= 10);
+    assert.ok(first.events.length >= 9);
     assert.ok(first.events.every((event) => event.correlationId === first.correlationId));
     assert.ok(second.events.every((event) => event.correlationId === second.correlationId));
     assert.ok(first.summary.totalElapsedMs >= Math.max(...first.events.filter((e) => e.stage !== "summary").map((e) => e.elapsedMs)));
@@ -1181,6 +1915,7 @@ try {
   m?.setProviderFetchForTests?.(null);
   m?.setCobaltFetchForTests?.(null);
   m?.setYoutubeSearchForTests?.(null);
+  m?.setYoutubeDirectVideoForTests?.(null);
   m?.setRedisForTests?.(null);
   m?.setDbForTests?.(null);
   globalThis.fetch = originalFetch;
