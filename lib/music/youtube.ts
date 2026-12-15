@@ -1,6 +1,13 @@
 import { YouTube, type Video } from "youtube-sr";
 import { pickBestSpotifyTrack } from "./providers";
 import {
+  classifyFetchError,
+  notifyDiagnostic,
+  type YoutubeCandidateTrace,
+  type YoutubeSearchObserver,
+  type YoutubeSearchTrace,
+} from "./spotifyMusicVideoDiagnostics";
+import {
   buildTrackCacheKey,
   classifyUserInput,
   cleanMediaTitle,
@@ -65,13 +72,14 @@ function scoreCandidate(
   matchedTokens: number;
   titleMatchedTokens: number;
   expectedTitleMatched: number;
+  rejectionReason: string | null;
 } {
-  const none = { score: 0, matchedTokens: 0, titleMatchedTokens: 0, expectedTitleMatched: 0 };
-  if (!video.id || !video.title) return { ...none, score: -10_000 };
-  if (video.live) return { ...none, score: -10_000 };
+  const none = { score: 0, matchedTokens: 0, titleMatchedTokens: 0, expectedTitleMatched: 0, rejectionReason: null as string | null };
+  if (!video.id || !video.title) return { ...none, score: -10_000, rejectionReason: "missing_id_or_title" };
+  if (video.live) return { ...none, score: -10_000, rejectionReason: "live_upload" };
 
   const durationMs = typeof video.duration === "number" ? video.duration : 0;
-  if (durationMs > MAX_SONG_DURATION_MS) return { ...none, score: -5_000 };
+  if (durationMs > MAX_SONG_DURATION_MS) return { ...none, score: -5_000, rejectionReason: "duration_too_long" };
 
   let score = 0;
   const titleLower = normalizeMusicText(video.title).toLowerCase();
@@ -81,11 +89,11 @@ function scoreCandidate(
   // Duration is neutral unless compared with an independent expected duration.
   // A normal-length video must not pass the acceptance threshold by duration alone.
   if (expected?.expectedDurationSec && expected.expectedDurationSec > 0) {
-    if (durationMs <= 0) return { ...none, score: -5_000 };
+    if (durationMs <= 0) return { ...none, score: -5_000, rejectionReason: "missing_duration" };
     const candidateDurationSec = durationMs / 1000;
     const diff = Math.abs(candidateDurationSec - expected.expectedDurationSec);
     if (!isDurationWithinTolerance(candidateDurationSec, expected.expectedDurationSec, 45, 0.25)) {
-      return { ...none, score: -5_000 };
+      return { ...none, score: -5_000, rejectionReason: "duration_mismatch" };
     }
     if (diff <= 5) score += 45;
     else if (diff <= 15) score += 25;
@@ -156,7 +164,7 @@ function scoreCandidate(
     score += Math.round((matched / queryTokens.length) * 65);
   }
 
-  return { score, matchedTokens: matched, titleMatchedTokens: titleMatched, expectedTitleMatched };
+  return { score, matchedTokens: matched, titleMatchedTokens: titleMatched, expectedTitleMatched, rejectionReason: null };
 }
 
 function combineSignals(
@@ -180,10 +188,19 @@ export async function searchYoutubeTrack(
     expectedDurationSec?: number;
     /** Prefer an actual music video over audio/lyrics uploads. */
     preferMusicVideo?: boolean;
+    /** Active only for Spotify Music Video requests; never changes selection. */
+    musicVideoObserver?: YoutubeSearchObserver;
   }
 ): Promise<IdentifiedTrack | null> {
+  const observer = options?.musicVideoObserver;
+  const trace: YoutubeSearchTrace = { resultCount: 0, searchAttempts: 0, candidates: [] };
+  const finish = (result: IdentifiedTrack | null, failureReason: string | null = null) => {
+    trace.failureReason = failureReason;
+    notifyDiagnostic(observer, trace);
+    return result;
+  };
   const cleaned = normalizeMusicText(rawQuery);
-  if (!cleaned) return null;
+  if (!cleaned) return finish(null, "empty_query");
 
   const ytApi =
     typeof YouTube?.search === "function"
@@ -213,6 +230,7 @@ export async function searchYoutubeTrack(
 
   let videos: YoutubeVideoLike[] = [];
   try {
+    trace.searchAttempts += 1;
     videos = await searchFn(queryForSearch, {
       type: "video",
       limit: 6,
@@ -220,25 +238,31 @@ export async function searchYoutubeTrack(
       requestOptions: { signal: combineSignals(options?.signal) },
     });
   } catch (err) {
-    console.warn("youtube-sr search error:", err instanceof Error ? err.message : "unknown");
-    return null;
+    trace.searchError = err;
+    if (!observer) console.warn("youtube-sr search error:", err instanceof Error ? err.message : "unknown");
+    return finish(null, classifyFetchError(err, options?.signal).failureReason);
   }
 
   // Fallback to exact query if adding "song" yielded nothing
   if ((!videos || videos.length === 0) && queryForSearch !== cleaned) {
     try {
+      trace.searchAttempts += 1;
       videos = await searchFn(cleaned, {
         type: "video",
         limit: 6,
         safeSearch: false,
         requestOptions: { signal: combineSignals(options?.signal) },
       });
-    } catch {
+    } catch (err) {
+      trace.searchError = err;
       videos = [];
     }
   }
 
-  if (!videos || videos.length === 0) return null;
+  trace.resultCount = videos?.length ?? 0;
+  if (!videos || videos.length === 0) {
+    return finish(null, trace.searchError ? classifyFetchError(trace.searchError, options?.signal).failureReason : "no_results");
+  }
 
   const expected =
     options?.expectedTitle && normalizeMusicText(options.expectedTitle).trim()
@@ -268,23 +292,42 @@ export async function searchYoutubeTrack(
   let bestScore = -9_999;
   let bestMatchedTokens = 0;
   let bestExpectedTitleMatched = 0;
+  const evaluations: Array<{
+    video: YoutubeVideoLike;
+    score?: number;
+    matchedTokens: number;
+    expectedTitleMatched: number;
+    rejectionReason: string | null;
+  }> = [];
 
   for (const video of videos) {
-    if (options?.preferMusicVideo && isAudioOnlyYoutubeUpload(video)) continue;
+    if (options?.preferMusicVideo && isAudioOnlyYoutubeUpload(video)) {
+      evaluations.push({ video, matchedTokens: 0, expectedTitleMatched: 0, rejectionReason: "audio_only_upload" });
+      continue;
+    }
     if (options?.expectedTitle && options.expectedArtist && options.expectedArtist !== "Unknown Artist") {
       const meta = video.music?.[0];
       const parsed = parseArtistAndTitle(video.title || "", video.channel?.name);
       const candidate = { spotifyId: "youtube", spotifyUrl: "", title: meta?.title || parsed.title, artist: meta?.artist || parsed.artist };
-      if (!pickBestSpotifyTrack([candidate], { title: options.expectedTitle, artist: options.expectedArtist })) continue;
+      if (!pickBestSpotifyTrack([candidate], { title: options.expectedTitle, artist: options.expectedArtist })) {
+        const missingIdentity = !candidate.title || !candidate.artist || candidate.artist === "Unknown Artist";
+        evaluations.push({ video, matchedTokens: 0, expectedTitleMatched: 0, rejectionReason: missingIdentity ? "missing_candidate_identity" : "identity_mismatch" });
+        continue;
+      }
     }
-    const { score, matchedTokens, expectedTitleMatched } = scoreCandidate(
-      video,
-      cleaned,
-      expected
-    );
+    const scored = scoreCandidate(video, cleaned, expected);
+    const { score, matchedTokens, expectedTitleMatched } = scored;
     // با عنوان قطعی معلوم، کاندیدای بدون تطابق عنوان اصلاً وارد رقابت نمی‌شود
     // (حتی اگر با امتیازهای ظاهری مثل رسمی/تاپیک برنده شود)
-    if (expectedTitleRequired > 0 && expectedTitleMatched < expectedTitleRequired) continue;
+    const titleRejected = expectedTitleRequired > 0 && expectedTitleMatched < expectedTitleRequired;
+    evaluations.push({
+      video,
+      score,
+      matchedTokens,
+      expectedTitleMatched,
+      rejectionReason: scored.rejectionReason ?? (titleRejected ? "expected_title_mismatch" : null),
+    });
+    if (titleRejected) continue;
     if (score > bestScore) {
       bestScore = score;
       bestMatchedTokens = matchedTokens;
@@ -292,6 +335,13 @@ export async function searchYoutubeTrack(
       bestVideo = video;
     }
   }
+
+  const acceptanceFailure = (score: number, matchedTokens: number, titleMatches: number): string | null => {
+    if (score < YT_MIN_ACCEPT_SCORE) return "low_match_score";
+    if (matchedTokens === 0) return "no_query_token_overlap";
+    if (titleMatches < expectedTitleRequired) return "expected_title_mismatch";
+    return null;
+  };
 
   // آستانهٔ اطمینان: کاندیدای کم‌امتیاز به‌عنوان ترک قطعی پذیرفته نمی‌شود تا
   // مسیرهای دیگر (LRCLIB/فارسی/کاتالوگ) فرصت بررسی داشته باشند (W-01).
@@ -303,8 +353,38 @@ export async function searchYoutubeTrack(
     bestMatchedTokens === 0 ||
     bestExpectedTitleMatched < expectedTitleRequired
   ) {
-    return null;
+    const bestFailure = !bestVideo
+      ? "all_candidates_rejected"
+      : !bestVideo.id
+        ? "missing_youtube_id"
+        : acceptanceFailure(bestScore, bestMatchedTokens, bestExpectedTitleMatched) ?? "all_candidates_rejected";
+    trace.candidates = evaluations.map((evaluation, index): YoutubeCandidateTrace => {
+      const individualFailure = evaluation.rejectionReason ??
+        (evaluation.score === undefined
+          ? "all_candidates_rejected"
+          : acceptanceFailure(evaluation.score, evaluation.matchedTokens, evaluation.expectedTitleMatched));
+      if (evaluation.video === bestVideo) {
+        return { index, youtubeId: evaluation.video.id, disposition: "rejected", rejectionReason: bestFailure, score: evaluation.score };
+      }
+      return individualFailure
+        ? { index, youtubeId: evaluation.video.id, disposition: "rejected", rejectionReason: individualFailure, score: evaluation.score }
+        : { index, youtubeId: evaluation.video.id, disposition: "not_selected", rejectionReason: "lower_match_score", score: evaluation.score };
+    });
+    return finish(null, bestFailure);
   }
+
+  trace.candidates = evaluations.map((evaluation, index): YoutubeCandidateTrace => {
+    if (evaluation.video === bestVideo) {
+      return { index, youtubeId: evaluation.video.id, disposition: "selected", rejectionReason: null, score: evaluation.score };
+    }
+    const rejected = evaluation.rejectionReason ??
+      (evaluation.score === undefined
+        ? "all_candidates_rejected"
+        : acceptanceFailure(evaluation.score, evaluation.matchedTokens, evaluation.expectedTitleMatched));
+    return rejected
+      ? { index, youtubeId: evaluation.video.id, disposition: "rejected", rejectionReason: rejected, score: evaluation.score }
+      : { index, youtubeId: evaluation.video.id, disposition: "not_selected", rejectionReason: "lower_match_score", score: evaluation.score };
+  });
 
   const musicMeta = Array.isArray(bestVideo.music) && bestVideo.music[0] ? bestVideo.music[0] : null;
   const parsed = parseArtistAndTitle(bestVideo.title ?? cleaned, bestVideo.channel?.name);
@@ -328,7 +408,7 @@ export async function searchYoutubeTrack(
     isPersianText(artist) ||
     isLikelyPersianTrack(artist, title, cleaned);
 
-  return {
+  return finish({
     title,
     artist,
     cacheKey: buildTrackCacheKey(artist, title, youtubeId),
@@ -339,5 +419,5 @@ export async function searchYoutubeTrack(
     coverUrl,
     identifiedBy: "youtube",
     confidence: "medium",
-  };
+  });
 }

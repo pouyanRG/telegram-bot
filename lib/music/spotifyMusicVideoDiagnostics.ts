@@ -1,0 +1,1266 @@
+import { createHash, randomUUID } from "node:crypto";
+
+/**
+ * Diagnostic logging for the Spotify Music Video request path.
+ *
+ * This module deliberately knows nothing about candidate scoring or provider
+ * selection. Producers send it small, structured traces; this module sanitizes
+ * them, emits one JSON object per line, and aggregates a single request summary.
+ * Raw errors, response bodies, media URLs, Telegram file IDs and catalog IDs are
+ * never serialized.
+ */
+
+export const SPOTIFY_MUSIC_VIDEO_PROVIDERS = [
+  "youtube-progressive",
+  "oceansaver",
+  "savetube",
+  "cobalt",
+] as const;
+
+export type SpotifyMusicVideoProvider = (typeof SPOTIFY_MUSIC_VIDEO_PROVIDERS)[number];
+export type SpotifyMusicVideoStage =
+  | "spotify_metadata"
+  | "cache"
+  | "youtube_search"
+  | "provider_resolution"
+  | "video_download"
+  | "mp4_validation"
+  | "telegram_upload"
+  | "summary";
+
+export type SpotifyMusicVideoEventName =
+  | "spotify_music_video_metadata"
+  | "spotify_music_video_cache"
+  | "spotify_music_video_youtube_search"
+  | "spotify_music_video_provider"
+  | "spotify_music_video_download"
+  | "spotify_music_video_mp4_validation"
+  | "spotify_music_video_telegram_upload"
+  | "spotify_music_video_summary";
+
+export type DiagnosticStatus =
+  | "success"
+  | "failure"
+  | "empty"
+  | "hit"
+  | "miss"
+  | "invalid"
+  | "partial_failure"
+  | "skipped";
+
+export interface SafeErrorFields {
+  failureReason: string;
+  errorName: string | null;
+  errorCode: string | number | null;
+  httpStatus: number | null;
+  telegramErrorCode: number | null;
+  errorType:
+    | "http"
+    | "timeout"
+    | "aborted"
+    | "network"
+    | "parse"
+    | "telegram_api"
+    | "size_limit"
+    | "validation"
+    | "provider"
+    | "unknown";
+}
+
+export interface DiagnosticAttempt {
+  attempt: string;
+  status: "success" | "failure" | "empty";
+  elapsedMs?: number;
+  httpStatus?: number | null;
+  contentType?: string | null;
+  failureReason?: string | null;
+  errorName?: string | null;
+  errorCode?: string | number | null;
+  providerErrorCode?: string | null;
+  optional?: boolean;
+}
+
+export interface SpotifyMetadataTrace {
+  attempts: DiagnosticAttempt[];
+}
+
+export type SpotifyMetadataObserver = (trace: SpotifyMetadataTrace) => void | Promise<void>;
+
+export interface VideoProviderTrace {
+  attempts: DiagnosticAttempt[];
+  /** Set when a resolver produced a URL which failed the existing URL guard. */
+  sawInvalidOutputUrl?: boolean;
+}
+
+export type VideoProviderObserver = (trace: VideoProviderTrace) => void | Promise<void>;
+
+export type YoutubeCandidateDisposition = "selected" | "rejected" | "not_selected";
+
+export interface YoutubeCandidateTrace {
+  index: number;
+  youtubeId?: string | null;
+  disposition: YoutubeCandidateDisposition;
+  rejectionReason: string | null;
+  score?: number;
+}
+
+export interface YoutubeSearchTrace {
+  resultCount: number;
+  searchAttempts: number;
+  candidates: YoutubeCandidateTrace[];
+  searchError?: unknown;
+  failureReason?: string | null;
+}
+
+export type YoutubeSearchObserver = (trace: YoutubeSearchTrace) => void | Promise<void>;
+
+export interface YoutubeSearchLogEvent extends Record<string, unknown> {
+  event: "spotify_music_video_youtube_search";
+  stage: "youtube_search";
+  query: string;
+  queryHash: string;
+  resultCount: number;
+  rejectedCount: number;
+  notSelectedCount: number;
+  rejectedCandidates: Array<{
+    index: number;
+    candidateHash: string | null;
+    reason: string;
+    disposition: "rejected" | "not_selected";
+    score: number | null;
+  }>;
+  selected: boolean;
+  selectedVideoHash: string | null;
+  selectionReason: string;
+}
+
+export interface CacheLayerTrace {
+  layer: "redis" | "database" | "redis_warm";
+  status: "success" | "failure" | "empty" | "invalid" | "expired" | "skipped";
+  failureReason: string | null;
+  errorName?: string | null;
+  errorCode?: string | number | null;
+  httpStatus?: number | null;
+}
+
+export interface YoutubeVideoCacheTrace {
+  operation: "lookup" | "save" | "invalidate";
+  hit?: boolean;
+  source?: "redis" | "database" | null;
+  missReason?: "not_found" | "expired" | "invalid_payload" | "invalid_track_id" | null;
+  layers: CacheLayerTrace[];
+}
+
+export type YoutubeVideoCacheObserver = (trace: YoutubeVideoCacheTrace) => void | Promise<void>;
+
+export interface MediaDownloadTrace {
+  httpStatus: number | null;
+  contentType: string | null;
+  declaredBytes: number | null;
+  receivedBytes: number;
+  failureReason: string | null;
+  cause?: unknown;
+}
+
+export interface Mp4Inspection {
+  /** The existing acceptance rule: at least 12 bytes and `ftyp` at offset 4. */
+  valid: boolean;
+  /** Diagnostic-only box walk; does not alter the existing acceptance rule. */
+  structureValid: boolean;
+  structureResult:
+    | "mp4_structure_complete"
+    | "truncated_or_malformed_boxes"
+    | "missing_movie_box"
+    | "missing_media_data_box"
+    | "buffer_too_short"
+    | "html_payload"
+    | "json_payload"
+    | "webm_container"
+    | "mpeg_ts_container"
+    | "missing_ftyp_signature";
+  majorBrand: string | null;
+  declaredFtypBytes: number | null;
+  topLevelBoxes: string[];
+  hasMoov: boolean;
+  hasMdat: boolean;
+  hasMoof: boolean;
+  truncated: boolean;
+}
+
+export type SpotifyMusicVideoDiagnosticSink = (
+  jsonLine: string,
+  level: "info" | "warn"
+) => void | Promise<void>;
+
+export interface SpotifyMusicVideoLogEvent {
+  event: SpotifyMusicVideoEventName;
+  correlationId: string;
+  trackHash: string;
+  stage: SpotifyMusicVideoStage;
+  status: DiagnosticStatus;
+  timestamp: string;
+  elapsedMs: number;
+  failureReason: string | null;
+  [key: string]: unknown;
+}
+
+const SAFE_REASON_RE = /^[a-z][a-z0-9_.-]{0,95}$/;
+const SAFE_NAME_RE = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
+const SAFE_CODE_RE = /^[A-Za-z0-9_.:-]{1,64}$/;
+const SAFE_MIME_RE = /^[a-z0-9.+-]+\/[a-z0-9.+-]+$/;
+const SAFE_ATTEMPT_RE = /^[A-Za-z0-9_.:-]{1,64}$/;
+const VALID_PROVIDERS = new Set<string>(SPOTIFY_MUSIC_VIDEO_PROVIDERS);
+
+function nowMs(): number {
+  return Date.now();
+}
+
+export function diagnosticElapsedMs(startedAt: number): number {
+  const value = Math.round(nowMs() - startedAt);
+  return Number.isFinite(value) && value >= 0 ? value : 0;
+}
+
+export function hashDiagnosticId(value: string | null | undefined): string | null {
+  if (!value || typeof value !== "string") return null;
+  return createHash("sha256").update(value).digest("hex");
+}
+
+export function safeHttpStatus(value: unknown): number | null {
+  return typeof value === "number" && Number.isInteger(value) && value >= 100 && value <= 599
+    ? value
+    : null;
+}
+
+export function safeByteCount(value: unknown): number | null {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0
+    ? value
+    : null;
+}
+
+export function safeContentTypeValue(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const essence = value.split(";", 1)[0]?.trim().toLowerCase() ?? "";
+  return essence.length <= 80 && SAFE_MIME_RE.test(essence) ? essence : null;
+}
+
+export function responseContentType(response: Response): string | null {
+  try {
+    return safeContentTypeValue(response.headers.get("content-type"));
+  } catch {
+    return null;
+  }
+}
+
+function safeReason(value: unknown, fallback: string | null = null): string | null {
+  return typeof value === "string" && SAFE_REASON_RE.test(value) ? value : fallback;
+}
+
+function safeErrorName(value: unknown): string | null {
+  return typeof value === "string" && SAFE_NAME_RE.test(value) ? value : null;
+}
+
+function safeErrorCode(value: unknown): string | number | null {
+  if (typeof value === "number" && Number.isSafeInteger(value)) return value;
+  if (typeof value !== "string" || !SAFE_CODE_RE.test(value)) return null;
+  if (configuredSecretValues().some((secret) => value.includes(secret))) return null;
+  // Error codes are identifiers, not credentials. Reject common key/JWT shapes
+  // and long opaque tokens even if an upstream library misuses `error.code`.
+  if (/^(?:sk-|xox[baprs]-|gh[pousr]_|github_pat_|AIza|ya29\.)/i.test(value)) return null;
+  if (/^[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{8,}$/.test(value)) return null;
+  if (/^[A-Fa-f0-9]{32,}$/.test(value) || /^[A-Za-z0-9_-]{40,}$/.test(value)) return null;
+  return value;
+}
+
+function objectField(value: unknown, key: string): unknown {
+  if (!value || typeof value !== "object") return undefined;
+  try {
+    return (value as Record<string, unknown>)[key];
+  } catch {
+    return undefined;
+  }
+}
+
+function telegramErrorCodeOf(error: unknown): number | null {
+  const code = objectField(error, "error_code");
+  return typeof code === "number" && Number.isInteger(code) && code >= 100 && code <= 599
+    ? code
+    : null;
+}
+
+/** Extract only allowlisted scalar error metadata; never inspect/log message or stack. */
+export function extractSafeError(
+  error: unknown,
+  fallbackReason = "unexpected_error"
+): SafeErrorFields {
+  const nestedError = objectField(error, "error");
+  const cause = objectField(error, "cause") ?? objectField(nestedError, "cause");
+  const errorName =
+    safeErrorName(objectField(error, "name")) ??
+    safeErrorName(objectField(nestedError, "name"));
+  const causeName = safeErrorName(objectField(cause, "name"));
+  const errorCode =
+    safeErrorCode(objectField(error, "code")) ??
+    safeErrorCode(objectField(error, "errno")) ??
+    safeErrorCode(objectField(cause, "code")) ??
+    safeErrorCode(objectField(nestedError, "code")) ??
+    safeErrorCode(objectField(error, "error_code"));
+  const httpStatus =
+    safeHttpStatus(objectField(error, "httpStatus")) ??
+    safeHttpStatus(objectField(error, "statusCode")) ??
+    safeHttpStatus(objectField(error, "status")) ??
+    safeHttpStatus(objectField(nestedError, "httpStatus")) ??
+    safeHttpStatus(objectField(nestedError, "status"));
+  const telegramErrorCode = telegramErrorCodeOf(error);
+  const codeText = typeof errorCode === "string" ? errorCode.toUpperCase() : "";
+
+  let failureReason = safeReason(fallbackReason, "unexpected_error")!;
+  let errorType: SafeErrorFields["errorType"] = "unknown";
+
+  if (telegramErrorCode !== null || errorName === "GrammyError") {
+    errorType = "telegram_api";
+    failureReason = telegramFailureReason(telegramErrorCode);
+  } else if (
+    errorName === "TimeoutError" ||
+    causeName === "TimeoutError" ||
+    codeText === "ETIMEDOUT" ||
+    codeText.includes("TIMEOUT")
+  ) {
+    errorType = "timeout";
+    failureReason = "timeout";
+  } else if (errorName === "AbortError" || causeName === "AbortError") {
+    errorType = "aborted";
+    failureReason = "aborted";
+  } else if (errorName === "SyntaxError") {
+    errorType = "parse";
+    failureReason = fallbackReason.includes("json") ? "json_parse_error" : "parse_error";
+  } else if (errorName === "UserError") {
+    errorType = "size_limit";
+    failureReason = "file_too_large";
+  } else if (httpStatus !== null || fallbackReason === "http_error") {
+    errorType = "http";
+    failureReason = "http_error";
+  } else if (
+    errorName === "TypeError" ||
+    errorName === "HttpError" ||
+    errorName === "FetchError" ||
+    codeText.length > 0 ||
+    fallbackReason === "network_error"
+  ) {
+    errorType = "network";
+    failureReason = "network_error";
+  } else if (fallbackReason !== "unexpected_error") {
+    errorType = fallbackReason.includes("url") || fallbackReason.includes("invalid")
+      ? "validation"
+      : "provider";
+  }
+
+  return { failureReason, errorName, errorCode, httpStatus, telegramErrorCode, errorType };
+}
+
+export function classifyFetchError(error: unknown, signal?: AbortSignal): SafeErrorFields {
+  const fields = extractSafeError(error, "network_error");
+  const signalReason = signal?.aborted ? objectField(signal.reason, "name") : undefined;
+  if (fields.errorName === "TimeoutError" || signalReason === "TimeoutError") {
+    return { ...fields, errorType: "timeout", failureReason: "timeout" };
+  }
+  if (signal?.aborted || fields.errorName === "AbortError") {
+    return { ...fields, errorType: "aborted", failureReason: "aborted" };
+  }
+  return fields;
+}
+
+export function telegramFailureReason(code: number | null): string {
+  switch (code) {
+    case 400: return "telegram_bad_request";
+    case 401: return "telegram_unauthorized";
+    case 403: return "telegram_forbidden";
+    case 404: return "telegram_not_found";
+    case 409: return "telegram_conflict";
+    case 413: return "telegram_payload_too_large";
+    case 429: return "telegram_rate_limited";
+    default:
+      return code !== null && code >= 500 ? "telegram_server_error" : "telegram_api_error";
+  }
+}
+
+/** Allow only a human-safe search phrase, never URLs, credentials or long opaque IDs. */
+function configuredSecretValues(): string[] {
+  const values: string[] = [];
+  for (const [key, raw] of Object.entries(process.env)) {
+    if (!/(?:TOKEN|SECRET|PASSWORD|API[-_]?KEY|PRIVATE[-_]?KEY|COOKIE|AUTHORIZATION)/i.test(key)) continue;
+    if (typeof raw === "string" && raw.trim().length >= 8 && raw.trim().length <= 512) values.push(raw.trim());
+  }
+  return values.sort((a, b) => b.length - a.length);
+}
+
+export function sanitizeMusicVideoSearchQuery(raw: string, opaqueValues: string[] = []): string {
+  let value = String(raw ?? "").replace(/[\u0000-\u001f\u007f]+/g, " ");
+  for (const opaque of [...opaqueValues, ...configuredSecretValues()]) {
+    if (opaque && opaque.length >= 6) value = value.split(opaque).join("[redacted]");
+  }
+  return value
+    .replace(/(?:https?:\/\/|www\.)\S+/gi, "[url]")
+    .replace(/\b(?:bearer\s+[A-Za-z0-9._~+/-]+|(?:api[-_ ]?key|access[-_ ]?token|refresh[-_ ]?token|token|secret|password|authorization|signature|sig)\s*[:=]\s*[^\s,;&]+)/gi, "[redacted]")
+    .replace(/[A-Za-z0-9_-]{24,}/g, "[redacted]")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 240);
+}
+
+export function notifyDiagnostic<T>(
+  observer: ((trace: T) => void | Promise<void>) | undefined,
+  trace: T
+): void {
+  if (!observer) return;
+  try {
+    const pending = observer(trace);
+    if (pending && typeof pending.then === "function") void Promise.resolve(pending).catch(() => {});
+  } catch {
+    // Observability hooks must never change provider/cache/search behavior.
+  }
+}
+
+export function sanitizeDiagnosticAttempt(attempt: DiagnosticAttempt): Record<string, unknown> {
+  return {
+    attempt: SAFE_ATTEMPT_RE.test(attempt.attempt) ? attempt.attempt : "unknown",
+    status: attempt.status,
+    ...(attempt.elapsedMs !== undefined
+      ? { elapsedMs: Math.max(0, Math.round(attempt.elapsedMs)) }
+      : {}),
+    httpStatus: safeHttpStatus(attempt.httpStatus),
+    contentType: safeContentTypeValue(attempt.contentType),
+    failureReason: safeReason(attempt.failureReason),
+    errorName: safeErrorName(attempt.errorName),
+    errorCode: safeErrorCode(attempt.errorCode),
+    providerErrorCode: safeErrorCode(attempt.providerErrorCode),
+    optional: Boolean(attempt.optional),
+  };
+}
+
+/** Preserve the existing MP4 gate while adding a non-authoritative ISO-BMFF box inspection. */
+export function inspectMp4VideoBuffer(buffer: Buffer): Mp4Inspection {
+  const base: Mp4Inspection = {
+    valid: false,
+    structureValid: false,
+    structureResult: "missing_ftyp_signature",
+    majorBrand: null,
+    declaredFtypBytes: null,
+    topLevelBoxes: [],
+    hasMoov: false,
+    hasMdat: false,
+    hasMoof: false,
+    truncated: false,
+  };
+
+  if (buffer.length < 12) return { ...base, structureResult: "buffer_too_short" };
+  const head = buffer.subarray(0, Math.min(buffer.length, 256)).toString("utf8").trimStart().toLowerCase();
+  if (head.startsWith("<!doctype") || head.startsWith("<html")) {
+    return { ...base, structureResult: "html_payload" };
+  }
+  if (head.startsWith("{") || head.startsWith("[")) {
+    return { ...base, structureResult: "json_payload" };
+  }
+  if (buffer[0] === 0x1a && buffer[1] === 0x45 && buffer[2] === 0xdf && buffer[3] === 0xa3) {
+    return { ...base, structureResult: "webm_container" };
+  }
+  if (buffer[0] === 0x47 && (buffer.length < 189 || buffer[188] === 0x47)) {
+    return { ...base, structureResult: "mpeg_ts_container" };
+  }
+  if (buffer.toString("ascii", 4, 8) !== "ftyp") return base;
+
+  const declared = buffer.readUInt32BE(0);
+  const rawBrand = buffer.toString("ascii", 8, 12).trim();
+  const boxes: string[] = [];
+  let offset = 0;
+  let truncated = false;
+  let malformed = declared !== 1 && declared !== 0 && declared < 8;
+  let hasMoov = false;
+  let hasMdat = false;
+  let hasMoof = false;
+
+  while (offset < buffer.length && boxes.length < 64) {
+    if (buffer.length - offset < 8) {
+      truncated = true;
+      break;
+    }
+    const smallSize = buffer.readUInt32BE(offset);
+    const type = buffer.toString("ascii", offset + 4, offset + 8);
+    if (!/^[A-Za-z0-9]{4}$/.test(type)) {
+      malformed = true;
+      break;
+    }
+    let headerSize = 8;
+    let boxSize: number = smallSize;
+    if (smallSize === 1) {
+      if (buffer.length - offset < 16) {
+        truncated = true;
+        break;
+      }
+      const large = buffer.readBigUInt64BE(offset + 8);
+      if (large > BigInt(Number.MAX_SAFE_INTEGER)) {
+        malformed = true;
+        break;
+      }
+      boxSize = Number(large);
+      headerSize = 16;
+    } else if (smallSize === 0) {
+      boxSize = buffer.length - offset;
+    }
+    if (boxSize < headerSize) {
+      malformed = true;
+      break;
+    }
+    boxes.push(type.toLowerCase());
+    if (type === "moov") hasMoov = true;
+    if (type === "mdat") hasMdat = true;
+    if (type === "moof") hasMoof = true;
+    if (boxSize > buffer.length - offset) {
+      truncated = true;
+      break;
+    }
+    offset += boxSize;
+    if (smallSize === 0) break;
+  }
+
+  let structureResult: Mp4Inspection["structureResult"] = "mp4_structure_complete";
+  if (truncated || malformed) structureResult = "truncated_or_malformed_boxes";
+  else if (!hasMoov) structureResult = "missing_movie_box";
+  else if (!hasMdat && !hasMoof) structureResult = "missing_media_data_box";
+
+  return {
+    valid: true,
+    structureValid: structureResult === "mp4_structure_complete",
+    structureResult,
+    majorBrand: /^[A-Za-z0-9_-]{1,8}$/.test(rawBrand) ? rawBrand : null,
+    declaredFtypBytes: safeByteCount(declared),
+    topLevelBoxes: boxes,
+    hasMoov,
+    hasMdat,
+    hasMoof,
+    truncated,
+  };
+}
+
+function defaultSink(line: string, level: "info" | "warn"): void {
+  if (level === "warn") console.warn(line);
+  else console.info(line);
+}
+
+function firstFailedAttempt(attempts: DiagnosticAttempt[]): DiagnosticAttempt | undefined {
+  return [...attempts].reverse().find((attempt) => attempt.status === "failure");
+}
+
+function summarizeAttempts(attempts: DiagnosticAttempt[]): {
+  status: "success" | "failure" | "empty";
+  failureReason: string | null;
+  error: SafeErrorFields | null;
+} {
+  const meaningful = attempts.filter((attempt) => !attempt.optional);
+  const failed = firstFailedAttempt(meaningful);
+  if (failed) {
+    return {
+      status: "failure",
+      failureReason: safeReason(failed.failureReason, "provider_request_failed"),
+      error: {
+        failureReason: safeReason(failed.failureReason, "provider_request_failed")!,
+        errorName: safeErrorName(failed.errorName),
+        errorCode: safeErrorCode(failed.errorCode),
+        httpStatus: safeHttpStatus(failed.httpStatus),
+        telegramErrorCode: null,
+        errorType: failed.httpStatus ? "http" : "provider",
+      },
+    };
+  }
+  const last = meaningful[meaningful.length - 1];
+  return {
+    status: "empty",
+    failureReason: safeReason(last?.failureReason, "empty_response"),
+    error: null,
+  };
+}
+
+export function summarizeVideoProviderTrace(
+  result: string | null,
+  trace: VideoProviderTrace | undefined,
+  thrown?: unknown
+): {
+  status: "success" | "failure" | "empty";
+  urlStatus: "valid" | "invalid" | "missing";
+  failureReason: string | null;
+  error: SafeErrorFields | null;
+  attempts: Record<string, unknown>[];
+} {
+  const attempts = (trace?.attempts ?? []).map(sanitizeDiagnosticAttempt);
+  if (thrown !== undefined) {
+    const error = extractSafeError(thrown, "provider_resolution_failed");
+    return {
+      status: "failure",
+      urlStatus: "missing",
+      failureReason: error.failureReason,
+      error,
+      attempts,
+    };
+  }
+  if (result) {
+    return { status: "success", urlStatus: "valid", failureReason: null, error: null, attempts };
+  }
+  if (trace?.sawInvalidOutputUrl) {
+    return {
+      status: "failure",
+      urlStatus: "invalid",
+      failureReason: "invalid_output_url",
+      error: null,
+      attempts,
+    };
+  }
+  const summary = summarizeAttempts(trace?.attempts ?? []);
+  return { ...summary, urlStatus: "missing", attempts };
+}
+
+interface ProviderRecord {
+  provider: SpotifyMusicVideoProvider;
+  status: "success" | "failure" | "empty";
+  failureReason: string | null;
+}
+
+interface CacheSummaryState {
+  lookup: "not_attempted" | "hit" | "miss" | "invalid" | "failed";
+  read: "not_attempted" | "success" | "degraded" | "failed";
+  fileId: "not_checked" | "valid" | "stale";
+  invalidation: "not_needed" | "success" | "partial_failure" | "failure";
+  save: "not_attempted" | "success" | "partial_failure" | "failure" | "skipped";
+}
+
+export class SpotifyMusicVideoDiagnostics {
+  readonly correlationId: string;
+  readonly trackHash: string;
+  readonly startedAt: number;
+  private readonly rawTrackId: string;
+  private readonly sink: SpotifyMusicVideoDiagnosticSink;
+  private summaryEmitted = false;
+  private currentStage: Exclude<SpotifyMusicVideoStage, "summary"> = "spotify_metadata";
+  private readonly providers = new Map<SpotifyMusicVideoProvider, ProviderRecord>();
+  private providerCandidateCount = 0;
+  private readonly downloads: Array<{ ok: boolean; reason: string | null }> = [];
+  private readonly validations: Array<{ valid: boolean; reason: string | null }> = [];
+  private winningProvider: SpotifyMusicVideoProvider | null = null;
+  private telegramAttempts = 0;
+  private telegramStatus: "not_attempted" | "success" | "failure" = "not_attempted";
+  private cachedFileIdRejected = false;
+  private lastFailureReason: string | null = null;
+  private readonly cacheState: CacheSummaryState = {
+    lookup: "not_attempted",
+    read: "not_attempted",
+    fileId: "not_checked",
+    invalidation: "not_needed",
+    save: "not_attempted",
+  };
+
+  constructor(options: {
+    trackId: string;
+    sink?: SpotifyMusicVideoDiagnosticSink;
+    correlationId?: string;
+    startedAt?: number;
+  }) {
+    this.rawTrackId = options.trackId;
+    this.trackHash = hashDiagnosticId(options.trackId)!;
+    this.correlationId = options.correlationId ?? randomUUID();
+    this.startedAt = options.startedAt ?? nowMs();
+    this.sink = options.sink ?? defaultSink;
+  }
+
+  private guard(work: () => void): void {
+    try {
+      work();
+    } catch {
+      // Diagnostic computation itself is also isolated from delivery.
+    }
+  }
+
+  private emit(
+    event: SpotifyMusicVideoEventName,
+    stage: SpotifyMusicVideoStage,
+    status: DiagnosticStatus,
+    elapsedMs: number,
+    failureReason: string | null,
+    details: Record<string, unknown> = {}
+  ): void {
+    try {
+      const payload: SpotifyMusicVideoLogEvent = {
+        event,
+        correlationId: this.correlationId,
+        trackHash: this.trackHash,
+        stage,
+        status,
+        timestamp: new Date(nowMs()).toISOString(),
+        elapsedMs: Math.max(0, Math.round(elapsedMs)),
+        failureReason: safeReason(failureReason),
+        ...details,
+      };
+      const line = JSON.stringify(payload);
+      const pending = this.sink(line, status === "failure" || status === "invalid" || status === "partial_failure" ? "warn" : "info");
+      if (pending && typeof pending.then === "function") void Promise.resolve(pending).catch(() => {});
+    } catch {
+      // JSON serialization and log sinks are strictly fail-open.
+    }
+  }
+
+  enterStage(stage: Exclude<SpotifyMusicVideoStage, "summary">): void {
+    this.guard(() => {
+      this.currentStage = stage;
+    });
+  }
+
+  recordSpotifyMetadata(input: {
+    startedAt: number;
+    track: { title?: string; artist?: string } | null;
+    trace?: SpotifyMetadataTrace;
+    thrown?: unknown;
+  }): void {
+    this.guard(() => {
+      const attempts = (input.trace?.attempts ?? []).map(sanitizeDiagnosticAttempt);
+      let status: DiagnosticStatus = input.track?.title && input.track?.artist ? "success" : "failure";
+      let reason: string | null = null;
+      let errorFields: Partial<SafeErrorFields> = {};
+
+      if (status === "success" && input.track) {
+        // A syntactically valid response with no usable track is an empty lookup.
+        status = "success";
+      } else if (input.thrown !== undefined) {
+        const safe = extractSafeError(input.thrown, "spotify_metadata_failed");
+        reason = safe.failureReason;
+        errorFields = safe;
+      } else if (input.track && !input.track.title) {
+        status = "empty";
+        reason = "missing_track_title";
+      } else if (input.track && !input.track.artist) {
+        status = "empty";
+        reason = "missing_track_artist";
+      } else {
+        const summary = summarizeAttempts(input.trace?.attempts ?? []);
+        const requestAttempts = (input.trace?.attempts ?? []).filter((a) => !a.optional && a.attempt !== "identity");
+        const failed = firstFailedAttempt(requestAttempts);
+        const allHttp = failed && requestAttempts.every((a) => a.status === "failure" && a.failureReason === "http_error");
+        const allTimeout = failed && requestAttempts.every((a) => a.status === "failure" && a.failureReason === "timeout");
+        reason = allHttp
+          ? "metadata_http_error"
+          : allTimeout
+            ? "metadata_timeout"
+            : summary.status === "empty"
+              ? "metadata_missing_title"
+              : summary.failureReason ?? "metadata_unavailable";
+        if (failed) {
+          errorFields = {
+            errorName: safeErrorName(failed.errorName),
+            errorCode: safeErrorCode(failed.errorCode),
+            httpStatus: safeHttpStatus(failed.httpStatus),
+          };
+        }
+        if (summary.status === "empty") status = "empty";
+      }
+
+      if (status !== "success") this.lastFailureReason = reason;
+      this.emit("spotify_music_video_metadata", "spotify_metadata", status, diagnosticElapsedMs(input.startedAt), reason, {
+        hasTitle: Boolean(input.track?.title),
+        hasArtist: Boolean(input.track?.artist),
+        hasDuration: Boolean((input.track as { durationSec?: number } | null)?.durationSec),
+        attempts,
+        errorName: errorFields.errorName ?? null,
+        errorCode: errorFields.errorCode ?? null,
+        httpStatus: errorFields.httpStatus ?? null,
+      });
+    });
+  }
+
+  recordYoutubeSearch(input: {
+    startedAt: number;
+    query: string;
+    track: { youtubeId?: string } | null;
+    trace?: YoutubeSearchTrace;
+    thrown?: unknown;
+  }): void {
+    this.guard(() => {
+      const trace = input.trace;
+      const selectedId = input.track?.youtubeId ?? null;
+      const validSelectedId = Boolean(selectedId && /^[A-Za-z0-9_-]{11}$/.test(selectedId));
+      const rawCandidates = (trace?.candidates ?? []).map((candidate) =>
+        selectedId && !validSelectedId && candidate.disposition === "selected"
+          ? { ...candidate, disposition: "rejected" as const, rejectionReason: "invalid_selected_youtube_id" }
+          : candidate
+      );
+      const rejectedCandidates = rawCandidates
+        .filter((candidate) => candidate.disposition !== "selected")
+        .map((candidate) => ({
+          index: candidate.index,
+          candidateHash: hashDiagnosticId(candidate.youtubeId),
+          reason: safeReason(candidate.rejectionReason, "not_selected")!,
+          disposition: candidate.disposition === "rejected" ? "rejected" as const : "not_selected" as const,
+          score: typeof candidate.score === "number" && Number.isFinite(candidate.score)
+            ? candidate.score
+            : null,
+        }));
+      const rejectedCount = rawCandidates.filter((candidate) => candidate.disposition === "rejected").length;
+      const notSelectedCount = rawCandidates.filter((candidate) => candidate.disposition === "not_selected").length;
+      const safeQuery = sanitizeMusicVideoSearchQuery(input.query, [this.rawTrackId, selectedId ?? ""]);
+      let status: DiagnosticStatus = validSelectedId ? "success" : "failure";
+      let reason: string | null = null;
+      let selectionReason = validSelectedId ? "best_scoring_music_video" : "no_selection";
+      let errorFields: SafeErrorFields | null = null;
+
+      if (input.thrown !== undefined || trace?.searchError !== undefined) {
+        errorFields = classifyFetchError(input.thrown ?? trace?.searchError);
+        reason = errorFields.failureReason;
+        selectionReason = "search_request_failed";
+      } else if (selectedId && !validSelectedId) {
+        reason = "invalid_selected_youtube_id";
+        selectionReason = reason;
+      } else if (!validSelectedId) {
+        if ((trace?.resultCount ?? 0) === 0) {
+          status = "empty";
+          reason = safeReason(trace?.failureReason, "no_results");
+          selectionReason = "no_results";
+        } else {
+          status = "empty";
+          reason = safeReason(trace?.failureReason, "all_candidates_rejected");
+          selectionReason = "all_candidates_rejected";
+        }
+      }
+
+      if (!validSelectedId) this.lastFailureReason = reason;
+      const event: YoutubeSearchLogEvent & SpotifyMusicVideoLogEvent = {
+        event: "spotify_music_video_youtube_search",
+        correlationId: this.correlationId,
+        trackHash: this.trackHash,
+        stage: "youtube_search",
+        status,
+        timestamp: new Date(nowMs()).toISOString(),
+        elapsedMs: diagnosticElapsedMs(input.startedAt),
+        failureReason: reason,
+        query: safeQuery,
+        queryHash: hashDiagnosticId(safeQuery)!,
+        resultCount: Math.max(0, trace?.resultCount ?? 0),
+        rejectedCount,
+        notSelectedCount,
+        rejectedCandidates,
+        selected: validSelectedId,
+        selectedVideoHash: validSelectedId ? hashDiagnosticId(selectedId) : null,
+        selectionReason,
+        searchAttempts: Math.max(0, trace?.searchAttempts ?? 0),
+        errorName: errorFields?.errorName ?? null,
+        errorCode: errorFields?.errorCode ?? null,
+        httpStatus: errorFields?.httpStatus ?? null,
+      };
+      this.emit("spotify_music_video_youtube_search", "youtube_search", status, event.elapsedMs, reason, {
+        query: event.query,
+        queryHash: event.queryHash,
+        resultCount: event.resultCount,
+        rejectedCount: event.rejectedCount,
+        notSelectedCount: event.notSelectedCount,
+        rejectedCandidates: event.rejectedCandidates,
+        selected: event.selected,
+        selectedVideoHash: event.selectedVideoHash,
+        selectionReason: event.selectionReason,
+        searchAttempts: event.searchAttempts,
+        errorName: event.errorName,
+        errorCode: event.errorCode,
+        httpStatus: event.httpStatus,
+      });
+    });
+  }
+
+  recordProviderResolutions(records: Array<{
+    provider: SpotifyMusicVideoProvider;
+    result: string | null;
+    elapsedMs: number;
+    trace?: VideoProviderTrace;
+    thrown?: unknown;
+    selectedForDownload: boolean;
+    candidateRank: number | null;
+    duplicateUrl: boolean;
+  }>): void {
+    this.guard(() => {
+      this.providerCandidateCount = records.filter((record) => record.selectedForDownload).length;
+      for (const record of records) {
+        if (!VALID_PROVIDERS.has(record.provider)) continue;
+        const summary = summarizeVideoProviderTrace(record.result, record.trace, record.thrown);
+        this.providers.set(record.provider, {
+          provider: record.provider,
+          status: summary.status,
+          failureReason: summary.failureReason,
+        });
+        if (summary.status !== "success") this.lastFailureReason = summary.failureReason;
+        this.emit("spotify_music_video_provider", "provider_resolution", summary.status, record.elapsedMs, summary.failureReason, {
+          provider: record.provider,
+          urlStatus: summary.urlStatus,
+          urlValid: summary.urlStatus === "valid",
+          selectedForDownload: Boolean(record.selectedForDownload && summary.urlStatus === "valid"),
+          candidateRank: record.candidateRank,
+          duplicateUrl: Boolean(record.duplicateUrl),
+          attempts: summary.attempts,
+          errorName: summary.error?.errorName ?? null,
+          errorCode: summary.error?.errorCode ?? null,
+          httpStatus: summary.error?.httpStatus ?? null,
+        });
+      }
+    });
+  }
+
+  recordVideoDownload(input: {
+    provider: SpotifyMusicVideoProvider;
+    attempt: number;
+    startedAt: number;
+    media?: { size: number; contentType: string; httpStatus?: number };
+    trace?: MediaDownloadTrace;
+    thrown?: unknown;
+  }): void {
+    this.guard(() => {
+      const trace = input.trace;
+      if (input.media) {
+        this.downloads.push({ ok: true, reason: null });
+        this.emit("spotify_music_video_download", "video_download", "success", diagnosticElapsedMs(input.startedAt), null, {
+          provider: input.provider,
+          attempt: input.attempt,
+          httpStatus: safeHttpStatus(input.media.httpStatus ?? trace?.httpStatus),
+          contentType: safeContentTypeValue(input.media.contentType) ?? trace?.contentType ?? null,
+          fileSizeBytes: safeByteCount(input.media.size),
+          receivedBytes: safeByteCount(input.media.size),
+          declaredBytes: trace?.declaredBytes ?? null,
+          errorName: null,
+          errorCode: null,
+          errorType: null,
+        });
+        return;
+      }
+
+      const explicitReason = safeReason(trace?.failureReason);
+      const originalError = trace?.cause ?? input.thrown;
+      const safe = originalError !== undefined
+        ? classifyFetchError(originalError)
+        : null;
+      const transportOverridesReason = safe?.errorType === "timeout" || safe?.errorType === "aborted";
+      const finalReason = transportOverridesReason
+        ? safe.failureReason
+        : explicitReason ?? safe?.failureReason ?? "download_failed";
+      const errorType = transportOverridesReason
+        ? safe.errorType
+        : finalReason === "file_too_large"
+          ? "size_limit"
+          : finalReason === "http_error"
+            ? "http"
+            : finalReason === "unsafe_url" || finalReason === "non_media_payload"
+              ? "validation"
+              : safe?.errorType ?? (trace?.httpStatus && trace.httpStatus >= 400 ? "http" : "unknown");
+      this.downloads.push({ ok: false, reason: finalReason });
+      this.lastFailureReason = finalReason;
+      this.emit("spotify_music_video_download", "video_download", "failure", diagnosticElapsedMs(input.startedAt), finalReason, {
+        provider: input.provider,
+        attempt: input.attempt,
+        httpStatus: trace?.httpStatus ?? safe?.httpStatus ?? null,
+        contentType: trace?.contentType ?? null,
+        fileSizeBytes: safeByteCount(trace?.receivedBytes) ?? 0,
+        receivedBytes: safeByteCount(trace?.receivedBytes) ?? 0,
+        declaredBytes: trace?.declaredBytes ?? null,
+        errorName: safe?.errorName ?? null,
+        errorCode: safe?.errorCode ?? null,
+        errorType,
+      });
+    });
+  }
+
+  recordMp4Validation(input: {
+    provider: SpotifyMusicVideoProvider;
+    attempt: number;
+    startedAt: number;
+    fileSizeBytes: number;
+    inspection: Mp4Inspection;
+  }): void {
+    this.guard(() => {
+      const inspection = input.inspection;
+      const reason = inspection.valid ? null : inspection.structureResult;
+      this.validations.push({ valid: inspection.valid, reason });
+      if (inspection.valid) this.winningProvider = input.provider;
+      else this.lastFailureReason = reason;
+      this.emit("spotify_music_video_mp4_validation", "mp4_validation", inspection.valid ? "success" : "failure", diagnosticElapsedMs(input.startedAt), reason, {
+        provider: input.provider,
+        attempt: input.attempt,
+        valid: inspection.valid,
+        structureValid: inspection.structureValid,
+        structureResult: inspection.structureResult,
+        majorBrand: inspection.majorBrand,
+        declaredFtypBytes: inspection.declaredFtypBytes,
+        topLevelBoxes: inspection.topLevelBoxes.slice(0, 64),
+        hasMoov: inspection.hasMoov,
+        hasMdat: inspection.hasMdat,
+        hasMoof: inspection.hasMoof,
+        truncated: inspection.truncated,
+        fileSizeBytes: safeByteCount(input.fileSizeBytes),
+      });
+    });
+  }
+
+  recordTelegramUpload(input: {
+    source: "cache" | "buffer";
+    startedAt: number;
+    attemptedBytes: number | null;
+    uploadedBytes?: number | null;
+    /** Telegram-reported size when reusing a cached file_id (no bytes uploaded). */
+    remoteFileSizeBytes?: number | null;
+    sent: boolean;
+    thrown?: unknown;
+  }): void {
+    this.guard(() => {
+      this.telegramAttempts += 1;
+      const safe = input.thrown !== undefined ? extractSafeError(input.thrown, "telegram_upload_failed") : null;
+      const reason = input.sent ? null : safe?.failureReason ?? "telegram_upload_failed";
+      this.telegramStatus = input.sent ? "success" : "failure";
+      if (!input.sent) this.lastFailureReason = reason;
+      this.emit("spotify_music_video_telegram_upload", "telegram_upload", input.sent ? "success" : "failure", diagnosticElapsedMs(input.startedAt), reason, {
+        source: input.source,
+        attempt: this.telegramAttempts,
+        fileSizeBytes: input.source === "cache"
+          ? safeByteCount(input.remoteFileSizeBytes)
+          : safeByteCount(input.sent ? (input.uploadedBytes ?? input.attemptedBytes) : input.attemptedBytes),
+        attemptedBytes: safeByteCount(input.attemptedBytes),
+        uploadedFileSizeBytes: safeByteCount(input.uploadedBytes),
+        remoteFileSizeBytes: safeByteCount(input.remoteFileSizeBytes),
+        telegramErrorCode: safe?.telegramErrorCode ?? null,
+        errorName: safe?.errorName ?? null,
+        errorCode: safe?.errorCode ?? safe?.telegramErrorCode ?? null,
+        errorType: safe?.errorType ?? null,
+        httpStatus: safe?.httpStatus ?? null,
+      });
+    });
+  }
+
+  recordStaleCachedFileId(error: unknown): void {
+    this.guard(() => {
+      const safe = extractSafeError(error, "stale_telegram_file_id");
+      this.cachedFileIdRejected = true;
+      this.cacheState.fileId = "stale";
+      this.cacheState.invalidation = "not_needed";
+      this.lastFailureReason = "stale_telegram_file_id";
+      this.emit("spotify_music_video_cache", "cache", "invalid", 0, "stale_telegram_file_id", {
+        operation: "file_id_validation",
+        cacheHit: true,
+        telegramErrorCode: safe.telegramErrorCode,
+        errorName: safe.errorName,
+        errorCode: safe.errorCode ?? safe.telegramErrorCode,
+        errorType: "telegram_api",
+      });
+    });
+  }
+
+  recordCacheSaveSkipped(reason: "missing_telegram_file_id" | "upload_not_completed"): void {
+    this.guard(() => {
+      this.cacheState.save = "skipped";
+      this.emit("spotify_music_video_cache", "cache", "skipped", 0, reason, {
+        operation: "save",
+        layers: [],
+      });
+    });
+  }
+
+  recordCache(startedAt: number, trace: YoutubeVideoCacheTrace): void {
+    this.guard(() => {
+      const layers = trace.layers.map((layer) => ({
+        layer: layer.layer,
+        status: layer.status,
+        failureReason: safeReason(layer.failureReason),
+        errorName: safeErrorName(layer.errorName),
+        errorCode: safeErrorCode(layer.errorCode),
+        httpStatus: safeHttpStatus(layer.httpStatus),
+      }));
+      const failures = trace.layers.filter((layer) => layer.status === "failure");
+      const firstFailure = failures[0];
+      const baseDetails = {
+        operation: trace.operation,
+        layers,
+        errorName: safeErrorName(firstFailure?.errorName),
+        errorCode: safeErrorCode(firstFailure?.errorCode),
+        httpStatus: safeHttpStatus(firstFailure?.httpStatus),
+      };
+
+      if (trace.operation === "lookup") {
+        const expired = trace.layers.some((layer) => layer.status === "expired");
+        const invalid = trace.layers.some((layer) => layer.status === "invalid");
+        const dbFailed = trace.layers.some((layer) => layer.layer === "database" && layer.status === "failure");
+        const degraded = failures.length > 0;
+        let status: DiagnosticStatus;
+        let reason: string | null = null;
+        if (trace.hit) {
+          status = "hit";
+          this.cacheState.lookup = "hit";
+          this.cacheState.fileId = "valid";
+          this.cacheState.read = degraded ? "degraded" : "success";
+          if (degraded) reason = safeReason(firstFailure?.failureReason, "cache_read_degraded");
+        } else if (dbFailed) {
+          status = "failure";
+          reason = safeReason(firstFailure?.failureReason, "cache_read_failed");
+          this.cacheState.lookup = "failed";
+          this.cacheState.read = "failed";
+        } else if (trace.missReason === "invalid_track_id") {
+          status = "invalid";
+          reason = "invalid_track_id";
+          this.cacheState.lookup = "invalid";
+        } else if (expired || invalid) {
+          status = "invalid";
+          reason = expired ? "expired_cache_entry" : "invalid_cache_payload";
+          this.cacheState.lookup = "invalid";
+          this.cacheState.read = degraded ? "degraded" : "success";
+        } else {
+          status = "miss";
+          reason = degraded ? safeReason(firstFailure?.failureReason, "cache_read_degraded") : null;
+          this.cacheState.lookup = "miss";
+          this.cacheState.read = degraded ? "degraded" : "success";
+        }
+        if (status === "failure" || status === "invalid" || degraded) this.lastFailureReason = reason;
+        this.emit("spotify_music_video_cache", "cache", status, diagnosticElapsedMs(startedAt), reason, {
+          ...baseDetails,
+          cacheHit: dbFailed && !trace.hit ? null : Boolean(trace.hit),
+          cacheSource: trace.source ?? null,
+          readStatus: this.cacheState.read,
+          degraded,
+          missReason: trace.hit ? null : trace.missReason ?? (dbFailed ? null : "not_found"),
+        });
+        return;
+      }
+
+      const db = trace.layers.find((layer) => layer.layer === "database");
+      const redis = trace.layers.find((layer) => layer.layer === "redis");
+      const writeFailed = db?.status === "failure" && (!redis || redis.status === "failure" || redis.status === "skipped");
+      const partial = failures.length > 0 && !writeFailed;
+      const status: DiagnosticStatus = writeFailed ? "failure" : partial ? "partial_failure" : "success";
+      const reason = status === "success" ? null : safeReason(firstFailure?.failureReason, trace.operation === "save" ? "cache_write_failed" : "cache_invalidate_failed");
+      if (trace.operation === "save") this.cacheState.save = status;
+      else this.cacheState.invalidation = status;
+      if (status !== "success") this.lastFailureReason = reason;
+      this.emit("spotify_music_video_cache", "cache", status, diagnosticElapsedMs(startedAt), reason, {
+        ...baseDetails,
+        writeStatus: status,
+      });
+    });
+  }
+
+  deriveDownloadFailure(): { stage: "provider_resolution" | "video_download" | "mp4_validation"; reason: string } {
+    if (this.providerCandidateCount === 0) {
+      const values = [...this.providers.values()];
+      if (values.length > 0 && values.every((p) => p.status === "empty")) {
+        return { stage: "provider_resolution", reason: "all_providers_empty" };
+      }
+      if (values.length > 0 && values.every((p) => p.failureReason === "invalid_output_url")) {
+        return { stage: "provider_resolution", reason: "all_providers_invalid_url" };
+      }
+      if (values.length > 0 && values.every((p) => p.failureReason === "timeout")) {
+        return { stage: "provider_resolution", reason: "all_providers_timeout" };
+      }
+      if (values.length > 0 && values.every((p) => p.failureReason === "http_error")) {
+        return { stage: "provider_resolution", reason: "all_providers_http_error" };
+      }
+      if (values.length > 0 && values.every((p) => p.failureReason === "network_error")) {
+        return { stage: "provider_resolution", reason: "all_providers_network_error" };
+      }
+      return { stage: "provider_resolution", reason: "no_download_candidates" };
+    }
+    const transportSuccesses = this.downloads.filter((download) => download.ok).length;
+    if (transportSuccesses > 0 && this.validations.length === transportSuccesses && this.validations.every((v) => !v.valid)) {
+      return {
+        stage: "mp4_validation",
+        reason: this.downloads.every((download) => download.ok)
+          ? "all_candidates_invalid_mp4"
+          : "all_candidates_failed_download_or_mp4_validation",
+      };
+    }
+    const failedDownloads = this.downloads.filter((download) => !download.ok);
+    if (failedDownloads.length > 0 && failedDownloads.every((download) => download.reason === failedDownloads[0].reason)) {
+      const only = failedDownloads[0].reason;
+      if (only === "http_error") return { stage: "video_download", reason: "all_downloads_http_error" };
+      if (only === "timeout") return { stage: "video_download", reason: "all_downloads_timeout" };
+      if (only === "network_error") return { stage: "video_download", reason: "all_downloads_network_error" };
+    }
+    return { stage: "video_download", reason: "all_download_candidates_failed" };
+  }
+
+  private cacheStatus(): string {
+    const state = this.cacheState;
+    if (state.fileId === "stale") {
+      if (state.invalidation === "failure") return "stale_invalidation_failed";
+      if (state.invalidation === "partial_failure") {
+        return state.save === "success" ? "stale_invalidate_partial_saved" : "stale_invalidation_partial";
+      }
+      if (state.save === "success") return "stale_invalidated_saved";
+      if (state.save === "partial_failure") return "stale_invalidated_saved_partial";
+      if (state.save === "failure") return "stale_invalidated_save_failed";
+      return "stale_invalidated";
+    }
+    if (state.lookup === "hit") return "hit";
+    if (state.lookup === "failed") return "read_failed";
+    if (state.save === "success") return state.read === "degraded" ? "read_degraded_saved" : "miss_saved";
+    if (state.save === "partial_failure") return "miss_saved_partial";
+    if (state.save === "failure") return "miss_save_failed";
+    if (state.lookup === "invalid") return "invalid_entry_ignored";
+    if (state.lookup === "miss") return "miss";
+    return "not_attempted";
+  }
+
+  succeed(outcome: "delivered" | "cache_hit"): void {
+    this.finish("success", "telegram_upload", null, outcome);
+  }
+
+  fail(stage: Exclude<SpotifyMusicVideoStage, "summary">, reason: string): void {
+    this.finish("failure", stage, safeReason(reason, "request_failed")!, "failed");
+  }
+
+  failFromError(error: unknown): void {
+    this.guard(() => {
+      const safe = extractSafeError(error, "unexpected_error");
+      this.fail(this.currentStage, safe.failureReason);
+    });
+  }
+
+  private finish(
+    status: "success" | "failure",
+    finalStage: Exclude<SpotifyMusicVideoStage, "summary">,
+    failureReason: string | null,
+    outcome: "delivered" | "cache_hit" | "failed"
+  ): void {
+    this.guard(() => {
+      if (this.summaryEmitted) return;
+      this.summaryEmitted = true;
+      const providerValues = [...this.providers.values()];
+      const successfulProviders = providerValues.filter((provider) => provider.status === "success").length;
+      const failedProviders = providerValues.filter((provider) => provider.status === "failure").length;
+      const emptyProviders = providerValues.filter((provider) => provider.status === "empty").length;
+      const totalElapsedMs = diagnosticElapsedMs(this.startedAt);
+      if (status === "failure") this.lastFailureReason = failureReason;
+      this.emit("spotify_music_video_summary", "summary", status, totalElapsedMs, failureReason, {
+        outcome,
+        finalStage,
+        totalElapsedMs,
+        finalFailureReason: failureReason,
+        lastObservedFailureReason: this.lastFailureReason,
+        winningProvider: this.winningProvider,
+        providersAttempted: providerValues.length,
+        successfulProviders,
+        failedProviders,
+        emptyProviders,
+        unsuccessfulProviders: failedProviders + emptyProviders,
+        downloadAttempts: this.downloads.length,
+        mp4ValidationAttempts: this.validations.length,
+        telegramUpload: {
+          status: this.telegramStatus,
+          attempts: this.telegramAttempts,
+          cachedFileIdRejected: this.cachedFileIdRejected,
+        },
+        cacheStatus: this.cacheStatus(),
+        cache: { ...this.cacheState },
+      });
+    });
+  }
+}
+
+export function createSpotifyMusicVideoDiagnostics(options: {
+  trackId: string;
+  sink?: SpotifyMusicVideoDiagnosticSink;
+}): SpotifyMusicVideoDiagnostics {
+  return new SpotifyMusicVideoDiagnostics(options);
+}

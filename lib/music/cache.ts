@@ -5,6 +5,13 @@ import { getRedis } from "../rateLimit";
 import { cache, musicCache } from "../schema";
 import { pickBestSpotifyTrack } from "./providers";
 import {
+  extractSafeError,
+  notifyDiagnostic,
+  type CacheLayerTrace,
+  type YoutubeVideoCacheObserver,
+  type YoutubeVideoCacheTrace,
+} from "./spotifyMusicVideoDiagnostics";
+import {
   buildQueryHashKey,
   buildTrackCacheKey,
   classifyUserInput,
@@ -923,41 +930,187 @@ function parseYoutubeVideoFileId(raw: unknown, legacyExpiresAt?: number): { file
   return { fileId: value.fileId, expiresAt };
 }
 
-export async function lookupYoutubeMusicVideoFile(trackId: string): Promise<string | null> {
-  if (!/^[A-Za-z0-9]{22}$/.test(trackId)) return null;
-  const key = youtubeVideoFileCacheKey(trackId);
-  const redis = getRedis();
-  try {
-    const hit = parseYoutubeVideoFileId(await redis?.get(key));
-    if (hit) return hit.fileId;
-  } catch { /* try database */ }
-  try {
-    const [row] = await getDb().select().from(cache).where(eq(cache.key, key)).limit(1);
-    const updated = row?.updatedAt instanceof Date ? row.updatedAt.getTime() : NaN;
-    if (!Number.isFinite(updated) || updated > Date.now()) return null;
-    const hit = parseYoutubeVideoFileId(row.data, updated + YOUTUBE_VIDEO_FILE_TTL_SEC * 1000);
-    if (!hit) return null;
-    const remaining = Math.floor((hit.expiresAt - Date.now()) / 1000);
-    if (remaining > 0) await redis?.set(key, hit.fileId, { ex: remaining }).catch(() => {});
-    return hit.fileId;
-  } catch { return null; }
+function cacheLayerFailure(
+  layer: CacheLayerTrace["layer"],
+  failureReason: string,
+  error: unknown
+): CacheLayerTrace {
+  const safe = extractSafeError(error, failureReason);
+  return {
+    layer,
+    status: "failure",
+    failureReason,
+    errorName: safe.errorName,
+    errorCode: safe.errorCode,
+    httpStatus: safe.httpStatus,
+  };
 }
 
-export async function saveYoutubeMusicVideoFile(trackId: string, fileId: string): Promise<void> {
-  if (!/^[A-Za-z0-9]{22}$/.test(trackId) || !fileId || fileId.length >= 512) return;
-  const key = youtubeVideoFileCacheKey(trackId);
-  const ttl = YOUTUBE_VIDEO_FILE_TTL_SEC;
-  const data = { fileId, expiresAt: Date.now() + ttl * 1000 };
-  await getRedis()?.set(key, fileId, { ex: ttl }).catch(() => {});
-  try {
-    await getDb().insert(cache).values({ key, data })
-      .onConflictDoUpdate({ target: cache.key, set: { data, updatedAt: new Date() } });
-  } catch { /* cache is optional */ }
+function inspectYoutubeVideoCachePayload(
+  raw: unknown,
+  legacyExpiresAt?: number
+): { status: "empty" | "invalid" | "expired" | "success"; fileId?: string; expiresAt?: number } {
+  if (typeof raw === "string" && raw.length > 0 && raw.length < 512 &&
+      typeof legacyExpiresAt === "number" && Number.isFinite(legacyExpiresAt) && legacyExpiresAt <= Date.now()) {
+    return { status: "expired" };
+  }
+  const parsed = parseYoutubeVideoFileId(raw, legacyExpiresAt);
+  if (parsed) return { status: "success", fileId: parsed.fileId, expiresAt: parsed.expiresAt };
+  if (raw === null || raw === undefined) return { status: "empty" };
+  if (typeof raw === "object") {
+    const value = raw as { fileId?: unknown; expiresAt?: unknown };
+    const expiresAt = typeof value.expiresAt === "number" ? value.expiresAt : legacyExpiresAt;
+    const validFileId = typeof value.fileId === "string" && value.fileId.length > 0 && value.fileId.length < 512;
+    if (validFileId && typeof expiresAt === "number" && Number.isFinite(expiresAt) && expiresAt <= Date.now()) {
+      return { status: "expired" };
+    }
+  }
+  return { status: "invalid" };
 }
 
-export async function invalidateYoutubeMusicVideoFile(trackId: string): Promise<void> {
-  if (!/^[A-Za-z0-9]{22}$/.test(trackId)) return;
-  const key = youtubeVideoFileCacheKey(trackId);
-  await getRedis()?.del(key).catch(() => {});
-  try { await getDb().delete(cache).where(eq(cache.key, key)); } catch { /* cache is optional */ }
+function cacheMissReason(trace: YoutubeVideoCacheTrace): YoutubeVideoCacheTrace["missReason"] {
+  if (trace.layers.some((layer) => layer.status === "expired")) return "expired";
+  if (trace.layers.some((layer) => layer.status === "invalid")) return "invalid_payload";
+  return "not_found";
+}
+
+export async function lookupYoutubeMusicVideoFile(
+  trackId: string,
+  observer?: YoutubeVideoCacheObserver
+): Promise<string | null> {
+  const trace: YoutubeVideoCacheTrace = { operation: "lookup", hit: false, source: null, layers: [] };
+  try {
+    if (!/^[A-Za-z0-9]{22}$/.test(trackId)) {
+      trace.missReason = "invalid_track_id";
+      return null;
+    }
+    const key = youtubeVideoFileCacheKey(trackId);
+    const redis = getRedis();
+    if (!redis) {
+      trace.layers.push({ layer: "redis", status: "skipped", failureReason: "not_configured" });
+    } else {
+      try {
+        const inspected = inspectYoutubeVideoCachePayload(await redis.get(key));
+        if (inspected.status === "success" && inspected.fileId) {
+          trace.layers.push({ layer: "redis", status: "success", failureReason: null });
+          trace.hit = true;
+          trace.source = "redis";
+          return inspected.fileId;
+        }
+        trace.layers.push({
+          layer: "redis",
+          status: inspected.status === "success" ? "empty" : inspected.status,
+          failureReason: inspected.status === "expired" ? "expired_cache_entry" : inspected.status === "invalid" ? "invalid_cache_payload" : "not_found",
+        });
+      } catch (error) {
+        trace.layers.push(cacheLayerFailure("redis", "redis_read_failed", error));
+      }
+    }
+    try {
+      const [row] = await getDb().select().from(cache).where(eq(cache.key, key)).limit(1);
+      if (!row) {
+        trace.layers.push({ layer: "database", status: "empty", failureReason: "not_found" });
+        trace.missReason = cacheMissReason(trace);
+        return null;
+      }
+      const updated = row.updatedAt instanceof Date ? row.updatedAt.getTime() : NaN;
+      if (!Number.isFinite(updated) || updated > Date.now()) {
+        trace.layers.push({ layer: "database", status: "invalid", failureReason: "invalid_cache_timestamp" });
+        trace.missReason = "invalid_payload";
+        return null;
+      }
+      const inspected = inspectYoutubeVideoCachePayload(row.data, updated + YOUTUBE_VIDEO_FILE_TTL_SEC * 1000);
+      if (inspected.status !== "success" || !inspected.fileId || inspected.expiresAt === undefined) {
+        trace.layers.push({
+          layer: "database",
+          status: inspected.status === "empty" ? "invalid" : inspected.status,
+          failureReason: inspected.status === "expired" ? "expired_cache_entry" : "invalid_cache_payload",
+        });
+        trace.missReason = cacheMissReason(trace);
+        return null;
+      }
+      trace.layers.push({ layer: "database", status: "success", failureReason: null });
+      const remaining = Math.floor((inspected.expiresAt - Date.now()) / 1000);
+      if (remaining > 0 && redis) {
+        await redis.set(key, inspected.fileId, { ex: remaining }).then(
+          () => { trace.layers.push({ layer: "redis_warm", status: "success", failureReason: null }); },
+          (error: unknown) => { trace.layers.push(cacheLayerFailure("redis_warm", "redis_warm_failed", error)); }
+        );
+      }
+      trace.hit = true;
+      trace.source = "database";
+      return inspected.fileId;
+    } catch (error) {
+      trace.layers.push(cacheLayerFailure("database", "database_read_failed", error));
+      trace.missReason = cacheMissReason(trace);
+      return null;
+    }
+  } finally {
+    if (!trace.hit && !trace.missReason) trace.missReason = cacheMissReason(trace);
+    notifyDiagnostic(observer, trace);
+  }
+}
+
+export async function saveYoutubeMusicVideoFile(
+  trackId: string,
+  fileId: string,
+  observer?: YoutubeVideoCacheObserver
+): Promise<void> {
+  const trace: YoutubeVideoCacheTrace = { operation: "save", layers: [] };
+  try {
+    if (!/^[A-Za-z0-9]{22}$/.test(trackId) || !fileId || fileId.length >= 512) {
+      trace.layers.push({ layer: "database", status: "failure", failureReason: "invalid_cache_input" });
+      return;
+    }
+    const key = youtubeVideoFileCacheKey(trackId);
+    const ttl = YOUTUBE_VIDEO_FILE_TTL_SEC;
+    const data = { fileId, expiresAt: Date.now() + ttl * 1000 };
+    const redis = getRedis();
+    if (!redis) trace.layers.push({ layer: "redis", status: "skipped", failureReason: "not_configured" });
+    else {
+      await redis.set(key, fileId, { ex: ttl }).then(
+        () => { trace.layers.push({ layer: "redis", status: "success", failureReason: null }); },
+        (error: unknown) => { trace.layers.push(cacheLayerFailure("redis", "redis_write_failed", error)); }
+      );
+    }
+    try {
+      await getDb().insert(cache).values({ key, data })
+        .onConflictDoUpdate({ target: cache.key, set: { data, updatedAt: new Date() } });
+      trace.layers.push({ layer: "database", status: "success", failureReason: null });
+    } catch (error) {
+      trace.layers.push(cacheLayerFailure("database", "database_write_failed", error));
+    }
+  } finally {
+    notifyDiagnostic(observer, trace);
+  }
+}
+
+export async function invalidateYoutubeMusicVideoFile(
+  trackId: string,
+  observer?: YoutubeVideoCacheObserver
+): Promise<void> {
+  const trace: YoutubeVideoCacheTrace = { operation: "invalidate", layers: [] };
+  try {
+    if (!/^[A-Za-z0-9]{22}$/.test(trackId)) {
+      trace.layers.push({ layer: "database", status: "failure", failureReason: "invalid_cache_input" });
+      return;
+    }
+    const key = youtubeVideoFileCacheKey(trackId);
+    const redis = getRedis();
+    if (!redis) trace.layers.push({ layer: "redis", status: "skipped", failureReason: "not_configured" });
+    else {
+      await redis.del(key).then(
+        () => { trace.layers.push({ layer: "redis", status: "success", failureReason: null }); },
+        (error: unknown) => { trace.layers.push(cacheLayerFailure("redis", "redis_invalidate_failed", error)); }
+      );
+    }
+    try {
+      await getDb().delete(cache).where(eq(cache.key, key));
+      trace.layers.push({ layer: "database", status: "success", failureReason: null });
+    } catch (error) {
+      trace.layers.push(cacheLayerFailure("database", "database_invalidate_failed", error));
+    }
+  } finally {
+    notifyDiagnostic(observer, trace);
+  }
 }
