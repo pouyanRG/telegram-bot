@@ -34,7 +34,17 @@ jobs:
         run: npm ci
       - name: Build and trace webhook runtime
         run: npm run build
-      - name: Download and validate a public music video
+      - name: Download and validate with production client order
         run: node scripts/smoke-youtube-direct.mjs
         env:
           YOUTUBE_SMOKE_VIDEO_ID: dQw4w9WgXcQ
+      - name: Exercise local player-signature worker
+        run: node scripts/smoke-youtube-direct.mjs
+        env:
+          YOUTUBE_SMOKE_VIDEO_ID: dQw4w9WgXcQ
+          YOUTUBE_SMOKE_CLIENT: web_embedded
+      - name: Exercise local PO-token child and SABR-capable client
+        run: node scripts/smoke-youtube-direct.mjs
+        env:
+          YOUTUBE_SMOKE_VIDEO_ID: dQw4w9WgXcQ
+          YOUTUBE_SMOKE_CLIENT: mweb

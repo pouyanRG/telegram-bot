@@ -15,6 +15,7 @@ import { build } from "esbuild";
 const root = process.cwd();
 const require = createRequire(join(root, "package.json"));
 const videoId = process.env.YOUTUBE_SMOKE_VIDEO_ID?.trim() || "dQw4w9WgXcQ";
+const requestedClient = process.env.YOUTUBE_SMOKE_CLIENT?.trim() || "default";
 const directory = mkdtempSync(join(tmpdir(), "youtube-direct-smoke-"));
 const bundlePath = join(root, `.arena-youtube-smoke-${process.pid}.mjs`);
 let DirectError = class NeverDirectError extends Error {};
@@ -59,7 +60,7 @@ try {
   const tracedFiles = verifyWebhookTrace();
   const entryPath = join(directory, "entry.ts");
   await writeFile(entryPath, [
-    `export { DirectYoutubeVideoError, downloadDirectYoutubePlan, planDirectYoutubeFormats, resolveDirectYoutubeVideo } from ${JSON.stringify(join(root, "lib/music/youtubeDirectVideo"))};`,
+    `export { DirectYoutubeVideoError, downloadDirectYoutubePlan, planDirectYoutubeFormats, resolveDirectYoutubeVideo, setYoutubeDirectVideoForTests } from ${JSON.stringify(join(root, "lib/music/youtubeDirectVideo"))};`,
     `export { isMp4VideoBuffer } from ${JSON.stringify(join(root, "lib/music/spotifyMusicVideo"))};`,
     `export { sanitizeDiagnosticAttempt } from ${JSON.stringify(join(root, "lib/music/spotifyMusicVideoDiagnostics"))};`,
   ].join("\n"));
@@ -76,6 +77,19 @@ try {
   await writeFile(bundlePath, bundled.outputFiles[0].text);
   const direct = await import(bundlePath);
   DirectError = direct.DirectYoutubeVideoError;
+  if (requestedClient !== "default") {
+    const { Client, Ytdl } = await import("@distube/ytdl-core");
+    const clients = {
+      visionos: Client.VisionOS,
+      web_embedded: Client.WebEmbedded,
+      tv: Client.Tv,
+      mweb: Client.Mweb,
+    };
+    assert.ok(clients[requestedClient], "unsupported YOUTUBE_SMOKE_CLIENT");
+    direct.setYoutubeDirectVideoForTests({
+      client: new Ytdl({ clients: [clients[requestedClient]], timeoutMs: 8_000 }),
+    });
+  }
 
   phase = "resolve";
   const startedAt = Date.now();
@@ -128,6 +142,7 @@ try {
     ok: true,
     videoId,
     node: process.version,
+    requestedClient,
     client: plan.info.client,
     mode: plan.mode,
     videoItag: plan.video.itag,
@@ -148,6 +163,7 @@ try {
     ok: false,
     videoId,
     node: process.version,
+    requestedClient,
     phase,
     failureReason: safe?.failureReason ?? (failureDetails ? "no_direct_plan" : "smoke_assertion_failed"),
     errorType: safe?.errorType ?? (failureDetails ? "provider" : "validation"),
