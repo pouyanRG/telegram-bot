@@ -1,0 +1,194 @@
+/**
+ * Opt-in REAL-network end-to-end check of the production BOT_CHECK relay path.
+ *
+ * No mocks are installed: the real Ytdl anonymous clients run first (expected to
+ * hit BOT_CHECK on datacenter IPs), then the real Invidious discovery + gated
+ * resolver, planner, bounded downloader, FFmpeg mux and full-packet verifier run
+ * through downloadYoutubeMusicVideo — the exact production call.
+ *
+ * Selected YouTube identity comes from the real searchYoutubeTrack when YouTube
+ * search is reachable; otherwise (CI egress blocks search HTML) it is
+ * bootstrapped from an Invidious lookup and explicitly labeled as such.
+ *
+ * Run: YOUTUBE_SMOKE_VIDEO_ID=-5ZXrO_lYSA node scripts/smoke-youtube-bot-relay.mjs
+ */
+import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { build } from "esbuild";
+
+const root = process.cwd();
+const videoId = process.env.YOUTUBE_SMOKE_VIDEO_ID?.trim() || "-5ZXrO_lYSA";
+const dir = mkdtempSync(join(root, ".youtube-bot-relay-smoke-"));
+
+const KNOWN = {
+  "-5ZXrO_lYSA": { title: "Tarantino", artist: "LISA", query: "LISA Tarantino Official Music Video" },
+  pbMwTqkKSps: { title: "BIRDS OF A FEATHER", artist: "Billie Eilish", query: "Billie Eilish BIRDS OF A FEATHER Official Music Video" },
+  dQw4w9WgXcQ: { title: "Never Gonna Give You Up", artist: "Rick Astley", query: "Rick Astley Never Gonna Give You Up Official Music Video" },
+};
+const track = {
+  title: process.env.SMOKE_TRACK_TITLE?.trim() || KNOWN[videoId]?.title,
+  artist: process.env.SMOKE_TRACK_ARTIST?.trim() || KNOWN[videoId]?.artist,
+  query: process.env.SMOKE_TRACK_QUERY?.trim() || KNOWN[videoId]?.query,
+};
+
+function report(result) {
+  const json = JSON.stringify(result);
+  console.log(json);
+  if (process.env.GITHUB_ACTIONS === "true") {
+    const annotation = json.replaceAll("%", "%25").replaceAll("\r", "%0D").replaceAll("\n", "%0A");
+    console.log(`::notice title=BOT_CHECK relay production smoke::${annotation}`);
+  }
+  if (process.env.GITHUB_STEP_SUMMARY) {
+    appendFileSync(process.env.GITHUB_STEP_SUMMARY, `### BOT_CHECK relay production smoke\n\n\`\`\`json\n${JSON.stringify(result, null, 2)}\n\`\`\`\n`);
+  }
+}
+
+async function bootstrapIdentity() {
+  const registryResponse = await fetch("https://api.invidious.io/instances.json?sort_by=health", {
+    signal: AbortSignal.timeout(4_000),
+  });
+  const registry = registryResponse.ok ? await registryResponse.json() : [];
+  const bases = ["https://yt.chocolatemoo53.com"];
+  if (Array.isArray(registry)) {
+    for (const entry of registry) {
+      const info = Array.isArray(entry) ? entry[1] : null;
+      if (info?.type === "https" && info?.api === true && typeof info.uri === "string" && info.monitor?.down !== true) {
+        bases.push(new URL(info.uri).origin);
+      }
+    }
+  }
+  for (const base of [...new Set(bases)].slice(0, 3)) {
+    try {
+      const response = await fetch(`${base}/api/v1/videos/${encodeURIComponent(videoId)}?local=true`, {
+        headers: { Accept: "application/json" },
+        signal: AbortSignal.timeout(6_000),
+      });
+      if (!response.ok) continue;
+      const data = await response.json();
+      if (data?.videoId === videoId && data.title && data.author && Number(data.lengthSeconds) > 0) {
+        return { title: String(data.title), channel: String(data.author), durationSec: Number(data.lengthSeconds) };
+      }
+    } catch { /* try next instance */ }
+  }
+  return null;
+}
+
+let m;
+try {
+  if (!track.title || !track.artist) throw new Error("Set SMOKE_TRACK_TITLE and SMOKE_TRACK_ARTIST for this video ID");
+  const entry = join(dir, "entry.ts");
+  writeFileSync(entry, [
+    `export { downloadYoutubeMusicVideo } from ${JSON.stringify(join(root, "lib/music/spotifyMusicVideo"))};`,
+    `export { searchYoutubeTrack } from ${JSON.stringify(join(root, "lib/music/youtube"))};`,
+    `export { createSpotifyMusicVideoDiagnostics } from ${JSON.stringify(join(root, "lib/music/spotifyMusicVideoDiagnostics"))};`,
+  ].join("\n") + "\n", "utf8");
+  const bundled = await build({
+    entryPoints: [entry], bundle: true, write: false, format: "esm", platform: "node", target: "node22", absWorkingDir: root,
+    plugins: [{
+      name: "repo-aliases-and-externals",
+      setup(b) {
+        b.onResolve({ filter: /.*/ }, (args) => {
+          const p = args.path;
+          if (p.startsWith("node:")) return { path: p, external: true };
+          if (p.startsWith("@/")) return { path: join(root, p.slice(2)) + ".ts" };
+          if (p.startsWith("/")) return { path: p.endsWith(".ts") ? p : `${p}.ts` };
+          if (p.startsWith(".")) return { path: join(args.resolveDir, p) + (p.endsWith(".ts") ? "" : ".ts") };
+          return { path: p, external: true };
+        });
+      },
+    }],
+  });
+  const outFile = join(dir, "bundle.mjs");
+  writeFileSync(outFile, bundled.outputFiles[0].text, "utf8");
+  m = await import(pathToFileURL(outFile).href);
+
+  const startedAt = Date.now();
+  let identitySource = "youtube_search";
+  let selected = null;
+  let searchNote = null;
+  if (track.query) {
+    try {
+      const found = await m.searchYoutubeTrack(track.query, {
+        expectedTitle: track.title,
+        expectedArtist: track.artist,
+        preferMusicVideo: true,
+      });
+      if (found?.youtubeId === videoId && found.youtubeTitle && found.youtubeChannel && found.durationSec) {
+        selected = { title: found.youtubeTitle, channel: found.youtubeChannel, durationSec: found.durationSec };
+      } else {
+        searchNote = found?.youtubeId ? "search_returned_different_id" : "search_no_match";
+      }
+    } catch (error) {
+      searchNote = error?.name ?? "search_failed";
+    }
+  }
+  if (!selected) {
+    identitySource = "invidious_bootstrap";
+    selected = await bootstrapIdentity();
+  }
+  if (!selected) {
+    report({ ok: false, videoId, stage: "identity", identitySource, searchNote });
+    process.exitCode = 1;
+  } else {
+    const rawEvents = [];
+    const diagnostics = m.createSpotifyMusicVideoDiagnostics({
+      trackId: "smoke-relay-track",
+      sink: (line) => { rawEvents.push(JSON.parse(line)); },
+    });
+    const spotifyDuration = Number(process.env.YOUTUBE_SMOKE_SPOTIFY_DURATION_SEC) || selected.durationSec;
+    const expectation = {
+      title: track.title,
+      artist: track.artist,
+      durationSec: spotifyDuration,
+      selectedDurationSec: selected.durationSec,
+      selectedYoutubeTitle: selected.title,
+      selectedYoutubeChannel: selected.channel,
+    };
+    diagnostics.enterStage("video_resolve");
+    const result = await m.downloadYoutubeMusicVideo(
+      videoId,
+      `https://www.youtube.com/watch?v=${videoId}`,
+      diagnostics,
+      expectation
+    );
+    if (result) diagnostics.succeed("delivered");
+    else diagnostics.fail("video_download", "no_verified_plan");
+    const summary = rawEvents.find((e) => e.event === "spotify_music_video_summary") ?? null;
+    const events = rawEvents.filter((e) => e.event !== "spotify_music_video_summary");
+    const providerEvent = events.find((e) => Array.isArray(e.attempts));
+    const attempts = (providerEvent?.attempts ?? []).map((a) => ({
+      attempt: a.attempt,
+      status: a.status,
+      failureReason: a.failureReason ?? null,
+      optional: a.optional === true || undefined,
+    }));
+    const verification = result?.verification ?? null;
+    report({
+      ok: Boolean(result && verification?.valid && verification?.packetStreamVerified),
+      videoId,
+      identitySource,
+      searchNote,
+      selectedDurationSec: selected.durationSec,
+      deliveryMode: providerEvent?.deliveryMode ?? null,
+      relayAttempted: attempts.some((a) => String(a.attempt).startsWith("invidious")),
+      bytes: result?.buffer.length ?? 0,
+      mediaVerified: verification?.valid ?? false,
+      structureValid: verification?.inspection?.structureValid ?? false,
+      packetStreamVerified: verification?.packetStreamVerified ?? false,
+      youtubeDurationSec: verification?.youtubeDurationSec ?? null,
+      actualDurationSec: verification?.actualDurationSec ?? null,
+      videoDurationSec: verification?.videoDurationSec ?? null,
+      audioDurationSec: verification?.audioDurationSec ?? null,
+      videoCodec: verification?.videoCodec ?? null,
+      audioCodec: verification?.audioCodec ?? null,
+      finalFailureReason: summary?.finalFailureReason ?? null,
+      resolveElapsedMs: providerEvent?.elapsedMs ?? null,
+      totalElapsedMs: Date.now() - startedAt,
+      attempts,
+    });
+    if (!result) process.exitCode = 1;
+  }
+} finally {
+  rmSync(dir, { recursive: true, force: true });
+}

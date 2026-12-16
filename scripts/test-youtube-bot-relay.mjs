@@ -1,0 +1,432 @@
+/**
+ * Offline tests for the strictly BOT_CHECK-gated zero-secret Invidious relay.
+ *
+ * Run: npm run test:youtube-relay
+ *
+ * Exercises the REAL resolveDirectYoutubeVideo gate, discovery/rotation cache,
+ * m4a→mp4 adaptation, identity/duration anti-substitution checks, same-host
+ * HTTPS/SSRF rules, bounded manual redirects, byte caps and telemetry redaction.
+ * Only outbound HTTP and FFmpeg muxing are mocked; no network or secrets needed.
+ */
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { build } from "esbuild";
+
+const root = process.cwd();
+const dir = mkdtempSync(join(root, ".youtube-bot-relay-test-"));
+const VIDEO_ID = "-5ZXrO_lYSA";
+const HOST = "yt.chocolatemoo53.com";
+const BASE = `https://${HOST}`;
+const SECRET = "sig_SECRET_9876543210abcdef";
+const TITLE = "LISA - Tarantino (Official Music Video)";
+const CHANNEL = "LLOUD Official";
+
+const EXPECTATION = {
+  title: "Tarantino",
+  artist: "LISA",
+  durationSec: 217,
+  selectedDurationSec: 217,
+  selectedYoutubeTitle: TITLE,
+  selectedYoutubeChannel: CHANNEL,
+};
+
+let passed = 0;
+let failures = 0;
+let m;
+const originalEnv = process.env.INVIDIOUS_API_URLS;
+delete process.env.INVIDIOUS_API_URLS;
+
+async function test(name, fn) {
+  try {
+    await fn();
+    passed++;
+    console.log(`  ✓ ${name}`);
+  } catch (error) {
+    failures++;
+    console.error(`  ✗ ${name}`);
+    console.error(error);
+  } finally {
+    m.setYoutubeDirectVideoForTests(null);
+    m.setInvidiousVideoForTests(null);
+  }
+}
+
+function botCheckError() {
+  return Object.assign(new Error("Sign in to confirm you're not a bot"), {
+    name: "YtdlError",
+    code: "BOT_CHECK",
+    attempts: [
+      { client: "tv", step: "playability", code: "BOT_CHECK" },
+      { client: "web_music", step: "playability", code: "BOT_CHECK" },
+    ],
+  });
+}
+
+function botClient() {
+  return { async getInfo() { throw botCheckError(); }, download() { throw new Error("unexpected direct download"); } };
+}
+
+function okClient(info) {
+  return { async getInfo() { return info; }, download() { throw new Error("unused"); } };
+}
+
+function jsonResponse(payload, init = {}) {
+  return new Response(JSON.stringify(payload), {
+    status: init.status ?? 200,
+    headers: { "content-type": "application/json", ...(init.headers ?? {}) },
+  });
+}
+
+function mediaResponse(text = "video-bytes", init = {}) {
+  return new Response(text, {
+    status: init.status ?? 200,
+    headers: { "content-type": "video/mp4", ...(init.headers ?? {}) },
+  });
+}
+
+function payload(overrides = {}) {
+  const videoUrl = `${BASE}/latest_version?id=${VIDEO_ID}&itag=135&local=true&sig=${SECRET}`;
+  const audioUrl = `${BASE}/latest_version?id=${VIDEO_ID}&itag=140&local=true&sig=${SECRET}`;
+  return {
+    videoId: VIDEO_ID,
+    title: TITLE,
+    author: CHANNEL,
+    authorVerified: true,
+    lengthSeconds: 217,
+    liveNow: false,
+    formatStreams: [],
+    adaptiveFormats: [
+      { itag: 137, url: videoUrl.replace("itag=135", "itag=137"), type: 'video/mp4; codecs="avc1.640028"', encoding: "avc1.640028", container: "mp4", qualityLabel: "1080p", resolution: "1920x1080", bitrate: 2500000, clen: "60000000" },
+      { itag: 135, url: videoUrl, type: 'video/mp4; codecs="avc1.4d401f"', encoding: "avc1.4d401f", container: "mp4", qualityLabel: "480p", resolution: "854x480", bitrate: 800000, clen: "16000000" },
+      { itag: 140, url: audioUrl, type: 'audio/mp4; codecs="mp4a.40.2"', encoding: "mp4a.40.2", container: "m4a", bitrate: 130000, clen: "3500000", audioSampleRate: "44100" },
+      { itag: 251, url: `${BASE}/opus`, type: 'audio/webm; codecs="opus"', encoding: "opus", container: "webm", bitrate: 140000, clen: "3600000" },
+    ],
+    ...overrides,
+  };
+}
+
+function stubFetch(routes) {
+  const calls = [];
+  const fetcher = async (input, init) => {
+    const url = String(input);
+    calls.push({ url, init });
+    for (const [match, handler] of routes) {
+      if (url.startsWith(match)) return typeof handler === "function" ? handler(url, init) : handler;
+    }
+    throw Object.assign(new TypeError(`Unexpected fetch ${url}`), { code: "ENETUNREACH" });
+  };
+  return { calls, fetcher };
+}
+
+function enableRelay(fetcher, instances = [BASE]) {
+  m.setInvidiousVideoForTests({ fetch: fetcher, instances });
+  m.setYoutubeDirectVideoForTests({ client: botClient(), allowInvidiousFallback: true });
+}
+
+function summarize(result, trace) {
+  return m.summarizeVideoProviderTrace(null, trace);
+}
+
+try {
+  const entry = join(dir, "entry.ts");
+  writeFileSync(entry, [
+    `export * from ${JSON.stringify(join(root, "lib/music/youtubeDirectVideo"))};`,
+    `export * from ${JSON.stringify(join(root, "lib/music/invidiousVideo"))};`,
+    `export * from ${JSON.stringify(join(root, "lib/music/spotifyMusicVideoDiagnostics"))};`,
+  ].join("\n") + "\n", "utf8");
+  const bundled = await build({
+    entryPoints: [entry], bundle: true, write: false, format: "esm", platform: "node", target: "node22", absWorkingDir: root,
+    plugins: [{
+      name: "repo-aliases-and-externals",
+      setup(b) {
+        b.onResolve({ filter: /.*/ }, (args) => {
+          const p = args.path;
+          if (p.startsWith("node:")) return { path: p, external: true };
+          if (p.startsWith("@/")) return { path: join(root, p.slice(2)) + ".ts" };
+          if (p.startsWith("/")) return { path: p.endsWith(".ts") ? p : `${p}.ts` };
+          if (p.startsWith(".")) return { path: join(args.resolveDir, p) + (p.endsWith(".ts") ? "" : ".ts") };
+          return { path: p, external: true };
+        });
+      },
+    }],
+  });
+  const outFile = join(dir, "bundle.mjs");
+  writeFileSync(outFile, bundled.outputFiles[0].text, "utf8");
+  m = await import(pathToFileURL(outFile).href);
+
+  console.log("\nتست‌های fallback عمومی Invidious با گیت سخت‌گیرانهٔ BOT_CHECK:\n");
+
+  await test("گیت: بدون BOT_CHECK (موفقیت مستقیم یا خطای شبکه) هیچ درخواست relay ارسال نمی‌شود", async () => {
+    const { calls, fetcher } = stubFetch([[BASE, jsonResponse(payload())]]);
+    m.setInvidiousVideoForTests({ fetch: fetcher, instances: [BASE] });
+
+    // 1. Direct playable player wins: relay stays completely dormant.
+    const directInfo = {
+      videoDetails: { id: VIDEO_ID, title: TITLE, lengthSeconds: 217, isLive: false, author: { name: CHANNEL, verified: true } },
+      formats: [{
+        itag: 18, url: `${BASE}/p`, container: "mp4", hasAudio: true, hasVideo: true,
+        isLive: false, isHLS: false, isDrm: false, isOtf: false, height: 360,
+        videoCodec: "avc1.42001E", audioCodec: "mp4a.40.2", contentLength: 1000,
+      }],
+    };
+    m.setYoutubeDirectVideoForTests({ client: okClient(directInfo), allowInvidiousFallback: true });
+    const direct = await m.resolveDirectYoutubeVideo(VIDEO_ID, undefined, EXPECTATION);
+    assert.equal(direct.plans.length, 1);
+    assert.equal(calls.length, 0);
+
+    // 2. A network error is NOT a playability refusal.
+    m.setYoutubeDirectVideoForTests({
+      client: { async getInfo() { throw Object.assign(new TypeError("fetch failed"), { code: "ECONNRESET" }); } },
+      allowInvidiousFallback: true,
+    });
+    const network = await m.resolveDirectYoutubeVideo(VIDEO_ID, undefined, EXPECTATION);
+    assert.equal(network.plans.length, 0);
+    assert.equal(calls.length, 0);
+    assert.notEqual(m.summarizeVideoProviderTrace(null, network.trace).failureReason, "youtube_bot_check");
+  });
+
+  await test("گیت: کلاینت mock پیش‌فرض (بدون opt-in صریح) هرگز relay زنده را صدا نمی‌زند", async () => {
+    const { calls, fetcher } = stubFetch([[BASE, jsonResponse(payload())]]);
+    m.setInvidiousVideoForTests({ fetch: fetcher, instances: [BASE] });
+    m.setYoutubeDirectVideoForTests({ client: botClient() });
+    const result = await m.resolveDirectYoutubeVideo(VIDEO_ID, undefined, EXPECTATION);
+    assert.equal(result.plans.length, 0);
+    assert.equal(calls.length, 0);
+    assert.equal(m.summarizeVideoProviderTrace(null, result.trace).failureReason, "youtube_bot_check");
+  });
+
+  await test("آداپتور: m4a→mp4، سقف 480p و انتخاب adaptive_mux از طریق planner واقعی", async () => {
+    const { fetcher } = stubFetch([[BASE, jsonResponse(payload())]]);
+    enableRelay(fetcher);
+    const result = await m.resolveDirectYoutubeVideo(VIDEO_ID, undefined, EXPECTATION);
+    assert.equal(result.plans.length >= 1, true);
+    assert.equal(result.durationSec, 217);
+    const plan = result.plans[0];
+    assert.equal(plan.mode, "adaptive_mux");
+    assert.equal(plan.video.height, 480);
+    assert.equal(plan.video.container, "mp4");
+    assert.equal(plan.audio.container, "mp4");
+    assert.equal(plan.audio.audioBitrate, 130);
+    assert.ok(plan.info.formats.every((f) => new URL(f.url).hostname === HOST));
+    assert.ok(result.plans.every((p) => (p.video.height ?? 0) <= 480));
+    // BOT_CHECK attempts are now optional history; relay success is meaningful.
+    const summary = m.summarizeVideoProviderTrace("relay", result.trace);
+    assert.equal(summary.status, "success");
+    assert.ok(result.trace.attempts.some((a) => a.attempt === `invidious:${HOST}` && a.status === "success"));
+  });
+
+  await test("ضد-substitution: ID، عنوان، کانال یا duration مغایر با انتخاب YouTube رد می‌شود", async () => {
+    const cases = [
+      [{ videoId: "pbMwTqkKSps" }, "youtube_id_mismatch"],
+      [{ title: "LISA - Tarantino (Audio)" }, "relay_identity_mismatch"],
+      [{ author: "Random Reupload" }, "relay_identity_mismatch"],
+      [{ lengthSeconds: 60 }, "player_duration_mismatch"],
+      [{ liveNow: true }, "unusable_relay_metadata"],
+    ];
+    for (const [override, reason] of cases) {
+      const { fetcher } = stubFetch([[BASE, jsonResponse(payload(override))]]);
+      enableRelay(fetcher);
+      const result = await m.resolveDirectYoutubeVideo(VIDEO_ID, undefined, EXPECTATION);
+      assert.equal(result.plans.length, 0, reason);
+      assert.ok(result.trace.attempts.some((a) => a.failureReason === reason && a.optional === true), reason);
+      // Optional relay failure must never mask the original BOT_CHECK verdict.
+      assert.equal(m.summarizeVideoProviderTrace(null, result.trace).failureReason, "youtube_bot_check");
+    }
+  });
+
+  await test("fail-closed: بدون title/channel/duration مستقلِ جستجوی YouTube، relay اعتماد نمی‌شود", async () => {
+    for (const missing of ["selectedYoutubeTitle", "selectedYoutubeChannel", "selectedDurationSec"]) {
+      const expectation = { ...EXPECTATION, [missing]: undefined };
+      const { calls, fetcher } = stubFetch([[BASE, jsonResponse(payload())]]);
+      enableRelay(fetcher);
+      const result = await m.resolveDirectYoutubeVideo(VIDEO_ID, undefined, expectation);
+      assert.equal(result.plans.length, 0);
+      assert.equal(calls.length, 0);
+      assert.ok(result.trace.attempts.some((a) => a.failureReason.startsWith("missing_selected_")));
+      assert.equal(m.summarizeVideoProviderTrace(null, result.trace).failureReason, "youtube_bot_check");
+    }
+  });
+
+  await test("امنیت شبکه: URLهای http، googlevideo، هاست متفاوت و IP خصوصی حذف می‌شوند", async () => {
+    const unsafe = payload({
+      formatStreams: [],
+      adaptiveFormats: [
+        { itag: 135, url: `http://${HOST}/insecure`, type: 'video/mp4; codecs="avc1.4d401f"', container: "mp4", qualityLabel: "480p" },
+        { itag: 135, url: `https://rr1---sn.googlevideo.com/videoplayback?sig=${SECRET}`, type: 'video/mp4; codecs="avc1.4d401f"', container: "mp4", qualityLabel: "480p" },
+        { itag: 135, url: "https://127.0.0.1/latest_version", type: 'video/mp4; codecs="avc1.4d401f"', container: "mp4", qualityLabel: "480p" },
+        { itag: 135, url: `https://user:pass@${HOST}/latest_version`, type: 'video/mp4; codecs="avc1.4d401f"', container: "mp4", qualityLabel: "480p" },
+      ],
+    });
+    const { calls, fetcher } = stubFetch([[BASE, jsonResponse(unsafe)]]);
+    enableRelay(fetcher);
+    const result = await m.resolveDirectYoutubeVideo(VIDEO_ID, undefined, EXPECTATION);
+    assert.equal(result.plans.length, 0);
+    assert.ok(result.trace.attempts.some((a) => a.failureReason === "no_compatible_mp4_format"));
+    // Only the metadata endpoint was contacted; no media URL was fetched.
+    assert.equal(calls.length, 1);
+    assert.ok(calls[0].url.endsWith("?local=true"));
+  });
+
+  await test("کشف نمونه‌ها: فقط HTTPS/api:true سالم، مرتب بر uptime، با کش و چرخش", async () => {
+    const registry = [
+      ["https://no-api.example", { type: "https", api: false, uri: "https://no-api.example", monitor: { uptime: 99.9 } }],
+      ["http://plain.example", { type: "http", api: true, uri: "http://plain.example", monitor: { uptime: 99.9 } }],
+      ["onion", { type: "onion", api: true, uri: "http://abc.onion" }],
+      ["https://down.example", { type: "https", api: true, uri: "https://down.example", monitor: { uptime: 99.9, down: true } }],
+      ["https://127.0.0.1", { type: "https", api: true, uri: "https://127.0.0.1", monitor: { uptime: 99.9 } }],
+      ["https://best.example", { type: "https", api: true, uri: "https://best.example/", monitor: { uptime: 99.9 } }],
+      ["https://second.example", { type: "https", api: true, uri: "https://second.example", monitor: { uptime: 98.0 } }],
+    ];
+    const relayPayload = (host) => {
+      const p = payload();
+      for (const f of p.adaptiveFormats) f.url = f.url.replace(HOST, host);
+      return jsonResponse(p);
+    };
+    const { calls, fetcher } = stubFetch([
+      ["https://api.invidious.io/", jsonResponse(registry)],
+      ["https://best.example/", (url) => url.includes("/api/v1/videos/") ? relayPayload("best.example") : mediaResponse()],
+      ["https://second.example/", (url) => url.includes("/api/v1/videos/") ? relayPayload("second.example") : mediaResponse()],
+    ]);
+    m.setInvidiousVideoForTests({ fetch: fetcher });
+    m.setYoutubeDirectVideoForTests({ client: botClient(), allowInvidiousFallback: true });
+
+    const first = await m.resolveDirectYoutubeVideo(VIDEO_ID, undefined, EXPECTATION);
+    assert.equal(first.plans.length > 0, true);
+    assert.equal(first.plans[0].info.client, "invidious:best.example");
+    const discoveryCalls = calls.filter((c) => c.url.startsWith("https://api.invidious.io/")).length;
+    assert.equal(discoveryCalls, 1);
+    // Second resolve rotates to the next healthy instance and reuses the cache.
+    const second = await m.resolveDirectYoutubeVideo(VIDEO_ID, undefined, EXPECTATION);
+    assert.equal(second.plans[0].info.client, "invidious:second.example");
+    assert.equal(calls.filter((c) => c.url.startsWith("https://api.invidious.io/")).length, 1);
+    // Third rotates back, still one discovery call.
+    const third = await m.resolveDirectYoutubeVideo(VIDEO_ID, undefined, EXPECTATION);
+    assert.equal(third.plans[0].info.client, "invidious:best.example");
+    assert.equal(calls.filter((c) => c.url.startsWith("https://api.invidious.io/")).length, 1);
+  });
+
+  await test("چرخش و حداکثر دو نمونه: نمونهٔ خراب رد می‌شود و Piped/مقادیر نامعتبر استفاده نمی‌شوند", async () => {
+    const good = payload();
+    for (const f of good.adaptiveFormats) f.url = f.url.replace(HOST, "good.example");
+    const { calls, fetcher } = stubFetch([
+      ["https://bad1.example/", jsonResponse({ error: "rate limited" }, { status: 429 })],
+      ["https://bad2.example/", () => { throw new TypeError("socket hang up"); }],
+      ["https://good.example/", jsonResponse(good)],
+    ]);
+    m.setInvidiousVideoForTests({ fetch: fetcher, instances: ["https://bad1.example", "https://bad2.example", "https://good.example"] });
+    m.setYoutubeDirectVideoForTests({ client: botClient(), allowInvidiousFallback: true });
+    const result = await m.resolveDirectYoutubeVideo(VIDEO_ID, undefined, EXPECTATION);
+    assert.equal(result.plans.length, 0); // capped at 2 instances: never reaches the 3rd
+    assert.equal(calls.length, 2);
+    assert.ok(result.trace.attempts.some((a) => a.httpStatus === 429));
+    assert.equal(m.summarizeVideoProviderTrace(null, result.trace).failureReason, "youtube_bot_check");
+  });
+
+  await test("بودجهٔ مشترک ۱۶ ثانیه: با deadline نزدیک هیچ fetch اضافی انجام نمی‌شود", async () => {
+    const { calls, fetcher } = stubFetch([[BASE, jsonResponse(payload())]]);
+    let fakeNow = 10_000;
+    m.setYoutubeDirectVideoForTests({
+      client: { async getInfo() { fakeNow += 15_000; throw botCheckError(); }, download() { throw new Error("unused"); } },
+      allowInvidiousFallback: true,
+      now: () => fakeNow,
+    });
+    m.setInvidiousVideoForTests({ fetch: fetcher, instances: [BASE], now: () => fakeNow });
+    // Direct lookup consumed 15s: only 1s remains of the shared 16s budget.
+    const result = await m.resolveDirectYoutubeVideo(VIDEO_ID, undefined, EXPECTATION);
+    assert.equal(result.plans.length, 0);
+    assert.equal(calls.length, 0);
+    assert.ok(result.trace.attempts.some((a) => a.failureReason === "relay_budget_exhausted"));
+  });
+
+  await test("دانلود real planner: ریدایرکت same-host مجاز، ریدایرکت cross-host/HTTP مسدود", async () => {
+    const progressive = payload({
+      adaptiveFormats: [],
+      formatStreams: [{
+        itag: 18, url: `${BASE}/start?sig=${SECRET}`, type: 'video/mp4; codecs="avc1.42001E, mp4a.40.2"',
+        encoding: "avc1.42001E, mp4a.40.2", container: "mp4", qualityLabel: "360p", resolution: "640x360", size: "11", bitrate: 50000,
+      }],
+    });
+    const { fetcher } = stubFetch([
+      [`${BASE}/api/v1/videos/`, jsonResponse(progressive)],
+      [`${BASE}/start`, new Response(null, { status: 302, headers: { location: `${BASE}/hop1?sig=${SECRET}` } })],
+      [`${BASE}/hop1`, new Response(null, { status: 302, headers: { location: "/final" } })],
+      [`${BASE}/final`, mediaResponse("hello world")],
+    ]);
+    enableRelay(fetcher);
+    const resolved = await m.resolveDirectYoutubeVideo(VIDEO_ID, undefined, EXPECTATION);
+    assert.equal(resolved.plans[0].mode, "progressive");
+    const downloaded = await m.downloadDirectYoutubePlan(resolved.plans[0]);
+    assert.equal(downloaded.buffer.toString(), "hello world");
+    assert.equal(downloaded.receivedBytes, 11);
+
+    // Cross-host redirect must be refused before any request leaves.
+    const evil = stubFetch([
+      [`${BASE}/api/v1/videos/`, jsonResponse(progressive)],
+      [`${BASE}/start`, new Response(null, { status: 302, headers: { location: `https://evil.example/steal?sig=${SECRET}` } })],
+    ]);
+    enableRelay(evil.fetcher);
+    const evilResolved = await m.resolveDirectYoutubeVideo(VIDEO_ID, undefined, EXPECTATION);
+    await assert.rejects(() => m.downloadDirectYoutubePlan(evilResolved.plans[0]));
+    assert.equal(evil.calls.some((c) => c.url.includes("evil.example")), false);
+  });
+
+  await test("سقف بایت و payload غیررسانه‌ای: HTML/JSON به جای ویدیو و جریان بیش از حد رد می‌شوند", async () => {
+    const progressive = payload({
+      adaptiveFormats: [],
+      formatStreams: [{
+        itag: 18, url: `${BASE}/media?sig=${SECRET}`, type: 'video/mp4; codecs="avc1.42001E, mp4a.40.2"',
+        encoding: "avc1.42001E, mp4a.40.2", container: "mp4", qualityLabel: "360p", size: "100", bitrate: 50000,
+      }],
+    });
+    const { fetcher } = stubFetch([
+      [`${BASE}/api/v1/videos/`, jsonResponse(progressive)],
+      [`${BASE}/media`, new Response("<html>consent</html>", { status: 200, headers: { "content-type": "text/html" } })],
+    ]);
+    enableRelay(fetcher);
+    const resolved = await m.resolveDirectYoutubeVideo(VIDEO_ID, undefined, EXPECTATION);
+    await assert.rejects(() => m.downloadDirectYoutubePlan(resolved.plans[0]));
+  });
+
+  await test("redaction: هیچ URL، sig، token یا پیام خام upstream در telemetry نشت نمی‌کند", async () => {
+    const { fetcher } = stubFetch([[BASE, () => { throw new TypeError(`Failed ${SECRET} at https://${HOST}/x?sig=${SECRET}`); }]]);
+    enableRelay(fetcher);
+    const result = await m.resolveDirectYoutubeVideo(VIDEO_ID, undefined, EXPECTATION);
+    const serialized = JSON.stringify(result.trace);
+    assert.equal(serialized.includes(SECRET), false);
+    assert.equal(serialized.includes("latest_version"), false);
+    assert.equal(serialized.includes("local=true"), false);
+    assert.ok(serialized.includes(HOST)); // host-only diagnostics are allowed
+
+    const okFetch = stubFetch([[BASE, jsonResponse(payload())]]);
+    enableRelay(okFetch.fetcher);
+    const success = await m.resolveDirectYoutubeVideo(VIDEO_ID, undefined, EXPECTATION);
+    const okSerialized = JSON.stringify(success.trace);
+    assert.equal(okSerialized.includes(SECRET), false);
+    assert.equal(okSerialized.includes("latest_version"), false);
+  });
+
+  await test("پیکربندی اختیاری INVIDIOUS_API_URLS: مقادیر ناامن حذف و رجیستری دور زده می‌شود", async () => {
+    process.env.INVIDIOUS_API_URLS = `http://insecure.example, https://127.0.0.1, ${BASE}/`;
+    try {
+      const { calls, fetcher } = stubFetch([[BASE, jsonResponse(payload())]]);
+      m.setInvidiousVideoForTests({ fetch: fetcher });
+      m.setYoutubeDirectVideoForTests({ client: botClient(), allowInvidiousFallback: true });
+      const result = await m.resolveDirectYoutubeVideo(VIDEO_ID, undefined, EXPECTATION);
+      assert.equal(result.plans.length > 0, true);
+      assert.equal(calls.length, 1);
+      assert.ok(calls[0].url.startsWith(`${BASE}/api/v1/videos/`));
+    } finally {
+      delete process.env.INVIDIOUS_API_URLS;
+    }
+  });
+} finally {
+  if (originalEnv === undefined) delete process.env.INVIDIOUS_API_URLS;
+  else process.env.INVIDIOUS_API_URLS = originalEnv;
+  rmSync(dir, { recursive: true, force: true });
+}
+
+console.log(`\nنتیجه: ${passed} تست موفق، ${failures} تست ناموفق.`);
+if (failures > 0) process.exitCode = 1;
+else console.log("همهٔ تست‌های relay عمومی BOT_CHECK سبز شدند. ✅");

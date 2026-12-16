@@ -6,6 +6,11 @@ on:
       - ".github/workflows/youtube-direct-smoke.yml"
       - "scripts/smoke-youtube-direct.mjs"
       - "scripts/smoke-youtube-public-resolver.mjs"
+      - "scripts/smoke-youtube-bot-relay.mjs"
+      - "scripts/test-youtube-bot-relay.mjs"
+      - "lib/music/invidiousVideo.ts"
+      - "lib/music/youtube.ts"
+      - "lib/music/types.ts"
       - "lib/music/youtubeDirectVideo.ts"
       - "lib/music/youtubeSession.ts"
       - "lib/music/spotifyMusicVideo.ts"
@@ -35,6 +40,11 @@ on:
         type: string
       public_resolver:
         description: "Set to 1 to run the opt-in public Invidious/Piped BOT_CHECK diagnostic"
+        required: false
+        default: ""
+        type: string
+      bot_relay:
+        description: "Set to 1 to run the unmocked production BOT_CHECK -> Invidious relay end-to-end check"
         required: false
         default: ""
         type: string
@@ -71,8 +81,16 @@ jobs:
         env:
           YOUTUBE_SMOKE_VIDEO_ID: ${{ inputs.video_id || 'dQw4w9WgXcQ' }}
           YOUTUBE_SMOKE_SPOTIFY_DURATION_SEC: ${{ inputs.spotify_duration_sec || '' }}
+      - name: Offline BOT_CHECK relay gate tests
+        run: node scripts/test-youtube-bot-relay.mjs
+      - name: Production BOT_CHECK relay end-to-end (manual opt-in)
+        if: ${{ inputs.bot_relay == '1' }}
+        run: node scripts/smoke-youtube-bot-relay.mjs
+        env:
+          YOUTUBE_SMOKE_VIDEO_ID: ${{ inputs.video_id || '-5ZXrO_lYSA' }}
+          YOUTUBE_SMOKE_SPOTIFY_DURATION_SEC: ${{ inputs.spotify_duration_sec || '' }}
       - name: Download and validate with production client order
-        if: ${{ inputs.public_resolver != '1' }}
+        if: ${{ inputs.public_resolver != '1' && inputs.bot_relay != '1' }}
         run: node scripts/smoke-youtube-direct.mjs
         env:
           YOUTUBE_SMOKE_VIDEO_ID: ${{ inputs.video_id || 'dQw4w9WgXcQ' }}
@@ -88,13 +106,13 @@ jobs:
           YOUTUBE_COOKIE: ${{ secrets.YOUTUBE_COOKIE }}
           YOUTUBE_PROXY_URL: ${{ secrets.YOUTUBE_PROXY_URL }}
       - name: Exercise local player-signature worker
-        if: ${{ !inputs.client && inputs.public_resolver != '1' }}
+        if: ${{ !inputs.client && inputs.public_resolver != '1' && inputs.bot_relay != '1' }}
         run: node scripts/smoke-youtube-direct.mjs
         env:
           YOUTUBE_SMOKE_VIDEO_ID: dQw4w9WgXcQ
           YOUTUBE_SMOKE_CLIENT: web_embedded
       - name: Exercise PO-token child, SABR, and install-script-free FFmpeg fallback
-        if: ${{ !inputs.client && inputs.public_resolver != '1' }}
+        if: ${{ !inputs.client && inputs.public_resolver != '1' && inputs.bot_relay != '1' }}
         run: |
           static_bin="node_modules/ffmpeg-static/ffmpeg"
           if [ -f "$static_bin" ]; then

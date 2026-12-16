@@ -457,6 +457,8 @@ export async function searchYoutubeTrack(
     isPersian,
     youtubeId,
     youtubeUrl,
+    youtubeTitle: bestVideo.title?.trim() || undefined,
+    youtubeChannel: bestVideo.channel?.name?.trim() || undefined,
     durationSec,
     coverUrl,
     identifiedBy: "youtube",
