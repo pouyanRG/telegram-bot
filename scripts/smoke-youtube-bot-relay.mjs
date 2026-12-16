@@ -329,8 +329,9 @@ try {
       diagnostics,
       expectation
     );
-    if (result) diagnostics.succeed("delivered");
-    else diagnostics.fail("video_download", "no_verified_plan");
+    // This smoke test never calls Telegram. Do not emit a synthetic
+    // "delivered" summary for a locally verified media buffer.
+    if (!result) diagnostics.fail("video_download", "no_verified_plan");
     const summary = rawEvents.find((e) => e.event === "spotify_music_video_summary") ?? null;
     const events = rawEvents.filter((e) => e.event !== "spotify_music_video_summary");
     const providerEvent = events.find((e) => Array.isArray(e.attempts));
@@ -338,6 +339,8 @@ try {
       attempt: a.attempt,
       status: a.status,
       failureReason: a.failureReason ?? null,
+      httpStatus: a.httpStatus ?? null,
+      elapsedMs: a.elapsedMs ?? null,
       optional: a.optional === true || undefined,
     }));
     const verification = result?.verification ?? null;
@@ -357,6 +360,10 @@ try {
       };
     }
     report({
+      correlationId: diagnostics.correlationId,
+      allEventsShareCorrelationId: rawEvents.every((event) => event.correlationId === diagnostics.correlationId),
+      telegramUpload: "not_attempted",
+      cacheWrite: "not_attempted",
       identityDiff,
       mediaProbe,
       selectedYoutubeTitle: selected.title,
