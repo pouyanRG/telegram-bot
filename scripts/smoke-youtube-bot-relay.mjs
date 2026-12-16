@@ -243,6 +243,18 @@ try {
       resolveElapsedMs: providerEvent?.elapsedMs ?? null,
       totalElapsedMs: Date.now() - startedAt,
       attempts,
+      stages: events.map((e) => ({
+        event: e.event,
+        stage: e.stage,
+        status: e.status,
+        failureReason: e.failureReason ?? null,
+        httpStatus: e.httpStatus ?? null,
+        errorName: e.error?.errorName ?? e.errorName ?? null,
+        deliveryMode: e.deliveryMode ?? null,
+        declaredBytes: e.declaredBytes ?? null,
+        receivedBytes: e.receivedBytes ?? null,
+        elapsedMs: e.elapsedMs ?? null,
+      })),
     });
     if (!result) process.exitCode = 1;
   }
