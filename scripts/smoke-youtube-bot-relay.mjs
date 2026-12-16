@@ -118,6 +118,8 @@ try {
     `export { searchYoutubeTrack } from ${JSON.stringify(join(root, "lib/music/youtube"))};`,
     `export { createSpotifyMusicVideoDiagnostics } from ${JSON.stringify(join(root, "lib/music/spotifyMusicVideoDiagnostics"))};`,
     `export { setYoutubeDirectVideoForTests } from ${JSON.stringify(join(root, "lib/music/youtubeDirectVideo"))};`,
+    `export { setInvidiousVideoForTests } from ${JSON.stringify(join(root, "lib/music/invidiousVideo"))};`,
+    `export { ANONYMOUS_YOUTUBE_CLIENTS } from ${JSON.stringify(join(root, "lib/music/youtubeSession"))};`,
   ].join("\n") + "\n", "utf8");
   const bundled = await build({
     entryPoints: [entry], bundle: true, write: false, format: "esm", platform: "node", target: "node22", absWorkingDir: root,
@@ -139,10 +141,20 @@ try {
   writeFileSync(outFile, bundled.outputFiles[0].text, "utf8");
   m = await import(pathToFileURL(outFile).href);
 
-  const forceBotCheck = process.env.SMOKE_FORCE_BOT_CHECK === "1";
+  const forceDirectRetry = process.env.SMOKE_FORCE_DIRECT_RETRY === "1";
+  const forceBotCheck = process.env.SMOKE_FORCE_BOT_CHECK === "1" || forceDirectRetry;
   if (forceBotCheck && process.env.SMOKE_IDENTITY_ONLY !== "1") {
-    // Deterministic relay-path exercise: only the primary refusal is simulated;
-    // Invidious discovery, metadata, planning, download, mux and FFprobe stay real.
+    // The direct-retry diagnostic simulates only the primary BOT_CHECK and the
+    // relay's 403; the fresh anonymous Ytdl client and all media work are real.
+    let anonymousRetryClientFactory;
+    if (forceDirectRetry) {
+      const { Ytdl } = await import("@distube/ytdl-core");
+      anonymousRetryClientFactory = () => new Ytdl({ clients: m.ANONYMOUS_YOUTUBE_CLIENTS, timeoutMs: 8_000 });
+      m.setInvidiousVideoForTests({
+        instances: ["https://retry.example"],
+        fetch: async () => new Response(null, { status: 403 }),
+      });
+    }
     m.setYoutubeDirectVideoForTests({
       client: {
         async getInfo() {
@@ -154,6 +166,7 @@ try {
         download() { throw new Error("direct download must not run"); },
       },
       allowInvidiousFallback: true,
+      anonymousRetryClientFactory,
     });
   }
   const startedAt = Date.now();
@@ -166,7 +179,7 @@ try {
       const found = await m.searchYoutubeTrack(track.query, {
         expectedTitle: track.title,
         expectedArtist: track.artist,
-        expectedDurationSec: Number(process.env.YOUTUBE_SMOKE_SPOTIFY_DURATION_SEC) || track.spotifyDurationSec,
+        expectedDurationSec: Number(process.env.YOUTUBE_SMOKE_SPOTIFY_DURATION_SEC) || KNOWN[videoId]?.spotifyDurationSec,
         preferMusicVideo: true,
       });
       if (found?.youtubeId === videoId && found.youtubeTitle && found.durationSec) {
@@ -301,7 +314,7 @@ try {
       trackId: "smoke-relay-track",
       sink: (line) => { rawEvents.push(JSON.parse(line)); },
     });
-    const spotifyDuration = Number(process.env.YOUTUBE_SMOKE_SPOTIFY_DURATION_SEC) || selected.durationSec;
+    const spotifyDuration = Number(process.env.YOUTUBE_SMOKE_SPOTIFY_DURATION_SEC) || KNOWN[videoId]?.spotifyDurationSec || selected.durationSec;
     const expectation = {
       title: track.title,
       artist: track.artist,
@@ -352,6 +365,7 @@ try {
       videoId,
       identitySource,
       forceBotCheck,
+      forceDirectRetry,
       searchNote,
       selectedDurationSec: selected.durationSec,
       deliveryMode: providerEvent?.deliveryMode ?? null,

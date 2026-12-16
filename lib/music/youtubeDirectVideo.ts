@@ -64,6 +64,10 @@ const YTDL_REQUEST_TIMEOUT_MS = 8_000;
 // Escalation shares the 16s resolution signal; do not start a new network
 // identity when too little of that single budget remains.
 const MIN_SESSION_ESCALATION_MS = 2_000;
+// One fresh anonymous lookup may follow a transient relay failure, but only
+// within the original resolution budget and never through WebMusic.
+const MIN_ANONYMOUS_RETRY_MS = 3_000;
+const ANONYMOUS_RETRY_TIMEOUT_MS = 6_000;
 const MAX_VIDEO_HEIGHT = 480;
 const MAX_MUX_HEADROOM_BYTES = 128 * 1024;
 const MAX_PLANS_PER_MODE = 2;
@@ -118,6 +122,7 @@ let sessionOverride: YoutubeSessionConfig | null = null;
 let sessionFactoryOverride: YoutubeSessionClientFactory | null = null;
 let nowOverride: (() => number) | null = null;
 let allowInvidiousFallbackOverride: boolean | null = null;
+let anonymousRetryFactoryOverride: (() => YoutubeDirectClient) | null = null;
 
 /** Test-only seam; production always uses the local Ytdl + FFmpeg implementation. */
 export function setYoutubeDirectVideoForTests(
@@ -130,6 +135,8 @@ export function setYoutubeDirectVideoForTests(
     now?: (() => number) | null;
     /** Opt-in for mocked clients so existing suites never perform live relay discovery. */
     allowInvidiousFallback?: boolean;
+    /** Test-only: never create a real retry client when the primary is mocked. */
+    anonymousRetryClientFactory?: (() => YoutubeDirectClient) | null;
   } | null
 ): void {
   clientOverride = hooks?.client ?? null;
@@ -140,6 +147,7 @@ export function setYoutubeDirectVideoForTests(
   allowInvidiousFallbackOverride = hooks
     ? (hooks.allowInvidiousFallback ?? false)
     : null;
+  anonymousRetryFactoryOverride = hooks?.anonymousRetryClientFactory ?? null;
 }
 
 function directClient(): YoutubeDirectClient {
@@ -439,6 +447,20 @@ function escalationTrigger(error: unknown): YoutubeEscalationTrigger | null {
   return null;
 }
 
+const TRANSIENT_RELAY_HTTP_STATUS = new Set([403, 408, 425, 429, 500, 502, 503, 504]);
+
+/** A retry cannot turn a deterministic relay identity or format rejection into success. */
+function relayHadOnlyTransientFailures(attempts: DiagnosticAttempt[]): boolean {
+  return attempts.length > 0 && attempts.every((attempt) => {
+    if (!attempt.attempt.startsWith("invidious:") || attempt.status === "success") return false;
+    return (attempt.failureReason === "http_error" &&
+      typeof attempt.httpStatus === "number" && TRANSIENT_RELAY_HTTP_STATUS.has(attempt.httpStatus)) ||
+      attempt.failureReason === "timeout" ||
+      attempt.failureReason === "network_error" ||
+      attempt.failureReason === "unusable_relay_metadata";
+  });
+}
+
 interface LookupOutcome {
   info: VideoInfo | null;
   client: YoutubeDirectClient;
@@ -546,13 +568,50 @@ export async function resolveDirectYoutubeVideo(
       });
       // Every relay attempt is optional so a relay outage never masks BOT_CHECK.
       trace.attempts.push(...relay.attempts);
-      if (!relay.resolution) return { plans: [], durationSec: null, trace };
-      // The relay produced a cross-checked playable player: earlier BOT_CHECKs
-      // are now history, exactly like a successful session escalation.
-      for (const attempt of trace.attempts) attempt.optional = true;
-      info = relay.resolution.info;
-      activeClient = relay.resolution.client;
-      session = null;
+      if (relay.resolution) {
+        // The relay produced a cross-checked playable player: earlier BOT_CHECKs
+        // are now history, exactly like a successful session escalation.
+        for (const attempt of trace.attempts) attempt.optional = true;
+        info = relay.resolution.info;
+        activeClient = relay.resolution.client;
+        session = null;
+      } else {
+        // A transient relay outage (including the observed HTTP 403) must not
+        // be the only chance to deliver: YouTube's anonymous responses can
+        // change between attempts. This retry is direct, uses a fresh client,
+        // stays inside the SAME deadline, and never opens the relay gate again.
+        // Deterministic identity/format errors are never retried here.
+        const now = nowOverride ?? Date.now;
+        const canRetry = relayHadOnlyTransientFailures(relay.attempts) &&
+          !signal.aborted && deadlineAt - now() >= MIN_ANONYMOUS_RETRY_MS &&
+          (!clientOverride || anonymousRetryFactoryOverride);
+        if (!canRetry) return { plans: [], durationSec: null, trace };
+        const startedAt = now();
+        const retryStart = trace.attempts.length;
+        const retrySignal = AbortSignal.any([
+          signal,
+          AbortSignal.timeout(Math.min(ANONYMOUS_RETRY_TIMEOUT_MS, deadlineAt - now())),
+        ]);
+        try {
+          const retryClient = anonymousRetryFactoryOverride?.() ?? new Ytdl({
+            clients: ANONYMOUS_YOUTUBE_CLIENTS,
+            timeoutMs: YTDL_REQUEST_TIMEOUT_MS,
+          });
+          const retryInfo = await retryClient.getInfo(videoId, { signal: retrySignal });
+          // The direct response still goes through the SAME ID, selected title,
+          // independent duration, format, byte, mux and packet checks below.
+          for (const attempt of trace.attempts) attempt.optional = true;
+          trace.attempts.push({ attempt: "anonymous_retry", status: "success", elapsedMs: now() - startedAt, optional: true });
+          info = retryInfo;
+          activeClient = retryClient;
+          session = null;
+        } catch (error) {
+          appendLookupFailure(trace, error, retrySignal);
+          for (const attempt of trace.attempts.slice(retryStart)) attempt.optional = true;
+          trace.attempts.push({ attempt: "anonymous_retry", status: "failure", failureReason: "anonymous_retry_failed", elapsedMs: now() - startedAt, optional: true });
+          return { plans: [], durationSec: null, trace };
+        }
+      }
     }
 
     const rawDurationSec = Number(info.videoDetails.lengthSeconds);
