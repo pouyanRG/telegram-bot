@@ -51,6 +51,8 @@ function safeUrl(value) {
   }
 }
 
+function adaptedCount(list) { return list.length; }
+
 function hostLabel(base) {
   return new URL(base).hostname;
 }
@@ -75,11 +77,21 @@ function num(value) {
   return Number.isFinite(n) && n > 0 ? n : undefined;
 }
 
+function normalizeContainer(declared, mimeType) {
+  const mime = String(mimeType ?? "").toLowerCase();
+  const raw = String(declared ?? "").toLowerCase();
+  // Invidious reports AAC adaptive audio as container "m4a"; production expects mp4.
+  if (raw === "m4a" || raw === "mp4" || mime.includes("mp4")) return "mp4";
+  if (raw === "webm" || mime.includes("webm")) return "webm";
+  return raw;
+}
+
 function baseFormat(itag, url, container, extra) {
   return {
     itag: Number(itag) || 18,
     url,
     container,
+    isDrc: false,
     isLive: false,
     isHLS: false,
     isDrm: false,
@@ -111,11 +123,14 @@ function adaptInvidious(base, data) {
     const isVideo = type.startsWith("video/");
     const isAudio = type.startsWith("audio/");
     if (!isVideo && !isAudio) continue;
-    formats.push(baseFormat(f.itag, url.href, String(f.container ?? (type.includes("mp4") ? "mp4" : "webm")).toLowerCase(), {
+    formats.push(baseFormat(f.itag, url.href, normalizeContainer(f.container, type), {
       hasAudio: isAudio,
       hasVideo: isVideo,
       ...codecsFromType(type, f.encoding),
+      mimeType: type,
+      codecs: String(f.encoding ?? ""),
       height: isVideo ? heightFrom(f.qualityLabel, f.resolution) : undefined,
+      audioBitrate: isAudio && num(f.bitrate) ? Math.round(num(f.bitrate) / 1000) : undefined,
       contentLength: num(f.clen ?? f.size),
       bitrate: num(f.bitrate),
       averageBitrate: num(f.bitrate),
@@ -287,7 +302,12 @@ try {
     const plans = m.planDirectYoutubeFormats(client, info, MAX_BYTES);
     const plan = plans.find((p) => p.mode === "adaptive_mux") ?? plans[0];
     if (!plan) {
-      report({ ok: false, videoId, phase: "plan", failureReason: "no_fitting_plan", instances: summary });
+      report({
+        ok: false, videoId, phase: "plan", failureReason: "no_fitting_plan",
+        adaptiveMp4Videos: adaptedCount(info.formats.filter((f) => f.hasVideo && !f.hasAudio && f.container === "mp4" && f.height <= 480)),
+        aacAudioFormats: adaptedCount(info.formats.filter((f) => f.hasAudio && !f.hasVideo && f.container === "mp4" && f.audioCodec?.includes("mp4a"))),
+        instances: summary,
+      });
       process.exitCode = 1;
     } else {
       const startedAt = Date.now();
