@@ -63,6 +63,11 @@ on:
         required: false
         default: ""
         type: string
+      alternative_clients:
+        description: "Opt-in anonymous InnerTube client diagnostic (metadata/counts only)"
+        required: false
+        default: ""
+        type: string
       session_escalation:
         description: "Set to 1 to also test BOT_CHECK escalation with repo secrets YOUTUBE_COOKIE/YOUTUBE_PROXY_URL"
         required: false
@@ -88,6 +93,11 @@ jobs:
           cache: npm
       - name: Install dependencies
         run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Diagnose alternate anonymous clients (manual opt-in)
+        if: ${{ inputs.alternative_clients == '1' }}
+        run: |
+          npm install --no-save --package-lock=false --ignore-scripts --no-audit --no-fund youtubei.js@18.3.0
+          node scripts/diagnose-youtube-alternative-clients.mjs
       - name: Build and trace webhook runtime
         if: ${{ inputs.bot_relay != '1' }}
         run: npm run build
