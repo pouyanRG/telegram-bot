@@ -365,9 +365,9 @@ try {
     // Real Invidious behaviour: 307 from instance /videoplayback to an HTTPS companion host.
     const { fetcher, calls } = stubFetch([
       [`${BASE}/api/v1/videos/`, jsonResponse(progressive)],
-      [`${BASE}/start`, new Response(null, { status: 307, headers: { location: `https://companion.example.test/videoplayback?sig=${SECRET}` } })],
-      ["https://companion.example.test/final", mediaResponse("hello world")],
-      ["https://companion.example.test/videoplayback", new Response(null, { status: 302, headers: { location: "/final" } })],
+      [`${BASE}/start`, new Response(null, { status: 307, headers: { location: `https://yt-comp2.chocolatemoo53.com/videoplayback?sig=${SECRET}` } })],
+      ["https://yt-comp2.chocolatemoo53.com/final", mediaResponse("hello world")],
+      ["https://yt-comp2.chocolatemoo53.com/videoplayback", new Response(null, { status: 302, headers: { location: "/final" } })],
     ]);
     enableRelay(fetcher);
     const resolved = await m.resolveDirectYoutubeVideo(VIDEO_ID, undefined, EXPECTATION);
@@ -377,12 +377,13 @@ try {
     assert.equal(downloaded.receivedBytes, 11);
 
     const unsafeTargets = [
-      "http://companion.example.test/videoplayback",
+      "https://companion.unrelated-third-party.test/videoplayback",
+      "http://yt-comp2.chocolatemoo53.com/videoplayback",
       "https://127.0.0.1/videoplayback",
       "https://169.254.169.254/latest/meta-data",
       "https://localhost/videoplayback",
       "https://service.internal/videoplayback",
-      `https://user:pass@companion.example.test/videoplayback`,
+      `https://user:pass@yt-comp2.chocolatemoo53.com/videoplayback`,
     ];
     for (const location of unsafeTargets) {
       const evil = stubFetch([

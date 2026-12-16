@@ -264,16 +264,40 @@ function adaptFormats(payload: Record<string, unknown>, host: string, approxDura
 /**
  * Media hop guard. Initial format URLs are pinned to the answering instance, but
  * current Invidious releases often answer `/videoplayback` with a 307 hand-off to
- * their companion/proxy host (and eventually googlevideo). Each hop is therefore
- * allowed cross-host ONLY when it stays HTTPS and publicly routable: no HTTP
- * downgrade, credentials, loopback/private/link-local or .local/.internal hosts.
+ * their companion subdomain (and eventually googlevideo). Cross-host hops are
+ * restricted to that same instance site (eTLD+1) or *.googlevideo.com, and every
+ * hop must stay HTTPS and publicly routable: no HTTP downgrade, credentials,
+ * loopback/private/link-local or .local/.internal hosts, no third-party domains.
  * No Cookie/Authorization headers are ever attached, and hops are capped, so a
  * malicious relay cannot turn this into an internal-network/metadata SSRF.
  */
-function safeRelayHopUrl(location: string, fromUrl: string): string | null {
+const COMMON_TWO_PART_SUFFIXES = new Set([
+  "co.uk", "org.uk", "ac.uk", "gov.uk", "com.au", "net.au", "org.au", "co.jp", "ne.jp",
+  "com.br", "com.cn", "com.tr", "com.mx", "co.in", "co.kr", "co.nz", "co.za", "com.sg",
+]);
+
+/** Approximate eTLD+1 good enough for pinning companion subdomains to their instance site. */
+function siteKey(hostname: string): string {
+  const parts = hostname.toLowerCase().split(".").filter(Boolean);
+  if (parts.length <= 2) return parts.join(".");
+  const lastTwo = parts.slice(-2).join(".");
+  return COMMON_TWO_PART_SUFFIXES.has(lastTwo) ? parts.slice(-3).join(".") : lastTwo;
+}
+
+function isTrustedRelayHopHost(hostname: string, instanceHost: string): boolean {
+  const host = hostname.toLowerCase();
+  if (host === instanceHost) return true;
+  // Official YouTube CDN hand-off, or the instance's own companion site
+  // (e.g. yt.chocolatemoo53.com -> yt-comp2.chocolatemoo53.com).
+  if (host === "googlevideo.com" || host.endsWith(".googlevideo.com")) return true;
+  return siteKey(host) === siteKey(instanceHost);
+}
+
+function safeRelayHopUrl(location: string, fromUrl: string, instanceHost: string): string | null {
   try {
     const url = new URL(location, fromUrl);
     if (url.protocol !== "https:" || !isSafeHttpUrl(url.href)) return null;
+    if (!isTrustedRelayHopHost(url.hostname, instanceHost)) return null;
     return url.href;
   } catch {
     return null;
@@ -297,7 +321,7 @@ function relayStream(initialUrl: string, host: string, signal: AbortSignal | und
       if (response.status >= 300 && response.status < 400) {
         const location = response.headers.get("location");
         await response.body?.cancel().catch(() => {});
-        const next = location ? safeRelayHopUrl(location, target) : null;
+        const next = location ? safeRelayHopUrl(location, target, host) : null;
         if (!next || redirects >= MAX_REDIRECTS) {
           throw Object.assign(new Error("Unsafe relay redirect"), { name: "RelaySecurityError", failureReason: "invalid_relay_redirect" });
         }
