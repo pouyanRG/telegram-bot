@@ -29,7 +29,6 @@ const EXPECTATION = {
   durationSec: 217,
   selectedDurationSec: 217,
   selectedYoutubeTitle: TITLE,
-  selectedYoutubeChannel: CHANNEL,
 };
 
 let passed = 0;
@@ -217,11 +216,10 @@ try {
     assert.ok(result.trace.attempts.some((a) => a.attempt === `invidious:${HOST}` && a.status === "success"));
   });
 
-  await test("ضد-substitution: ID، عنوان، کانال یا duration مغایر با انتخاب YouTube رد می‌شود", async () => {
+  await test("ضد-substitution: ID، عنوان یا duration مغایر با انتخاب YouTube رد می‌شود", async () => {
     const cases = [
       [{ videoId: "pbMwTqkKSps" }, "youtube_id_mismatch"],
       [{ title: "LISA - Tarantino (Audio)" }, "relay_identity_mismatch"],
-      [{ author: "Random Reupload" }, "relay_identity_mismatch"],
       [{ lengthSeconds: 60 }, "player_duration_mismatch"],
       [{ liveNow: true }, "unusable_relay_metadata"],
     ];
@@ -236,8 +234,24 @@ try {
     }
   });
 
-  await test("fail-closed: بدون title/channel/duration مستقلِ جستجوی YouTube، relay اعتماد نمی‌شود", async () => {
-    for (const missing of ["selectedYoutubeTitle", "selectedYoutubeChannel", "selectedDurationSec"]) {
+  await test("VEVO byline: تفاوت کانال جستجو (آرتیست) با کانال آپلود (VEVO) رد کاذب ایجاد نمی‌کند", async () => {
+    // Proven live: search byline "LLOUD Official" vs upload author "LISAOfficialVEVO".
+    const vevo = payload({ author: "LISAOfficialVEVO" });
+    const { fetcher } = stubFetch([[BASE, jsonResponse(vevo)]]);
+    enableRelay(fetcher);
+    const result = await m.resolveDirectYoutubeVideo(VIDEO_ID, undefined, EXPECTATION);
+    assert.equal(result.plans.length > 0, true);
+    assert.equal(result.plans[0].mode, "adaptive_mux");
+    // Empty author is still rejected (shared identity gate needs a real channel).
+    const noAuthor = stubFetch([[BASE, jsonResponse(payload({ author: "" }))]]);
+    enableRelay(noAuthor.fetcher);
+    const rejected = await m.resolveDirectYoutubeVideo(VIDEO_ID, undefined, EXPECTATION);
+    assert.equal(rejected.plans.length, 0);
+    assert.ok(rejected.trace.attempts.some((a) => a.failureReason === "relay_identity_mismatch"));
+  });
+
+  await test("fail-closed: بدون title/duration مستقلِ جستجوی YouTube، relay اعتماد نمی‌شود", async () => {
+    for (const missing of ["selectedYoutubeTitle", "selectedDurationSec"]) {
       const expectation = { ...EXPECTATION, [missing]: undefined };
       const { calls, fetcher } = stubFetch([[BASE, jsonResponse(payload())]]);
       enableRelay(fetcher);

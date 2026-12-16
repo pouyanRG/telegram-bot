@@ -135,7 +135,7 @@ try {
         expectedArtist: track.artist,
         preferMusicVideo: true,
       });
-      if (found?.youtubeId === videoId && found.youtubeTitle && found.youtubeChannel && found.durationSec) {
+      if (found?.youtubeId === videoId && found.youtubeTitle && found.durationSec) {
         selected = { title: found.youtubeTitle, channel: found.youtubeChannel, durationSec: found.durationSec };
       } else {
         searchNote = found?.youtubeId ? "search_returned_different_id" : "search_no_match";
@@ -185,7 +185,6 @@ try {
       durationSec: spotifyDuration,
       selectedDurationSec: selected.durationSec,
       selectedYoutubeTitle: selected.title,
-      selectedYoutubeChannel: selected.channel,
     };
     diagnostics.enterStage("video_resolve");
     const result = await m.downloadYoutubeMusicVideo(

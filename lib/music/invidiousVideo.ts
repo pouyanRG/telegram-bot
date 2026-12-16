@@ -10,8 +10,8 @@ import { extractSafeError, type DiagnosticAttempt } from "./spotifyMusicVideoDia
  * Zero-config BOT_CHECK relay through public Invidious instances (`?local=true`).
  *
  * Trust model: the relay is ONLY a byte pipe. Identity is cross-checked against
- * the direct YouTube search selection (raw upload title + channel), and the
- * authoritative duration is always the search-selected YouTube duration, never
+ * the direct YouTube search selection (exact 11-char ID + exact raw upload title),
+ * and the authoritative duration is always the search-selected YouTube duration, never
  * the relay's claim. Media must be HTTPS on the very same instance host (so it
  * is genuinely server-proxied, never an IP-bound googlevideo URL or an SSRF
  * target), then passes the unchanged planner, byte cap, mux and full-packet gate.
@@ -331,11 +331,17 @@ export async function resolveInvidiousYoutubeVideo(
   try {
     const expected = options.expectation;
     const selectedTitle = normalizeIdentityText(expected?.selectedYoutubeTitle);
-    const selectedChannel = normalizeIdentityText(expected?.selectedYoutubeChannel);
     const selectedDurationSec = positiveNumber(expected?.selectedDurationSec);
     // Fail closed without an independent YouTube reference: a relay must never
     // become the sole authority on what video it is serving.
-    if (!selectedTitle || !selectedChannel) return annotate("missing_selected_identity");
+    //
+    // The independent reference is exact video ID + exact upload title + player
+    // duration, NOT the search byline channel name: for VEVO-hosted uploads
+    // YouTube search shows the artist channel (e.g. "LLOUD Official") while the
+    // player/upload author is the host channel ("LISAOfficialVEVO"). The relay
+    // author is still required and passes the shared validateMusicVideoCandidate
+    // identity/audio-only/artist gates, exactly like the direct player path.
+    if (!selectedTitle) return annotate("missing_selected_title");
     if (!selectedDurationSec) return annotate("missing_selected_duration");
 
     const signal = options.signal;
@@ -391,10 +397,11 @@ export async function resolveInvidiousYoutubeVideo(
           attempts.push({ attempt: attemptName, status: "empty", failureReason: "player_duration_mismatch", optional: true, elapsedMs: now() - startedAt });
           continue;
         }
-        // Cross-check the relay against the direct YouTube search selection.
+        // Cross-check the relay upload title against the direct YouTube search
+        // selection, and require a usable author for the shared identity gate.
         if (
           normalizeIdentityText(payload.title) !== selectedTitle ||
-          normalizeIdentityText(payload.author) !== selectedChannel
+          !normalizeIdentityText(payload.author)
         ) {
           attempts.push({ attempt: attemptName, status: "empty", failureReason: "relay_identity_mismatch", optional: true, elapsedMs: now() - startedAt });
           continue;
