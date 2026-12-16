@@ -260,6 +260,7 @@ export interface MusicVideoMediaVerificationTrace {
   videoCodec: string | null;
   audioCodec: string | null;
   probeSource: "ffprobe" | "ffmpeg-header" | null;
+  probeFailure?: "unavailable" | "process_exit" | "packet_read" | "invalid_output" | "io" | "unknown" | null;
 }
 
 export type SpotifyMusicVideoDiagnosticSink = (
@@ -1365,6 +1366,7 @@ export class SpotifyMusicVideoDiagnostics {
         videoCodec: safeErrorName(media?.videoCodec),
         audioCodec: safeErrorName(media?.audioCodec),
         probeSource: media?.probeSource ?? null,
+        probeFailure: media?.probeFailure ?? null,
       });
     });
   }
@@ -1522,6 +1524,7 @@ export class SpotifyMusicVideoDiagnostics {
       const playerMetadataFailure = direct?.failureReason && (
         direct.failureReason === "youtube_id_mismatch" ||
         direct.failureReason === "player_duration_mismatch" ||
+        direct.failureReason === "player_title_mismatch" ||
         direct.failureReason === "missing_id_or_title" ||
         direct.failureReason === "missing_candidate_identity" ||
         direct.failureReason === "identity_mismatch" ||

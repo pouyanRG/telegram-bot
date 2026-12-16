@@ -156,7 +156,7 @@ function positiveNumber(value: unknown): number | undefined {
   return Number.isFinite(n) && n > 0 ? n : undefined;
 }
 
-function normalizeIdentityText(value: unknown): string {
+export function normalizeIdentityText(value: unknown): string {
   if (typeof value !== "string") return "";
   return decodeHTML(value)
     .normalize("NFC")

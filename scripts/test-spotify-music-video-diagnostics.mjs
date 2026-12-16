@@ -10,6 +10,7 @@
  */
 import assert from "node:assert/strict";
 import { createCipheriv, createHash, randomBytes } from "node:crypto";
+import { execFileSync } from "node:child_process";
 import {
   accessSync,
   chmodSync,
@@ -1917,6 +1918,7 @@ try {
       { patch: { title: "Other Artist - Midnight City (Official Video)", author: { name: "Other Artist" } }, reason: "identity_mismatch" },
       { patch: { title: "M83 - Midnight City (Radio Edit)" }, reason: "variant_short_edit" },
       { patch: { title: "M83 - Midnight City (Official Audio)" }, reason: "audio_only_upload" },
+      { patch: { title: "M83 - Midnight City (Official Video)" }, reason: "player_title_mismatch" },
       { patch: { lengthSeconds: 120 }, reason: "duration_too_short" },
     ];
     for (const item of cases) {
@@ -2148,7 +2150,14 @@ try {
       assert.equal(verified.failureReason, item.reason, item.name);
     }
     m.setMusicVideoMediaProbeForTests(async () => { throw new Error(`private ${SECRET_TOKEN}`); });
-    assert.equal((await m.verifyMusicVideoBuffer(MP4, { youtubeDurationSec: 240 })).failureReason, "media_probe_failed");
+    const probeError = await m.verifyMusicVideoBuffer(MP4, { youtubeDurationSec: 240 });
+    assert.equal(probeError.failureReason, "media_probe_failed");
+    assert.equal(probeError.probeFailure, "unknown");
+    assert.ok(!JSON.stringify(probeError).includes(SECRET_TOKEN));
+    m.setMusicVideoMediaProbeForTests(async () => { throw new m.FfmpegError("probe: full packet verification requires ffprobe", 0, ""); });
+    const unavailable = await m.verifyMusicVideoBuffer(MP4, { youtubeDurationSec: 240 });
+    assert.equal(unavailable.failureReason, "media_probe_failed");
+    assert.equal(unavailable.probeFailure, "unavailable");
     const probeDeadline = new AbortController();
     probeDeadline.abort(new DOMException("deadline", "TimeoutError"));
     assert.equal((await m.verifyMusicVideoBuffer(MP4, {
@@ -2239,6 +2248,19 @@ try {
       else process.env.FFPROBE_PATH = previousEnv;
       m.setFfmpegBinariesForTests(null);
     }
+  });
+
+  await test("FFprobe با cwd متفاوت و بدون globalThis.require از پکیج resolve می‌شود", async () => {
+    const out = join(dir, "ffprobe-cjs-test.cjs");
+    await build({
+      entryPoints: [join(root, "lib/ffmpeg.ts")], outfile: out,
+      bundle: true, platform: "node", format: "cjs", packages: "external", logLevel: "silent",
+    });
+    const source = `const load = require; delete globalThis.require; delete process.env.FFPROBE_PATH; const m = load(${JSON.stringify(out)}); const p = m.ffprobeBinary(); if (!p) process.exit(2); process.stdout.write(p);`;
+    const path = execFileSync(process.execPath, ["-e", source], { cwd: dir, encoding: "utf8" }).trim();
+    accessSync(path, constants.X_OK);
+    const version = execFileSync(path, ["-version"], { encoding: "utf8", timeout: 5_000 });
+    assert.match(version, /ffprobe version/i);
   });
 
   await test("یکپارچه: FFprobe واقعی MP4 کامل H.264/AAC را می‌پذیرد و مدت کوتاه را رد می‌کند", async () => {

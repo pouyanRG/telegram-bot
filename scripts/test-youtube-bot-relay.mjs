@@ -186,6 +186,35 @@ try {
     assert.notEqual(m.summarizeVideoProviderTrace(null, network.trace).failureReason, "youtube_bot_check");
   });
 
+  await test("گیت: timeout، NO_FORMAT و محدودیت سنی هیچ‌کدام relay را فعال نمی‌کنند", async () => {
+    for (const [error, expectedReason] of [
+      [new DOMException("lookup timed out", "TimeoutError"), "timeout"],
+      [Object.assign(new Error("no formats"), { name: "YtdlError", code: "NO_FORMAT" }), null],
+      [Object.assign(new Error("age restricted"), { name: "YtdlError", code: "AGE_RESTRICTED" }), null],
+    ]) {
+      const { calls, fetcher } = stubFetch([[BASE, jsonResponse(payload())]]);
+      m.setInvidiousVideoForTests({ fetch: fetcher, instances: [BASE] });
+      m.setYoutubeDirectVideoForTests({
+        client: { async getInfo() { throw error; }, download() { throw new Error("unused"); } },
+        allowInvidiousFallback: true,
+      });
+      const result = await m.resolveDirectYoutubeVideo(VIDEO_ID, undefined, EXPECTATION);
+      assert.equal(result.plans.length, 0);
+      assert.equal(calls.length, 0);
+      const reason = m.summarizeVideoProviderTrace(null, result.trace).failureReason;
+      assert.notEqual(reason, "youtube_bot_check");
+      if (expectedReason) assert.equal(reason, expectedReason);
+    }
+  });
+
+  await test("مدت واقعی Spotify برای LISA با موزیک‌ویدیوی ۲۱۷ ثانیه‌ای پذیرفته می‌شود", async () => {
+    const { fetcher } = stubFetch([[BASE, jsonResponse(payload())]]);
+    enableRelay(fetcher);
+    const result = await m.resolveDirectYoutubeVideo(VIDEO_ID, undefined, { ...EXPECTATION, durationSec: 171 });
+    assert.ok(result.plans.length > 0);
+    assert.equal(result.plans[0].mode, "adaptive_mux");
+  });
+
   await test("گیت: کلاینت mock پیش‌فرض (بدون opt-in صریح) هرگز relay زنده را صدا نمی‌زند", async () => {
     const { calls, fetcher } = stubFetch([[BASE, jsonResponse(payload())]]);
     m.setInvidiousVideoForTests({ fetch: fetcher, instances: [BASE] });

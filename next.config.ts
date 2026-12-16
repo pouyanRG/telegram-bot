@@ -4,6 +4,7 @@ const nextConfig: NextConfig = {
   serverExternalPackages: [
     "@distube/ytdl-core",
     "@ffmpeg-installer/ffmpeg",
+    "@ffprobe-installer/ffprobe",
     "ffmpeg-static",
     "node-shazam",
     "shazamio-core",

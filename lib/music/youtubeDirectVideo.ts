@@ -39,7 +39,7 @@ import {
   type YoutubeSessionConfig,
   type YoutubeSessionStep,
 } from "./youtubeSession";
-import { resolveInvidiousYoutubeVideo } from "./invidiousVideo";
+import { normalizeIdentityText, resolveInvidiousYoutubeVideo } from "./invidiousVideo";
 
 /**
  * Self-contained YouTube delivery for Spotify Music Video.
@@ -569,9 +569,11 @@ export async function resolveDirectYoutubeVideo(
       }, musicVideoExpectation);
       const selectedDurationMismatch = musicVideoExpectation.selectedDurationSec !== undefined &&
         !isCompleteMusicVideoDuration(details.lengthSeconds, musicVideoExpectation.selectedDurationSec);
+      const selectedTitle = normalizeIdentityText(musicVideoExpectation.selectedYoutubeTitle);
+      const titleMismatch = Boolean(selectedTitle) && normalizeIdentityText(details.title) !== selectedTitle;
       const metadataFailure = details.id !== videoId
         ? "youtube_id_mismatch"
-        : candidateFailure ?? (selectedDurationMismatch ? "player_duration_mismatch" : null);
+        : candidateFailure ?? (titleMismatch ? "player_title_mismatch" : selectedDurationMismatch ? "player_duration_mismatch" : null);
       if (metadataFailure) {
         trace.attempts.push({
           attempt: "player_metadata_validation",
