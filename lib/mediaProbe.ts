@@ -1,5 +1,13 @@
 import { stat } from "node:fs/promises";
-import { probeHeaderWithFfmpeg, runFfprobeJson, FfmpegError, FfmpegTimeoutError } from "./ffmpeg";
+import {
+  demuxVerifyWithFfmpeg,
+  ffmpegAvailable,
+  probeHeaderWithFfmpeg,
+  runFfprobeJson,
+  FfmpegError,
+  FfmpegTimeoutError,
+  FfprobeUnavailableError,
+} from "./ffmpeg";
 
 /**
  * شناسایی مشخصات فایل ورودی با FFprobe (یک اجرا برای هر فایل).
@@ -36,7 +44,12 @@ export type MediaInfo = {
   audioSampleRate: number | null;
   /** فایل تک‌فریمی (عکس/استیکر ثابت) */
   isImage: boolean;
-  probeSource: "ffprobe" | "ffmpeg-header";
+  /**
+   * ffprobe: full packet accounting from FFprobe.
+   * ffmpeg-demux: FFprobe could not run, so FFmpeg demuxed every packet itself.
+   * ffmpeg-header: header only, never used for completeness decisions.
+   */
+  probeSource: "ffprobe" | "ffmpeg-demux" | "ffmpeg-header";
   probeMs: number;
 };
 
@@ -268,6 +281,72 @@ function fromFfmpegHeader(path: string, sizeBytes: number, stderr: string, probe
 }
 
 /**
+ * FFmpeg prints these strings when the container's index promises more media
+ * than the file contains, even though it still exits 0.
+ */
+const DEMUX_MEDIA_ERROR_PATTERN =
+  /partial file|Invalid data found when processing input|moov atom not found|error while decoding|could not find codec parameters|premature end|truncat|corrupt/i;
+
+/** `-progress` timestamps, in microseconds; ffmpeg prints both keys. */
+function demuxedSeconds(progress: string): number | null {
+  let last: number | null = null;
+  for (const match of progress.matchAll(/out_time_us=(\d+)/g)) {
+    const value = Number(match[1]);
+    if (Number.isFinite(value) && value >= 0) last = value / 1e6;
+  }
+  if (last === null) {
+    for (const match of progress.matchAll(/out_time_ms=(\d+)/g)) {
+      const value = Number(match[1]);
+      if (Number.isFinite(value) && value >= 0) last = value / 1e6;
+    }
+  }
+  return last;
+}
+
+/**
+ * A complete file demuxes up to (or past) its declared duration. The slack
+ * absorbs normal rounding plus the last packet's start timestamp.
+ */
+function demuxCoverageSlack(durationSec: number | null): number {
+  if (!durationSec || !Number.isFinite(durationSec)) return 1;
+  return Math.max(1, Math.min(5, durationSec * 0.02));
+}
+
+/**
+ * Completeness verification without FFprobe.
+ *
+ * FFmpeg is executed in this project's serverless runtime for every mux, so it
+ * is the one media binary guaranteed to run there. A stream-copy demux into the
+ * null muxer touches every packet of both streams; the exit code alone is not
+ * evidence (a truncated `mdat` still exits 0), so this requires a clean stderr,
+ * a zero exit code, and demuxed timestamps that reach the declared duration.
+ */
+async function probeWithFfmpegDemux(
+  path: string,
+  sizeBytes: number,
+  startedAt: number,
+  options: { timeoutMs: number; signal?: AbortSignal }
+): Promise<MediaInfo> {
+  const demux = await demuxVerifyWithFfmpeg(path, {
+    timeoutMs: options.timeoutMs,
+    signal: options.signal,
+  });
+  const header = fromFfmpegHeader(path, sizeBytes, demux.stderr, Date.now() - startedAt);
+  const reported = demuxedSeconds(demux.progress);
+  const durationSec = header.durationSec
+    ?? (reported !== null && reported > 0 ? Number(reported.toFixed(3)) : null);
+  const reachedDuration = reported !== null && reported > 0
+    && (durationSec === null || reported >= durationSec - demuxCoverageSlack(durationSec));
+  const cleanDemux = demux.exitCode === 0 && !DEMUX_MEDIA_ERROR_PATTERN.test(demux.stderr);
+  return {
+    ...header,
+    durationSec,
+    packetStreamVerified: cleanDemux && reachedDuration,
+    probeSource: "ffmpeg-demux",
+  };
+}
+
+/**
  * یک بار برای هر فایل: حجم + مشخصات streamها.
  * اگر فایل ناسازگار باشد FfmpegError پرتاب می‌شود تا بالادست پیام کاربرپسند بسازد.
  */
@@ -287,7 +366,18 @@ export async function probeMedia(
     if (info.videoCodec || info.hasAudio) return info;
     throw new FfmpegError("probe: ffprobe found no usable stream", 0, "");
   } catch (error) {
-    if (options.verifyCompleteness || error instanceof FfmpegTimeoutError) throw error;
+    if (error instanceof FfmpegTimeoutError) throw error;
+    if (options.verifyCompleteness) {
+      // Completeness verification must never degrade into trusting container
+      // headers. If FFprobe itself cannot run but FFmpeg can (the bundled
+      // FFprobe copy may not be executable in a serverless runtime), demux the
+      // whole file with FFmpeg instead. When no probe binary at all exists the
+      // original "unavailable" error is reported unchanged.
+      if (error instanceof FfprobeUnavailableError && ffmpegAvailable()) {
+        return await probeWithFfmpegDemux(path, sizeBytes, startedAt, options);
+      }
+      throw error;
+    }
     // Header-only consumers may fall back; packet verification never does.
   }
 

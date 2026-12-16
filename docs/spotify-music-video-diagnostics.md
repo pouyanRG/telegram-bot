@@ -30,4 +30,20 @@ Logs do not contain raw response bodies, media URLs, cookies, tokens, signed que
 - `copy_failed`: any other error while creating the private copy (for example `EIO`).
 - `spawn_not_found`, `spawn_permission_denied`, `binary_runtime_failed`: the binary was resolved but spawning it failed.
 
-`probe_unavailable`, `media_probe_timeout` and `probeFailure: "io"` are terminal for a request: the video is not re-downloaded, not uploaded and not cached. The build step `scripts/ensure-ffprobe-executable.mjs` restores the execute bit on `@ffprobe-installer`'s binary before `next build` traces it, so FFprobe normally executes directly from the function bundle and no temp copy is needed.
+`probe_unavailable`, `media_probe_timeout` and `probeFailure: "io"` are terminal for a request: the video is not re-downloaded, not uploaded and not cached.
+
+### FFmpeg demux fallback (`probeSource: "ffmpeg-demux"`)
+
+Completeness verification never degrades to trusting container headers. When FFprobe cannot be executed in the runtime at all (`probe_unavailable`), but FFmpeg can, the probe demuxes the whole file with the same binary that muxes adaptive streams:
+
+```
+ffmpeg -hide_banner -nostdin -i candidate.mp4 -map 0:v:0? -map 0:a:0? -c copy -f null -progress pipe:1 -nostats -
+```
+
+`packetStreamVerified` is then true only when **all** of these hold:
+
+- the process exits `0` (FFmpeg exits `0` even for a truncated `mdat`, so this alone is not evidence),
+- stderr has no media error (`partial file`, `Invalid data found when processing input`, `moov atom not found`, decoder errors, …),
+- `-progress` reports `out_time_us` that reaches the container duration (2 % slack, clamped to 1–5 s).
+
+`probeSource: "ffmpeg-demux"` is logged in `spotify_music_video_mp4_validation`, so an environment where FFprobe stopped working stays visible instead of silently changing the verification method. The build step `scripts/ensure-ffprobe-executable.mjs` still restores the execute bit on `@ffprobe-installer`'s binary before `next build` traces it; when that does not survive into the function, the fallback keeps the media gate working and file-based verification is unchanged.

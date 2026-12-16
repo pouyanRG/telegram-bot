@@ -86,15 +86,21 @@ export function setFfmpegRunnerForTests(runner: Runner | null) {
   _runner = runner;
 }
 
-/** فقط برای تست‌های خودکار؛ null یعنی «باینری موجود نیست» */
+/**
+ * فقط برای تست‌های خودکار.
+ * - null: بازگشت به resolve واقعی
+ * - کلید داده‌شده با مقدار null یعنی «این باینری موجود نیست»
+ * - کلید حذف‌شده یعنی «resolve واقعی برای همان باینری»
+ * (ffprobe و ffmpeg مستقل‌اند تا تست بتواند فقط یکی را از کار بیندازد)
+ */
 export function setFfmpegBinariesForTests(bin: { ffmpeg?: string | null; ffprobe?: string | null } | null) {
   if (!bin) {
     _ffmpegOverride = undefined;
     _ffprobeOverride = undefined;
     return;
   }
-  _ffmpegOverride = bin.ffmpeg ?? null;
-  _ffprobeOverride = bin.ffprobe ?? null;
+  if ("ffmpeg" in bin) _ffmpegOverride = bin.ffmpeg ?? null;
+  if ("ffprobe" in bin) _ffprobeOverride = bin.ffprobe ?? null;
 }
 
 /** فقط برای تست‌های خودکار؛ syscallهای materialization را برای شبیه‌سازی خطا قابل‌جایگزینی می‌کند */
@@ -120,6 +126,15 @@ export function ffmpegBinary(): string {
   if (ffmpegPath && existsSync(ffmpegPath)) return ffmpegPath;
   if (installerFfmpeg.path && existsSync(installerFfmpeg.path)) return installerFfmpeg.path;
   throw new Error("no bundled FFmpeg binary is available on this platform");
+}
+
+/** آیا اکنون یک باینری FFmpeg قابل اجرا در دسترس است؟ (بدون پرتاب خطا) */
+export function ffmpegAvailable(): boolean {
+  try {
+    return Boolean(ffmpegBinary());
+  } catch {
+    return false;
+  }
 }
 
 function isExecutable(path: string): boolean {
@@ -264,8 +279,16 @@ export function ffprobeBinary(): string | null {
   return resolveFfprobeBinary().path;
 }
 
-function spawnCollect(bin: string, args: string[], timeoutMs: number, signal?: AbortSignal): Promise<SpawnResult> {
-  return new Promise<SpawnResult>((resolve, reject) => {
+type CaptureResult = SpawnResult & { exitCode: number | null };
+
+/**
+ * Like spawnCollect, but a non-zero exit code is a result instead of a
+ * rejection: some FFmpeg invocations report a real media failure on stderr
+ * while still exiting 0, and others exit non-zero after printing useful header
+ * + progress data. Callers decide what a code means.
+ */
+function spawnCapture(bin: string, args: string[], timeoutMs: number, signal?: AbortSignal): Promise<CaptureResult> {
+  return new Promise<CaptureResult>((resolve, reject) => {
     const startedAt = process.hrtime.bigint();
     const child = spawn(bin, args, { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
     const out: Buffer[] = [];
@@ -299,12 +322,41 @@ function spawnCollect(bin: string, args: string[], timeoutMs: number, signal?: A
       finish(() => reject(error instanceof Error ? error : new Error(String(error))))
     );
     child.once("close", (code) =>
-      finish(() => {
-        const elapsedMs = Number(process.hrtime.bigint() - startedAt) / 1e6;
-        if (code === 0) resolve({ stdout: Buffer.concat(out), stderr, elapsedMs });
-        else reject(new FfmpegError(`ffmpeg exited with code ${code}`, code, stderr.slice(-2000)));
-      })
+      finish(() => resolve({
+        stdout: Buffer.concat(out),
+        stderr,
+        elapsedMs: Number(process.hrtime.bigint() - startedAt) / 1e6,
+        exitCode: code,
+      }))
     );
+  });
+}
+
+async function runCapture(
+  bin: string,
+  args: string[],
+  timeoutMs: number,
+  signal?: AbortSignal
+): Promise<CaptureResult> {
+  if (signal?.aborted) throw new FfmpegTimeoutError("aborted before start", 0);
+  if (!_runner) return spawnCapture(bin, args, timeoutMs, signal);
+  const runner = _runner;
+  // Injected test runners have no process to kill, but still respect abort.
+  const call = (): Promise<CaptureResult> => runner(bin, args, timeoutMs).then(
+    (result) => ({ ...result, exitCode: 0 }),
+    (error: unknown) => {
+      if (error instanceof FfmpegError) {
+        return { stdout: Buffer.alloc(0), stderr: error.stderr, elapsedMs: 0, exitCode: error.code };
+      }
+      throw error;
+    }
+  );
+  if (!signal) return call();
+  return new Promise<CaptureResult>((resolve, reject) => {
+    const onAbort = () => reject(new FfmpegTimeoutError("aborted by caller", timeoutMs));
+    signal.addEventListener("abort", onAbort, { once: true });
+    if (signal.aborted) onAbort();
+    call().then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
   });
 }
 
@@ -314,17 +366,15 @@ async function run(
   timeoutMs: number,
   signal?: AbortSignal
 ): Promise<SpawnResult> {
-  if (signal?.aborted) throw new FfmpegTimeoutError("aborted before start", 0);
-  if (!_runner) return spawnCollect(bin, args, timeoutMs, signal);
-  // Injected test runners have no process to kill, but still respect abort.
-  if (!signal) return _runner(bin, args, timeoutMs);
-  const runner = _runner;
-  return new Promise<SpawnResult>((resolve, reject) => {
-    const onAbort = () => reject(new FfmpegTimeoutError("aborted by caller", timeoutMs));
-    signal.addEventListener("abort", onAbort, { once: true });
-    if (signal.aborted) onAbort();
-    runner(bin, args, timeoutMs).then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
-  });
+  const result = await runCapture(bin, args, timeoutMs, signal);
+  if (result.exitCode === 0) {
+    return { stdout: result.stdout, stderr: result.stderr, elapsedMs: result.elapsedMs };
+  }
+  throw new FfmpegError(
+    `ffmpeg exited with code ${result.exitCode}`,
+    result.exitCode,
+    result.stderr.slice(-2000)
+  );
 }
 
 export type RunOptions = {
@@ -354,6 +404,55 @@ export async function probeHeaderWithFfmpeg(
     if (error instanceof FfmpegError) return error.stderr;
     throw error;
   }
+}
+
+export type FfmpegDemuxResult = {
+  /** Header lines plus any demux error lines; never logged verbatim. */
+  stderr: string;
+  /** `-progress pipe:1` key/value output of the last report block. */
+  progress: string;
+  exitCode: number | null;
+  elapsedMs: number;
+};
+
+/**
+ * Demux the whole file with FFmpeg (stream copy into the null muxer) and report
+ * progress. Used when FFprobe cannot be executed on the host: FFmpeg is the
+ * binary this project already runs successfully in production, and a full
+ * demux pass is the only way to prove that the bytes after `moov` really exist.
+ *
+ * Important: FFmpeg exits 0 even for a container whose `mdat` is truncated, so
+ * the caller must inspect `stderr`/`progress` and never trust the exit code
+ * alone. A non-zero exit is returned instead of thrown for the same reason.
+ */
+export async function demuxVerifyWithFfmpeg(
+  path: string,
+  options: RunOptions
+): Promise<FfmpegDemuxResult> {
+  const result = await runCapture(
+    ffmpegBinary(),
+    [
+      "-hide_banner",
+      "-nostdin",
+      "-i", path,
+      // Optional specifiers: a missing audio/video stream must not abort the run.
+      "-map", "0:v:0?",
+      "-map", "0:a:0?",
+      "-c", "copy",
+      "-f", "null",
+      "-progress", "pipe:1",
+      "-nostats",
+      "-",
+    ],
+    options.timeoutMs,
+    options.signal
+  );
+  return {
+    stderr: result.stderr,
+    progress: result.stdout.toString("utf8"),
+    exitCode: result.exitCode,
+    elapsedMs: result.elapsedMs,
+  };
 }
 
 /** اجرای ffmpeg با فلگ‌های استاندارد پروژه */

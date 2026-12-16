@@ -274,7 +274,7 @@ export interface MusicVideoMediaVerificationTrace {
   audioDurationSec: number | null;
   videoCodec: string | null;
   audioCodec: string | null;
-  probeSource: "ffprobe" | "ffmpeg-header" | null;
+  probeSource: "ffprobe" | "ffmpeg-demux" | "ffmpeg-header" | null;
   probeFailure?: "unavailable" | "timeout" | "process_exit" | "packet_read" | "invalid_output" | "io" | "unknown" | null;
   probeFailureDetail?: import("../ffmpeg").FfprobeUnavailableDetail | null;
 }
@@ -310,6 +310,8 @@ const VALID_HTTP400_INSPECTIONS = new Set<CobaltHttp400Inspection>([
   "json_code_found", "json_without_safe_code", "json_parse_failed", "non_json_response", "inspection_failed",
 ]);
 const VALID_PROVIDERS = new Set<string>(SPOTIFY_MUSIC_VIDEO_PROVIDERS);
+/** Only the sources that actually prove how far the media was read are logged. */
+const PROBE_SOURCES = ["ffprobe", "ffmpeg-demux", "ffmpeg-header"];
 
 function nowMs(): number {
   return Date.now();
@@ -1394,7 +1396,8 @@ export class SpotifyMusicVideoDiagnostics {
         audioDurationSec: safeDurationSeconds(media?.audioDurationSec),
         videoCodec: safeErrorName(media?.videoCodec),
         audioCodec: safeErrorName(media?.audioCodec),
-        probeSource: media?.probeSource === "ffprobe" || media?.probeSource === "ffmpeg-header" ? media.probeSource : null,
+        probeSource: PROBE_SOURCES.includes(media?.probeSource ?? "")
+          ? media!.probeSource : null,
         probeFailure: ["unavailable", "timeout", "process_exit", "packet_read", "invalid_output", "io", "unknown"].includes(media?.probeFailure ?? "")
           ? media!.probeFailure : null,
         probeFailureDetail: ["binary_not_found", "package_load_failed", "platform_manifest_missing", "platform_binary_missing", "copy_failed", "copy_no_space", "copy_permission_denied", "materialized_not_executable", "binary_not_executable", "spawn_not_found", "spawn_permission_denied", "binary_runtime_failed"].includes(media?.probeFailureDetail ?? "")
