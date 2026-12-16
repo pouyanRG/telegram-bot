@@ -4,11 +4,12 @@ import { Innertube, Log } from 'youtubei.js';
 Log.setLevel(Log.Level.NONE);
 const ids = ['pbMwTqkKSps', '-5ZXrO_lYSA'];
 const clients = ['TV_EMBEDDED', 'TV_SIMPLY', 'IOS', 'ANDROID_VR'];
+const report = value => console.log(`::notice::${JSON.stringify(value)}`);
 let yt;
 try {
   yt = await Innertube.create({ generate_session_locally: true, retrieve_player: false });
 } catch (error) {
-  console.log(JSON.stringify({ stage: 'init', error: error?.name ?? 'Error' }));
+  report({ stage: 'init', error: error?.name ?? 'Error' });
   process.exit(1);
 }
 for (const id of ids) {
@@ -33,9 +34,9 @@ for (const id of ids) {
           await response.body?.cancel();
         } catch (e) { probes.push({ error: e?.name ?? 'Error' }); }
       }
-      console.log(JSON.stringify({ id, client, status: info.playability_status?.status ?? null, exactId: info.basic_info?.id === id, videos: videos.length, audios: audios.length, directVideo: videos.some(f => Boolean(f.url)), directAudio: audios.some(f => Boolean(f.url)), probes }));
+      report({ id, client, status: info.playability_status?.status ?? null, exactId: info.basic_info?.id === id, videos: videos.length, audios: audios.length, directVideo: videos.some(f => Boolean(f.url)), directAudio: audios.some(f => Boolean(f.url)), probes });
     } catch (error) {
-      console.log(JSON.stringify({ id, client, error: error?.name ?? 'Error' }));
+      report({ id, client, error: error?.name ?? 'Error' });
     }
   }
 }
