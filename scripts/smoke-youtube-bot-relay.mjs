@@ -90,6 +90,9 @@ async function bootstrapIdentity(notes) {
       if (data?.videoId === videoId && data.title && data.author && Number(data.lengthSeconds) > 0) {
         const formats = [...(data.adaptiveFormats ?? []), ...(data.formatStreams ?? [])];
         const sample = formats.find((f) => String(f.type ?? "").includes("video/mp4") && typeof f.url === "string");
+        const mp4Videos = (data.adaptiveFormats ?? []).filter((f) => String(f.type ?? "").startsWith("video/mp4") && typeof f.url === "string");
+        const video480 = mp4Videos.find((f) => String(f.qualityLabel ?? "").startsWith("480")) ?? mp4Videos[mp4Videos.length - 1] ?? null;
+        const audioAac = (data.adaptiveFormats ?? []).find((f) => String(f.type ?? "").startsWith("audio/mp4") && typeof f.url === "string") ?? null;
         return {
           title: String(data.title),
           channel: String(data.author),
@@ -97,6 +100,8 @@ async function bootstrapIdentity(notes) {
           host,
           sampleMediaUrl: sample?.url ?? null,
           adaptiveSample: (data.adaptiveFormats ?? []).find((f) => String(f.type ?? "").startsWith("video/mp4")) ?? null,
+          video480Url: video480?.url ?? null,
+          audioAacUrl: audioAac?.url ?? null,
         };
       }
     } catch (error) { notes?.push(`${host}:${error?.name ?? "error"}`); }
@@ -230,6 +235,46 @@ try {
       mediaProbe = { error: error?.name ?? "Error" };
     }
   }
+  let followProbes = null;
+  if (relayIdentity && process.env.SMOKE_PROBE_MEDIA === "1") {
+    followProbes = [];
+    for (const [kind, rawUrl] of [["video480", relayIdentity.video480Url], ["audioAac", relayIdentity.audioAacUrl]]) {
+      if (!rawUrl) { followProbes.push({ kind, missing: true }); continue; }
+      const hops = [];
+      let current = rawUrl;
+      try {
+        for (let i = 0; i < 4; i++) {
+          const host = new URL(current).hostname;
+          const res = await fetch(current, {
+            redirect: "manual",
+            headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36", Accept: "*/*", Range: "bytes=0-1023" },
+            signal: AbortSignal.timeout(8_000),
+          });
+          const loc = res.headers.get("location");
+          const hop = { hop: i, hostKind: host === relayIdentity.host ? "instance" : host.endsWith(".chocolatemoo53.com") ? "companion" : "other", status: res.status, contentType: res.headers.get("content-type"), hasLocation: Boolean(loc) };
+          if (res.status >= 300 && res.status < 400 && loc) {
+            await res.body?.cancel().catch(() => {});
+            hops.push(hop);
+            current = new URL(loc, current).href;
+            continue;
+          }
+          if (res.ok && res.body) {
+            const reader = res.body.getReader();
+            const first = await reader.read();
+            hop.readBytes = first.value?.byteLength ?? 0;
+            hop.firstBytesHex = first.value ? Buffer.from(first.value.slice(0, 12)).toString("hex") : "";
+            await reader.cancel().catch(() => {});
+          } else {
+            const text = await res.text().catch(() => "");
+            hop.bodyHint = text.slice(0, 120).replace(/[A-Za-z0-9_-]{24,}/g, "[redacted]");
+          }
+          hops.push(hop);
+          break;
+        }
+      } catch (error) { hops.push({ error: error?.name ?? "Error" }); }
+      followProbes.push({ kind, hops });
+    }
+  }
   if (process.env.SMOKE_IDENTITY_ONLY === "1") {
     report({
       videoId,
@@ -238,6 +283,7 @@ try {
       searchNote,
       bootstrapNotes,
       mediaProbe,
+      followProbes,
       searchTitle: selected?.title ?? null,
       searchChannel: selected?.channel ?? null,
       relayTitle: relayIdentity?.title ?? null,

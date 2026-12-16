@@ -48,6 +48,11 @@ on:
         required: false
         default: ""
         type: string
+      debug_probe:
+        description: "With bot_relay=1, also run safe identity/media-hop probes in the diagnostic step"
+        required: false
+        default: ""
+        type: string
       force_bot_check:
         description: "With bot_relay=1, simulate only the primary BOT_CHECK so the live relay/download path is deterministic"
         required: false
@@ -95,6 +100,8 @@ jobs:
         run: SMOKE_IDENTITY_ONLY=1 node scripts/smoke-youtube-bot-relay.mjs
         env:
           YOUTUBE_SMOKE_VIDEO_ID: ${{ inputs.video_id || '-5ZXrO_lYSA' }}
+          SMOKE_DEBUG_IDENTITY: ${{ inputs.debug_probe || '' }}
+          SMOKE_PROBE_MEDIA: ${{ inputs.debug_probe || '' }}
       - name: Production BOT_CHECK relay end-to-end (manual opt-in)
         if: ${{ inputs.bot_relay == '1' }}
         run: node scripts/smoke-youtube-bot-relay.mjs
