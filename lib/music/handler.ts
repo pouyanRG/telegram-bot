@@ -1699,15 +1699,19 @@ export async function handleMusicText(ctx: Context): Promise<void> {
           coverUrl: track.coverUrl ?? null,
           coverThumbUrl: track.coverThumbUrl ?? null,
         };
+        // Music Video و اطلاعات خواننده فعلاً فقط برای ادمین‌ها نمایش داده می‌شوند.
+        const isAdmin = await isAdminUser(userId);
         const keyboard = new InlineKeyboard()
           .text("⬇️ دانلود", `music:spotify:download:${track.spotifyId}`)
           .text("📝 متن", `music:spotify:lyrics:${track.spotifyId}`);
-        keyboard.text("🎬 Music Video", `music:spotify:musicvideo:${track.spotifyId}`);
-        keyboard.row()
-          .text(
-            (track.artist && track.artist !== "Unknown Artist" ? track.artist : "اطلاعات خواننده").slice(0, 64),
-            `music:spotify:artist:${track.spotifyId}`
-          );
+        if (isAdmin) {
+          keyboard.text("🎬 Music Video", `music:spotify:musicvideo:${track.spotifyId}`);
+          keyboard.row()
+            .text(
+              (track.artist && track.artist !== "Unknown Artist" ? track.artist : "اطلاعات خواننده").slice(0, 64),
+              `music:spotify:artist:${track.spotifyId}`
+            );
+        }
         const cover = await resolveCoverAssets(meta, meta.coverUrl);
         await sendMusicCoverMessage(ctx, meta, msg.message_id, cover, keyboard);
       } else {
@@ -2065,6 +2069,15 @@ export function registerMusic(
     const match = /^music:spotify:(download|lyrics|artist|musicvideo):([A-Za-z0-9]{22})$/.exec(ctx.callbackQuery.data);
     if (!match) { await ctx.answerCallbackQuery().catch(() => {}); return; }
     const [, action, trackId] = match;
+    // Music Video و اطلاعات خواننده فعلاً ادمین‌محورند؛ دکمهٔ قدیمیِ باقی‌مانده هم
+    // برای کاربر عادی اجرا نمی‌شود.
+    if (action === "musicvideo" || action === "artist") {
+      const requesterId = ctx.from?.id;
+      if (!requesterId || !(await isAdminUser(requesterId))) {
+        await ctx.answerCallbackQuery({ text: "این قابلیت فعلاً فقط برای مدیران فعال است." }).catch(() => {});
+        return;
+      }
+    }
     if (action === "musicvideo") {
       const lockKey = `${ctx.chat?.id}:${ctx.from.id}:${trackId}`;
       if (musicVideoUserLocks.has(lockKey)) {
