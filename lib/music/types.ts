@@ -33,6 +33,8 @@ export interface IdentifiedTrack {
   spotifyId?: string;
   youtubeId?: string;
   youtubeUrl?: string;
+  /** Raw YouTube upload title of the selected ID (not the parsed song title). */
+  youtubeTitle?: string;
   durationSec?: number;
   coverUrl?: string;
   /** نسخهٔ کوچک کاور (معمولاً 300x300 JPEG) برای پارامتر thumbnail فایل صوتی */

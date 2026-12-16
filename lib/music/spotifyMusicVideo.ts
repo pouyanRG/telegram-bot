@@ -324,6 +324,7 @@ export async function runSpotifyMusicVideo(
         artist: track.artist,
         durationSec: track.durationSec,
         selectedDurationSec: video.durationSec,
+        selectedYoutubeTitle: video.youtubeTitle,
       });
     } catch (error) {
       if (error instanceof UserError) diagnostics.fail("video_download", "file_too_large");

@@ -107,6 +107,7 @@ try {
       web_embedded: Client.WebEmbedded,
       tv: Client.Tv,
       mweb: Client.Mweb,
+      web_music: Client.WebMusic,
     };
     assert.ok(clients[requestedClient], "unsupported YOUTUBE_SMOKE_CLIENT");
     direct.setYoutubeDirectVideoForTests({

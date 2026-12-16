@@ -39,6 +39,7 @@ import {
   type YoutubeSessionConfig,
   type YoutubeSessionStep,
 } from "./youtubeSession";
+import { resolveInvidiousYoutubeVideo } from "./invidiousVideo";
 
 /**
  * Self-contained YouTube delivery for Spotify Music Video.
@@ -51,6 +52,9 @@ import {
  * Optional YOUTUBE_PROXY_URL / YOUTUBE_COOKIE identities (see youtubeSession.ts)
  * are consulted only after a playability BOT_CHECK/AGE_RESTRICTED refusal, inside
  * the same resolution deadline; identity, duration, byte and packet gates do not change.
+ * With neither configured, an evidenced BOT_CHECK may fall back to a public
+ * Invidious `?local=true` relay (invidiousVideo.ts) whose cross-checked metadata
+ * feeds this exact planner, byte cap, muxer and full-packet verifier.
  */
 
 const RESOLUTION_TIMEOUT_MS = 16_000;
@@ -113,6 +117,7 @@ let muxOverride: DirectYoutubeMux | null = null;
 let sessionOverride: YoutubeSessionConfig | null = null;
 let sessionFactoryOverride: YoutubeSessionClientFactory | null = null;
 let nowOverride: (() => number) | null = null;
+let allowInvidiousFallbackOverride: boolean | null = null;
 
 /** Test-only seam; production always uses the local Ytdl + FFmpeg implementation. */
 export function setYoutubeDirectVideoForTests(
@@ -123,6 +128,8 @@ export function setYoutubeDirectVideoForTests(
     session?: YoutubeSessionConfig | null;
     sessionClientFactory?: YoutubeSessionClientFactory | null;
     now?: (() => number) | null;
+    /** Opt-in for mocked clients so existing suites never perform live relay discovery. */
+    allowInvidiousFallback?: boolean;
   } | null
 ): void {
   clientOverride = hooks?.client ?? null;
@@ -130,6 +137,9 @@ export function setYoutubeDirectVideoForTests(
   sessionOverride = hooks?.session ?? null;
   sessionFactoryOverride = hooks?.sessionClientFactory ?? null;
   nowOverride = hooks?.now ?? null;
+  allowInvidiousFallbackOverride = hooks
+    ? (hooks.allowInvidiousFallback ?? false)
+    : null;
 }
 
 function directClient(): YoutubeDirectClient {
@@ -433,6 +443,10 @@ interface LookupOutcome {
   info: VideoInfo | null;
   client: YoutubeDirectClient;
   session: SessionAttemptFields | null;
+  /** True only when the primary lookup (and every optional rung) refused via BOT_CHECK. */
+  botCheck: boolean;
+  /** Single shared resolution deadline, reused by any BOT_CHECK-gated relay. */
+  deadlineAt: number;
 }
 
 async function lookupWithSessionEscalation(
@@ -444,12 +458,13 @@ async function lookupWithSessionEscalation(
   const now = nowOverride ?? Date.now;
   const deadlineAt = now() + RESOLUTION_TIMEOUT_MS;
   try {
-    return { info: await client.getInfo(videoId, { signal }), client, session: null };
+    return { info: await client.getInfo(videoId, { signal }), client, session: null, botCheck: false, deadlineAt };
   } catch (error) {
     appendLookupFailure(trace, error, signal);
     const config = sessionConfig();
-    const trigger = hasYoutubeSession(config) ? escalationTrigger(error) : null;
-    if (!trigger) return { info: null, client, session: null };
+    const primaryTrigger = escalationTrigger(error);
+    const trigger = hasYoutubeSession(config) ? primaryTrigger : null;
+    if (!trigger) return { info: null, client, session: null, botCheck: primaryTrigger === "bot_check", deadlineAt };
 
     for (const step of youtubeEscalationSteps(config, trigger)) {
       const fields = sessionAttemptFields(step);
@@ -487,7 +502,7 @@ async function lookupWithSessionEscalation(
         // format rejection is summarized by its own reason, never as BOT_CHECK.
         for (const attempt of trace.attempts) attempt.optional = true;
         // The winning client stays on the plan so media bytes use the same IP/session.
-        return { info, client: sessionClient, session: fields };
+        return { info, client: sessionClient, session: fields, botCheck: false, deadlineAt };
       } catch (sessionError) {
         appendLookupFailure(trace, sessionError, signal, fields);
         // AUTH_FAILED (rejected cookie) and transport failures stop the chain;
@@ -495,7 +510,7 @@ async function lookupWithSessionEscalation(
         if (!escalationTrigger(sessionError)) break;
       }
     }
-    return { info: null, client, session: null };
+    return { info: null, client, session: null, botCheck: primaryTrigger === "bot_check", deadlineAt };
   }
 }
 
@@ -513,9 +528,32 @@ export async function resolveDirectYoutubeVideo(
     const client = directClient();
     const signal = AbortSignal.timeout(RESOLUTION_TIMEOUT_MS);
     const lookup = await lookupWithSessionEscalation(videoId, client, signal, trace);
-    const info = lookup.info;
-    if (!info) return { plans: [], durationSec: null, trace };
-    const session = lookup.session;
+    const deadlineAt = lookup.deadlineAt;
+    let info = lookup.info;
+    let activeClient = lookup.client;
+    let session = lookup.session;
+    if (!info) {
+      // Strict gate: only an evidenced BOT_CHECK with no playable direct player
+      // may reach the zero-secret public relay. Network errors, age gates,
+      // metadata/format rejections and developer-mocked clients never do.
+      if (!lookup.botCheck || allowInvidiousFallbackOverride === false) {
+        return { plans: [], durationSec: null, trace };
+      }
+      const relay = await resolveInvidiousYoutubeVideo(videoId, {
+        signal,
+        expectation: musicVideoExpectation,
+        deadlineAt,
+      });
+      // Every relay attempt is optional so a relay outage never masks BOT_CHECK.
+      trace.attempts.push(...relay.attempts);
+      if (!relay.resolution) return { plans: [], durationSec: null, trace };
+      // The relay produced a cross-checked playable player: earlier BOT_CHECKs
+      // are now history, exactly like a successful session escalation.
+      for (const attempt of trace.attempts) attempt.optional = true;
+      info = relay.resolution.info;
+      activeClient = relay.resolution.client;
+      session = null;
+    }
 
     const rawDurationSec = Number(info.videoDetails.lengthSeconds);
     const durationSec = Number.isFinite(rawDurationSec) && rawDurationSec > 0 ? rawDurationSec : null;
@@ -549,7 +587,7 @@ export async function resolveDirectYoutubeVideo(
 
     const formatsCount = info.formats.filter((format) => format.hasAudio && format.hasVideo).length;
     const adaptiveFormatsCount = info.formats.filter((format) => format.hasAudio !== format.hasVideo).length;
-    const plans = planDirectYoutubeFormats(lookup.client, info);
+    const plans = planDirectYoutubeFormats(activeClient, info);
     const hasCompatibleVideo = info.formats.some((format) => isUsable(format) && format.hasVideo && isMp4H264(format));
     const failureReason = !hasCompatibleVideo
       ? "no_compatible_mp4_format"

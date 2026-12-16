@@ -33,6 +33,8 @@ export interface MusicVideoExpectation {
   durationSec?: number;
   /** Duration of the exact search-selected ID; player metadata must match this too. */
   selectedDurationSec?: number;
+  /** Raw upload title returned by direct YouTube search; cross-checks any relay resolver. */
+  selectedYoutubeTitle?: string;
 }
 
 export interface MusicVideoCandidateMetadata {
