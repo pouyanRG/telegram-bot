@@ -4,7 +4,7 @@
   "private": true,
   "scripts": {
     "dev": "next dev",
-    "build": "next build",
+    "build": "node scripts/ensure-ffprobe-executable.mjs && next build",
     "start": "next start",
     "db:push": "node --env-file=.env.local ./node_modules/drizzle-kit/bin.cjs push",
     "webhook:set": "node --env-file=.env.local scripts/set-webhook.mjs",
