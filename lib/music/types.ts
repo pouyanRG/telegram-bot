@@ -27,6 +27,10 @@ export type ParsedMusicLink =
 export interface IdentifiedTrack {
   title: string;
   artist: string;
+  /** Structured primary-artist credit when a catalog exposes artist ordering. */
+  primaryArtist?: string;
+  /** Spotify collaborators credited after the ordered primary artist. */
+  featuredArtists?: string[];
   cacheKey: string;
   isPersian: boolean;
   /** Spotify catalog ID, when identity was resolved against the catalog. */

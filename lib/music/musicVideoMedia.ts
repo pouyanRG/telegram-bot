@@ -2,6 +2,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { probeMedia } from "../mediaProbe";
+import { createTelegramVideoThumbnail } from "../telegramVideoMetadata";
 import { FfmpegError, FfmpegTimeoutError, FfprobeUnavailableError, type FfprobeUnavailableDetail } from "../ffmpeg";
 import {
   inspectMp4VideoBuffer,
@@ -29,6 +30,11 @@ export interface MusicVideoMediaFacts {
   videoCodec: string | null;
   hasAudio: boolean;
   audioCodec: string | null;
+  width?: number;
+  height?: number;
+  frameRate?: number | null;
+  containerFormat?: string | null;
+  thumbnail?: Buffer | null;
   probeSource: "ffprobe" | "ffmpeg-demux" | "ffmpeg-header";
 }
 
@@ -53,6 +59,11 @@ export interface MusicVideoMediaVerification {
   audioDurationSec: number | null;
   videoCodec: string | null;
   audioCodec: string | null;
+  width: number | null;
+  height: number | null;
+  frameRate: number | null;
+  containerFormat: string | null;
+  thumbnail: Buffer | null;
   probeSource: MusicVideoMediaFacts["probeSource"] | null;
   /** Static, non-sensitive category; never includes paths, stderr or upstream data. */
   probeFailure?: "unavailable" | "timeout" | "process_exit" | "packet_read" | "invalid_output" | "io" | "unknown" | null;
@@ -105,6 +116,14 @@ async function probeDownloadedBuffer(
       videoCodec: info.videoCodec,
       hasAudio: info.hasAudio,
       audioCodec: info.audioCodec,
+      width: info.displayWidth,
+      height: info.displayHeight,
+      frameRate: info.frameRate,
+      containerFormat: info.containerFormat,
+      thumbnail: info.packetStreamVerified && !info.durationIsEstimate && info.durationSec && info.durationSec > 0
+        && info.videoCodec === "h264" && info.hasAudio && (info.audioCodec ?? "").includes("aac")
+        ? await createTelegramVideoThumbnail(path, info.durationSec, options?.signal)
+        : null,
       probeSource: info.probeSource,
     };
   } finally {
@@ -144,6 +163,11 @@ export async function verifyMusicVideoBuffer(
     audioDurationSec: null,
     videoCodec: null,
     audioCodec: null,
+    width: null,
+    height: null,
+    frameRate: null,
+    containerFormat: null,
+    thumbnail: null,
     probeSource: null,
   };
 
@@ -201,6 +225,19 @@ export async function verifyMusicVideoBuffer(
   result.audioDurationSec = finiteDuration(facts.audioDurationSec);
   result.videoCodec = safeCodec(facts.videoCodec);
   result.audioCodec = safeCodec(facts.audioCodec);
+  result.width = typeof facts.width === "number" && Number.isSafeInteger(facts.width) && facts.width > 0 ? facts.width : null;
+  result.height = typeof facts.height === "number" && Number.isSafeInteger(facts.height) && facts.height > 0 ? facts.height : null;
+  result.frameRate = typeof facts.frameRate === "number" && Number.isFinite(facts.frameRate) && facts.frameRate > 0
+    ? facts.frameRate
+    : null;
+  result.containerFormat = facts.containerFormat && /^[a-z0-9_,.-]{1,128}$/i.test(facts.containerFormat)
+    ? facts.containerFormat.toLowerCase()
+    : null;
+  result.thumbnail = Buffer.isBuffer(facts.thumbnail) && facts.thumbnail.length >= 4 && facts.thumbnail.length <= 195 * 1024
+    && facts.thumbnail[0] === 0xff && facts.thumbnail[1] === 0xd8
+    && facts.thumbnail.at(-2) === 0xff && facts.thumbnail.at(-1) === 0xd9
+    ? facts.thumbnail
+    : null;
   result.probeSource = facts.probeSource;
 
   if (!result.packetStreamVerified) {

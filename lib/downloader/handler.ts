@@ -2,6 +2,7 @@ import { Bot, GrammyError, InlineKeyboard, InputFile, type Context } from "gramm
 import { isFeatureEnabled, sendButtonIntro } from "../adminControls";
 import { isAdminUser } from "../admins";
 import { UserError } from "../errors";
+import { prepareTelegramVideoMetadata } from "../telegramVideoMetadata";
 import { BTN, cancelMenu, downloaderMenu, mainMenu } from "../menu";
 import { clearMode, getMode, setDownloaderMode } from "../mode";
 import { logOperationalError } from "../operationalErrors";
@@ -136,13 +137,12 @@ async function sendCachedItems(
     const item = items[0];
     const reply_parameters = replyToId ? { message_id: replyToId } : undefined;
     if (item.type === "video") {
+      // Telegram already knows canonical metadata for its own file_id; do not
+      // override it with possibly stale provider/cache dimensions or duration.
       await ctx.replyWithVideo(item.fileId, {
         caption,
         parse_mode: "HTML",
         supports_streaming: true,
-        width: item.width,
-        height: item.height,
-        duration: entry.durationSec ?? undefined,
         reply_parameters,
       });
     } else {
@@ -164,8 +164,6 @@ async function sendCachedItems(
         caption: itemCaption,
         parse_mode: "HTML",
         supports_streaming: true,
-        width: item.width,
-        height: item.height,
         reply_parameters: i === 0 ? (replyToId ? { message_id: replyToId } : undefined) : undefined,
       });
     } else {
@@ -212,19 +210,25 @@ async function sendFreshMedia(
     };
 
     if (item.type === "video") {
+      // Provider metadata may describe a different rendition or be absent. Probe
+      // the exact buffer sent to Telegram and omit invalid fields instead.
+      const videoMetadata = await prepareTelegramVideoMetadata(buffer);
       const sent = await ctx.replyWithVideo(file, {
         ...common,
         supports_streaming: true,
-        width: item.width,
-        height: item.height,
-        duration: isFirst ? media.durationSec : undefined,
+        width: videoMetadata.width,
+        height: videoMetadata.height,
+        duration: videoMetadata.duration,
+        thumbnail: videoMetadata.thumbnail
+          ? new InputFile(videoMetadata.thumbnail, "video-thumbnail.jpg")
+          : undefined,
       });
       if (sent.video?.file_id) {
         cachedItems.push({
           type: "video",
           fileId: sent.video.file_id,
-          width: item.width ?? sent.video.width,
-          height: item.height ?? sent.video.height,
+          width: videoMetadata.width ?? sent.video.width,
+          height: videoMetadata.height ?? sent.video.height,
         });
       }
     } else {

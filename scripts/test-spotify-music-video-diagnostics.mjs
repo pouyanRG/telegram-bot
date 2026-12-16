@@ -462,6 +462,11 @@ function installDirectYoutube(options, calls) {
       videoCodec: "h264",
       hasAudio: true,
       audioCodec: "aac",
+      width: 1280,
+      height: 720,
+      frameRate: 30,
+      containerFormat: "mov,mp4,m4a,3gp,3g2,mj2",
+      thumbnail: Buffer.from([0xff, 0xd8, 0xff, 0xd9]),
       probeSource: "ffprobe",
       ...(mediaProbe && typeof mediaProbe === "object" ? mediaProbe : {}),
     };
@@ -751,12 +756,14 @@ try {
     `export * from ${JSON.stringify(join(root, "lib/music/youtubeSession"))};`,
     `export * from ${JSON.stringify(join(root, "lib/music/cache"))};`,
     `export * from ${JSON.stringify(join(root, "lib/music/musicVideoMedia"))};`,
+    `export * from ${JSON.stringify(join(root, "lib/telegramVideoMetadata"))};`,
     `export * from ${JSON.stringify(join(root, "lib/music/musicVideoRules"))};`,
     `export * from ${JSON.stringify(join(root, "lib/downloader/pipeline"))};`,
     `export { setDbForTests } from ${JSON.stringify(join(root, "lib/db"))};`,
     `export { getRedis, setRedisForTests, REDIS_REQUEST_TIMEOUT_MS } from ${JSON.stringify(join(root, "lib/rateLimit"))};`,
     `export { UserError } from ${JSON.stringify(join(root, "lib/errors"))};`,
-    `export { FfmpegError, FfmpegTimeoutError, FfprobeUnavailableError, ffprobeBinary, runFfmpeg, runFfprobeJson, setFfmpegBinariesForTests, setFfmpegRunnerForTests, setFfprobeMaterializationIoForTests } from ${JSON.stringify(join(root, "lib/ffmpeg"))};`,
+    `export { FfmpegError, FfmpegTimeoutError, FfprobeUnavailableError, ffmpegBinary, ffprobeBinary, runFfmpeg, runFfprobeJson, setFfmpegBinariesForTests, setFfmpegRunnerForTests, setFfprobeMaterializationIoForTests } from ${JSON.stringify(join(root, "lib/ffmpeg"))};`,
+    `export { probeMedia } from ${JSON.stringify(join(root, "lib/mediaProbe"))};`,
     `export { GrammyError, InputFile } from "grammy";`,
   ].join("\n") + "\n", "utf8");
 
@@ -817,6 +824,90 @@ try {
     assert.equal(m.inspectMp4VideoBuffer(WEBM).structureResult, "webm_container");
     assert.equal(m.inspectMp4VideoBuffer(HTML).structureResult, "html_payload");
     assert.equal(m.inspectMp4VideoBuffer(Buffer.from('{"error":"secret"}')).structureResult, "json_payload");
+  });
+
+  await test("Video metadata normalization: duration نامعتبر/تخمینی حذف می‌شود و فقط stream واقعی جایگزین است", () => {
+    const base = {
+      durationSec: 0,
+      durationIsEstimate: false,
+      videoDurationSec: null,
+      audioDurationSec: null,
+      displayWidth: 1280,
+      displayHeight: 720,
+      videoCodec: "h264",
+      audioCodec: null,
+      frameRate: 29.97,
+      containerFormat: "mov,mp4,m4a,3gp,3g2,mj2",
+    };
+    const invalid = m.normalizeTelegramVideoMetadata(base);
+    assert.equal(invalid.duration, undefined, "zero/invalid duration must not become Telegram 0:00 metadata");
+    assert.equal(invalid.width, 1280);
+    assert.equal(invalid.height, 720);
+    assert.equal(invalid.videoCodec, "h264");
+    assert.equal(invalid.audioCodec, null, "video-only media remains valid metadata");
+    assert.equal(invalid.frameRate, 29.97);
+    assert.equal(invalid.containerFormat, "mov,mp4,m4a,3gp,3g2,mj2");
+    assert.equal(m.normalizeTelegramVideoMetadata({ ...base, videoDurationSec: 2.4 }).duration, 2);
+    assert.equal(m.normalizeTelegramVideoMetadata({ ...base, durationSec: 3.8 }).duration, 4);
+    assert.equal(m.normalizeTelegramVideoMetadata({ ...base, durationSec: 99, durationIsEstimate: true }).duration, undefined);
+    assert.equal(m.normalizeTelegramVideoMetadata({ ...base, durationSec: 0.2 }).duration, 1);
+  });
+
+  await test("ffprobe: فایل MP4 کامل، fragmented و بدون صدا با همان بایت‌های ارسالی metadata معتبر می‌دهند", async () => {
+    const fixtures = mkdtempSync(join(tmpdir(), "telegram-video-metadata-fixtures-"));
+    const makeVideo = (name, audio, fragmented = false) => {
+      const output = join(fixtures, name);
+      const args = [
+        "-hide_banner", "-loglevel", "error", "-y",
+        "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=24:duration=1.5",
+        ...(audio ? ["-f", "lavfi", "-i", "sine=frequency=440:duration=1.5"] : []),
+        ...(audio ? [] : ["-an"]),
+        "-c:v", "libx264", "-pix_fmt", "yuv420p",
+        ...(audio ? ["-c:a", "aac", "-shortest"] : []),
+        "-movflags", fragmented ? "empty_moov+frag_keyframe+default_base_moof" : "+faststart",
+        output,
+      ];
+      execFileSync(m.ffmpegBinary(), args, { stdio: "ignore" });
+      return output;
+    };
+    try {
+      const cases = [
+        { name: "complete.mp4", audio: true, fragmented: false, expectedAudio: true },
+        { name: "fragmented.mp4", audio: true, fragmented: true, expectedAudio: true },
+        { name: "silent.mp4", audio: false, fragmented: false, expectedAudio: false },
+        { name: "zero-movie-duration.mp4", audio: true, fragmented: false, expectedAudio: true, zeroMovieDuration: true },
+      ];
+      for (const sample of cases) {
+        const path = makeVideo(sample.name, sample.audio, sample.fragmented);
+        if (sample.zeroMovieDuration) {
+          const bytes = readFileSync(path);
+          const mvhd = bytes.indexOf(Buffer.from("mvhd", "ascii"));
+          assert.ok(mvhd >= 4, "fixture must contain an mvhd box");
+          const version = bytes[mvhd + 4];
+          const durationOffset = mvhd + (version === 1 ? 28 : 20);
+          bytes.fill(0, durationOffset, durationOffset + (version === 1 ? 8 : 4));
+          writeFileSync(path, bytes);
+        }
+        const before = await m.probeMedia(path, { timeoutMs: 5_000 });
+        const sourceBytes = readFileSync(path);
+        const after = await m.prepareTelegramVideoMetadata(sourceBytes);
+        assert.deepEqual(readFileSync(path), sourceBytes, `${sample.name}: metadata preparation must not alter source bytes`);
+        assert.ok(before.probeSource === "ffprobe", `${sample.name}: source should be ffprobe`);
+        assert.equal(before.durationIsEstimate, false, `${sample.name}: FFprobe-reported duration must be an actual stream/container value`);
+        assert.equal(before.videoCodec, "h264");
+        assert.equal(before.audioCodec === null, !sample.expectedAudio);
+        assert.equal(after.width, 160);
+        assert.equal(after.height, 120);
+        assert.equal(after.duration, 2);
+        assert.equal(after.videoCodec, before.videoCodec);
+        assert.equal(after.audioCodec, before.audioCodec);
+        assert.equal(after.frameRate, before.frameRate);
+        assert.equal(after.containerFormat, before.containerFormat);
+        assert.ok(after.thumbnail?.[0] === 0xff && after.thumbnail?.[1] === 0xd8, "thumbnail must be JPEG");
+      }
+    } finally {
+      rmSync(fixtures, { recursive: true, force: true });
+    }
   });
 
   await test("واحد: JSON shape فقط کلید/نوع امن و code ماشینی بدون مقدار حساس ثبت می‌کند", () => {
@@ -940,6 +1031,12 @@ try {
     assert.equal(result.network.provider.some((url) => /oceansaver|savetube|youtubei\/v1\/player/.test(url)), false);
     assert.equal(result.telegram.calls.videos.length, 1);
     assert.ok(result.telegram.calls.videos[0].file instanceof m.InputFile);
+    assert.deepEqual(
+      (({ duration, width, height, supports_streaming }) => ({ duration, width, height, supports_streaming }))(result.telegram.calls.videos[0].extra),
+      { duration: 240, width: 1280, height: 720, supports_streaming: true },
+      "sendVideo metadata must be sourced from the verified uploaded buffer"
+    );
+    assert.ok(result.telegram.calls.videos[0].extra.thumbnail instanceof m.InputFile);
     assert.equal(result.cache.calls.dbWrite, 1);
 
     const metadata = oneEvent(result.events, "spotify_music_video_metadata");
@@ -2755,15 +2852,15 @@ try {
       // it does when muxing adaptive streams in the same runtime.
       m.setFfmpegBinariesForTests({ ffprobe: null });
       for (const scenario of scenarios) {
-        let seen = null;
+        const seen = [];
         m.setFfmpegRunnerForTests(async (bin, args) => {
-          seen = { bin, args };
+          seen.push({ bin, args });
           return { stdout: Buffer.from(scenario.stdout, "utf8"), stderr: scenario.stderr, elapsedMs: 12 };
         });
         const result = await m.verifyMusicVideoBuffer(MP4, { youtubeDurationSec: 240 });
-        assert.ok(seen, `${scenario.name}: ffmpeg must be spawned`);
-        assert.ok(seen.args.includes("-f") && seen.args.includes("null"), `${scenario.name}: stream copy into the null muxer`);
-        assert.ok(seen.args.includes("-map"), `${scenario.name}: both streams must be demuxed`);
+        const demux = seen.find((call) => call.args.includes("-f") && call.args.includes("null"));
+        assert.ok(demux, `${scenario.name}: ffmpeg must demux the source to the null muxer`);
+        assert.ok(demux.args.includes("-map"), `${scenario.name}: both streams must be demuxed`);
         assert.equal(result.probeSource, "ffmpeg-demux", scenario.name);
         assert.equal(result.packetStreamVerified, scenario.verified, scenario.name);
         assert.equal(result.failureReason, scenario.reason, scenario.name);
@@ -3188,6 +3285,141 @@ try {
       if (previousApiKey === undefined) delete process.env.COBALT_API_KEY;
       else process.env.COBALT_API_KEY = previousApiKey;
     }
+  });
+
+  await test("Spotify music-video fallback: primary credit, bounded queries, dedup, and strict validation", async () => {
+    m.setProviderFetchForTests(async (url) => {
+      if (url.includes("/oembed")) return new Response(JSON.stringify({ title: "Levitating" }), { status: 200 });
+      if (url.includes("/embed/track/")) {
+        const nextData = { props: { pageProps: { state: { data: { entity: {
+          name: "Levitating (feat. DaBaby)", duration: 203000,
+          artists: [{ name: "Dua Lipa" }, { name: "DaBaby" }],
+        } } } } } };
+        return new Response(`<script id="__NEXT_DATA__" type="application/json">${JSON.stringify(nextData)}</script>`, { status: 200 });
+      }
+      return new Response("not found", { status: 404 });
+    });
+    const spotifyIdentity = await m.resolveSpotifyLinkMeta({
+      kind: "spotify", url: `https://open.spotify.com/track/${TRACK_ID}`,
+      originalUrl: `https://open.spotify.com/track/${TRACK_ID}`, trackId: TRACK_ID,
+    });
+    assert.equal(spotifyIdentity?.primaryArtist, "Dua Lipa");
+    assert.deepEqual(spotifyIdentity?.featuredArtists, ["DaBaby"]);
+    assert.equal(spotifyIdentity?.artist, "Dua Lipa, DaBaby");
+    const expected = m.resolvePrimaryMusicVideoArtist({
+      artist: spotifyIdentity.artist,
+      primaryArtist: spotifyIdentity.primaryArtist,
+      title: spotifyIdentity.title,
+      featuredArtists: spotifyIdentity.featuredArtists,
+    });
+    assert.deepEqual(expected, { primaryArtist: "Dua Lipa", featuredArtists: ["DaBaby"], title: "Levitating" });
+    m.setProviderFetchForTests(null);
+
+    const calls = [];
+    let trace;
+    const good = {
+      id: "validvideo01",
+      title: "Dua Lipa - Levitating (feat. DaBaby) [Official Music Video]",
+      url: "https://www.youtube.com/watch?v=validvideo01",
+      duration: 203_000,
+      live: false,
+      shorts: false,
+      views: 900_000,
+      channel: { name: "Dua Lipa", verified: true },
+      music: [{ title: "Levitating", artist: "Dua Lipa, DaBaby" }],
+    };
+    const wrongArtist = {
+      ...good,
+      id: "wrongartist1",
+      title: "Other Artist - Levitating (Official Music Video)",
+      channel: { name: "Other Artist", verified: true },
+      music: [{ title: "Levitating", artist: "Other Artist" }],
+    };
+    m.setYoutubeSearchForTests(async (query) => {
+      calls.push(query);
+      if (calls.length === 1) return [wrongArtist];
+      return [good, good];
+    });
+    const selected = await m.searchYoutubeTrack("Dua Lipa Levitating official music video", {
+      expectedTitle: expected.title,
+      expectedArtist: expected.primaryArtist,
+      featuredArtists: expected.featuredArtists,
+      expectedDurationSec: 203,
+      preferMusicVideo: true,
+      musicVideoObserver: (value) => { trace = value; },
+    });
+    assert.equal(selected?.youtubeId, "validvideo01");
+    assert.equal(calls.length, 2, "valid fallback batch should stop further queries");
+    assert.equal(trace.uniqueCandidateCount, 2);
+    assert.equal(trace.duplicateResultCount, 1);
+    assert.equal(trace.candidates.find((candidate) => candidate.youtubeId === "wrongartist1")?.rejectionReason, "identity_mismatch");
+
+    const fallbackCalls = [];
+    m.setYoutubeSearchForTests(async (query) => {
+      fallbackCalls.push(query);
+      if (fallbackCalls.length === 1) return [wrongArtist];
+      if (fallbackCalls.length === 2) return [good];
+      throw new Error("must stop at first valid fallback");
+    });
+    const fallback = await m.searchYoutubeTrack("Dua Lipa Levitating official music video", {
+      expectedTitle: "Levitating",
+      expectedArtist: "Dua Lipa",
+      featuredArtists: ["DaBaby"],
+      expectedDurationSec: 203,
+      preferMusicVideo: true,
+    });
+    assert.equal(fallback?.youtubeId, "validvideo01");
+    assert.equal(fallbackCalls.length, 2);
+
+    m.setYoutubeSearchForTests(async () => [{
+      ...good,
+      id: "channelonly01",
+      title: "Levitating (Official Music Video)",
+      channel: { name: "Dua Lipa", verified: false },
+      music: [],
+    }]);
+    const channelOnly = await m.searchYoutubeTrack("Dua Lipa Levitating official music video", {
+      expectedTitle: "Levitating", expectedArtist: "Dua Lipa", expectedDurationSec: 203, preferMusicVideo: true,
+    });
+    assert.equal(channelOnly?.youtubeId, "channelonly01", "artist-matched channel can verify identity when title has no artist credit");
+
+    const invalid = [
+      { ...good, id: "livevideo001", title: "Dua Lipa - Levitating (Live at Wembley)", live: true },
+      { ...good, id: "remixvideo01", title: "Dua Lipa - Levitating Remix (Official Video)" },
+      { ...good, id: "audiovideo01", title: "Dua Lipa - Levitating (Official Audio)", channel: { name: "Dua Lipa - Topic" } },
+      { ...good, id: "wrongtitle01", title: "Dua Lipa - Another Song (Official Music Video)", music: [{ title: "Another Song", artist: "Dua Lipa" }] },
+      { ...good, id: "noduration01", duration: 0 },
+    ];
+    m.setYoutubeSearchForTests(async () => invalid);
+    const invalidTrace = {};
+    const none = await m.searchYoutubeTrack("Dua Lipa Levitating official music video", {
+      expectedTitle: "Levitating",
+      expectedArtist: "Dua Lipa",
+      featuredArtists: ["DaBaby"],
+      expectedDurationSec: 203,
+      preferMusicVideo: true,
+      musicVideoObserver: (value) => Object.assign(invalidTrace, value),
+    });
+    assert.equal(none, null, "all invalid variants must fail closed");
+    assert.equal(invalidTrace.searchAttempts, 3, "invalid batches should exhaust only the bounded query set");
+    assert.equal(invalidTrace.uniqueCandidateCount, invalid.length);
+    assert.equal(invalidTrace.candidates.find((candidate) => candidate.youtubeId === "noduration01")?.rejectionReason, "missing_duration");
+
+    m.setYoutubeSearchForTests(async () => []);
+    const empty = await m.searchYoutubeTrack("Dua Lipa Levitating official music video", {
+      expectedTitle: "Levitating", expectedArtist: "Dua Lipa", expectedDurationSec: 203, preferMusicVideo: true,
+    });
+    assert.equal(empty, null);
+
+    let timeoutTrace;
+    m.setYoutubeSearchForTests(async () => { throw Object.assign(new Error("timed out"), { name: "TimeoutError" }); });
+    const timedOut = await m.searchYoutubeTrack("Dua Lipa Levitating official music video", {
+      expectedTitle: "Levitating", expectedArtist: "Dua Lipa", expectedDurationSec: 203, preferMusicVideo: true,
+      musicVideoObserver: (value) => { timeoutTrace = value; },
+    });
+    assert.equal(timedOut, null);
+    assert.equal(timeoutTrace.failureReason, "timeout");
+    assert.equal(timeoutTrace.searchAttempts, 3);
   });
 
   await test("Fail-open: خرابی sink و Provider/Search observer رفتار اصلی را تغییر نمی‌دهد", async () => {

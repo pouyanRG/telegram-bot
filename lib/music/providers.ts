@@ -2294,6 +2294,8 @@ function extractMetaTag(html: string, nameOrProp: string): string | null {
 function parseSpotifyEmbedHtml(html: string): {
   title?: string;
   artist?: string;
+  primaryArtist?: string;
+  featuredArtists?: string[];
   durationSec?: number;
   coverUrl?: string;
   releaseDate?: string;
@@ -2301,6 +2303,8 @@ function parseSpotifyEmbedHtml(html: string): {
   const out: {
     title?: string;
     artist?: string;
+    primaryArtist?: string;
+    featuredArtists?: string[];
     durationSec?: number;
     coverUrl?: string;
     releaseDate?: string;
@@ -2346,6 +2350,8 @@ function parseSpotifyEmbedHtml(html: string): {
           .filter((n): n is string => Boolean(n));
         if (artistNames.length > 0) {
           out.artist = normalizeMusicText(artistNames.join(", "));
+          out.primaryArtist = normalizeMusicText(artistNames[0]);
+          out.featuredArtists = artistNames.slice(1).map((name) => normalizeMusicText(name));
         } else if (typeof entity.subtitle === "string" && entity.subtitle.trim()) {
           out.artist = normalizeMusicText(entity.subtitle);
         }
@@ -2547,6 +2553,8 @@ export async function resolveSpotifyLinkMeta(
           embedMeta = {
             title: embedMeta.title || pageMeta.title,
             artist: embedMeta.artist || pageMeta.artist,
+            primaryArtist: embedMeta.primaryArtist || pageMeta.primaryArtist,
+            featuredArtists: embedMeta.featuredArtists?.length ? embedMeta.featuredArtists : pageMeta.featuredArtists,
             durationSec: embedMeta.durationSec ?? pageMeta.durationSec,
             coverUrl: embedMeta.coverUrl || pageMeta.coverUrl,
             releaseDate: embedMeta.releaseDate || pageMeta.releaseDate,
@@ -2572,6 +2580,8 @@ export async function resolveSpotifyLinkMeta(
     return {
       title: finalTitle,
       artist: finalArtist,
+      primaryArtist: embedMeta.primaryArtist,
+      featuredArtists: embedMeta.featuredArtists,
       cacheKey: buildTrackCacheKey(finalArtist, finalTitle, undefined, trackId),
       isPersian: isLikelyPersianTrack(finalArtist, finalTitle),
       spotifyId: trackId,
