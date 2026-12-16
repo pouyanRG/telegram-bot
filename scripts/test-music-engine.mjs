@@ -570,6 +570,58 @@ await test("SaveTube video resolver requests a downloadable video rendition", as
   m.setProviderFetchForTests(null);
 });
 
+await test("SaveTube MP3: هدر نرفتن بودجه با random-cdn/CDN معلق؛ سقف کل ۱۰ ثانیه", async () => {
+  const encryptSaveTube = (obj) => {
+    const iv = randomBytes(16);
+    const key = Buffer.from("C5D58EF67A7584E4A29F6C35BBC4EB12", "hex");
+    const cipher = createCipheriv("aes-128-cbc", key, iv);
+    return Buffer.concat([iv, cipher.update(JSON.stringify(obj), "utf8"), cipher.final()]).toString("base64");
+  };
+  const hangUntilAborted = (init) =>
+    new Promise((_, reject) => {
+      const signal = init?.signal;
+      if (!signal) return; // would hang forever without a per-step signal
+      // AbortSignal.timeout timers are unref'd; keep the loop alive so the
+      // abort actually fires and can never leak past this helper.
+      const watchdog = setTimeout(() => reject(new Error("SaveTube step was never aborted")), 30_000);
+      const onAbort = () => { clearTimeout(watchdog); reject(new DOMException("aborted", "AbortError")); };
+      if (signal.aborted) { clearTimeout(watchdog); reject(new DOMException("aborted", "AbortError")); return; }
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+
+  // Every endpoint hangs: the whole call must reject fast and return null well
+  // inside the shared resolution window instead of waiting on stacked 6.5s steps.
+  const seen = [];
+  m.setProviderFetchForTests(async (url, init) => {
+    seen.push({ url, hasSignal: Boolean(init?.signal) });
+    return hangUntilAborted(init);
+  });
+  const startedAt = Date.now();
+  const none = await m.fetchSaveTubeMp3("https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+  const elapsedMs = Date.now() - startedAt;
+  assert.equal(none, null);
+  assert.ok(elapsedMs < 12_000, "SaveTube معلق نباید بودجهٔ resolve را بخورد: " + elapsedMs + "ms");
+  assert.ok(seen.every((call) => call.hasSignal), "هر درخواست SaveTube باید signal داشته باشد");
+
+  // random-cdn hangs but the first fallback CDN answers within the remaining budget.
+  m.setProviderFetchForTests(async (url, init) => {
+    if (url === "https://media.savetube.vip/api/random-cdn") return hangUntilAborted(init);
+    if (url === "https://cdn51.savetube.su/v2/info") {
+      return new Response(JSON.stringify({ data: encryptSaveTube({ key: "k_fallback", duration: 213 }) }), { status: 200 });
+    }
+    if (url === "https://cdn51.savetube.su/download") {
+      return new Response(JSON.stringify({ data: { downloadUrl: "https://cdn51.savetube.su/dl/fallback.mp3" } }), { status: 200 });
+    }
+    return new Response("not found", { status: 404 });
+  });
+  const recovered = await m.fetchSaveTubeMp3("https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+  assert.ok(recovered, "با برگشت CDN جایگزین باید نتیجه برگردد");
+  assert.equal(recovered.source, "savetube");
+  assert.equal(recovered.mp3Url, "https://cdn51.savetube.su/dl/fallback.mp3");
+  assert.equal(recovered.durationSec, 213);
+  m.setProviderFetchForTests(null);
+});
+
 await test("cobalt client: پشتیبانی از tunnel، picker، error و آدرس نسبی", async () => {
   m.setCobaltFetchForTests(async () =>
     new Response(

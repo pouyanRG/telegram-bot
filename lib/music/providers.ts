@@ -260,27 +260,44 @@ function isSafeCdnHostname(cdnHost: unknown): cdnHost is string {
   return isSafeHttpUrl(`https://${trimmed}/`);
 }
 
+// SaveTube runs in parallel with the other audio providers inside the shared
+// resolution window. An unresponsive random-cdn endpoint or CDN must never eat
+// most of that budget, so every step is capped and the total is bounded.
+const SAVETUBE_MP3_BUDGET_MS = 10_000;
+const SAVETUBE_RANDOM_CDN_TIMEOUT_MS = 2_500;
+const SAVETUBE_MIN_STEP_MS = 1_200;
+
 export async function fetchSaveTubeMp3(youtubeUrl: string): Promise<SourcedMp3 | null> {
   const videoId = extractYoutubeVideoId(youtubeUrl);
   if (!videoId) return null;
 
   const doFetch = getFetch();
   const canonicalUrl = `https://www.youtube.com/watch?v=${videoId}`;
+  const deadlineAt = Date.now() + SAVETUBE_MP3_BUDGET_MS;
+  const stepSignal = (wantedMs: number): AbortSignal | null => {
+    const remaining = deadlineAt - Date.now();
+    return remaining >= SAVETUBE_MIN_STEP_MS
+      ? AbortSignal.timeout(Math.min(wantedMs, remaining))
+      : null;
+  };
 
   const cdnCandidates: string[] = [];
-  try {
-    const cdnRes = await doFetch("https://media.savetube.vip/api/random-cdn", {
-      headers: { Accept: "application/json", "User-Agent": BROWSER_UA },
-      signal: AbortSignal.timeout(4_500),
-    });
-    if (cdnRes.ok) {
-      const cdnData = (await cdnRes.json()) as { cdn?: string };
-      if (isSafeCdnHostname(cdnData?.cdn)) {
-        cdnCandidates.push(cdnData.cdn.trim().toLowerCase());
+  const cdnSignal = stepSignal(SAVETUBE_RANDOM_CDN_TIMEOUT_MS);
+  if (cdnSignal) {
+    try {
+      const cdnRes = await doFetch("https://media.savetube.vip/api/random-cdn", {
+        headers: { Accept: "application/json", "User-Agent": BROWSER_UA },
+        signal: cdnSignal,
+      });
+      if (cdnRes.ok) {
+        const cdnData = (await cdnRes.json()) as { cdn?: string };
+        if (isSafeCdnHostname(cdnData?.cdn)) {
+          cdnCandidates.push(cdnData.cdn.trim().toLowerCase());
+        }
       }
+    } catch {
+      // Use fallback CDNs if lookup endpoint fails
     }
-  } catch {
-    // Use fallback CDNs if lookup endpoint fails
   }
 
   for (const fallback of SAVETUBE_FALLBACK_CDNS) {
@@ -297,11 +314,13 @@ export async function fetchSaveTubeMp3(youtubeUrl: string): Promise<SourcedMp3 |
 
   for (const cdn of cdnCandidates.slice(0, 2)) {
     try {
+      const infoSignal = stepSignal(6_500);
+      if (!infoSignal) break;
       const infoRes = await doFetch(`https://${cdn}/v2/info`, {
         method: "POST",
         headers,
         body: JSON.stringify({ url: canonicalUrl }),
-        signal: AbortSignal.timeout(6_500),
+        signal: infoSignal,
       });
       if (!infoRes.ok) continue;
 
@@ -312,6 +331,8 @@ export async function fetchSaveTubeMp3(youtubeUrl: string): Promise<SourcedMp3 |
       if (!meta?.key) continue;
 
       for (const quality of ["320", "128"] as const) {
+        const dlSignal = stepSignal(6_500);
+        if (!dlSignal) break;
         const dlRes = await doFetch(`https://${cdn}/download`, {
           method: "POST",
           headers,
@@ -320,7 +341,7 @@ export async function fetchSaveTubeMp3(youtubeUrl: string): Promise<SourcedMp3 |
             quality,
             key: meta.key,
           }),
-          signal: AbortSignal.timeout(6_500),
+          signal: dlSignal,
         });
         if (!dlRes.ok) continue;
 
@@ -3546,25 +3567,48 @@ async function fetchSpotifyCanvasInternal(trackId: string): Promise<SpotifyCanva
 export async function fetchSpotifyArtistInfoForTrack(
   trackId: string
 ): Promise<SpotifyArtistInfo | null> {
-  if (!/^[A-Za-z0-9]{22}$/.test(trackId)) return null;
-  const doFetch = getFetch();
-  const token = await getSpotifyAccessToken(doFetch);
-  if (!token) return null;
-  const headers = { Authorization: `Bearer ${token}`, Accept: "application/json" };
+  const startedAt = Date.now();
+  const log = (stage: string, result: string, extra: Record<string, unknown> = {}) =>
+    console.info("spotify.artist.lookup", {
+      trackId,
+      stage,
+      result,
+      durationMs: Date.now() - startedAt,
+      ...extra,
+    });
+
+  if (!/^[A-Za-z0-9]{22}$/.test(trackId)) {
+    log("validate-track-id", "invalid");
+    return null;
+  }
 
   try {
+    const doFetch = getFetch();
+    const token = await getSpotifyAccessToken(doFetch);
+    if (!token) {
+      log("access-token", "unavailable");
+      return null;
+    }
+    const headers = { Authorization: `Bearer ${token}`, Accept: "application/json" };
+
     const trackResponse = await doFetch(`https://api.spotify.com/v1/tracks/${trackId}`, {
       headers,
       signal: AbortSignal.timeout(5_000),
     });
-    if (!trackResponse.ok) return null;
+    if (!trackResponse.ok) {
+      log("track-request", "http-error", { status: trackResponse.status });
+      return null;
+    }
     const trackData = (await trackResponse.json().catch(() => null)) as {
       artists?: { id?: string; name?: string }[];
     } | null;
     const primary = trackData?.artists?.find(
       (artist) => /^[A-Za-z0-9]{22}$/.test(artist.id ?? "") && artist.name?.trim()
     );
-    if (!primary?.id || !primary.name) return null;
+    if (!primary?.id || !primary.name) {
+      log("track-response", "primary-artist-missing");
+      return null;
+    }
 
     const fallbackUrl = `https://open.spotify.com/artist/${primary.id}`;
     const profileResponse = await doFetch(`https://api.spotify.com/v1/artists/${primary.id}`, {
@@ -3581,7 +3625,7 @@ export async function fetchSpotifyArtistInfoForTrack(
         } | null)
       : null;
 
-    return {
+    const artist = {
       name: profile?.name?.trim() || primary.name.trim(),
       spotifyUrl: isSafeHttpUrl(profile?.external_urls?.spotify)
         ? profile.external_urls.spotify
@@ -3594,7 +3638,18 @@ export async function fetchSpotifyArtistInfoForTrack(
       popularity:
         typeof profile?.popularity === "number" ? profile.popularity : undefined,
     };
-  } catch {
+    log("complete", "success", {
+      artistId: primary.id,
+      profileStatus: profileResponse?.status ?? "network-error",
+      hasFollowers: typeof artist.followers === "number",
+      genreCount: artist.genres.length,
+      hasPopularity: typeof artist.popularity === "number",
+    });
+    return artist;
+  } catch (error) {
+    log("request", "exception", {
+      error: error instanceof Error ? error.name : "unknown",
+    });
     return null;
   }
 }

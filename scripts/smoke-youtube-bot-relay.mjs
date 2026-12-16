@@ -174,27 +174,40 @@ try {
   let selected = null;
   let searchNote = null;
   const bootstrapNotes = [];
-  if (track.query) {
+  const searchAttempts = [];
+  const expectedDurationSec =
+    Number(process.env.YOUTUBE_SMOKE_SPOTIFY_DURATION_SEC) || KNOWN[videoId]?.spotifyDurationSec;
+  // YouTube search HTML is intermittently throttled on datacenter egress (it
+  // succeeded in the diagnostic pass while the main pass saw no results), so
+  // one short bounded retry precedes the relay bootstrap fallback.
+  for (let attempt = 1; attempt <= 2 && !selected && track.query; attempt++) {
     try {
       const found = await m.searchYoutubeTrack(track.query, {
         expectedTitle: track.title,
         expectedArtist: track.artist,
-        expectedDurationSec: Number(process.env.YOUTUBE_SMOKE_SPOTIFY_DURATION_SEC) || KNOWN[videoId]?.spotifyDurationSec,
+        expectedDurationSec,
         preferMusicVideo: true,
       });
       if (found?.youtubeId === videoId && found.youtubeTitle && found.durationSec) {
-        selected = { title: found.youtubeTitle, channel: found.youtubeChannel, durationSec: found.durationSec };
+        selected = {
+          title: found.youtubeTitle,
+          channel: found.youtubeChannel ?? null,
+          durationSec: found.durationSec,
+        };
       } else {
         searchNote = found?.youtubeId ? "search_returned_different_id" : "search_no_match";
       }
+      searchAttempts.push({ attempt, result: selected ? "matched" : searchNote });
     } catch (error) {
       searchNote = error?.name ?? "search_failed";
+      searchAttempts.push({ attempt, result: searchNote });
     }
+    if (!selected && attempt === 1) await new Promise((resolve) => setTimeout(resolve, 1_500));
   }
   let relayIdentity = null;
   if (!selected) {
     identitySource = "invidious_bootstrap";
-    selected = await bootstrapIdentity();
+    selected = await bootstrapIdentity(bootstrapNotes);
     relayIdentity = selected;
   }
   if (identitySource === "youtube_search" && process.env.SMOKE_DEBUG_IDENTITY === "1") {
@@ -294,6 +307,7 @@ try {
       identitySource,
       forceBotCheck,
       searchNote,
+      searchAttempts,
       bootstrapNotes,
       mediaProbe,
       followProbes,
@@ -306,7 +320,7 @@ try {
     });
   } else
   if (!selected) {
-    report({ ok: false, videoId, stage: "identity", identitySource, searchNote });
+    report({ ok: false, videoId, stage: "identity", identitySource, searchNote, searchAttempts, bootstrapNotes });
     process.exitCode = 1;
   } else {
     const rawEvents = [];
@@ -374,6 +388,7 @@ try {
       forceBotCheck,
       forceDirectRetry,
       searchNote,
+      searchAttempts,
       selectedDurationSec: selected.durationSec,
       deliveryMode: providerEvent?.deliveryMode ?? null,
       relayAttempted: attempts.some((a) => String(a.attempt).startsWith("invidious")),

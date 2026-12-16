@@ -51,6 +51,7 @@ import {
 } from "./types";
 import { searchYoutubeTrack } from "./youtube";
 import { runSpotifyMusicVideo } from "./spotifyMusicVideo";
+import { telegramErrorFields, textReplySignal } from "./telegramReply";
 
 const HTML = { parse_mode: "HTML" as const };
 const STREAM_FALLBACK_TIMEOUT_MS = 25_000;
@@ -1399,9 +1400,11 @@ async function runWithSearchStatus(
   work: () => Promise<{ ok: boolean; errorText?: string; youtubeUrl?: string }>
 ) {
   const statusMsg = await ctx
-    .reply("🎧 دارم می‌گردم…", {
-      reply_parameters: { message_id: replyToId },
-    })
+    .reply(
+      "🎧 دارم می‌گردم…",
+      { reply_parameters: { message_id: replyToId } },
+      textReplySignal()
+    )
     .catch(() => null);
 
   await ctx.replyWithChatAction("upload_voice").catch(() => {});
@@ -1422,12 +1425,15 @@ async function runWithSearchStatus(
 
     if (statusMsg && ctx.chat) {
       await ctx.api
-        .editMessageText(ctx.chat.id, statusMsg.message_id, text, {
-          ...HTML,
-          reply_markup: kb,
-        })
+        .editMessageText(
+          ctx.chat.id,
+          statusMsg.message_id,
+          text,
+          { ...HTML, reply_markup: kb },
+          textReplySignal()
+        )
         .catch(async () => {
-          await ctx.reply(text, { ...HTML, reply_markup: kb });
+          await ctx.reply(text, { ...HTML, reply_markup: kb }, textReplySignal()).catch(() => {});
         });
     } else {
       await ctx.reply(text, { ...HTML, reply_markup: kb });
@@ -1445,9 +1451,9 @@ async function runWithSearchStatus(
 
     if (statusMsg && ctx.chat) {
       await ctx.api
-        .editMessageText(ctx.chat.id, statusMsg.message_id, userMessage)
+        .editMessageText(ctx.chat.id, statusMsg.message_id, userMessage, undefined, textReplySignal())
         .catch(async () => {
-          await ctx.reply(userMessage);
+          await ctx.reply(userMessage, undefined, textReplySignal()).catch(() => {});
         });
     } else {
       await ctx.reply(userMessage);
@@ -1873,7 +1879,11 @@ async function handleSpotifyLyricsButton(ctx: Context, trackId: string) {
     return;
   }
   const status = await ctx
-    .reply("🔎 دارم متن آهنگ رو پیدا می‌کنم…", { reply_parameters: { message_id: replyToId } })
+    .reply(
+      "🔎 دارم متن آهنگ رو پیدا می‌کنم…",
+      { reply_parameters: { message_id: replyToId } },
+      textReplySignal()
+    )
     .catch(() => null);
 
   try {
@@ -1891,7 +1901,7 @@ async function handleSpotifyLyricsButton(ctx: Context, trackId: string) {
     const chunks = splitTelegramText(text);
 
     if (status && ctx.chat) {
-      await ctx.api.editMessageText(ctx.chat.id, status.message_id, chunks[0]);
+      await ctx.api.editMessageText(ctx.chat.id, status.message_id, chunks[0], undefined, textReplySignal());
       for (const chunk of chunks.slice(1)) {
         await ctx.reply(chunk, { reply_parameters: { message_id: status.message_id } });
       }
@@ -1905,9 +1915,11 @@ async function handleSpotifyLyricsButton(ctx: Context, trackId: string) {
     console.warn("Spotify lyrics lookup failed:", err instanceof Error ? err.message : "unknown");
     const errorText = "😕 نتونستم متن این آهنگ رو دریافت کنم. بعداً دوباره امتحان کن.";
     if (status && ctx.chat) {
-      await ctx.api.editMessageText(ctx.chat.id, status.message_id, errorText).catch(() => {});
+      await ctx.api
+        .editMessageText(ctx.chat.id, status.message_id, errorText, undefined, textReplySignal())
+        .catch(() => {});
     } else {
-      await ctx.reply(errorText, { reply_parameters: { message_id: replyToId } }).catch(() => {});
+      await ctx.reply(errorText, { reply_parameters: { message_id: replyToId } }, textReplySignal()).catch(() => {});
     }
   }
 }
@@ -1930,19 +1942,46 @@ async function handleSpotifyArtistButton(ctx: Context, trackId: string) {
   if (!userId || !(await ensureMusicEnabled(ctx))) return;
   const replyToId = callbackMessageId(ctx);
   if (!replyToId) {
+    console.warn("spotify.artist.delivery", { trackId, result: "missing-reply-message" });
     await ctx.reply("این پیام دیگه در دسترس نیست.");
     return;
   }
+
+  console.info("spotify.artist.request", { trackId, stage: "started" });
   const status = await ctx
-    .reply("🔎 دارم اطلاعات خواننده رو می‌گیرم…", { reply_parameters: { message_id: replyToId } })
-    .catch(() => null);
+    .reply(
+      "🔎 دارم اطلاعات خواننده رو می‌گیرم…",
+      { reply_parameters: { message_id: replyToId } },
+      textReplySignal()
+    )
+    .catch((error) => {
+      console.warn("spotify.artist.delivery", {
+        trackId,
+        stage: "status-message",
+        result: "failed",
+        ...telegramErrorFields(error),
+      });
+      return null;
+    });
+  if (status) {
+    console.info("spotify.artist.delivery", {
+      trackId,
+      stage: "status-message",
+      result: "sent",
+    });
+  }
 
   try {
     const artist = await fetchSpotifyArtistInfoForTrack(trackId);
     if (!artist) {
+      console.warn("spotify.artist.request", { trackId, stage: "complete", result: "no-data" });
       const text = "اطلاعات این خواننده از Spotify در دسترس نیست.";
-      if (status && ctx.chat) await ctx.api.editMessageText(ctx.chat.id, status.message_id, text);
-      else await ctx.reply(text, { reply_parameters: { message_id: replyToId } });
+      if (status && ctx.chat) {
+        await ctx.api.editMessageText(ctx.chat.id, status.message_id, text, undefined, textReplySignal());
+      } else {
+        await ctx.reply(text, { reply_parameters: { message_id: replyToId } }, textReplySignal());
+      }
+      console.info("spotify.artist.delivery", { trackId, result: "unavailable-message-sent" });
       return;
     }
 
@@ -1957,17 +1996,33 @@ async function handleSpotifyArtistButton(ctx: Context, trackId: string) {
     const text = details.join("\n");
     const keyboard = new InlineKeyboard().url("باز کردن صفحه در Spotify", artist.spotifyUrl);
     if (status && ctx.chat) {
-      await ctx.api.editMessageText(ctx.chat.id, status.message_id, text, { reply_markup: keyboard });
+      await ctx.api.editMessageText(ctx.chat.id, status.message_id, text, { reply_markup: keyboard }, textReplySignal());
     } else {
-      await ctx.reply(text, { reply_parameters: { message_id: replyToId }, reply_markup: keyboard });
+      await ctx.reply(
+        text,
+        { reply_parameters: { message_id: replyToId }, reply_markup: keyboard },
+        textReplySignal()
+      );
     }
+    console.info("spotify.artist.delivery", {
+      trackId,
+      result: "sent",
+      detailLines: details.length,
+      hadStatusMessage: Boolean(status),
+    });
   } catch (err) {
-    console.warn("Spotify artist lookup failed:", err instanceof Error ? err.message : "unknown");
+    console.warn("spotify.artist.delivery", {
+      trackId,
+      result: "failed",
+      ...telegramErrorFields(err),
+    });
     const errorText = "😕 نتونستم اطلاعات خواننده رو دریافت کنم. بعداً دوباره امتحان کن.";
     if (status && ctx.chat) {
-      await ctx.api.editMessageText(ctx.chat.id, status.message_id, errorText).catch(() => {});
+      await ctx.api
+        .editMessageText(ctx.chat.id, status.message_id, errorText, undefined, textReplySignal())
+        .catch(() => {});
     } else {
-      await ctx.reply(errorText, { reply_parameters: { message_id: replyToId } }).catch(() => {});
+      await ctx.reply(errorText, { reply_parameters: { message_id: replyToId } }, textReplySignal()).catch(() => {});
     }
   }
 }
