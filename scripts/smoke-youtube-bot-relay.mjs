@@ -22,9 +22,9 @@ const videoId = process.env.YOUTUBE_SMOKE_VIDEO_ID?.trim() || "-5ZXrO_lYSA";
 const dir = mkdtempSync(join(root, ".youtube-bot-relay-smoke-"));
 
 const KNOWN = {
-  "-5ZXrO_lYSA": { title: "Tarantino", artist: "LISA", query: "LISA Tarantino Official Music Video" },
-  pbMwTqkKSps: { title: "BIRDS OF A FEATHER", artist: "Billie Eilish", query: "Billie Eilish BIRDS OF A FEATHER Official Music Video" },
-  dQw4w9WgXcQ: { title: "Never Gonna Give You Up", artist: "Rick Astley", query: "Rick Astley Never Gonna Give You Up Official Music Video" },
+  "-5ZXrO_lYSA": { title: "Tarantino", artist: "LISA", query: "LISA Tarantino Official Music Video", spotifyDurationSec: 217 },
+  pbMwTqkKSps: { title: "BIRDS OF A FEATHER", artist: "Billie Eilish", query: "Billie Eilish BIRDS OF A FEATHER", spotifyDurationSec: 194 },
+  dQw4w9WgXcQ: { title: "Never Gonna Give You Up", artist: "Rick Astley", query: "Rick Astley Never Gonna Give You Up Official Music Video", spotifyDurationSec: 213 },
 };
 const track = {
   title: process.env.SMOKE_TRACK_TITLE?.trim() || KNOWN[videoId]?.title,
@@ -161,6 +161,7 @@ try {
       const found = await m.searchYoutubeTrack(track.query, {
         expectedTitle: track.title,
         expectedArtist: track.artist,
+        expectedDurationSec: Number(process.env.YOUTUBE_SMOKE_SPOTIFY_DURATION_SEC) || track.spotifyDurationSec,
         preferMusicVideo: true,
       });
       if (found?.youtubeId === videoId && found.youtubeTitle && found.durationSec) {
@@ -299,6 +300,8 @@ try {
     report({
       identityDiff,
       mediaProbe,
+      selectedYoutubeTitle: selected.title,
+      selectedYoutubeChannel: selected.channel ?? null,
       ok: Boolean(result && verification?.valid && verification?.packetStreamVerified),
       videoId,
       identitySource,
