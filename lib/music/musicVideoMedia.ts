@@ -18,14 +18,18 @@ export interface MusicVideoMediaFacts {
   durationSec: number | null;
   /** Bitrate/size estimates are not evidence that a download is complete. */
   durationIsEstimate?: boolean;
-  /** True only after FFprobe demuxes and reconciles every packet with the MP4 index. */
+  /**
+   * True only after every packet was read: FFprobe reconciles the packet count
+   * with the MP4 index, or (when FFprobe cannot run) FFmpeg demuxes the whole
+   * file cleanly up to its declared duration.
+   */
   packetStreamVerified?: boolean;
   videoDurationSec?: number | null;
   audioDurationSec?: number | null;
   videoCodec: string | null;
   hasAudio: boolean;
   audioCodec: string | null;
-  probeSource: "ffprobe" | "ffmpeg-header";
+  probeSource: "ffprobe" | "ffmpeg-demux" | "ffmpeg-header";
 }
 
 export interface MusicVideoVerificationRequirements {

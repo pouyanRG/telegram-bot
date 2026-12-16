@@ -756,7 +756,7 @@ try {
     `export { setDbForTests } from ${JSON.stringify(join(root, "lib/db"))};`,
     `export { getRedis, setRedisForTests, REDIS_REQUEST_TIMEOUT_MS } from ${JSON.stringify(join(root, "lib/rateLimit"))};`,
     `export { UserError } from ${JSON.stringify(join(root, "lib/errors"))};`,
-    `export { FfmpegError, FfmpegTimeoutError, FfprobeUnavailableError, ffprobeBinary, runFfmpeg, runFfprobeJson, setFfmpegBinariesForTests, setFfprobeMaterializationIoForTests } from ${JSON.stringify(join(root, "lib/ffmpeg"))};`,
+    `export { FfmpegError, FfmpegTimeoutError, FfprobeUnavailableError, ffprobeBinary, runFfmpeg, runFfprobeJson, setFfmpegBinariesForTests, setFfmpegRunnerForTests, setFfprobeMaterializationIoForTests } from ${JSON.stringify(join(root, "lib/ffmpeg"))};`,
     `export { GrammyError, InputFile } from "grammy";`,
   ].join("\n") + "\n", "utf8");
 
@@ -2374,7 +2374,7 @@ try {
 
   await test("Probe واقعی بدون باینری: شکست صریح و امن به‌جای اتکا به ساختار MP4", async () => {
     m.setMusicVideoMediaProbeForTests(null);
-    m.setFfmpegBinariesForTests({ ffprobe: null });
+    m.setFfmpegBinariesForTests({ ffprobe: null, ffmpeg: null });
     try {
       const result = await m.verifyMusicVideoBuffer(MP4, { youtubeDurationSec: 240 });
       assert.equal(result.inspection.structureValid, true);
@@ -2386,7 +2386,7 @@ try {
     } finally {
       m.setFfmpegBinariesForTests(null);
     }
-    m.setFfmpegBinariesForTests({ ffprobe: join(dir, "nonexistent-probe") });
+    m.setFfmpegBinariesForTests({ ffprobe: join(dir, "nonexistent-probe"), ffmpeg: null });
     try {
       const result = await m.verifyMusicVideoBuffer(MP4, { youtubeDurationSec: 240 });
       assert.equal(result.failureReason, "probe_unavailable");
@@ -2399,7 +2399,7 @@ try {
     if (process.platform !== "win32") {
       const badBinary = join(dir, "broken-probe-runtime");
       writeFileSync(badBinary, "#!/bin/sh\nexit 127\n", { mode: 0o755 });
-      m.setFfmpegBinariesForTests({ ffprobe: badBinary });
+      m.setFfmpegBinariesForTests({ ffprobe: badBinary, ffmpeg: null });
       try {
         const result = await m.verifyMusicVideoBuffer(MP4, { youtubeDurationSec: 240 });
         assert.equal(result.failureReason, "probe_unavailable");
@@ -2485,6 +2485,9 @@ try {
     m.setMusicVideoMediaProbeForTests(null);
     m.setFfmpegBinariesForTests(null);
     m.setFfprobeMaterializationIoForTests(null);
+    // This test asserts the FFprobe materialization detail codes, so the FFmpeg
+    // demux fallback is disabled here; it has its own tests below.
+    m.setFfmpegBinariesForTests({ ffmpeg: null });
     const source = join(dir, "copy-failure-ffprobe");
     writeFileSync(source, '#!/bin/sh\nprintf \'%s\' \'{"streams":[]}\'\n', { mode: 0o644 });
     chmodSync(source, 0o644);
@@ -2711,6 +2714,122 @@ try {
     const truncated = await m.verifyMusicVideoBuffer(bytes.subarray(0, -32), { youtubeDurationSec: 2 });
     assert.equal(truncated.valid, false);
     assert.equal(truncated.failureReason, "truncated_or_malformed_boxes");
+  });
+
+  await test("واحد: وقتی FFprobe در دسترس نیست، demux واقعی FFmpeg منبع حقیقت است", async () => {
+    m.setMusicVideoMediaProbeForTests(null);
+    m.setFfprobeMaterializationIoForTests(null);
+    const header = [
+      "Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'candidate.mp4':",
+      "  Duration: 00:04:00.00, start: 0.000000, bitrate: 400 kb/s",
+      "  Stream #0:0(und): Video: h264 (avc1 / 0x31637661), yuv420p, 1280x720, 400 kb/s, 30 fps, 30 tbr, 90k tbn",
+      "  Stream #0:1(und): Audio: aac (LC) (mp4a / 0x6134706D), 44100 Hz, stereo, fltp, 128 kb/s",
+    ].join("\n");
+    const progress = (microseconds) => `frame=7200\nfps=30\nout_time_us=${microseconds}\nprogress=end\n`;
+    const scenarios = [
+      { name: "clean", stderr: header, stdout: progress(239_900_000), verified: true, reason: null },
+      {
+        name: "partial file reported on stderr with exit 0",
+        stderr: `${header}\n[mov,mp4,m4a,3gp,3g2,mj2 @ 0x1] stream 1, offset 0xbab4: partial file\ncandidate.mp4: Invalid data found when processing input`,
+        stdout: progress(239_900_000),
+        verified: false,
+        reason: "unverified_media_packet_stream",
+      },
+      {
+        name: "demux stops before the declared duration",
+        stderr: header,
+        stdout: progress(120_000_000),
+        verified: false,
+        reason: "unverified_media_packet_stream",
+      },
+      {
+        name: "no progress output at all",
+        stderr: header,
+        stdout: "",
+        verified: false,
+        reason: "unverified_media_packet_stream",
+      },
+    ];
+    try {
+      // Only FFprobe is unavailable; FFmpeg resolves from the bundle exactly as
+      // it does when muxing adaptive streams in the same runtime.
+      m.setFfmpegBinariesForTests({ ffprobe: null });
+      for (const scenario of scenarios) {
+        let seen = null;
+        m.setFfmpegRunnerForTests(async (bin, args) => {
+          seen = { bin, args };
+          return { stdout: Buffer.from(scenario.stdout, "utf8"), stderr: scenario.stderr, elapsedMs: 12 };
+        });
+        const result = await m.verifyMusicVideoBuffer(MP4, { youtubeDurationSec: 240 });
+        assert.ok(seen, `${scenario.name}: ffmpeg must be spawned`);
+        assert.ok(seen.args.includes("-f") && seen.args.includes("null"), `${scenario.name}: stream copy into the null muxer`);
+        assert.ok(seen.args.includes("-map"), `${scenario.name}: both streams must be demuxed`);
+        assert.equal(result.probeSource, "ffmpeg-demux", scenario.name);
+        assert.equal(result.packetStreamVerified, scenario.verified, scenario.name);
+        assert.equal(result.failureReason, scenario.reason, scenario.name);
+        assert.equal(result.valid, scenario.verified, scenario.name);
+        assert.equal(result.videoCodec, "h264", scenario.name);
+        assert.equal(result.audioCodec, "aac", scenario.name);
+        assert.ok(Math.abs(result.actualDurationSec - 240) <= 0.1 || result.actualDurationSec === null, scenario.name);
+      }
+
+      // A crash of that ffmpeg run is still fail-closed.
+      m.setFfmpegRunnerForTests(async () => { throw new m.FfmpegError("ffmpeg exited with code 1", 1, header); });
+      const crashed = await m.verifyMusicVideoBuffer(MP4, { youtubeDurationSec: 240 });
+      assert.equal(crashed.valid, false);
+      assert.equal(crashed.packetStreamVerified, false);
+      assert.equal(crashed.probeSource, "ffmpeg-demux");
+      assert.equal(crashed.failureReason, "unverified_media_packet_stream");
+
+      // Unreadable input (no recognizable stream in the header) never becomes a
+      // silent "structure looks fine" approval.
+      m.setFfmpegRunnerForTests(async () => ({ stdout: Buffer.alloc(0), stderr: "moov atom not found", elapsedMs: 5 }));
+      const unreadable = await m.verifyMusicVideoBuffer(MP4, { youtubeDurationSec: 240 });
+      assert.equal(unreadable.valid, false);
+      assert.equal(unreadable.failureReason, "media_probe_failed");
+      assert.equal(unreadable.packetStreamVerified, false);
+    } finally {
+      m.setFfmpegRunnerForTests(null);
+      m.setFfmpegBinariesForTests(null);
+    }
+  });
+
+  await test("یکپارچه: بدون FFprobe، MP4 واقعی با demux خود FFmpeg تأیید و فایل بریده رد می‌شود", async () => {
+    if (process.platform === "win32") return;
+    m.setMusicVideoMediaProbeForTests(null);
+    m.setFfprobeMaterializationIoForTests(null);
+    const output = join(dir, "demux-fallback-source.mp4");
+    await m.runFfmpeg([
+      "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=12",
+      "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100",
+      "-t", "2", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+      "-c:a", "aac", "-movflags", "+faststart", output,
+    ], { timeoutMs: 10_000 });
+    const bytes = readFileSync(output);
+    try {
+      m.setFfmpegBinariesForTests({ ffprobe: null });
+      const complete = await m.verifyMusicVideoBuffer(bytes, { youtubeDurationSec: 2, expectedDurationSec: 2 });
+      assert.equal(complete.probeSource, "ffmpeg-demux");
+      assert.equal(complete.packetStreamVerified, true, complete.failureReason ?? "expected a verified demux");
+      assert.equal(complete.valid, true, complete.failureReason ?? "expected demux verification success");
+      assert.equal(complete.videoCodec, "h264");
+      assert.equal(complete.audioCodec, "aac");
+      assert.ok(Math.abs(complete.actualDurationSec - 2) <= 0.1);
+
+      // Same truncated fixture that structural checks still accept: only a full
+      // demux can prove that most of the media bytes are missing.
+      const partialBytes = Buffer.from(bytes.subarray(0, Math.floor(bytes.length * 0.65)));
+      const mdatTypeOffset = partialBytes.indexOf(Buffer.from("mdat", "ascii"));
+      assert.ok(mdatTypeOffset >= 4);
+      partialBytes.writeUInt32BE(0, mdatTypeOffset - 4);
+      assert.equal(m.inspectMp4VideoBuffer(partialBytes).structureValid, true);
+      const partial = await m.verifyMusicVideoBuffer(partialBytes, { youtubeDurationSec: 2, expectedDurationSec: 2 });
+      assert.equal(partial.valid, false);
+      assert.ok(["media_probe_failed", "unverified_media_packet_stream"].includes(partial.failureReason));
+      assert.equal(partial.packetStreamVerified, false);
+    } finally {
+      m.setFfmpegBinariesForTests(null);
+    }
   });
 
   await test("یکپارچه: شکست Telegram upload با کد/نوع خطا و حجم تلاش‌شده", async () => {
