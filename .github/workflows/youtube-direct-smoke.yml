@@ -27,6 +27,11 @@ on:
         required: false
         default: ""
         type: string
+      client:
+        description: "Optional single-client diagnostic (visionos, web_embedded, tv, mweb, web_music)"
+        required: false
+        default: ""
+        type: string
       session_escalation:
         description: "Set to 1 to also test BOT_CHECK escalation with repo secrets YOUTUBE_COOKIE/YOUTUBE_PROXY_URL"
         required: false
@@ -59,6 +64,7 @@ jobs:
         env:
           YOUTUBE_SMOKE_VIDEO_ID: ${{ inputs.video_id || 'dQw4w9WgXcQ' }}
           YOUTUBE_SMOKE_SPOTIFY_DURATION_SEC: ${{ inputs.spotify_duration_sec || '' }}
+          YOUTUBE_SMOKE_CLIENT: ${{ inputs.client || '' }}
       - name: Verify BOT_CHECK session escalation (manual opt-in, secrets required)
         if: ${{ inputs.session_escalation == '1' }}
         run: node scripts/smoke-youtube-direct.mjs
@@ -69,11 +75,13 @@ jobs:
           YOUTUBE_COOKIE: ${{ secrets.YOUTUBE_COOKIE }}
           YOUTUBE_PROXY_URL: ${{ secrets.YOUTUBE_PROXY_URL }}
       - name: Exercise local player-signature worker
+        if: ${{ !inputs.client }}
         run: node scripts/smoke-youtube-direct.mjs
         env:
           YOUTUBE_SMOKE_VIDEO_ID: dQw4w9WgXcQ
           YOUTUBE_SMOKE_CLIENT: web_embedded
       - name: Exercise PO-token child, SABR, and install-script-free FFmpeg fallback
+        if: ${{ !inputs.client }}
         run: |
           static_bin="node_modules/ffmpeg-static/ffmpeg"
           if [ -f "$static_bin" ]; then
