@@ -48,7 +48,9 @@ export type FfprobeUnavailableDetail =
   | "platform_manifest_missing"
   | "platform_binary_missing"
   | "copy_failed"
+  | "copy_no_space"
   | "copy_permission_denied"
+  | "materialized_not_executable"
   | "binary_not_executable"
   | "spawn_not_found"
   | "spawn_permission_denied"
@@ -64,11 +66,20 @@ export class FfprobeUnavailableError extends Error {
 
 type SpawnResult = { stdout: Buffer; stderr: string; elapsedMs: number };
 type Runner = (bin: string, args: string[], timeoutMs: number) => Promise<SpawnResult>;
+type FfprobeMaterializationIo = {
+  copyFileSync: (source: string, target: string) => void;
+  chmodSync: (target: string, mode: number) => void;
+  accessSync: (target: string, mode?: number) => void;
+};
 
 let _runner: Runner | null = null;
 let _ffmpegOverride: string | null | undefined;
 let _ffprobeOverride: string | null | undefined;
 let _materializedFfprobe: { source: string; path: string } | null = null;
+let _materializationIo: FfprobeMaterializationIo | null = null;
+
+/** Internal marker; never logged, only mapped to a static diagnostic code. */
+const MATERIALIZED_NOT_EXECUTABLE_CODE = "ERR_FFPROBE_NOT_EXECUTABLE";
 
 /** فقط برای تست‌های خودکار */
 export function setFfmpegRunnerForTests(runner: Runner | null) {
@@ -84,6 +95,17 @@ export function setFfmpegBinariesForTests(bin: { ffmpeg?: string | null; ffprobe
   }
   _ffmpegOverride = bin.ffmpeg ?? null;
   _ffprobeOverride = bin.ffprobe ?? null;
+}
+
+/** فقط برای تست‌های خودکار؛ syscallهای materialization را برای شبیه‌سازی خطا قابل‌جایگزینی می‌کند */
+export function setFfprobeMaterializationIoForTests(io: Partial<FfprobeMaterializationIo> | null) {
+  _materializationIo = io
+    ? {
+        copyFileSync: io.copyFileSync ?? ((source, target) => copyFileSync(source, target)),
+        chmodSync: io.chmodSync ?? ((target, mode) => chmodSync(target, mode)),
+        accessSync: io.accessSync ?? ((target, mode) => accessSync(target, mode)),
+      }
+    : null;
 }
 
 export function ffmpegBinary(): string {
@@ -102,11 +124,26 @@ export function ffmpegBinary(): string {
 
 function isExecutable(path: string): boolean {
   try {
-    accessSync(path, process.platform === "win32" ? constants.F_OK : constants.X_OK);
+    const mode = process.platform === "win32" ? constants.F_OK : constants.X_OK;
+    if (_materializationIo) _materializationIo.accessSync(path, mode);
+    else accessSync(path, mode);
     return true;
   } catch {
     return false;
   }
+}
+
+/**
+ * Map a materialization failure to a static, non-sensitive code. Kept separate
+ * so "the copy worked but the runtime still refuses to execute it" (for
+ * example a noexec temp filesystem) never collapses into a write error.
+ */
+function materializationFailureDetail(error: unknown): FfprobeUnavailableDetail {
+  const code = (error as NodeJS.ErrnoException | null)?.code;
+  if (code === MATERIALIZED_NOT_EXECUTABLE_CODE) return "materialized_not_executable";
+  if (code === "EACCES" || code === "EPERM" || code === "EROFS") return "copy_permission_denied";
+  if (code === "ENOSPC") return "copy_no_space";
+  return "copy_failed";
 }
 
 /**
@@ -130,16 +167,23 @@ function executableFfprobe(source: string, failures: FfprobeUnavailableDetail[])
   try {
     directory = mkdtempSync(join(tmpdir(), "telegram-bot-ffprobe-"));
     const target = join(directory, "ffprobe");
-    copyFileSync(source, target);
-    chmodSync(target, 0o700);
-    if (!isExecutable(target)) throw new Error("materialized ffprobe is not executable");
+    const io = _materializationIo;
+    if (io) io.copyFileSync(source, target);
+    else copyFileSync(source, target);
+    if (io) io.chmodSync(target, 0o700);
+    else chmodSync(target, 0o700);
+    if (!isExecutable(target)) {
+      // Copy and chmod succeeded, yet the runtime still denies execution
+      // (e.g. the temp filesystem is mounted noexec). Report it as its own
+      // code instead of a generic copy failure.
+      throw Object.assign(new Error("materialized ffprobe is not executable"), {
+        code: MATERIALIZED_NOT_EXECUTABLE_CODE,
+      });
+    }
     _materializedFfprobe = { source, path: target };
     return target;
   } catch (error) {
-    const code = (error as NodeJS.ErrnoException | null)?.code;
-    failures.push(code === "EACCES" || code === "EPERM" || code === "EROFS"
-      ? "copy_permission_denied"
-      : "copy_failed");
+    failures.push(materializationFailureDetail(error));
     if (directory) {
       try { rmSync(directory, { recursive: true, force: true }); } catch { /* best-effort cleanup */ }
     }
@@ -208,7 +252,8 @@ function resolveFfprobeBinary(): { path: string; detail: null } | { path: null; 
     if (adjacent) return { path: adjacent, detail: null };
   }
   const detail = failures.find((failure) => failure === "copy_permission_denied")
-    ?? failures.find((failure) => failure === "copy_failed" || failure === "binary_not_executable")
+    ?? failures.find((failure) => failure === "materialized_not_executable")
+    ?? failures.find((failure) => failure === "copy_no_space" || failure === "copy_failed" || failure === "binary_not_executable")
     ?? failures.find((failure) => failure === "platform_manifest_missing" || failure === "platform_binary_missing")
     ?? failures.find((failure) => failure === "package_load_failed")
     ?? "binary_not_found";

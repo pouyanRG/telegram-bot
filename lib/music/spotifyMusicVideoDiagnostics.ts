@@ -1397,7 +1397,7 @@ export class SpotifyMusicVideoDiagnostics {
         probeSource: media?.probeSource === "ffprobe" || media?.probeSource === "ffmpeg-header" ? media.probeSource : null,
         probeFailure: ["unavailable", "timeout", "process_exit", "packet_read", "invalid_output", "io", "unknown"].includes(media?.probeFailure ?? "")
           ? media!.probeFailure : null,
-        probeFailureDetail: ["binary_not_found", "package_load_failed", "platform_manifest_missing", "platform_binary_missing", "copy_failed", "copy_permission_denied", "binary_not_executable", "spawn_not_found", "spawn_permission_denied", "binary_runtime_failed"].includes(media?.probeFailureDetail ?? "")
+        probeFailureDetail: ["binary_not_found", "package_load_failed", "platform_manifest_missing", "platform_binary_missing", "copy_failed", "copy_no_space", "copy_permission_denied", "materialized_not_executable", "binary_not_executable", "spawn_not_found", "spawn_permission_denied", "binary_runtime_failed"].includes(media?.probeFailureDetail ?? "")
           ? media!.probeFailureDetail : null,
       });
     });

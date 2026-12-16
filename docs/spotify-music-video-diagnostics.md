@@ -17,3 +17,17 @@ An attempt with `relayPhase: metadata` concerns `/api/v1/videos` metadata, **not
 `anonymous_retry_skipped` indicates why a direct retry was not started; it is optional and never replaces the primary failure. A `retry_budget_exhausted` result indicates the shared resolution deadline had too little time left, not that retry would otherwise have succeeded. Subsequent download/validation/upload stages are logged separately.
 
 Logs do not contain raw response bodies, media URLs, cookies, tokens, signed query parameters or Telegram file IDs. Avoid adding raw upstream values when diagnosing incidents. No network requests are made solely for these diagnostics, and the existing trust, deadline and media validation gates remain authoritative.
+
+## Media probe availability
+
+`mp4_validation` may fail with `failureReason: "probe_unavailable"` when the bundled FFprobe binary cannot be executed. `probeFailureDetail` is a static, non-sensitive code:
+
+- `binary_not_found`, `package_load_failed`, `platform_manifest_missing`, `platform_binary_missing`: the packaged binary was not resolvable.
+- `binary_not_executable`: non-POSIX platform where the file has no execute attribute.
+- `copy_permission_denied`: materializing a private executable copy in the temp dir was refused with `EACCES`/`EPERM`/`EROFS`.
+- `copy_no_space`: the temp filesystem had no space (`ENOSPC`).
+- `materialized_not_executable`: the copy and `chmod 0700` succeeded, but the runtime still refused to execute it (for example a `noexec` temp filesystem).
+- `copy_failed`: any other error while creating the private copy (for example `EIO`).
+- `spawn_not_found`, `spawn_permission_denied`, `binary_runtime_failed`: the binary was resolved but spawning it failed.
+
+`probe_unavailable`, `media_probe_timeout` and `probeFailure: "io"` are terminal for a request: the video is not re-downloaded, not uploaded and not cached. The build step `scripts/ensure-ffprobe-executable.mjs` restores the execute bit on `@ffprobe-installer`'s binary before `next build` traces it, so FFprobe normally executes directly from the function bundle and no temp copy is needed.

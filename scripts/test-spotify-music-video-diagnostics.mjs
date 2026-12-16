@@ -756,7 +756,7 @@ try {
     `export { setDbForTests } from ${JSON.stringify(join(root, "lib/db"))};`,
     `export { getRedis, setRedisForTests, REDIS_REQUEST_TIMEOUT_MS } from ${JSON.stringify(join(root, "lib/rateLimit"))};`,
     `export { UserError } from ${JSON.stringify(join(root, "lib/errors"))};`,
-    `export { FfmpegError, FfmpegTimeoutError, FfprobeUnavailableError, ffprobeBinary, runFfmpeg, runFfprobeJson, setFfmpegBinariesForTests } from ${JSON.stringify(join(root, "lib/ffmpeg"))};`,
+    `export { FfmpegError, FfmpegTimeoutError, FfprobeUnavailableError, ffprobeBinary, runFfmpeg, runFfprobeJson, setFfmpegBinariesForTests, setFfprobeMaterializationIoForTests } from ${JSON.stringify(join(root, "lib/ffmpeg"))};`,
     `export { GrammyError, InputFile } from "grammy";`,
   ].join("\n") + "\n", "utf8");
 
@@ -2477,6 +2477,187 @@ try {
     } finally {
       if (previousEnv === undefined) delete process.env.FFPROBE_PATH;
       else process.env.FFPROBE_PATH = previousEnv;
+      m.setFfmpegBinariesForTests(null);
+    }
+  });
+
+  await test("Copy Failure: خطای materialization کد دقیق و امن می‌دهد، بدون نشت مسیر", async () => {
+    m.setMusicVideoMediaProbeForTests(null);
+    m.setFfmpegBinariesForTests(null);
+    m.setFfprobeMaterializationIoForTests(null);
+    const source = join(dir, "copy-failure-ffprobe");
+    writeFileSync(source, '#!/bin/sh\nprintf \'%s\' \'{"streams":[]}\'\n', { mode: 0o644 });
+    chmodSync(source, 0o644);
+    const previousEnv = process.env.FFPROBE_PATH;
+    process.env.FFPROBE_PATH = source;
+    // accessSync always denies execute access: this is the state where no
+    // candidate in the bundle is executable (postinstall blocked), so every
+    // resolution candidate goes through materialization and hits the injected
+    // syscall failure. This keeps the test independent of the local file mode.
+    const noExecute = () => {
+      throw Object.assign(new Error("exec denied"), { code: "EACCES" });
+    };
+    const scenarios = [
+      {
+        detail: "materialized_not_executable",
+        io: () => ({ accessSync: noExecute }),
+      },
+      {
+        detail: "copy_no_space",
+        io: () => ({ accessSync: noExecute, copyFileSync: () => { throw Object.assign(new Error("disk full"), { code: "ENOSPC" }); } }),
+      },
+      {
+        detail: "copy_permission_denied",
+        io: () => ({ accessSync: noExecute, copyFileSync: () => { throw Object.assign(new Error("denied"), { code: "EACCES" }); } }),
+      },
+      {
+        detail: "copy_failed",
+        io: () => ({ accessSync: noExecute, chmodSync: () => { throw Object.assign(new Error("io error"), { code: "EIO" }); } }),
+      },
+    ];
+    try {
+      for (const scenario of scenarios) {
+        m.setFfprobeMaterializationIoForTests(scenario.io());
+        const result = await m.verifyMusicVideoBuffer(MP4, { youtubeDurationSec: 240 });
+        assert.equal(result.valid, false, scenario.detail);
+        assert.equal(result.inspection.structureValid, true, "the MP4 structure itself is still valid");
+        assert.equal(result.failureReason, "probe_unavailable", scenario.detail);
+        assert.equal(result.probeFailure, "unavailable", scenario.detail);
+        assert.equal(result.probeFailureDetail, scenario.detail, scenario.detail);
+        assert.equal(result.packetStreamVerified, false, scenario.detail);
+        const serialized = JSON.stringify(result);
+        assert.ok(!serialized.includes(dir), scenario.detail);
+        assert.ok(!serialized.includes(source), scenario.detail);
+        assert.ok(!serialized.includes("telegram-bot-ffprobe-"), scenario.detail);
+      }
+    } finally {
+      m.setFfprobeMaterializationIoForTests(null);
+      if (previousEnv === undefined) delete process.env.FFPROBE_PATH;
+      else process.env.FFPROBE_PATH = previousEnv;
+      m.setFfmpegBinariesForTests(null);
+    }
+  });
+
+  await test("Probe Success: chmod زمان build، probe مستقیم فایل دانلودشده و fallback /tmp", async () => {
+    if (process.platform !== "linux" || process.arch !== "x64") return;
+    const packaged = join(root, "node_modules", "@ffprobe-installer", "linux-x64", "ffprobe");
+    if (!existsSync(packaged)) return;
+    m.setMusicVideoMediaProbeForTests(null);
+    m.setFfmpegBinariesForTests(null);
+    m.setFfprobeMaterializationIoForTests(null);
+    const mediaPath = join(dir, "probe-success.mp4");
+    await m.runFfmpeg([
+      "-f", "lavfi", "-i", "testsrc2=size=128x72:rate=10",
+      "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100",
+      "-t", "2", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+      "-c:a", "aac", "-movflags", "+faststart", mediaPath,
+    ], { timeoutMs: 10_000 });
+    const bytes = readFileSync(mediaPath);
+    const binary = join(dir, "build-time-ffprobe");
+    copyFileSync(packaged, binary);
+    chmodSync(binary, 0o644);
+    assert.throws(() => accessSync(binary, constants.X_OK));
+    const output = execFileSync(process.execPath, [
+      join(root, "scripts", "ensure-ffprobe-executable.mjs"),
+      binary,
+    ], { encoding: "utf8" });
+    assert.match(output, /chmod 0755/);
+    accessSync(binary, constants.X_OK);
+
+    const previousEnv = process.env.FFPROBE_PATH;
+    let materialized = null;
+    try {
+      process.env.FFPROBE_PATH = binary;
+      assert.equal(m.ffprobeBinary(), binary, "build-time chmod means no runtime /tmp copy is needed");
+      const direct = await m.verifyMusicVideoBuffer(bytes, { youtubeDurationSec: 2, expectedDurationSec: 2 });
+      assert.equal(direct.valid, true, direct.failureReason ?? "expected verified probe success");
+      assert.equal(direct.probeSource, "ffprobe");
+      assert.equal(direct.packetStreamVerified, true);
+      assert.equal(direct.videoCodec, "h264");
+      assert.equal(direct.audioCodec, "aac");
+      assert.ok(Math.abs(direct.actualDurationSec - 2) <= 0.2);
+
+      chmodSync(binary, 0o644);
+      assert.throws(() => accessSync(binary, constants.X_OK));
+      materialized = m.ffprobeBinary();
+      assert.ok(materialized && materialized !== binary, "0644 runtime binary still falls back to a private copy");
+      accessSync(materialized, constants.X_OK);
+      const copied = await m.verifyMusicVideoBuffer(bytes, { youtubeDurationSec: 2, expectedDurationSec: 2 });
+      assert.equal(copied.valid, true, copied.failureReason ?? "materialized copy must probe the real file");
+      assert.equal(copied.packetStreamVerified, true);
+    } finally {
+      if (previousEnv === undefined) delete process.env.FFPROBE_PATH;
+      else process.env.FFPROBE_PATH = previousEnv;
+      m.setFfmpegBinariesForTests(null);
+      if (materialized) rmSync(join(materialized, ".."), { recursive: true, force: true });
+      rmSync(binary, { force: true });
+    }
+  });
+
+  await test("Probe Unavailable: کد دقیق در رویداد و Summary، بدون retry/upload/cache", async () => {
+    const formats = [directFormat({ itag: 18 }), ...directAdaptivePair()];
+    for (const detail of ["materialized_not_executable", "copy_no_space", "copy_failed", "copy_permission_denied"]) {
+      const result = await runFlow({
+        network: { direct: { formats }, mediaProbe: new m.FfprobeUnavailableError(detail) },
+      });
+      const validation = oneEvent(result.events, "spotify_music_video_mp4_validation");
+      assert.equal(validation.status, "failure", detail);
+      assert.equal(validation.failureReason, "probe_unavailable", detail);
+      assert.equal(validation.probeFailure, "unavailable", detail);
+      assert.equal(validation.probeFailureDetail, detail, detail);
+      assert.equal(validation.mediaVerified, false, detail);
+      assert.equal(validation.packetStreamVerified, false, detail);
+      assert.equal(result.summary.status, "failure", detail);
+      assert.equal(result.summary.outcome, "failed", detail);
+      assert.equal(result.summary.finalStage, "mp4_validation", detail);
+      assert.equal(result.summary.finalFailureReason, "probe_unavailable", detail);
+      assert.equal(result.summary.providersAttempted, 1, detail);
+      assert.equal(result.summary.successfulProviders, 1, detail);
+      assert.equal(result.summary.failedProviders, 0, detail);
+      assert.equal(result.summary.winningProvider, null, detail);
+      assert.equal(result.summary.downloadAttempts, 1, "probe/copy failure must not retry the download");
+      assert.equal(result.summary.mp4ValidationAttempts, 1, detail);
+      assert.equal(result.summary.telegramUpload.status, "not_attempted", detail);
+      assert.equal(result.summary.cache.save, "not_attempted", detail);
+      assert.equal(result.telegram.calls.videos.length, 0, detail);
+      assert.equal(result.cache.calls.dbWrite, 0, detail);
+      assert.equal(result.cache.calls.redisSet, 0, detail);
+      assert.deepEqual(result.network.downloads, [URLS.progressive], detail);
+    }
+  });
+
+  await test("Probe Timeout: timeout واقعی Probe و Summary بدون retry", async () => {
+    const formats = [directFormat({ itag: 18 }), ...directAdaptivePair()];
+    const result = await runFlow({
+      network: {
+        direct: { formats },
+        mediaProbe: new m.FfmpegTimeoutError("ffmpeg process exceeded 3000ms", 3_000),
+      },
+    });
+    const validation = oneEvent(result.events, "spotify_music_video_mp4_validation");
+    assert.equal(validation.status, "failure");
+    assert.equal(validation.failureReason, "media_probe_timeout");
+    assert.equal(validation.probeFailure, "timeout");
+    assert.equal(validation.probeFailureDetail, null);
+    assert.equal(validation.packetStreamVerified, false);
+    assert.equal(result.summary.finalStage, "mp4_validation");
+    assert.equal(result.summary.finalFailureReason, "media_probe_timeout");
+    assert.equal(result.summary.downloadAttempts, 1);
+    assert.equal(result.summary.mp4ValidationAttempts, 1);
+    assert.equal(result.summary.telegramUpload.status, "not_attempted");
+    assert.equal(result.telegram.calls.videos.length, 0);
+    assert.equal(result.cache.calls.dbWrite, 0);
+    assert.deepEqual(result.network.downloads, [URLS.progressive]);
+
+    if (process.platform === "win32") return;
+    m.setMusicVideoMediaProbeForTests(null);
+    const slowProbe = join(dir, "slow-probe");
+    writeFileSync(slowProbe, "#!/bin/sh\nexec sleep 30\n");
+    chmodSync(slowProbe, 0o700);
+    m.setFfmpegBinariesForTests({ ffprobe: slowProbe });
+    try {
+      await assert.rejects(m.runFfprobeJson("unused", { timeoutMs: 300 }), m.FfmpegTimeoutError);
+    } finally {
       m.setFfmpegBinariesForTests(null);
     }
   });

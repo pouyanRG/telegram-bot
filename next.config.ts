@@ -22,8 +22,9 @@ const nextConfig: NextConfig = {
       "./node_modules/ffmpeg-static/ffmpeg",
       "./node_modules/ffmpeg-static/ffmpeg.exe",
       "./node_modules/@ffmpeg-installer/linux-x64/ffmpeg",
-      // حتی با مسدودبودن install scripts باید همراه تابع باشد؛ در صورت 0644 بودن،
-      // ffmpeg.ts یک کپی اجرایی خصوصی در /tmp می‌سازد و packet verification حفظ می‌شود.
+      // حتی با مسدودبودن install scripts باید همراه تابع باشد. اسکریپت build
+      // (ensure-ffprobe-executable.mjs) بیت اجرا را قبل از trace برمی‌گرداند تا
+      // ffprobe مستقیم از بستهٔ تابع اجرا شود؛ materialization در /tmp فقط fallback است.
       "./node_modules/@ffprobe-installer/linux-x64/ffprobe",
       // The installer's dynamic loader also requires this platform manifest.
       // Tracing only the binary makes require('@ffprobe-installer/ffprobe') fail.
