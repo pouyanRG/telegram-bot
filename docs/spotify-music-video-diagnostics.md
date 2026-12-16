@@ -1,0 +1,19 @@
+# Spotify music video diagnostics
+
+Every event for one request shares a `correlationId` and hashed track ID. Filter on that ID and inspect metadata, cache, search, provider, download, validation, Telegram and summary events in order. A missing event is **not** evidence that its stage succeeded; a terminated serverless invocation may not emit a summary. These logs are diagnostic, not a delivery fix.
+
+## Cache and comparison with older releases
+
+The cache event reports `operation`, layer statuses, `cachePolicyVersion`, `missReason`, and source on a hit. `unverified_entry` means a legacy entry was rejected because it lacked v2 verification; it does not prove it was the source of a previous successful request. `expired`, `not_found`, `duration_mismatch`, and read failures have distinct meanings. A successful `cache_hit` uploads an existing Telegram file, not a fresh YouTube download. A fresh `delivered` result should have successful download, validation and Telegram events; the save event separately reports whether cache writing succeeded.
+
+## BOT_CHECK and relay metadata
+
+The `spotify_music_video_provider` event preserves the primary failure and records optional relay attempts. `get_info.elapsedMs` measures the primary direct lookup as a whole, not each client. Its individual client errors come from ytdl-core and must not be interpreted as measured per-client timings.
+
+When a relay is attempted, `relayDiscovery` records the source and instance count: `registry` (registry lookup or shared in-flight lookup), `registry_cache`, `stale_cache`, `default`, `configured`, or `test_override`. For a failed registry lookup, a cached fallback also records the latest safe failure category and, for HTTP failure, status. The discovery cache is shared within a process; those fallback details may describe an earlier request, not this request's network traffic.
+
+An attempt with `relayPhase: metadata` concerns `/api/v1/videos` metadata, **not media download**. `relayRound`, `budgetMsAtStart`, `elapsedMs`, `responsePhase` and `httpStatus` distinguish rounds, available shared budget and whether headers arrived. `contentType` is limited to a short allowlist. `relayServer` is a coarse classification of the `Server` header; `relayChallenge: cloudflare_managed` means the response explicitly had `cf-mitigated: challenge`. `not_indicated` only means that marker was absent: it does not rule out a challenge, proxy or upstream YouTube refusal. A `cloudflare` server header alone does not prove where a 403 originated. No raw body or raw header is recorded; some 403s therefore remain impossible to attribute precisely from these observations alone.
+
+`anonymous_retry_skipped` indicates why a direct retry was not started; it is optional and never replaces the primary failure. A `retry_budget_exhausted` result indicates the shared resolution deadline had too little time left, not that retry would otherwise have succeeded. Subsequent download/validation/upload stages are logged separately.
+
+Logs do not contain raw response bodies, media URLs, cookies, tokens, signed query parameters or Telegram file IDs. Avoid adding raw upstream values when diagnosing incidents. No network requests are made solely for these diagnostics, and the existing trust, deadline and media validation gates remain authoritative.

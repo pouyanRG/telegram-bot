@@ -383,7 +383,8 @@ function appendLookupFailure(
   trace: VideoProviderTrace,
   error: unknown,
   signal?: AbortSignal,
-  session?: SessionAttemptFields
+  session?: SessionAttemptFields,
+  elapsedMs?: number
 ): void {
   const rawAttempts = objectField(error, "attempts");
   if (Array.isArray(rawAttempts)) {
@@ -418,6 +419,7 @@ function appendLookupFailure(
   const code = ytdlCode(error);
   trace.attempts.push({
     attempt: "get_info",
+    elapsedMs,
     status: code === "NO_FORMAT" ? "empty" : "failure",
     failureReason: safe.failureReason,
     errorName: code ? "YtdlError" : extractSafeError(error).errorName,
@@ -478,11 +480,12 @@ async function lookupWithSessionEscalation(
   trace: VideoProviderTrace
 ): Promise<LookupOutcome> {
   const now = nowOverride ?? Date.now;
-  const deadlineAt = now() + RESOLUTION_TIMEOUT_MS;
+  const startedAt = now();
+  const deadlineAt = startedAt + RESOLUTION_TIMEOUT_MS;
   try {
     return { info: await client.getInfo(videoId, { signal }), client, session: null, botCheck: false, deadlineAt };
   } catch (error) {
-    appendLookupFailure(trace, error, signal);
+    appendLookupFailure(trace, error, signal, undefined, now() - startedAt);
     const config = sessionConfig();
     const primaryTrigger = escalationTrigger(error);
     const trigger = hasYoutubeSession(config) ? primaryTrigger : null;
@@ -567,6 +570,7 @@ export async function resolveDirectYoutubeVideo(
         deadlineAt,
       });
       // Every relay attempt is optional so a relay outage never masks BOT_CHECK.
+      trace.relayDiscovery = relay.discovery;
       trace.attempts.push(...relay.attempts);
       if (relay.resolution) {
         // The relay produced a cross-checked playable player: earlier BOT_CHECKs
@@ -585,7 +589,15 @@ export async function resolveDirectYoutubeVideo(
         const canRetry = relayHadOnlyTransientFailures(relay.attempts) &&
           !signal.aborted && deadlineAt - now() >= MIN_ANONYMOUS_RETRY_MS &&
           (!clientOverride || anonymousRetryFactoryOverride);
-        if (!canRetry) return { plans: [], durationSec: null, trace };
+        if (!canRetry) {
+          const reason = !relayHadOnlyTransientFailures(relay.attempts) ? "relay_not_transient"
+            : signal.aborted ? "resolution_aborted"
+            : deadlineAt - now() < MIN_ANONYMOUS_RETRY_MS ? "retry_budget_exhausted"
+            : "retry_disabled_for_test_client";
+          trace.attempts.push({ attempt: "anonymous_retry_skipped", status: "empty", failureReason: reason, optional: true,
+            budgetMsAtStart: Math.max(0, Math.floor(deadlineAt - now())) });
+          return { plans: [], durationSec: null, trace };
+        }
         const startedAt = now();
         const retryStart = trace.attempts.length;
         const retrySignal = AbortSignal.any([

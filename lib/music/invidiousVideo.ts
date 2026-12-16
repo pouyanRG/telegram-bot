@@ -4,7 +4,7 @@ import { Readable } from "node:stream";
 import { isSafeHttpUrl } from "./types";
 import { isCompleteMusicVideoDuration, type MusicVideoExpectation } from "./musicVideoRules";
 import type { YoutubeDirectClient } from "./youtubeDirectVideo";
-import { extractSafeError, type DiagnosticAttempt } from "./spotifyMusicVideoDiagnostics";
+import { extractSafeError, type DiagnosticAttempt, type RelayDiscoveryTrace } from "./spotifyMusicVideoDiagnostics";
 
 /**
  * Zero-config BOT_CHECK relay through public Invidious instances (`?local=true`).
@@ -41,6 +41,9 @@ type FetchLike = (input: string | URL, init?: RequestInit) => Promise<Response>;
 interface DiscoveryCache {
   instances: string[];
   expiresAt: number;
+  source: "registry" | "stale_cache" | "default";
+  failure?: RelayDiscoveryTrace["failure"];
+  httpStatus?: number | null;
 }
 
 let fetchOverride: FetchLike | null = null;
@@ -107,6 +110,8 @@ async function discoverInstances(signal?: AbortSignal): Promise<string[]> {
 
   const startedAt = now();
   const pending = (async (): Promise<string[]> => {
+    let failure: RelayDiscoveryTrace["failure"] | undefined;
+    let httpStatus: number | null = null;
     try {
       const response = await currentFetch()(DISCOVERY_URL, {
         headers: { Accept: "application/json", "User-Agent": BROWSER_UA },
@@ -114,9 +119,16 @@ async function discoverInstances(signal?: AbortSignal): Promise<string[]> {
           ? AbortSignal.any([signal, AbortSignal.timeout(DISCOVERY_TIMEOUT_MS)])
           : AbortSignal.timeout(DISCOVERY_TIMEOUT_MS),
       });
-      if (!response.ok) throw new Error("discovery_http_error");
+      if (!response.ok) {
+        failure = "http_error";
+        httpStatus = response.status;
+        throw new Error("discovery_http_error");
+      }
       const payload: unknown = await response.json();
-      if (!Array.isArray(payload)) throw new Error("discovery_shape");
+      if (!Array.isArray(payload)) {
+        failure = "invalid_registry";
+        throw new Error("discovery_shape");
+      }
       const ranked: Array<{ base: string; uptime: number }> = [];
       for (const entry of payload) {
         if (!Array.isArray(entry) || entry.length < 2) continue;
@@ -131,17 +143,24 @@ async function discoverInstances(signal?: AbortSignal): Promise<string[]> {
       const instances = [...new Set(
         ranked.sort((a, b) => b.uptime - a.uptime).map((item) => item.base)
       )].slice(0, MAX_DISCOVERED_INSTANCES);
-      if (instances.length === 0) throw new Error("discovery_empty");
-      discoveryCache = { instances, expiresAt: startedAt + DISCOVERY_TTL_MS };
+      if (instances.length === 0) {
+        failure = "no_usable_instances";
+        throw new Error("discovery_empty");
+      }
+      discoveryCache = { instances, expiresAt: startedAt + DISCOVERY_TTL_MS, source: "registry" };
       return instances;
-    } catch {
+    } catch (error) {
+      const safe = extractSafeError(error);
+      failure ??= safe.errorType === "timeout" || safe.errorType === "aborted" || safe.errorType === "network" || safe.errorType === "parse"
+        ? ({ timeout: "timeout", aborted: "aborted", network: "network_error", parse: "parse_error" } as const)[safe.errorType]
+        : "unknown";
       // Stale-if-error: an invidious.io outage must not disable a working relay.
       if (cached) {
-        discoveryCache = { instances: cached.instances, expiresAt: now() + 15 * 60 * 1000 };
+        discoveryCache = { instances: cached.instances, expiresAt: now() + 15 * 60 * 1000, source: cached.source === "default" ? "default" : "stale_cache", failure, httpStatus };
         return cached.instances;
       }
       const fallback = [...DEFAULT_INSTANCES];
-      discoveryCache = { instances: fallback, expiresAt: now() + 15 * 60 * 1000 };
+      discoveryCache = { instances: fallback, expiresAt: now() + 15 * 60 * 1000, source: "default", failure, httpStatus };
       return fallback;
     } finally {
       discoveryInFlight = null;
@@ -389,6 +408,7 @@ export interface InvidiousLookupOutcome {
   resolution: InvidiousResolution | null;
   /** Always optional: when every relay fails, the original BOT_CHECK stays the summary reason. */
   attempts: DiagnosticAttempt[];
+  discovery?: RelayDiscoveryTrace;
 }
 
 export async function resolveInvidiousYoutubeVideo(
@@ -396,9 +416,10 @@ export async function resolveInvidiousYoutubeVideo(
   options: { signal: AbortSignal; expectation?: MusicVideoExpectation; deadlineAt: number }
 ): Promise<InvidiousLookupOutcome> {
   const attempts: DiagnosticAttempt[] = [];
+  let discovery: RelayDiscoveryTrace | undefined;
   const annotate = (failureReason: string): InvidiousLookupOutcome => {
     attempts.push({ attempt: "invidious:guard", status: "empty", failureReason, optional: true });
-    return { resolution: null, attempts };
+    return { resolution: null, attempts, discovery };
   };
   try {
     const expected = options.expectation;
@@ -419,7 +440,18 @@ export async function resolveInvidiousYoutubeVideo(
     const signal = options.signal;
     if (signal.aborted) return annotate("aborted");
     if (options.deadlineAt - now() < MIN_RELAY_LOOKUP_MS) return annotate("relay_budget_exhausted");
-    const bases = instancesOverride ?? configuredInstances() ?? await discoverInstances(signal);
+    const configured = instancesOverride ? null : configuredInstances();
+    const cachedBefore = discoveryCache && discoveryCache.expiresAt > now();
+    const bases = instancesOverride ?? configured ?? await discoverInstances(signal);
+    const source: RelayDiscoveryTrace["source"] = instancesOverride ? "test_override"
+      : configured ? "configured"
+      : discoveryCache?.source === "default" ? "default"
+      : discoveryCache?.source === "stale_cache" ? "stale_cache"
+      : cachedBefore ? "registry_cache" : "registry";
+    discovery = { source, instanceCount: bases.length,
+      ...(!instancesOverride && !configured && discoveryCache?.failure
+        ? { failure: discoveryCache.failure, httpStatus: discoveryCache.httpStatus ?? null } : {}),
+    };
     if (bases.length === 0) return annotate("no_relay_instances");
     const start = rotationCursor++ % bases.length;
     const ordered = bases.map((_, index) => bases[(start + index) % bases.length]);
@@ -454,36 +486,48 @@ export async function resolveInvidiousYoutubeVideo(
         tried++;
         const startedAt = now();
         const attemptName = `invidious:${host}`;
+        const details: Pick<DiagnosticAttempt, "relayPhase" | "relayRound" | "budgetMsAtStart" | "responsePhase" | "contentType" | "relayServer" | "relayChallenge"> = {
+          relayPhase: "metadata", relayRound: round + 1,
+          budgetMsAtStart: Math.max(0, Math.floor(options.deadlineAt - startedAt)),
+          responsePhase: "before_response",
+        };
         try {
           const response = await currentFetch()(`${base}/api/v1/videos/${encodeURIComponent(videoId)}?local=true`, {
             headers: { Accept: "application/json", "User-Agent": BROWSER_UA },
             signal: AbortSignal.any([signal, AbortSignal.timeout(INSTANCE_TIMEOUT_MS)]),
           });
+          details.responsePhase = "after_response";
+          const mime = response.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase();
+          details.contentType = mime === "application/json" || mime === "text/html" || mime === "application/octet-stream" ? mime : null;
+          const server = response.headers.get("server")?.trim().toLowerCase();
+          details.relayServer = !server ? "unavailable" : server === "cloudflare" ? "cloudflare" : "other";
+          details.relayChallenge = response.headers.get("cf-mitigated")?.trim().toLowerCase() === "challenge"
+            ? "cloudflare_managed" : "not_indicated";
           if (!response.ok) {
             if (RETRYABLE_COMPANION_STATUS.has(response.status)) sawRetryableFailure = true;
-            attempts.push({ attempt: attemptName, status: "failure", failureReason: "http_error", httpStatus: response.status, optional: true, elapsedMs: now() - startedAt });
+            attempts.push({ attempt: attemptName, ...details, status: "failure", failureReason: "http_error", httpStatus: response.status, optional: true, elapsedMs: now() - startedAt });
             continue;
           }
           const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
           if (!contentType.includes("json")) {
-            attempts.push({ attempt: attemptName, status: "empty", failureReason: "bogus_relay_payload", optional: true, elapsedMs: now() - startedAt });
+            attempts.push({ attempt: attemptName, ...details, status: "empty", failureReason: "bogus_relay_payload", optional: true, elapsedMs: now() - startedAt });
             continue;
           }
           const payload = await response.json() as Record<string, unknown>;
           if (payload?.videoId !== videoId) {
-            attempts.push({ attempt: attemptName, status: "empty", failureReason: "youtube_id_mismatch", optional: true, elapsedMs: now() - startedAt });
+            attempts.push({ attempt: attemptName, ...details, status: "empty", failureReason: "youtube_id_mismatch", optional: true, elapsedMs: now() - startedAt });
             continue;
           }
           const relayDurationSec = positiveNumber(payload.lengthSeconds);
           if (payload.liveNow === true || payload.isUpcoming === true || relayDurationSec === undefined) {
             sawRetryableFailure = true;
-            attempts.push({ attempt: attemptName, status: "empty", failureReason: "unusable_relay_metadata", optional: true, elapsedMs: now() - startedAt });
+            attempts.push({ attempt: attemptName, ...details, status: "empty", failureReason: "unusable_relay_metadata", optional: true, elapsedMs: now() - startedAt });
             continue;
           }
           // The relay's own player duration must independently agree with search;
           // only then is the authoritative search duration carried into planning.
           if (!isCompleteMusicVideoDuration(relayDurationSec, selectedDurationSec)) {
-            attempts.push({ attempt: attemptName, status: "empty", failureReason: "player_duration_mismatch", optional: true, elapsedMs: now() - startedAt });
+            attempts.push({ attempt: attemptName, ...details, status: "empty", failureReason: "player_duration_mismatch", optional: true, elapsedMs: now() - startedAt });
             continue;
           }
           // Cross-check the relay upload title against the direct YouTube search
@@ -492,14 +536,14 @@ export async function resolveInvidiousYoutubeVideo(
             normalizeIdentityText(payload.title) !== selectedTitle ||
             !normalizeIdentityText(payload.author)
           ) {
-            attempts.push({ attempt: attemptName, status: "empty", failureReason: "relay_identity_mismatch", optional: true, elapsedMs: now() - startedAt });
+            attempts.push({ attempt: attemptName, ...details, status: "empty", failureReason: "relay_identity_mismatch", optional: true, elapsedMs: now() - startedAt });
             continue;
           }
 
           const approxDurationMs = Math.round(selectedDurationSec * 1000);
           const formats = adaptFormats(payload, host, approxDurationMs);
           if (!formats.some((format) => format.hasVideo)) {
-            attempts.push({ attempt: attemptName, status: "empty", failureReason: "no_compatible_mp4_format", optional: true, elapsedMs: now() - startedAt });
+            attempts.push({ attempt: attemptName, ...details, status: "empty", failureReason: "no_compatible_mp4_format", optional: true, elapsedMs: now() - startedAt });
             continue;
           }
 
@@ -528,14 +572,16 @@ export async function resolveInvidiousYoutubeVideo(
               return relayStream(format.url, host, downloadOptions.signal);
             },
           };
+          attempts.push({ attempt: attemptName, ...details, status: "success", optional: true, elapsedMs: now() - startedAt });
           return {
             resolution: { client, info, host, durationSec: selectedDurationSec },
-            attempts,
+            attempts, discovery,
           };
         } catch (error) {
           const safe = extractSafeError(error, "network_error");
           attempts.push({
             attempt: attemptName,
+            ...details,
             status: "failure",
             failureReason: safe.failureReason,
             errorName: safe.errorName,
@@ -548,10 +594,10 @@ export async function resolveInvidiousYoutubeVideo(
       }
     }
     if (tried === 0 && attempts.length === 0) return annotate("no_relay_instances");
-    return { resolution: null, attempts };
+    return { resolution: null, attempts, discovery };
   } catch (error) {
     const safe = extractSafeError(error, "invidious_resolution_failed");
     attempts.push({ attempt: "invidious:resolve", status: "failure", failureReason: safe.failureReason, optional: true });
-    return { resolution: null, attempts };
+    return { resolution: null, attempts, discovery };
   }
 }

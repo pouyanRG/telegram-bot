@@ -1075,7 +1075,7 @@ export async function lookupYoutubeMusicVideoFile(
   const observer = typeof expectedDurationSecOrObserver === "function"
     ? expectedDurationSecOrObserver
     : maybeObserver;
-  const trace: YoutubeVideoCacheTrace = { operation: "lookup", hit: false, source: null, layers: [] };
+  const trace: YoutubeVideoCacheTrace = { operation: "lookup", hit: false, source: null, cachePolicyVersion: YOUTUBE_MUSIC_VIDEO_CACHE_VERSION, layers: [] };
   try {
     if (!/^[A-Za-z0-9]{22}$/.test(trackId)) {
       trace.missReason = "invalid_track_id";
@@ -1174,7 +1174,7 @@ export async function saveYoutubeMusicVideoFile(
   verification: YoutubeMusicVideoVerification,
   observer?: YoutubeVideoCacheObserver
 ): Promise<void> {
-  const trace: YoutubeVideoCacheTrace = { operation: "save", layers: [] };
+  const trace: YoutubeVideoCacheTrace = { operation: "save", cachePolicyVersion: YOUTUBE_MUSIC_VIDEO_CACHE_VERSION, layers: [] };
   try {
     const parsedVerification = parseYoutubeMusicVideoVerification(verification);
     if (!/^[A-Za-z0-9]{22}$/.test(trackId) || !fileId || fileId.length >= 512 || !parsedVerification) {

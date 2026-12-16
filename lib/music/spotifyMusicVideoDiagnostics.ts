@@ -131,6 +131,19 @@ export interface DiagnosticAttempt {
   /** Direct YouTube BOT_CHECK escalation identity; present only when escalated. */
   youtubeTransport?: "direct" | "proxy";
   youtubeAuth?: "anonymous" | "cookie";
+  /** Strictly classified relay metadata response; no response bodies or raw headers. */
+  relayPhase?: "metadata";
+  relayRound?: number;
+  budgetMsAtStart?: number;
+  relayServer?: "cloudflare" | "other" | "unavailable";
+  relayChallenge?: "cloudflare_managed" | "not_indicated";
+}
+
+export interface RelayDiscoveryTrace {
+  source: "registry" | "registry_cache" | "stale_cache" | "default" | "configured" | "test_override";
+  instanceCount: number;
+  failure?: "http_error" | "timeout" | "aborted" | "network_error" | "parse_error" | "invalid_registry" | "no_usable_instances" | "unknown";
+  httpStatus?: number | null;
 }
 
 export interface SpotifyMetadataTrace {
@@ -145,6 +158,7 @@ export interface VideoProviderTrace {
   sawInvalidOutputUrl?: boolean;
   /** Presence flags only; environment variable values are never retained. */
   configuration?: CobaltConfigurationTrace;
+  relayDiscovery?: RelayDiscoveryTrace;
 }
 
 export type VideoProviderObserver = (trace: VideoProviderTrace) => void | Promise<void>;
@@ -203,6 +217,7 @@ export interface YoutubeVideoCacheTrace {
   hit?: boolean;
   source?: "redis" | "database" | null;
   missReason?: "not_found" | "expired" | "invalid_payload" | "invalid_track_id" | "unverified_entry" | "duration_mismatch" | null;
+  cachePolicyVersion?: number;
   layers: CacheLayerTrace[];
 }
 
@@ -648,6 +663,11 @@ export function sanitizeDiagnosticAttempt(attempt: DiagnosticAttempt): Record<st
     ...(attempt.responsePhase !== undefined && (attempt.responsePhase === "before_response" || attempt.responsePhase === "after_response")
       ? { responsePhase: attempt.responsePhase }
       : {}),
+    ...(attempt.relayPhase === "metadata" ? { relayPhase: "metadata" } : {}),
+    ...(attempt.relayRound !== undefined ? { relayRound: safeByteCount(attempt.relayRound) } : {}),
+    ...(attempt.budgetMsAtStart !== undefined ? { budgetMsAtStart: safeByteCount(attempt.budgetMsAtStart) } : {}),
+    ...(["cloudflare", "other", "unavailable"].includes(attempt.relayServer ?? "") ? { relayServer: attempt.relayServer } : {}),
+    ...(["cloudflare_managed", "not_indicated"].includes(attempt.relayChallenge ?? "") ? { relayChallenge: attempt.relayChallenge } : {}),
     ...(attempt.playabilityStatus !== undefined
       ? { playabilityStatus: sanitizePlayabilityStatus(attempt.playabilityStatus) }
       : {}),
@@ -1244,6 +1264,14 @@ export class SpotifyMusicVideoDiagnostics {
         candidateRank: this.providerCandidateCount === 1 ? 0 : null,
         duplicateUrl: false,
         attempts: summary.attempts,
+        ...(input.trace?.relayDiscovery && ["registry", "registry_cache", "stale_cache", "default", "configured", "test_override"].includes(input.trace.relayDiscovery.source)
+          ? { relayDiscovery: {
+              source: input.trace.relayDiscovery.source,
+              instanceCount: safeByteCount(input.trace.relayDiscovery.instanceCount),
+              ...(["http_error", "timeout", "aborted", "network_error", "parse_error", "invalid_registry", "no_usable_instances", "unknown"].includes(input.trace.relayDiscovery.failure ?? "")
+                ? { failure: input.trace.relayDiscovery.failure, httpStatus: safeHttpStatus(input.trace.relayDiscovery.httpStatus) } : {}),
+            } }
+          : {}),
         errorName: summary.error?.errorName ?? null,
         errorCode: summary.error?.errorCode ?? null,
         errorType: summary.error?.errorType ?? null,
@@ -1451,6 +1479,7 @@ export class SpotifyMusicVideoDiagnostics {
       const firstFailure = failures[0];
       const baseDetails = {
         operation: trace.operation,
+        ...(trace.cachePolicyVersion !== undefined ? { cachePolicyVersion: safeByteCount(trace.cachePolicyVersion) } : {}),
         layers,
         errorName: safeErrorName(firstFailure?.errorName),
         errorCode: safeErrorCode(firstFailure?.errorCode),
