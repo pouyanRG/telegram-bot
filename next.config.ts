@@ -25,6 +25,9 @@ const nextConfig: NextConfig = {
       // حتی با مسدودبودن install scripts باید همراه تابع باشد؛ در صورت 0644 بودن،
       // ffmpeg.ts یک کپی اجرایی خصوصی در /tmp می‌سازد و packet verification حفظ می‌شود.
       "./node_modules/@ffprobe-installer/linux-x64/ffprobe",
+      // The installer's dynamic loader also requires this platform manifest.
+      // Tracing only the binary makes require('@ffprobe-installer/ffprobe') fail.
+      "./node_modules/@ffprobe-installer/linux-x64/package.json",
       "./node_modules/shazamio-core/node/shazamio-core_bg.wasm",
     ],
   },

@@ -1,5 +1,5 @@
 import { stat } from "node:fs/promises";
-import { probeHeaderWithFfmpeg, runFfprobeJson, ffprobeBinary, FfmpegError, FfmpegTimeoutError } from "./ffmpeg";
+import { probeHeaderWithFfmpeg, runFfprobeJson, FfmpegError, FfmpegTimeoutError } from "./ffmpeg";
 
 /**
  * شناسایی مشخصات فایل ورودی با FFprobe (یک اجرا برای هر فایل).
@@ -277,24 +277,18 @@ export async function probeMedia(
 ): Promise<MediaInfo> {
   const sizeBytes = (await stat(path)).size;
   const startedAt = Date.now();
-  const probeBinary = ffprobeBinary();
-
-  if (probeBinary) {
-    try {
-      const { json } = await runFfprobeJson(path, {
-        timeoutMs: options.timeoutMs,
-        signal: options.signal,
-        countPackets: options.verifyCompleteness,
-      });
-      const info = fromFfprobe(path, sizeBytes, json, Date.now() - startedAt, options.verifyCompleteness);
-      if (info.videoCodec || info.hasAudio) return info;
-      throw new FfmpegError("probe: ffprobe found no usable stream", 0, "");
-    } catch (error) {
-      if (options.verifyCompleteness || error instanceof FfmpegTimeoutError) throw error;
-      // ffprobe خراب/قدیمی ⟵ با هدر ffmpeg ادامه بده
-    }
-  } else if (options.verifyCompleteness) {
-    throw new FfmpegError("probe: full packet verification requires ffprobe", 0, "");
+  try {
+    const { json } = await runFfprobeJson(path, {
+      timeoutMs: options.timeoutMs,
+      signal: options.signal,
+      countPackets: options.verifyCompleteness,
+    });
+    const info = fromFfprobe(path, sizeBytes, json, Date.now() - startedAt, options.verifyCompleteness);
+    if (info.videoCodec || info.hasAudio) return info;
+    throw new FfmpegError("probe: ffprobe found no usable stream", 0, "");
+  } catch (error) {
+    if (options.verifyCompleteness || error instanceof FfmpegTimeoutError) throw error;
+    // Header-only consumers may fall back; packet verification never does.
   }
 
   try {

@@ -15,7 +15,9 @@ import {
   accessSync,
   chmodSync,
   constants,
+  copyFileSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
@@ -23,6 +25,7 @@ import {
 } from "node:fs";
 import { createServer } from "node:http";
 import { connect as netConnect } from "node:net";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { addAbortSignal, Readable } from "node:stream";
 import { pathToFileURL } from "node:url";
@@ -753,7 +756,7 @@ try {
     `export { setDbForTests } from ${JSON.stringify(join(root, "lib/db"))};`,
     `export { getRedis, setRedisForTests, REDIS_REQUEST_TIMEOUT_MS } from ${JSON.stringify(join(root, "lib/rateLimit"))};`,
     `export { UserError } from ${JSON.stringify(join(root, "lib/errors"))};`,
-    `export { FfmpegError, ffprobeBinary, runFfmpeg, runFfprobeJson, setFfmpegBinariesForTests } from ${JSON.stringify(join(root, "lib/ffmpeg"))};`,
+    `export { FfmpegError, FfmpegTimeoutError, FfprobeUnavailableError, ffprobeBinary, runFfmpeg, runFfprobeJson, setFfmpegBinariesForTests } from ${JSON.stringify(join(root, "lib/ffmpeg"))};`,
     `export { GrammyError, InputFile } from "grammy";`,
   ].join("\n") + "\n", "utf8");
 
@@ -2234,10 +2237,11 @@ try {
     assert.equal(probeError.failureReason, "media_probe_failed");
     assert.equal(probeError.probeFailure, "unknown");
     assert.ok(!JSON.stringify(probeError).includes(SECRET_TOKEN));
-    m.setMusicVideoMediaProbeForTests(async () => { throw new m.FfmpegError("probe: full packet verification requires ffprobe", 0, ""); });
+    m.setMusicVideoMediaProbeForTests(async () => { throw new m.FfprobeUnavailableError("package_load_failed"); });
     const unavailable = await m.verifyMusicVideoBuffer(MP4, { youtubeDurationSec: 240 });
-    assert.equal(unavailable.failureReason, "media_probe_failed");
+    assert.equal(unavailable.failureReason, "probe_unavailable");
     assert.equal(unavailable.probeFailure, "unavailable");
+    assert.equal(unavailable.probeFailureDetail, "package_load_failed");
     const probeDeadline = new AbortController();
     probeDeadline.abort(new DOMException("deadline", "TimeoutError"));
     assert.equal((await m.verifyMusicVideoBuffer(MP4, {
@@ -2257,6 +2261,54 @@ try {
     const complete = await m.verifyMusicVideoBuffer(MP4, { youtubeDurationSec: 240, expectedDurationSec: 180 });
     assert.equal(complete.valid, true);
     assert.equal(complete.actualDurationSec, 240);
+  });
+
+  await test("عدم retry برای Probe unavailable، timeout و خطای storage با Summary دقیق", async () => {
+    const formats = [directFormat({ itag: 18 }), ...directAdaptivePair()];
+    const cases = [
+      { error: new m.FfprobeUnavailableError("package_load_failed"), reason: "probe_unavailable", category: "unavailable", detail: "package_load_failed" },
+      { error: new m.FfmpegTimeoutError("timeout", 3_000), reason: "media_probe_timeout", category: "timeout", detail: null },
+      { error: Object.assign(new Error("private disk error"), { code: "ENOSPC" }), reason: "media_probe_failed", category: "io", detail: null },
+    ];
+    for (const item of cases) {
+      const result = await runFlow({ network: { direct: { formats }, mediaProbe: item.error } });
+      const provider = oneEvent(result.events, "spotify_music_video_provider");
+      const download = oneEvent(result.events, "spotify_music_video_download");
+      const validation = oneEvent(result.events, "spotify_music_video_mp4_validation");
+      assert.equal(provider.status, "success");
+      assert.equal(provider.planCount, 2);
+      assert.equal(download.status, "success");
+      assert.equal(validation.status, "failure");
+      assert.equal(validation.failureReason, item.reason);
+      assert.equal(validation.probeFailure, item.category);
+      assert.equal(validation.probeFailureDetail, item.detail);
+      assert.equal(validation.mediaVerified, false);
+      assert.equal(validation.packetStreamVerified, false);
+      assert.equal(result.summary.finalStage, "mp4_validation");
+      assert.equal(result.summary.finalFailureReason, item.reason);
+      assert.equal(result.summary.successfulProviders, 1);
+      assert.equal(result.summary.failedProviders, 0);
+      assert.equal(result.summary.unsuccessfulProviders, 0);
+      assert.equal(result.summary.winningProvider, null);
+      assert.equal(result.summary.downloadAttempts, 1);
+      assert.equal(result.summary.mp4ValidationAttempts, 1);
+      assert.equal(result.summary.telegramUpload.status, "not_attempted");
+      assert.equal(result.summary.cache.save, "not_attempted");
+      assert.equal(result.telegram.calls.videos.length, 0);
+      assert.equal(result.cache.calls.dbWrite, 0);
+      assert.equal(result.cache.calls.redisSet, 0);
+    }
+    let probes = 0;
+    const mixed = await runFlow({ network: { direct: { formats }, mediaProbe: async () => {
+      if (++probes === 1) return { durationSec: 120, videoDurationSec: 120, audioDurationSec: 120, packetStreamVerified: true, videoCodec: "h264", hasAudio: true, audioCodec: "aac", probeSource: "ffprobe" };
+      throw new m.FfprobeUnavailableError("binary_not_found");
+    } } });
+    assert.equal(mixed.summary.finalFailureReason, "probe_unavailable");
+    assert.equal(mixed.summary.finalStage, "mp4_validation");
+    assert.equal(mixed.summary.downloadAttempts, 2);
+    assert.equal(mixed.summary.mp4ValidationAttempts, 2);
+    assert.equal(mixed.telegram.calls.videos.length, 0);
+    assert.equal(mixed.cache.calls.dbWrite, 0);
   });
 
   await test("یکپارچه: مدت کوتاه پس از دانلود هرگز به Telegram یا Cache نمی‌رسد", async () => {
@@ -2298,6 +2350,105 @@ try {
     assert.equal(recovered.summary.status, "success");
     assert.equal(recovered.telegram.calls.videos.length, 1);
     assert.equal(recovered.cache.dbValues.get(CACHE_KEY)?.data?.actualDurationSec, 240);
+  });
+
+  await test("Timeout سیگنال مشترک، فرآیند Probe واقعی را متوقف می‌کند", async () => {
+    if (process.platform === "win32") return;
+    const fakeProbe = join(dir, "blocking-probe");
+    const pidPath = join(dir, "blocking-probe.pid");
+    writeFileSync(fakeProbe, `#!/bin/sh\necho $$ > ${JSON.stringify(pidPath)}\nexec sleep 30\n`);
+    chmodSync(fakeProbe, 0o700);
+    m.setFfmpegBinariesForTests({ ffprobe: fakeProbe });
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 400);
+    try {
+      await assert.rejects(m.runFfprobeJson("unused", { timeoutMs: 5_000, signal: controller.signal }), m.FfmpegTimeoutError);
+      const pid = Number(readFileSync(pidPath, "utf8"));
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      assert.throws(() => process.kill(pid, 0), (error) => error.code === "ESRCH");
+    } finally {
+      clearTimeout(timer);
+      m.setFfmpegBinariesForTests(null);
+    }
+  });
+
+  await test("Probe واقعی بدون باینری: شکست صریح و امن به‌جای اتکا به ساختار MP4", async () => {
+    m.setMusicVideoMediaProbeForTests(null);
+    m.setFfmpegBinariesForTests({ ffprobe: null });
+    try {
+      const result = await m.verifyMusicVideoBuffer(MP4, { youtubeDurationSec: 240 });
+      assert.equal(result.inspection.structureValid, true);
+      assert.equal(result.valid, false);
+      assert.equal(result.failureReason, "probe_unavailable");
+      assert.equal(result.probeFailure, "unavailable");
+      assert.equal(result.probeFailureDetail, "binary_not_found");
+      assert.equal(result.packetStreamVerified, false);
+    } finally {
+      m.setFfmpegBinariesForTests(null);
+    }
+    m.setFfmpegBinariesForTests({ ffprobe: join(dir, "nonexistent-probe") });
+    try {
+      const result = await m.verifyMusicVideoBuffer(MP4, { youtubeDurationSec: 240 });
+      assert.equal(result.failureReason, "probe_unavailable");
+      assert.equal(result.probeFailureDetail, "spawn_not_found");
+      assert.equal(result.packetStreamVerified, false);
+      assert.ok(!JSON.stringify(result).includes(dir));
+    } finally {
+      m.setFfmpegBinariesForTests(null);
+    }
+    if (process.platform !== "win32") {
+      const badBinary = join(dir, "broken-probe-runtime");
+      writeFileSync(badBinary, "#!/bin/sh\nexit 127\n", { mode: 0o755 });
+      m.setFfmpegBinariesForTests({ ffprobe: badBinary });
+      try {
+        const result = await m.verifyMusicVideoBuffer(MP4, { youtubeDurationSec: 240 });
+        assert.equal(result.failureReason, "probe_unavailable");
+        assert.equal(result.probeFailureDetail, "binary_runtime_failed");
+        assert.equal(result.packetStreamVerified, false);
+      } finally {
+        m.setFfmpegBinariesForTests(null);
+      }
+    }
+  });
+
+  await test("بازتولید ایزوله: loader بستهٔ FFprobe بدون manifest پلتفرم شکست می‌خورد", async () => {
+    if (process.platform !== "linux" || process.arch !== "x64") return;
+    // Outside the repository to prevent Node from finding the real ancestor node_modules.
+    const isolated = mkdtempSync(join(tmpdir(), "ffprobe-isolated-trace-"));
+    try {
+      const source = join(root, "node_modules", "@ffprobe-installer");
+      const loader = join(isolated, "node_modules", "@ffprobe-installer", "ffprobe");
+      const platform = join(isolated, "node_modules", "@ffprobe-installer", "linux-x64");
+      mkdirSync(join(loader, "lib"), { recursive: true });
+      mkdirSync(platform, { recursive: true });
+      for (const file of ["index.js", "package.json", "lib/verify-file.js"]) {
+        copyFileSync(join(source, "ffprobe", file), join(loader, file));
+      }
+      // Use an executable fixture: the runtime resolver/loader is real, while
+      // FFprobe's real media parsing is independently tested below.
+      writeFileSync(join(platform, "ffprobe"), '#!/bin/sh\nprintf \'%s\' \'{"streams":[]}\'\n', { mode: 0o755 });
+      const ffmpegStub = join(isolated, "node_modules", "@ffmpeg-installer", "ffmpeg");
+      const staticStub = join(isolated, "node_modules", "ffmpeg-static");
+      mkdirSync(ffmpegStub, { recursive: true });
+      mkdirSync(staticStub, { recursive: true });
+      writeFileSync(join(ffmpegStub, "index.js"), 'module.exports = { path: null };');
+      writeFileSync(join(staticStub, "index.js"), 'module.exports = null;');
+      const bundle = join(isolated, "ffmpeg.cjs");
+      await build({ entryPoints: [join(root, "lib/ffmpeg.ts")], outfile: bundle, bundle: true, platform: "node", format: "cjs", packages: "external", logLevel: "silent" });
+      const otherCwd = mkdtempSync(join(tmpdir(), "ffprobe-unrelated-cwd-"));
+      const env = { ...process.env };
+      delete env.FFPROBE_PATH;
+      const script = `const m=require(${JSON.stringify(bundle)}); m.runFfprobeJson('ignored',{timeoutMs:2000}).then(() => process.stdout.write('loaded'), e => process.stdout.write(e.detail || 'unexpected_error'))`;
+      try {
+        assert.equal(execFileSync(process.execPath, ["-e", script], { cwd: otherCwd, env, encoding: "utf8" }), "platform_manifest_missing");
+        copyFileSync(join(source, "linux-x64", "package.json"), join(platform, "package.json"));
+        assert.equal(execFileSync(process.execPath, ["-e", script], { cwd: otherCwd, env, encoding: "utf8" }), "loaded");
+      } finally {
+        rmSync(otherCwd, { recursive: true, force: true });
+      }
+    } finally {
+      rmSync(isolated, { recursive: true, force: true });
+    }
   });
 
   await test("یکپارچه: FFprobe با mode غیراجرایی و بدون install script در /tmp اجرا و cache می‌شود", async () => {
