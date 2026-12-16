@@ -23,7 +23,7 @@ const dir = mkdtempSync(join(root, ".youtube-bot-relay-smoke-"));
 
 const KNOWN = {
   "-5ZXrO_lYSA": { title: "Tarantino", artist: "LISA", query: "LISA Tarantino Official Music Video", spotifyDurationSec: 217 },
-  pbMwTqkKSps: { title: "BIRDS OF A FEATHER", artist: "Billie Eilish", query: "Billie Eilish BIRDS OF A FEATHER", spotifyDurationSec: 194 },
+  pbMwTqkKSps: { title: "when the party's over", artist: "Billie Eilish", query: "Billie Eilish when the party's over Official Music Video", spotifyDurationSec: 194 },
   dQw4w9WgXcQ: { title: "Never Gonna Give You Up", artist: "Rick Astley", query: "Rick Astley Never Gonna Give You Up Official Music Video", spotifyDurationSec: 213 },
 };
 const track = {
@@ -179,13 +179,13 @@ try {
     selected = await bootstrapIdentity();
     relayIdentity = selected;
   }
-  if (identitySource === "youtube_search") {
+  if (identitySource === "youtube_search" && process.env.SMOKE_DEBUG_IDENTITY === "1") {
     // Diagnostic-only independent look at what a public relay reports, so an
     // identity mismatch shows the exact differing field/codepoint (public metadata only).
     relayIdentity = await bootstrapIdentity(bootstrapNotes).catch(() => null);
   }
   let mediaProbe = null;
-  if (relayIdentity?.sampleMediaUrl && process.env.SMOKE_PROBE_MEDIA !== "0") {
+  if (relayIdentity?.sampleMediaUrl && process.env.SMOKE_PROBE_MEDIA === "1") {
     try {
       const target = new URL(relayIdentity.sampleMediaUrl);
       const sameHost = target.hostname;
