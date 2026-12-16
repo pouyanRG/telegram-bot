@@ -88,7 +88,16 @@ async function bootstrapIdentity(notes) {
       if (!response.ok) { notes?.push(`${host}:http_${response.status}`); continue; }
       const data = await response.json();
       if (data?.videoId === videoId && data.title && data.author && Number(data.lengthSeconds) > 0) {
-        return { title: String(data.title), channel: String(data.author), durationSec: Number(data.lengthSeconds) };
+        const formats = [...(data.adaptiveFormats ?? []), ...(data.formatStreams ?? [])];
+        const sample = formats.find((f) => String(f.type ?? "").includes("video/mp4") && typeof f.url === "string");
+        return {
+          title: String(data.title),
+          channel: String(data.author),
+          durationSec: Number(data.lengthSeconds),
+          host,
+          sampleMediaUrl: sample?.url ?? null,
+          adaptiveSample: (data.adaptiveFormats ?? []).find((f) => String(f.type ?? "").startsWith("video/mp4")) ?? null,
+        };
       }
     } catch (error) { notes?.push(`${host}:${error?.name ?? "error"}`); }
   }
@@ -173,6 +182,51 @@ try {
     // Diagnostic-only independent look at what a public relay reports, so an
     // identity mismatch shows the exact differing field/codepoint (public metadata only).
     relayIdentity = await bootstrapIdentity(bootstrapNotes).catch(() => null);
+  }
+  let mediaProbe = null;
+  if (relayIdentity?.sampleMediaUrl && process.env.SMOKE_PROBE_MEDIA !== "0") {
+    try {
+      const target = new URL(relayIdentity.sampleMediaUrl);
+      const sameHost = target.hostname;
+      const response = await fetch(target.href, {
+        redirect: "manual",
+        headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36", Accept: "*/*", Range: "bytes=0-63" },
+        signal: AbortSignal.timeout(8_000),
+      });
+      const location = response.headers.get("location");
+      let locationInfo = null;
+      if (location) {
+        try {
+          const loc = new URL(location, target.href);
+          locationInfo = {
+            protocol: loc.protocol,
+            sameHost: loc.hostname === sameHost,
+            hostCategory: loc.hostname === sameHost ? "same_host" : loc.hostname.endsWith("googlevideo.com") ? "googlevideo" : "other_host",
+            pathHint: loc.pathname,
+            hasLocalParam: loc.searchParams.has("local"),
+          };
+        } catch { locationInfo = { parseError: true }; }
+      }
+      const targetInfo = {
+        protocol: target.protocol,
+        sameHost: target.hostname === sameHost,
+        pathHint: target.pathname,
+        hasLocalParam: target.searchParams.has("local"),
+        itag: target.searchParams.get("itag"),
+      };
+      mediaProbe = {
+        status: response.status,
+        contentType: response.headers.get("content-type"),
+        target: targetInfo,
+        location: locationInfo,
+        adaptiveUrlKeys: relayIdentity.adaptiveSample?.url ? Object.keys(relayIdentity.adaptiveSample) : [],
+        adaptiveUrlPath: relayIdentity.adaptiveSample?.url ? new URL(relayIdentity.adaptiveSample.url).pathname : null,
+        adaptiveHasLocal: relayIdentity.adaptiveSample?.url ? new URL(relayIdentity.adaptiveSample.url).searchParams.has("local") : null,
+      };
+      await response.body?.cancel().catch(() => {});
+    } catch (error) {
+      mediaProbe = { error: error?.name ?? "Error" };
+    }
   }
   if (process.env.SMOKE_IDENTITY_ONLY === "1") {
     report({
