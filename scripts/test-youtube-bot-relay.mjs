@@ -332,10 +332,33 @@ try {
     m.setInvidiousVideoForTests({ fetch: fetcher, instances: ["https://bad1.example", "https://bad2.example", "https://good.example"] });
     m.setYoutubeDirectVideoForTests({ client: botClient(), allowInvidiousFallback: true });
     const result = await m.resolveDirectYoutubeVideo(VIDEO_ID, undefined, EXPECTATION);
-    assert.equal(result.plans.length, 0); // capped at 2 instances: never reaches the 3rd
-    assert.equal(calls.length, 2);
+    assert.equal(result.plans.length, 0); // capped at 2 instances per round: never reaches the 3rd
+    // Transient 429 + network failure earn exactly one extra bounded round (2 x 2).
+    assert.equal(calls.length, 4);
+    assert.equal(calls.some((c) => c.url.startsWith("https://good.example/")), false);
     assert.ok(result.trace.attempts.some((a) => a.httpStatus === 429));
     assert.equal(m.summarizeVideoProviderTrace(null, result.trace).failureReason, "youtube_bot_check");
+  });
+
+  await test("metadata retry: پاسخ ناقص/موقت یک دور دوم می‌گیرد، اما خطای قطعی هویت هرگز تکرار نمی‌شود", async () => {
+    let hits = 0;
+    const flaky = stubFetch([[BASE, () => {
+      hits++;
+      return hits === 1 ? jsonResponse(payload({ lengthSeconds: 0 })) : jsonResponse(payload());
+    }]]);
+    enableRelay(flaky.fetcher);
+    const recovered = await m.resolveDirectYoutubeVideo(VIDEO_ID, undefined, EXPECTATION);
+    assert.equal(recovered.plans.length > 0, true);
+    assert.equal(hits, 2);
+    assert.equal(recovered.plans[0].mode, "adaptive_mux");
+
+    // Deterministic substitution refusal: exactly one request, no second round.
+    const mismatch = stubFetch([[BASE, jsonResponse(payload({ title: "Different upload" }))]]);
+    enableRelay(mismatch.fetcher);
+    const refused = await m.resolveDirectYoutubeVideo(VIDEO_ID, undefined, EXPECTATION);
+    assert.equal(refused.plans.length, 0);
+    assert.equal(mismatch.calls.length, 1);
+    assert.equal(m.summarizeVideoProviderTrace(null, refused.trace).failureReason, "youtube_bot_check");
   });
 
   await test("بودجهٔ مشترک ۱۶ ثانیه: با deadline نزدیک هیچ fetch اضافی انجام نمی‌شود", async () => {

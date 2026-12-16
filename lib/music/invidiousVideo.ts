@@ -30,6 +30,8 @@ const MAX_INSTANCES_PER_LOOKUP = 2;
 const MAX_DISCOVERED_INSTANCES = 5;
 const MAX_REDIRECTS = 3;
 const MAX_COMPANION_RETRIES = 2;
+const MAX_METADATA_RETRY_ROUNDS = 1;
+const RETRY_ROUND_MIN_BUDGET_MS = 4_000;
 const RETRYABLE_COMPANION_STATUS = new Set([403, 408, 425, 429, 500, 502, 503, 504]);
 const MIN_RELAY_LOOKUP_MS = 2_500;
 const BROWSER_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
@@ -422,108 +424,127 @@ export async function resolveInvidiousYoutubeVideo(
     const start = rotationCursor++ % bases.length;
     const ordered = bases.map((_, index) => bases[(start + index) % bases.length]);
 
+    let sawRetryableFailure = false;
     let tried = 0;
-    for (const base of ordered) {
-      if (tried >= MAX_INSTANCES_PER_LOOKUP) break;
-      const host = new URL(base).hostname.toLowerCase();
-      if (signal.aborted) {
-        attempts.push({ attempt: `invidious:${host}`, status: "empty", failureReason: "aborted", optional: true });
-        break;
+    // One extra bounded round ONLY for transient relay failures (HTTP 403/408/
+    // 425/429/5xx, network/timeout, incomplete player metadata). Identity,
+    // duration, payload-shape and format rejections are deterministic and are
+    // never retried; every round stays inside the same shared 16s deadline.
+    for (let round = 0; round <= MAX_METADATA_RETRY_ROUNDS; round++) {
+      if (round > 0) {
+        if (!sawRetryableFailure || signal.aborted) break;
+        if (options.deadlineAt - now() < RETRY_ROUND_MIN_BUDGET_MS) {
+          attempts.push({ attempt: "invidious:retry", status: "empty", failureReason: "relay_budget_exhausted", optional: true });
+          break;
+        }
+        sawRetryableFailure = false;
+        tried = 0;
       }
-      if (options.deadlineAt - now() < MIN_RELAY_LOOKUP_MS) {
-        attempts.push({ attempt: `invidious:${host}`, status: "empty", failureReason: "relay_budget_exhausted", optional: true });
-        break;
-      }
-      tried++;
-      const startedAt = now();
-      const attemptName = `invidious:${host}`;
-      try {
-        const response = await currentFetch()(`${base}/api/v1/videos/${encodeURIComponent(videoId)}?local=true`, {
-          headers: { Accept: "application/json", "User-Agent": BROWSER_UA },
-          signal: AbortSignal.any([signal, AbortSignal.timeout(INSTANCE_TIMEOUT_MS)]),
-        });
-        if (!response.ok) {
-          attempts.push({ attempt: attemptName, status: "failure", failureReason: "http_error", httpStatus: response.status, optional: true, elapsedMs: now() - startedAt });
-          continue;
+      for (const base of ordered) {
+        if (tried >= MAX_INSTANCES_PER_LOOKUP) break;
+        const host = new URL(base).hostname.toLowerCase();
+        if (signal.aborted) {
+          attempts.push({ attempt: `invidious:${host}`, status: "empty", failureReason: "aborted", optional: true });
+          break;
         }
-        const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
-        if (!contentType.includes("json")) {
-          attempts.push({ attempt: attemptName, status: "empty", failureReason: "bogus_relay_payload", optional: true, elapsedMs: now() - startedAt });
-          continue;
+        if (options.deadlineAt - now() < MIN_RELAY_LOOKUP_MS) {
+          attempts.push({ attempt: `invidious:${host}`, status: "empty", failureReason: "relay_budget_exhausted", optional: true });
+          break;
         }
-        const payload = await response.json() as Record<string, unknown>;
-        if (payload?.videoId !== videoId) {
-          attempts.push({ attempt: attemptName, status: "empty", failureReason: "youtube_id_mismatch", optional: true, elapsedMs: now() - startedAt });
-          continue;
-        }
-        const relayDurationSec = positiveNumber(payload.lengthSeconds);
-        if (payload.liveNow === true || payload.isUpcoming === true || relayDurationSec === undefined) {
-          attempts.push({ attempt: attemptName, status: "empty", failureReason: "unusable_relay_metadata", optional: true, elapsedMs: now() - startedAt });
-          continue;
-        }
-        // The relay's own player duration must independently agree with search;
-        // only then is the authoritative search duration carried into planning.
-        if (!isCompleteMusicVideoDuration(relayDurationSec, selectedDurationSec)) {
-          attempts.push({ attempt: attemptName, status: "empty", failureReason: "player_duration_mismatch", optional: true, elapsedMs: now() - startedAt });
-          continue;
-        }
-        // Cross-check the relay upload title against the direct YouTube search
-        // selection, and require a usable author for the shared identity gate.
-        if (
-          normalizeIdentityText(payload.title) !== selectedTitle ||
-          !normalizeIdentityText(payload.author)
-        ) {
-          attempts.push({ attempt: attemptName, status: "empty", failureReason: "relay_identity_mismatch", optional: true, elapsedMs: now() - startedAt });
-          continue;
-        }
+        tried++;
+        const startedAt = now();
+        const attemptName = `invidious:${host}`;
+        try {
+          const response = await currentFetch()(`${base}/api/v1/videos/${encodeURIComponent(videoId)}?local=true`, {
+            headers: { Accept: "application/json", "User-Agent": BROWSER_UA },
+            signal: AbortSignal.any([signal, AbortSignal.timeout(INSTANCE_TIMEOUT_MS)]),
+          });
+          if (!response.ok) {
+            if (RETRYABLE_COMPANION_STATUS.has(response.status)) sawRetryableFailure = true;
+            attempts.push({ attempt: attemptName, status: "failure", failureReason: "http_error", httpStatus: response.status, optional: true, elapsedMs: now() - startedAt });
+            continue;
+          }
+          const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
+          if (!contentType.includes("json")) {
+            attempts.push({ attempt: attemptName, status: "empty", failureReason: "bogus_relay_payload", optional: true, elapsedMs: now() - startedAt });
+            continue;
+          }
+          const payload = await response.json() as Record<string, unknown>;
+          if (payload?.videoId !== videoId) {
+            attempts.push({ attempt: attemptName, status: "empty", failureReason: "youtube_id_mismatch", optional: true, elapsedMs: now() - startedAt });
+            continue;
+          }
+          const relayDurationSec = positiveNumber(payload.lengthSeconds);
+          if (payload.liveNow === true || payload.isUpcoming === true || relayDurationSec === undefined) {
+            sawRetryableFailure = true;
+            attempts.push({ attempt: attemptName, status: "empty", failureReason: "unusable_relay_metadata", optional: true, elapsedMs: now() - startedAt });
+            continue;
+          }
+          // The relay's own player duration must independently agree with search;
+          // only then is the authoritative search duration carried into planning.
+          if (!isCompleteMusicVideoDuration(relayDurationSec, selectedDurationSec)) {
+            attempts.push({ attempt: attemptName, status: "empty", failureReason: "player_duration_mismatch", optional: true, elapsedMs: now() - startedAt });
+            continue;
+          }
+          // Cross-check the relay upload title against the direct YouTube search
+          // selection, and require a usable author for the shared identity gate.
+          if (
+            normalizeIdentityText(payload.title) !== selectedTitle ||
+            !normalizeIdentityText(payload.author)
+          ) {
+            attempts.push({ attempt: attemptName, status: "empty", failureReason: "relay_identity_mismatch", optional: true, elapsedMs: now() - startedAt });
+            continue;
+          }
 
-        const approxDurationMs = Math.round(selectedDurationSec * 1000);
-        const formats = adaptFormats(payload, host, approxDurationMs);
-        if (!formats.some((format) => format.hasVideo)) {
-          attempts.push({ attempt: attemptName, status: "empty", failureReason: "no_compatible_mp4_format", optional: true, elapsedMs: now() - startedAt });
-          continue;
-        }
+          const approxDurationMs = Math.round(selectedDurationSec * 1000);
+          const formats = adaptFormats(payload, host, approxDurationMs);
+          if (!formats.some((format) => format.hasVideo)) {
+            attempts.push({ attempt: attemptName, status: "empty", failureReason: "no_compatible_mp4_format", optional: true, elapsedMs: now() - startedAt });
+            continue;
+          }
 
-        const clientName = `invidious:${host}`;
-        // Only the fields consumed by planDirectYoutubeFormats / downloadDirectYoutubePlan
-        // and validateMusicVideoCandidate are materialized from the cross-checked relay.
-        const info = {
-          videoDetails: {
-            id: videoId,
-            title: String(payload.title),
-            lengthSeconds: selectedDurationSec,
-            isLive: false,
-            author: { name: String(payload.author), verified: payload.authorVerified === true },
-          },
-          formats,
-          relatedVideos: [],
-          captionTracks: [],
-          client: clientName,
-          sabr: undefined,
-        } as unknown as VideoInfo;
-        const client: YoutubeDirectClient = {
-          async getInfo() { return info; },
-          download(_info, downloadOptions = {}) {
-            const format = downloadOptions.format as VideoFormat | undefined;
-            if (!format?.url) throw new Error("Relay format URL is required");
-            return relayStream(format.url, host, downloadOptions.signal);
-          },
-        };
-        return {
-          resolution: { client, info, host, durationSec: selectedDurationSec },
-          attempts,
-        };
-      } catch (error) {
-        const safe = extractSafeError(error, "network_error");
-        attempts.push({
-          attempt: attemptName,
-          status: "failure",
-          failureReason: safe.failureReason,
-          errorName: safe.errorName,
-          errorCode: safe.errorCode,
-          optional: true,
-          elapsedMs: now() - startedAt,
-        });
+          const clientName = `invidious:${host}`;
+          // Only the fields consumed by planDirectYoutubeFormats / downloadDirectYoutubePlan
+          // and validateMusicVideoCandidate are materialized from the cross-checked relay.
+          const info = {
+            videoDetails: {
+              id: videoId,
+              title: String(payload.title),
+              lengthSeconds: selectedDurationSec,
+              isLive: false,
+              author: { name: String(payload.author), verified: payload.authorVerified === true },
+            },
+            formats,
+            relatedVideos: [],
+            captionTracks: [],
+            client: clientName,
+            sabr: undefined,
+          } as unknown as VideoInfo;
+          const client: YoutubeDirectClient = {
+            async getInfo() { return info; },
+            download(_info, downloadOptions = {}) {
+              const format = downloadOptions.format as VideoFormat | undefined;
+              if (!format?.url) throw new Error("Relay format URL is required");
+              return relayStream(format.url, host, downloadOptions.signal);
+            },
+          };
+          return {
+            resolution: { client, info, host, durationSec: selectedDurationSec },
+            attempts,
+          };
+        } catch (error) {
+          const safe = extractSafeError(error, "network_error");
+          attempts.push({
+            attempt: attemptName,
+            status: "failure",
+            failureReason: safe.failureReason,
+            errorName: safe.errorName,
+            errorCode: safe.errorCode,
+            optional: true,
+            elapsedMs: now() - startedAt,
+          });
+          if (!signal.aborted) sawRetryableFailure = true;
+        }
       }
     }
     if (tried === 0 && attempts.length === 0) return annotate("no_relay_instances");
