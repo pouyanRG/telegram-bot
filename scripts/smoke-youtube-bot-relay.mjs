@@ -32,6 +32,22 @@ const track = {
   query: process.env.SMOKE_TRACK_QUERY?.trim() || KNOWN[videoId]?.query,
 };
 
+function normIdentity(value) {
+  return String(value ?? "").normalize("NFC")
+    .replace(/[\u2018\u2019\u02bc]/gu, "'")
+    .replace(/[\u201c\u201d]/gu, "\"")
+    .replace(/[\u2013\u2014]/gu, "-")
+    .trim().replace(/\s+/gu, " ").toLowerCase();
+}
+
+function firstDiff(a, b) {
+  const n = Math.min(a.length, b.length);
+  for (let i = 0; i < n; i++) {
+    if (a[i] !== b[i]) return { index: i, a: a.codePointAt(i)?.toString(16), b: b.codePointAt(i)?.toString(16), aContext: a.slice(Math.max(0, i - 12), i + 12), bContext: b.slice(Math.max(0, i - 12), i + 12) };
+  }
+  return a.length === b.length ? null : { index: n, aLength: a.length, bLength: b.length, aTail: a.slice(n - 12), bTail: b.slice(n - 12) };
+}
+
 function report(result) {
   const json = JSON.stringify(result);
   console.log(json);
@@ -123,9 +139,15 @@ try {
       searchNote = error?.name ?? "search_failed";
     }
   }
+  let relayIdentity = null;
   if (!selected) {
     identitySource = "invidious_bootstrap";
     selected = await bootstrapIdentity();
+    relayIdentity = selected;
+  } else {
+    // Diagnostic-only independent look at what a public relay reports, so an
+    // identity mismatch shows the exact differing field/codepoint (public metadata only).
+    relayIdentity = await bootstrapIdentity().catch(() => null);
   }
   if (!selected) {
     report({ ok: false, videoId, stage: "identity", identitySource, searchNote });
@@ -164,7 +186,23 @@ try {
       optional: a.optional === true || undefined,
     }));
     const verification = result?.verification ?? null;
+    let identityDiff = null;
+    if (relayIdentity && identitySource === "youtube_search") {
+      const aTitle = normIdentity(selected.title), bTitle = normIdentity(relayIdentity.title);
+      const aChannel = normIdentity(selected.channel), bChannel = normIdentity(relayIdentity.channel);
+      identityDiff = {
+        titleEqual: aTitle === bTitle,
+        channelEqual: aChannel === bChannel,
+        titleDiff: aTitle === bTitle ? null : firstDiff(aTitle, bTitle),
+        channelDiff: aChannel === bChannel ? null : firstDiff(aChannel, bChannel),
+        searchTitle: selected.title,
+        relayTitle: relayIdentity.title,
+        searchChannel: selected.channel,
+        relayChannel: relayIdentity.channel,
+      };
+    }
     report({
+      identityDiff,
       ok: Boolean(result && verification?.valid && verification?.packetStreamVerified),
       videoId,
       identitySource,
