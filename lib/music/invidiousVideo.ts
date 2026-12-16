@@ -261,10 +261,32 @@ function adaptFormats(payload: Record<string, unknown>, host: string, approxDura
   return formats;
 }
 
-/** Streams one relay format, following at most 3 same-host redirects only. */
+/**
+ * Media hop guard. Initial format URLs are pinned to the answering instance, but
+ * current Invidious releases often answer `/videoplayback` with a 307 hand-off to
+ * their companion/proxy host (and eventually googlevideo). Each hop is therefore
+ * allowed cross-host ONLY when it stays HTTPS and publicly routable: no HTTP
+ * downgrade, credentials, loopback/private/link-local or .local/.internal hosts.
+ * No Cookie/Authorization headers are ever attached, and hops are capped, so a
+ * malicious relay cannot turn this into an internal-network/metadata SSRF.
+ */
+function safeRelayHopUrl(location: string, fromUrl: string): string | null {
+  try {
+    const url = new URL(location, fromUrl);
+    if (url.protocol !== "https:" || !isSafeHttpUrl(url.href)) return null;
+    return url.href;
+  } catch {
+    return null;
+  }
+}
+
+/** Streams one relay format with at most 3 validated HTTPS redirects. */
 function relayStream(initialUrl: string, host: string, signal: AbortSignal | undefined): Readable {
   const doFetch = currentFetch();
   return Readable.from((async function* () {
+    if (!safeRelayMediaUrl(initialUrl, host)) {
+      throw Object.assign(new Error("Untrusted relay origin"), { name: "RelaySecurityError", failureReason: "invalid_relay_origin" });
+    }
     let target = initialUrl;
     for (let redirects = 0; ; redirects++) {
       const response = await doFetch(target, {
@@ -275,7 +297,7 @@ function relayStream(initialUrl: string, host: string, signal: AbortSignal | und
       if (response.status >= 300 && response.status < 400) {
         const location = response.headers.get("location");
         await response.body?.cancel().catch(() => {});
-        const next = location ? safeRelayMediaUrl(new URL(location, target).href, host) : null;
+        const next = location ? safeRelayHopUrl(location, target) : null;
         if (!next || redirects >= MAX_REDIRECTS) {
           throw Object.assign(new Error("Unsafe relay redirect"), { name: "RelaySecurityError", failureReason: "invalid_relay_redirect" });
         }

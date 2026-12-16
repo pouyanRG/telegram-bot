@@ -354,7 +354,7 @@ try {
     assert.ok(result.trace.attempts.some((a) => a.failureReason === "relay_budget_exhausted"));
   });
 
-  await test("دانلود real planner: ریدایرکت same-host مجاز، ریدایرکت cross-host/HTTP مسدود", async () => {
+  await test("دانلود real planner: هندآف HTTPS به companion مجاز؛ HTTP/IP خصوصی/credential و >3 پرش مسدود", async () => {
     const progressive = payload({
       adaptiveFormats: [],
       formatStreams: [{
@@ -362,11 +362,12 @@ try {
         encoding: "avc1.42001E, mp4a.40.2", container: "mp4", qualityLabel: "360p", resolution: "640x360", size: "11", bitrate: 50000,
       }],
     });
-    const { fetcher } = stubFetch([
+    // Real Invidious behaviour: 307 from instance /videoplayback to an HTTPS companion host.
+    const { fetcher, calls } = stubFetch([
       [`${BASE}/api/v1/videos/`, jsonResponse(progressive)],
-      [`${BASE}/start`, new Response(null, { status: 302, headers: { location: `${BASE}/hop1?sig=${SECRET}` } })],
-      [`${BASE}/hop1`, new Response(null, { status: 302, headers: { location: "/final" } })],
-      [`${BASE}/final`, mediaResponse("hello world")],
+      [`${BASE}/start`, new Response(null, { status: 307, headers: { location: `https://companion.example.test/videoplayback?sig=${SECRET}` } })],
+      ["https://companion.example.test/final", mediaResponse("hello world")],
+      ["https://companion.example.test/videoplayback", new Response(null, { status: 302, headers: { location: "/final" } })],
     ]);
     enableRelay(fetcher);
     const resolved = await m.resolveDirectYoutubeVideo(VIDEO_ID, undefined, EXPECTATION);
@@ -375,15 +376,34 @@ try {
     assert.equal(downloaded.buffer.toString(), "hello world");
     assert.equal(downloaded.receivedBytes, 11);
 
-    // Cross-host redirect must be refused before any request leaves.
-    const evil = stubFetch([
+    const unsafeTargets = [
+      "http://companion.example.test/videoplayback",
+      "https://127.0.0.1/videoplayback",
+      "https://169.254.169.254/latest/meta-data",
+      "https://localhost/videoplayback",
+      "https://service.internal/videoplayback",
+      `https://user:pass@companion.example.test/videoplayback`,
+    ];
+    for (const location of unsafeTargets) {
+      const evil = stubFetch([
+        [`${BASE}/api/v1/videos/`, jsonResponse(progressive)],
+        [`${BASE}/start`, new Response(null, { status: 307, headers: { location } })],
+      ]);
+      enableRelay(evil.fetcher);
+      const evilResolved = await m.resolveDirectYoutubeVideo(VIDEO_ID, undefined, EXPECTATION);
+      await assert.rejects(() => m.downloadDirectYoutubePlan(evilResolved.plans[0]), (err) => err?.cause?.name === "RelaySecurityError");
+      // Only metadata + the initial same-host request happened; the unsafe hop was never fetched.
+      assert.equal(evil.calls.length, 2, location);
+    }
+
+    // Redirect loop beyond 3 hops is refused.
+    const loop = stubFetch([
       [`${BASE}/api/v1/videos/`, jsonResponse(progressive)],
-      [`${BASE}/start`, new Response(null, { status: 302, headers: { location: `https://evil.example/steal?sig=${SECRET}` } })],
+      [`${BASE}/start`, (_u, _i) => new Response(null, { status: 302, headers: { location: `${BASE}/start` } })],
     ]);
-    enableRelay(evil.fetcher);
-    const evilResolved = await m.resolveDirectYoutubeVideo(VIDEO_ID, undefined, EXPECTATION);
-    await assert.rejects(() => m.downloadDirectYoutubePlan(evilResolved.plans[0]));
-    assert.equal(evil.calls.some((c) => c.url.includes("evil.example")), false);
+    enableRelay(loop.fetcher);
+    const loopResolved = await m.resolveDirectYoutubeVideo(VIDEO_ID, undefined, EXPECTATION);
+    await assert.rejects(() => m.downloadDirectYoutubePlan(loopResolved.plans[0]), (err) => err?.cause?.name === "RelaySecurityError");
   });
 
   await test("سقف بایت و payload غیررسانه‌ای: HTML/JSON به جای ویدیو و جریان بیش از حد رد می‌شوند", async () => {

@@ -63,8 +63,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: youtube-direct-smoke-${{ github.ref }}
-  cancel-in-progress: true
+  group: youtube-direct-smoke-${{ github.ref }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || 'pr' }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
 
 jobs:
   real-youtube:

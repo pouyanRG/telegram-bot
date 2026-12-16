@@ -202,6 +202,7 @@ try {
             protocol: loc.protocol,
             sameHost: loc.hostname === sameHost,
             hostCategory: loc.hostname === sameHost ? "same_host" : loc.hostname.endsWith("googlevideo.com") ? "googlevideo" : "other_host",
+            locationHost: loc.hostname,
             pathHint: loc.pathname,
             hasLocalParam: loc.searchParams.has("local"),
           };
