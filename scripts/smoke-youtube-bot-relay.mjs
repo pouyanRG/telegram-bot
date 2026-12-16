@@ -64,6 +64,7 @@ async function bootstrapIdentity(notes) {
   let registry = [];
   try {
     const registryResponse = await fetch("https://api.invidious.io/instances.json?sort_by=health", {
+      headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36", Accept: "application/json" },
       signal: AbortSignal.timeout(5_000),
     });
     registry = registryResponse.ok ? await registryResponse.json() : [];
@@ -81,7 +82,7 @@ async function bootstrapIdentity(notes) {
     const host = new URL(base).hostname;
     try {
       const response = await fetch(`${base}/api/v1/videos/${encodeURIComponent(videoId)}?local=true`, {
-        headers: { Accept: "application/json" },
+        headers: { Accept: "application/json", "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36" },
         signal: AbortSignal.timeout(8_000),
       });
       if (!response.ok) { notes?.push(`${host}:http_${response.status}`); continue; }
@@ -102,6 +103,7 @@ try {
     `export { downloadYoutubeMusicVideo } from ${JSON.stringify(join(root, "lib/music/spotifyMusicVideo"))};`,
     `export { searchYoutubeTrack } from ${JSON.stringify(join(root, "lib/music/youtube"))};`,
     `export { createSpotifyMusicVideoDiagnostics } from ${JSON.stringify(join(root, "lib/music/spotifyMusicVideoDiagnostics"))};`,
+    `export { setYoutubeDirectVideoForTests } from ${JSON.stringify(join(root, "lib/music/youtubeDirectVideo"))};`,
   ].join("\n") + "\n", "utf8");
   const bundled = await build({
     entryPoints: [entry], bundle: true, write: false, format: "esm", platform: "node", target: "node22", absWorkingDir: root,
@@ -123,6 +125,23 @@ try {
   writeFileSync(outFile, bundled.outputFiles[0].text, "utf8");
   m = await import(pathToFileURL(outFile).href);
 
+  const forceBotCheck = process.env.SMOKE_FORCE_BOT_CHECK === "1";
+  if (forceBotCheck && process.env.SMOKE_IDENTITY_ONLY !== "1") {
+    // Deterministic relay-path exercise: only the primary refusal is simulated;
+    // Invidious discovery, metadata, planning, download, mux and FFprobe stay real.
+    m.setYoutubeDirectVideoForTests({
+      client: {
+        async getInfo() {
+          throw Object.assign(new Error("Sign in to confirm you're not a bot"), {
+            name: "YtdlError", code: "BOT_CHECK",
+            attempts: [{ client: "tv", step: "playability", code: "BOT_CHECK" }],
+          });
+        },
+        download() { throw new Error("direct download must not run"); },
+      },
+      allowInvidiousFallback: true,
+    });
+  }
   const startedAt = Date.now();
   let identitySource = "youtube_search";
   let selected = null;
@@ -159,6 +178,7 @@ try {
     report({
       videoId,
       identitySource,
+      forceBotCheck,
       searchNote,
       bootstrapNotes,
       searchTitle: selected?.title ?? null,
@@ -225,6 +245,7 @@ try {
       ok: Boolean(result && verification?.valid && verification?.packetStreamVerified),
       videoId,
       identitySource,
+      forceBotCheck,
       searchNote,
       selectedDurationSec: selected.durationSec,
       deliveryMode: providerEvent?.deliveryMode ?? null,

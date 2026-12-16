@@ -48,6 +48,11 @@ on:
         required: false
         default: ""
         type: string
+      force_bot_check:
+        description: "With bot_relay=1, simulate only the primary BOT_CHECK so the live relay/download path is deterministic"
+        required: false
+        default: ""
+        type: string
       session_escalation:
         description: "Set to 1 to also test BOT_CHECK escalation with repo secrets YOUTUBE_COOKIE/YOUTUBE_PROXY_URL"
         required: false
@@ -74,6 +79,7 @@ jobs:
       - name: Install dependencies
         run: npm ci
       - name: Build and trace webhook runtime
+        if: ${{ inputs.bot_relay != '1' }}
         run: npm run build
       - name: Diagnose public zero-config resolvers (manual opt-in)
         if: ${{ inputs.public_resolver == '1' }}
@@ -95,6 +101,7 @@ jobs:
         env:
           YOUTUBE_SMOKE_VIDEO_ID: ${{ inputs.video_id || '-5ZXrO_lYSA' }}
           YOUTUBE_SMOKE_SPOTIFY_DURATION_SEC: ${{ inputs.spotify_duration_sec || '' }}
+          SMOKE_FORCE_BOT_CHECK: ${{ inputs.force_bot_check || '' }}
       - name: Download and validate with production client order
         if: ${{ inputs.public_resolver != '1' && inputs.bot_relay != '1' }}
         run: node scripts/smoke-youtube-direct.mjs
