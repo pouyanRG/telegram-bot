@@ -407,6 +407,56 @@ try {
     await assert.rejects(() => m.downloadDirectYoutubePlan(loopResolved.plans[0]), (err) => err?.cause?.name === "RelaySecurityError");
   });
 
+  await test("resilience: خطای موقت 403 companion با چرخش مجدد instance و بدون شمارش بایت مضاعف جبران می‌شود", async () => {
+    const progressive = payload({
+      adaptiveFormats: [],
+      formatStreams: [{
+        itag: 18, url: `${BASE}/videoplayback?sig=${SECRET}`, type: 'video/mp4; codecs="avc1.42001E, mp4a.40.2"',
+        encoding: "avc1.42001E, mp4a.40.2", container: "mp4", qualityLabel: "360p", size: "11", bitrate: 50000,
+      }],
+    });
+    let instanceHits = 0;
+    const { calls, fetcher } = stubFetch([
+      [`${BASE}/api/v1/videos/`, jsonResponse(progressive)],
+      [`${BASE}/videoplayback`, () => {
+        instanceHits++;
+        // First companion is sick; the instance's next rotation picks a healthy one.
+        const target = instanceHits === 1 ? "yt-comp1.chocolatemoo53.com" : "yt-comp2.chocolatemoo53.com";
+        return new Response(null, { status: 307, headers: { location: `https://${target}/videoplayback?sig=${SECRET}` } });
+      }],
+      ["https://yt-comp1.chocolatemoo53.com/", new Response("Forbidden", { status: 403 })],
+      ["https://yt-comp2.chocolatemoo53.com/", mediaResponse("hello world")],
+    ]);
+    enableRelay(fetcher);
+    const resolved = await m.resolveDirectYoutubeVideo(VIDEO_ID, undefined, EXPECTATION);
+    const downloaded = await m.downloadDirectYoutubePlan(resolved.plans[0]);
+    assert.equal(downloaded.buffer.toString(), "hello world");
+    assert.equal(downloaded.receivedBytes, 11); // no double counting across the retry
+    assert.equal(instanceHits, 2);
+
+    // A 403 from the instance itself (no companion hop) is never retried.
+    const directForbidden = stubFetch([
+      [`${BASE}/api/v1/videos/`, jsonResponse(progressive)],
+      [`${BASE}/videoplayback`, new Response("Forbidden", { status: 403 })],
+    ]);
+    enableRelay(directForbidden.fetcher);
+    const forbiddenResolved = await m.resolveDirectYoutubeVideo(VIDEO_ID, undefined, EXPECTATION);
+    await assert.rejects(() => m.downloadDirectYoutubePlan(forbiddenResolved.plans[0]));
+    assert.equal(directForbidden.calls.filter((c) => c.url.startsWith(`${BASE}/videoplayback`)).length, 1);
+
+    // Permanently sick companions stop after exactly 2 retries (3 media attempts).
+    let sickHits = 0;
+    const alwaysSick = stubFetch([
+      [`${BASE}/api/v1/videos/`, jsonResponse(progressive)],
+      [`${BASE}/videoplayback`, new Response(null, { status: 307, headers: { location: "https://yt-comp1.chocolatemoo53.com/videoplayback" } })],
+      ["https://yt-comp1.chocolatemoo53.com/", () => { sickHits++; return new Response("Forbidden", { status: 403 }); }],
+    ]);
+    enableRelay(alwaysSick.fetcher);
+    const sickResolved = await m.resolveDirectYoutubeVideo(VIDEO_ID, undefined, EXPECTATION);
+    await assert.rejects(() => m.downloadDirectYoutubePlan(sickResolved.plans[0]));
+    assert.equal(sickHits, 3);
+  });
+
   await test("سقف بایت و payload غیررسانه‌ای: HTML/JSON به جای ویدیو و جریان بیش از حد رد می‌شوند", async () => {
     const progressive = payload({
       adaptiveFormats: [],

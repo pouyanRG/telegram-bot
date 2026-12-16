@@ -29,6 +29,8 @@ const INSTANCE_TIMEOUT_MS = 5_000;
 const MAX_INSTANCES_PER_LOOKUP = 2;
 const MAX_DISCOVERED_INSTANCES = 5;
 const MAX_REDIRECTS = 3;
+const MAX_COMPANION_RETRIES = 2;
+const RETRYABLE_COMPANION_STATUS = new Set([403, 408, 425, 429, 500, 502, 503, 504]);
 const MIN_RELAY_LOOKUP_MS = 2_500;
 const BROWSER_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
 
@@ -312,7 +314,9 @@ function relayStream(initialUrl: string, host: string, signal: AbortSignal | und
       throw Object.assign(new Error("Untrusted relay origin"), { name: "RelaySecurityError", failureReason: "invalid_relay_origin" });
     }
     let target = initialUrl;
-    for (let redirects = 0; ; redirects++) {
+    let redirects = 0;
+    let companionRetries = 0;
+    for (;;) {
       const response = await doFetch(target, {
         signal,
         redirect: "manual",
@@ -325,11 +329,31 @@ function relayStream(initialUrl: string, host: string, signal: AbortSignal | und
         if (!next || redirects >= MAX_REDIRECTS) {
           throw Object.assign(new Error("Unsafe relay redirect"), { name: "RelaySecurityError", failureReason: "invalid_relay_redirect" });
         }
+        redirects++;
         target = next;
         continue;
       }
       if (!response.ok) {
         await response.body?.cancel().catch(() => {});
+        // Public instances load-balance /videoplayback across several companion
+        // egress hosts, and an individual companion can transiently fail an
+        // upstream fetch (observed live as intermittent 403s on one video while
+        // another succeeded). Re-asking the instance lets its rotation pick a
+        // different companion. This happens ONLY before any byte is yielded, so
+        // shared byte accounting/mux files stay exact, is capped at 2 retries,
+        // never fires on the instance's own response, and shares the caller's
+        // existing 25s download deadline.
+        if (
+          redirects > 0 &&
+          companionRetries < MAX_COMPANION_RETRIES &&
+          RETRYABLE_COMPANION_STATUS.has(response.status) &&
+          !signal?.aborted
+        ) {
+          companionRetries++;
+          redirects = 0;
+          target = initialUrl;
+          continue;
+        }
         throw Object.assign(new Error("Relay HTTP failure"), { name: "HttpError", httpStatus: response.status });
       }
       const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
