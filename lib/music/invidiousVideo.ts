@@ -18,6 +18,8 @@ import { extractSafeError, type DiagnosticAttempt, type RelayDiscoveryTrace } fr
  *
  * Public instances are best-effort infrastructure: discovery is cached, requests
  * rotate across healthy `api: true` instances and at most two instances are tried
+ * per round; the single bounded retry round prefers instances not asked yet and
+ * repeats a failed one only when no untried instance remains. Everything stays
  * inside the caller's existing resolution deadline. No key/cookie is required.
  */
 
@@ -458,11 +460,13 @@ export async function resolveInvidiousYoutubeVideo(
 
     let sawRetryableFailure = false;
     let tried = 0;
+    const attemptedHosts = new Set<string>();
     // One extra bounded round ONLY for transient relay failures (HTTP 403/408/
     // 425/429/5xx, network/timeout, incomplete player metadata). Identity,
     // duration, payload-shape and format rejections are deterministic and are
     // never retried; every round stays inside the same shared 16s deadline.
     for (let round = 0; round <= MAX_METADATA_RETRY_ROUNDS; round++) {
+      let roundBases = ordered;
       if (round > 0) {
         if (!sawRetryableFailure || signal.aborted) break;
         if (options.deadlineAt - now() < RETRY_ROUND_MIN_BUDGET_MS) {
@@ -471,8 +475,14 @@ export async function resolveInvidiousYoutubeVideo(
         }
         sawRetryableFailure = false;
         tried = 0;
+        // A retry is only useful if it can reach something new: prefer hosts
+        // this lookup has not asked yet. Repeating an already-failed host is
+        // reserved for the single-candidate case (e.g. a one-instance registry),
+        // where the same instance may answer differently a moment later.
+        const untried = ordered.filter((base) => !attemptedHosts.has(new URL(base).hostname.toLowerCase()));
+        if (untried.length > 0) roundBases = untried;
       }
-      for (const base of ordered) {
+      for (const base of roundBases) {
         if (tried >= MAX_INSTANCES_PER_LOOKUP) break;
         const host = new URL(base).hostname.toLowerCase();
         if (signal.aborted) {
@@ -484,6 +494,7 @@ export async function resolveInvidiousYoutubeVideo(
           break;
         }
         tried++;
+        attemptedHosts.add(host);
         const startedAt = now();
         const attemptName = `invidious:${host}`;
         const details: Pick<DiagnosticAttempt, "relayPhase" | "relayRound" | "budgetMsAtStart" | "responsePhase" | "contentType" | "relayServer" | "relayChallenge"> = {

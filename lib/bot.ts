@@ -640,13 +640,34 @@ async function showHome(ctx: Context) {
 
 // ---------- ساخت ربات ----------
 
+const DEFAULT_BOT_API_TIMEOUT_SECONDS = 30;
+const MIN_BOT_API_TIMEOUT_SECONDS = 5;
+const MAX_BOT_API_TIMEOUT_SECONDS = 120;
+
+/**
+ * Per-request Bot API timeout. grammY defaults to 500s, far beyond the 60s
+ * serverless webhook limit: a stalled Telegram call would pin the invocation
+ * until Vercel kills it (no error, no answer, no "update done" log).
+ */
+export function botApiTimeoutSeconds(): number {
+  const raw = Number(process.env.BOT_API_TIMEOUT_SECONDS);
+  if (
+    Number.isFinite(raw) &&
+    raw >= MIN_BOT_API_TIMEOUT_SECONDS &&
+    raw <= MAX_BOT_API_TIMEOUT_SECONDS
+  ) {
+    return Math.round(raw);
+  }
+  return DEFAULT_BOT_API_TIMEOUT_SECONDS;
+}
+
 export function getBot() {
   if (_bot) return _bot;
 
   const token = process.env.BOT_TOKEN;
   if (!token) throw new Error("BOT_TOKEN must be set");
 
-  const bot = new Bot(token);
+  const bot = new Bot(token, { client: { timeoutSeconds: botApiTimeoutSeconds() } });
 
   // اول ضد تکرار، بعد بررسی کاربر
   bot.use(dedupeUpdates);

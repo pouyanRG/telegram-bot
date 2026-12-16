@@ -486,7 +486,7 @@ try {
     assert.equal(JSON.stringify(stale.trace).includes(SECRET), false);
   });
 
-  await test("چرخش و حداکثر دو نمونه: نمونهٔ خراب رد می‌شود و Piped/مقادیر نامعتبر استفاده نمی‌شوند", async () => {
+  await test("چرخش و سقف دو نمونه در هر دور: دور دوم اول نمونهٔ آزموده‌نشده را می‌گیرد و فقط در نبود آن خراب‌ها را تکرار می‌کند", async () => {
     const good = payload();
     for (const f of good.adaptiveFormats) f.url = f.url.replace(HOST, "good.example");
     const { calls, fetcher } = stubFetch([
@@ -497,12 +497,53 @@ try {
     m.setInvidiousVideoForTests({ fetch: fetcher, instances: ["https://bad1.example", "https://bad2.example", "https://good.example"] });
     m.setYoutubeDirectVideoForTests({ client: botClient(), allowInvidiousFallback: true });
     const result = await m.resolveDirectYoutubeVideo(VIDEO_ID, undefined, EXPECTATION);
-    assert.equal(result.plans.length, 0); // capped at 2 instances per round: never reaches the 3rd
-    // Transient 429 + network failure earn exactly one extra bounded round (2 x 2).
-    assert.equal(calls.length, 4);
-    assert.equal(calls.some((c) => c.url.startsWith("https://good.example/")), false);
-    assert.ok(result.trace.attempts.some((a) => a.httpStatus === 429));
-    assert.equal(m.summarizeVideoProviderTrace(null, result.trace).failureReason, "youtube_bot_check");
+    // Round 1 is capped at 2 instances; the transient failures earn one retry
+    // round, and that retry asks the still-untried instance first.
+    assert.equal(result.plans.length, 1);
+    assert.equal(result.plans[0].info.client, "invidious:good.example");
+    assert.equal(calls.length, 3);
+    const goodAttempt = result.trace.attempts.find((a) => a.attempt === "invidious:good.example");
+    assert.equal(goodAttempt.status, "success");
+    assert.equal(goodAttempt.relayRound, 2);
+    assert.equal(m.summarizeVideoProviderTrace("relay", result.trace).status, "success");
+
+    // No untried instance remains: the bounded retry repeats the failed hosts.
+    const retryOnly = stubFetch([
+      ["https://bad1.example/", jsonResponse({ error: "rate limited" }, { status: 429 })],
+      ["https://bad2.example/", () => { throw new TypeError("socket hang up"); }],
+    ]);
+    m.setInvidiousVideoForTests({ fetch: retryOnly.fetcher, instances: ["https://bad1.example", "https://bad2.example"] });
+    m.setYoutubeDirectVideoForTests({ client: botClient(), allowInvidiousFallback: true });
+    const repeated = await m.resolveDirectYoutubeVideo(VIDEO_ID, undefined, EXPECTATION);
+    assert.equal(repeated.plans.length, 0);
+    assert.equal(retryOnly.calls.length, 4);
+    assert.deepEqual(
+      repeated.trace.attempts.filter((a) => a.attempt.startsWith("invidious:bad")).map((a) => a.relayRound),
+      [1, 1, 2, 2]
+    );
+    assert.ok(repeated.trace.attempts.some((a) => a.httpStatus === 429));
+    assert.equal(m.summarizeVideoProviderTrace(null, repeated.trace).failureReason, "youtube_bot_check");
+
+    // More untried hosts than the per-round cap: each round still makes at most 2 requests.
+    const four = stubFetch([
+      ["https://b1.example/", jsonResponse({}, { status: 403 })],
+      ["https://b2.example/", jsonResponse({}, { status: 403 })],
+      ["https://b3.example/", jsonResponse({}, { status: 403 })],
+      ["https://b4.example/", jsonResponse({}, { status: 403 })],
+    ]);
+    m.setInvidiousVideoForTests({ fetch: four.fetcher, instances: ["https://b1.example", "https://b2.example", "https://b3.example", "https://b4.example"] });
+    m.setYoutubeDirectVideoForTests({ client: botClient(), allowInvidiousFallback: true });
+    const capped = await m.resolveDirectYoutubeVideo(VIDEO_ID, undefined, EXPECTATION);
+    assert.equal(capped.plans.length, 0);
+    assert.equal(four.calls.length, 4);
+    assert.deepEqual(
+      four.calls.map((c) => new URL(c.url).hostname),
+      ["b1.example", "b2.example", "b3.example", "b4.example"]
+    );
+    assert.deepEqual(
+      capped.trace.attempts.filter((a) => a.attempt.startsWith("invidious:b")).map((a) => a.relayRound),
+      [1, 1, 2, 2]
+    );
   });
 
   await test("metadata retry: پاسخ ناقص/موقت یک دور دوم می‌گیرد، اما خطای قطعی هویت هرگز تکرار نمی‌شود", async () => {

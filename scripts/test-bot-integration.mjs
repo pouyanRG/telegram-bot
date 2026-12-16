@@ -131,6 +131,18 @@ const server = createServer((req, res) => {
       return;
     }
     if (method === "sendMessage" || method === "editMessageText") {
+      if (
+        method === "sendMessage" &&
+        globalThis.__stallSendMessageOnce &&
+        body &&
+        typeof body.text === "string" &&
+        body.text.includes(globalThis.__stallSendMessageOnce)
+      ) {
+        // Model a Bot API connection that never answers: only the caller's own
+        // abort signal can release it.
+        globalThis.__stallSendMessageOnce = null;
+        return;
+      }
       if (body && body.parse_mode === "HTML" && body.text) {
         const htmlErr = validateTelegramHtml(body.text);
         if (htmlErr) {
@@ -618,7 +630,7 @@ const entry = join(dir, "entry.ts");
 await writeFile(
   entry,
   [
-    `export { getBot } from ${JSON.stringify(join(root, "lib/bot"))};`,
+    `export { getBot, botApiTimeoutSeconds } from ${JSON.stringify(join(root, "lib/bot"))};`,
     `export { setYoutubeSearchForTests } from ${JSON.stringify(join(root, "lib/music/youtube"))};`,
     `export { setPersianFetchForTests } from ${JSON.stringify(join(root, "lib/music/persian"))};`,
     `export { setCobaltFetchForTests } from ${JSON.stringify(join(root, "lib/music/cobalt"))};`,
@@ -923,6 +935,7 @@ globalThis.fetch = autoFetch;
 
 const {
   getBot,
+  botApiTimeoutSeconds,
   setYoutubeSearchForTests,
   setPersianFetchForTests,
   setCobaltFetchForTests,
@@ -1934,6 +1947,71 @@ await test("موتور موزیک: منبع خراب، استریم webm و کش
   setHandlerFfmpegForTests(null);
   setProviderFetchForTests(null);
   setYoutubeSearchForTests(null);
+});
+
+await test("تایم‌اوت Bot API و پاسخ وضعیت معلق: تماس تلگرامِ بی‌پاسخ وضعیت را قفل نمی‌کند", async () => {
+  // grammY defaults to 500s per Bot API request, beyond the 60s serverless
+  // limit; the configured client timeout must be a bounded value.
+  delete process.env.BOT_API_TIMEOUT_SECONDS;
+  assert.equal(botApiTimeoutSeconds(), 30);
+  process.env.BOT_API_TIMEOUT_SECONDS = "45";
+  assert.equal(botApiTimeoutSeconds(), 45);
+  process.env.BOT_API_TIMEOUT_SECONDS = "9999";
+  assert.equal(botApiTimeoutSeconds(), 30);
+  process.env.BOT_API_TIMEOUT_SECONDS = "1";
+  assert.equal(botApiTimeoutSeconds(), 30);
+  delete process.env.BOT_API_TIMEOUT_SECONDS;
+
+  const musicUser = USER_ID + 55;
+  const spotifyTrackId = "4cOdK2wGLETKBW3PvgPWqT";
+  setYoutubeSearchForTests(async () => []);
+  setProviderFetchForTests(async (url) => {
+    if (url === "https://open.spotify.com/get_access_token") {
+      return new Response(JSON.stringify({ accessToken: "spotify-test-token" }), { status: 200 });
+    }
+    if (url === `https://api.spotify.com/v1/tracks/${spotifyTrackId}`) {
+      return new Response(
+        JSON.stringify({ artists: [{ id: "artistRickAstley123456", name: "Rick Astley" }] }),
+        { status: 200 }
+      );
+    }
+    if (url === "https://api.spotify.com/v1/artists/artistRickAstley123456") {
+      return new Response(
+        JSON.stringify({
+          name: "Rick Astley",
+          followers: { total: 1234567 },
+          genres: ["pop"],
+          popularity: 84,
+          external_urls: { spotify: "https://open.spotify.com/artist/artistRickAstley123456" },
+        }),
+        { status: 200 }
+      );
+    }
+    return new Response("not found", { status: 404 });
+  });
+
+  // The status send never resolves on its own; only the short text-reply
+  // abort releases it. Without that abort this call would hang until the
+  // serverless function was killed (observed in production: "started" logged,
+  // no lookup ever started, no "update done").
+  process.env.MUSIC_TEXT_REPLY_TIMEOUT_MS = "300";
+  globalThis.__stallSendMessageOnce = "دارم اطلاعات خواننده";
+  const startedAt = Date.now();
+  const update = cb(musicUser, `music:spotify:artist:${spotifyTrackId}`);
+  delete update.callback_query.message.text;
+  update.callback_query.message.caption = "<b>Artist : Rick Astley</b>";
+  const batch = await run(update);
+  const elapsedMs = Date.now() - startedAt;
+  delete process.env.MUSIC_TEXT_REPLY_TIMEOUT_MS;
+  globalThis.__stallSendMessageOnce = null;
+  setProviderFetchForTests(null);
+  setYoutubeSearchForTests(null);
+
+  assert.ok(elapsedMs < 5_000, "پاسخ وضعیت معلق نباید کل پردازش را قفل کند: " + elapsedMs + "ms");
+  const artistInfo = sent(batch).at(-1);
+  assert.ok(artistInfo, "پس از لغو پاسخ وضعیت، اطلاعات خواننده باید ارسال شود: " + q(batch).join(" | "));
+  assert.ok(textOf(artistInfo).includes("Rick Astley"));
+  assert.ok(textOf(artistInfo).includes("دنبال‌کننده‌ها"));
 });
 
 await test("در کد /start و /help و /comment ثبت شده‌اند", async () => {

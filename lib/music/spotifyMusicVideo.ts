@@ -6,6 +6,7 @@ import {
   saveYoutubeMusicVideoFile,
 } from "./cache";
 import { resolveSpotifyLinkMeta } from "./providers";
+import { textReplySignal } from "./telegramReply";
 import {
   SpotifyMusicVideoDiagnostics,
   classifyFetchError,
@@ -216,12 +217,17 @@ export async function runSpotifyMusicVideo(
     sink: options.diagnosticSink,
   });
   const reply = { reply_parameters: { message_id: replyToId } };
-  const status = await ctx.reply("🔎 دارم موزیک ویدیوش رو از یوتیوب پیدا می‌کنم…", reply).catch(() => null);
+  const status = await ctx
+    .reply("🔎 دارم موزیک ویدیوش رو از یوتیوب پیدا می‌کنم…", reply, textReplySignal())
+    .catch(() => null);
   const updateStatus = async (text: string) => {
     if (status && ctx.chat) {
-      try { await ctx.api.editMessageText(ctx.chat.id, status.message_id, text); return; } catch { /* status may have been deleted */ }
+      try {
+        await ctx.api.editMessageText(ctx.chat.id, status.message_id, text, undefined, textReplySignal());
+        return;
+      } catch { /* status may have been deleted */ }
     }
-    await ctx.reply(text, reply).catch(() => {});
+    await ctx.reply(text, reply, textReplySignal()).catch(() => {});
   };
 
   try {
