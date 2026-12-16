@@ -606,7 +606,7 @@ function createTelegram(options = {}) {
       videoAttempt++;
       calls.videos.push({ file, extra });
       if (options.onVideo) await options.onVideo(file, videoAttempt);
-      return { message_id: 778, video: { file_id: NEW_FILE_ID, file_size: MP4.length } };
+      return { message_id: 778, video: { ...(options.omitFileId ? {} : { file_id: NEW_FILE_ID }), file_size: MP4.length } };
     },
   };
   return { ctx, calls };
@@ -976,6 +976,86 @@ try {
     assert.equal(upload.uploadedFileSizeBytes, MP4.length);
     const cacheEvents = byEvent(result.events, "spotify_music_video_cache");
     assert.deepEqual(cacheEvents.map((event) => [event.operation, event.status]), [["lookup", "miss"], ["save", "success"]]);
+  });
+
+  // These are independent mock-backed requests. A correlation ID follows one
+  // request across stages; success of one stage never implies another succeeded.
+  const stageCorrelationIds = new Set();
+  function reportIndependentStage(stage, expected, result, event) {
+    assert.match(result.correlationId, UUID_RE);
+    assert.equal(stageCorrelationIds.has(result.correlationId), false, "each test request needs a fresh correlationId");
+    stageCorrelationIds.add(result.correlationId);
+    assert.equal(event.correlationId, result.correlationId);
+    assert.equal(event.status, expected);
+    console.log(`    ${JSON.stringify({ test: "independent_stage", stage, result: expected, correlationId: result.correlationId, dependencies: "mocked" })}`);
+  }
+
+  await test("مستقل: تأیید فایل و رد packet ناقص با correlationId جدا", async () => {
+    const valid = await runFlow();
+    const validation = oneEvent(valid.events, "spotify_music_video_mp4_validation");
+    assert.equal(validation.mediaVerified, true);
+    assert.equal(validation.videoCodec, "h264");
+    assert.equal(validation.audioCodec, "aac");
+    reportIndependentStage("file_verification", "success", valid, validation);
+
+    const invalid = await runFlow({ network: { mediaProbe: { packetStreamVerified: false } } });
+    const rejection = oneEvent(invalid.events, "spotify_music_video_mp4_validation");
+    assert.equal(rejection.failureReason, "unverified_media_packet_stream");
+    assert.equal(rejection.mediaVerified, false);
+    assert.equal(invalid.telegram.calls.videos.length, 0);
+    assert.equal(invalid.cache.calls.dbWrite, 0);
+    assert.equal(invalid.cache.calls.redisSet, 0);
+    assert.equal(invalid.summary.telegramUpload.status, "not_attempted");
+    reportIndependentStage("file_verification", "failure", invalid, rejection);
+  });
+
+  await test("مستقل: ثبت cache نسخه ۲، شکست نوشتن و نبود file_id با correlationId جدا", async () => {
+    const saved = await runFlow();
+    const save = byEvent(saved.events, "spotify_music_video_cache").find((event) => event.operation === "save");
+    const uploadIndex = saved.events.findIndex((event) => event.event === "spotify_music_video_telegram_upload");
+    const saveIndex = saved.events.indexOf(save);
+    assert.ok(uploadIndex >= 0 && saveIndex > uploadIndex, "cache is saved only after the Telegram response");
+    const payload = saved.cache.dbValues.get(CACHE_KEY)?.data;
+    assert.equal(payload?.version, 2);
+    assert.equal(payload?.fileId, NEW_FILE_ID);
+    assert.equal(payload?.youtubeId, YT_ID);
+    assert.equal(payload?.actualDurationSec, 240);
+    assert.equal(saved.summary.telegramUpload.status, "success");
+    reportIndependentStage("cache_save", "success", saved, save);
+
+    const failed = await runFlow({ cacheOptions: { redisSetError: true, dbWriteError: true } });
+    const failedSave = byEvent(failed.events, "spotify_music_video_cache").find((event) => event.operation === "save");
+    assert.equal(failed.summary.telegramUpload.status, "success", "cache failure must not erase a successful upload");
+    assert.equal(failed.summary.cache.save, "failure");
+    assert.equal(failed.cache.dbValues.has(CACHE_KEY), false);
+    assert.equal(failed.cache.redisValues.has(CACHE_KEY), false);
+    reportIndependentStage("cache_save", "failure", failed, failedSave);
+
+    const noId = await runFlow({ telegram: { omitFileId: true } });
+    const skipped = byEvent(noId.events, "spotify_music_video_cache").find((event) => event.operation === "save");
+    assert.equal(noId.summary.telegramUpload.status, "success");
+    assert.equal(noId.cache.calls.dbWrite, 0);
+    assert.equal(noId.cache.calls.redisSet, 0);
+    assert.equal(skipped.failureReason, "missing_telegram_file_id");
+    reportIndependentStage("cache_save", "skipped", noId, skipped);
+  });
+
+  await test("مستقل: نتیجه ارسال Telegram و جلوگیری از cache پس از شکست با correlationId جدا", async () => {
+    const sent = await runFlow();
+    const upload = oneEvent(sent.events, "spotify_music_video_telegram_upload");
+    assert.equal(upload.source, "buffer");
+    assert.equal(sent.telegram.calls.videos.length, 1);
+    assert.equal(sent.summary.telegramUpload.status, "success");
+    reportIndependentStage("telegram_upload", "success", sent, upload);
+
+    const failed = await runFlow({ telegram: { onVideo: () => { throw grammyError(429, "Too Many Requests"); } } });
+    const rejection = oneEvent(failed.events, "spotify_music_video_telegram_upload");
+    assert.equal(oneEvent(failed.events, "spotify_music_video_mp4_validation").status, "success");
+    assert.equal(rejection.failureReason, "telegram_rate_limited");
+    assert.equal(failed.summary.telegramUpload.status, "failure");
+    assert.equal(failed.cache.calls.dbWrite, 0);
+    assert.equal(failed.cache.calls.redisSet, 0);
+    reportIndependentStage("telegram_upload", "failure", failed, rejection);
   });
 
   await test("یکپارچه: شکست Spotify metadata با HTTP status و زمان‌سنجی دقیق", async () => {

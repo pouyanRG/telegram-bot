@@ -71,6 +71,18 @@ function okClient(info) {
   return { async getInfo() { return info; }, download() { throw new Error("unused"); } };
 }
 
+function playableDirectInfo(overrides = {}) {
+  return {
+    client: "visionos",
+    videoDetails: { id: VIDEO_ID, title: TITLE, lengthSeconds: 217, isLive: false, author: { name: CHANNEL, verified: true }, ...overrides },
+    formats: [{
+      itag: 18, url: `${BASE}/p`, container: "mp4", hasAudio: true, hasVideo: true,
+      isLive: false, isHLS: false, isDrm: false, isOtf: false, height: 360,
+      videoCodec: "avc1.42001E", audioCodec: "mp4a.40.2", contentLength: 1000,
+    }],
+  };
+}
+
 function jsonResponse(payload, init = {}) {
   return new Response(JSON.stringify(payload), {
     status: init.status ?? 200,
@@ -205,6 +217,101 @@ try {
       assert.notEqual(reason, "youtube_bot_check");
       if (expectedReason) assert.equal(reason, expectedReason);
     }
+  });
+
+  await test("BOT_CHECK و relay 403: یک تلاش مستقیم تازه، با حفظ همهٔ گیت‌های هویت و فرمت", async () => {
+    const { calls, fetcher } = stubFetch([[BASE, jsonResponse({ error: "forbidden" }, { status: 403 })]]);
+    m.setInvidiousVideoForTests({ fetch: fetcher, instances: [BASE] });
+    let retries = 0;
+    const retryClient = okClient(playableDirectInfo());
+    m.setYoutubeDirectVideoForTests({
+      client: botClient(), allowInvidiousFallback: true,
+      anonymousRetryClientFactory: () => { retries++; return retryClient; },
+    });
+    const result = await m.resolveDirectYoutubeVideo(VIDEO_ID, undefined, EXPECTATION);
+    assert.equal(retries, 1);
+    assert.equal(calls.length, 2);
+    assert.equal(result.plans.length, 1);
+    assert.equal(result.plans[0].client, retryClient);
+    assert.ok(result.trace.attempts.some((a) => a.attempt === "anonymous_retry" && a.status === "success"));
+
+    for (const [patch, reason] of [
+      [{ id: "abcdefghijk" }, "youtube_id_mismatch"],
+      [{ title: "LISA - Tarantino (Official Video)" }, "player_title_mismatch"],
+      [{ lengthSeconds: 150 }, "duration_too_short"],
+    ]) {
+      m.setYoutubeDirectVideoForTests({
+        client: botClient(), allowInvidiousFallback: true,
+        anonymousRetryClientFactory: () => okClient(playableDirectInfo(patch)),
+      });
+      const rejected = await m.resolveDirectYoutubeVideo(VIDEO_ID, undefined, EXPECTATION);
+      assert.equal(rejected.plans.length, 0, reason);
+      assert.ok(rejected.trace.attempts.some((a) => a.failureReason === reason));
+    }
+  });
+
+  await test("تلاش مستقیم تازه فقط بعد از BOT_CHECK و خطای موقت relay؛ بدون دورزدن خطای قطعی", async () => {
+    let retries = 0;
+    const retryFactory = () => { retries++; return okClient(playableDirectInfo()); };
+    const mismatch = stubFetch([[BASE, jsonResponse(payload({ title: "Different upload" }))]]);
+    m.setInvidiousVideoForTests({ fetch: mismatch.fetcher, instances: [BASE] });
+    m.setYoutubeDirectVideoForTests({ client: botClient(), allowInvidiousFallback: true, anonymousRetryClientFactory: retryFactory });
+    assert.equal((await m.resolveDirectYoutubeVideo(VIDEO_ID, undefined, EXPECTATION)).plans.length, 0);
+    assert.equal(retries, 0);
+
+    for (const error of [
+      new DOMException("timed out", "TimeoutError"),
+      Object.assign(new Error("no formats"), { name: "YtdlError", code: "NO_FORMAT" }),
+      Object.assign(new Error("age restriction"), { name: "YtdlError", code: "AGE_RESTRICTED" }),
+    ]) {
+      m.setYoutubeDirectVideoForTests({
+        client: { async getInfo() { throw error; }, download() { throw new Error("unused"); } },
+        allowInvidiousFallback: true, anonymousRetryClientFactory: retryFactory,
+      });
+      assert.equal((await m.resolveDirectYoutubeVideo(VIDEO_ID, undefined, EXPECTATION)).plans.length, 0);
+    }
+    assert.equal(retries, 0);
+  });
+
+  await test("شکست تلاش مستقیم تازه verdict اصلی BOT_CHECK را حفظ می‌کند", async () => {
+    const { fetcher } = stubFetch([[BASE, jsonResponse({}, { status: 403 })]]);
+    m.setInvidiousVideoForTests({ fetch: fetcher, instances: [BASE] });
+    let retries = 0;
+    m.setYoutubeDirectVideoForTests({ client: botClient(), allowInvidiousFallback: true,
+      anonymousRetryClientFactory: () => { retries++; return botClient(); },
+    });
+    const result = await m.resolveDirectYoutubeVideo(VIDEO_ID, undefined, EXPECTATION);
+    assert.equal(retries, 1);
+    assert.equal(result.plans.length, 0);
+    assert.equal(m.summarizeVideoProviderTrace(null, result.trace).failureReason, "youtube_bot_check");
+    assert.ok(result.trace.attempts.some((a) => a.attempt === "anonymous_retry" && a.status === "failure" && a.optional));
+  });
+
+  await test("فرمت ناموجود و بودجهٔ تمام‌شده هرگز retry دوم یا relay اضافی ایجاد نمی‌کنند", async () => {
+    let retryCalls = 0;
+    const noFormat = Object.assign(new Error("no formats"), { name: "YtdlError", code: "NO_FORMAT" });
+    const first = stubFetch([[BASE, jsonResponse({}, { status: 403 })]]);
+    m.setInvidiousVideoForTests({ fetch: first.fetcher, instances: [BASE] });
+    m.setYoutubeDirectVideoForTests({ client: botClient(), allowInvidiousFallback: true,
+      anonymousRetryClientFactory: () => ({
+        async getInfo() { retryCalls++; throw noFormat; }, download() { throw new Error("unused"); },
+      }),
+    });
+    const failed = await m.resolveDirectYoutubeVideo(VIDEO_ID, undefined, EXPECTATION);
+    assert.equal(failed.plans.length, 0);
+    assert.equal(retryCalls, 1);
+    assert.equal(first.calls.length, 2);
+    assert.ok(failed.trace.attempts.some((a) => a.errorCode === "NO_FORMAT" && a.optional));
+
+    let fakeNow = 10_000;
+    const last = stubFetch([[BASE, () => { fakeNow += 14_000; return jsonResponse({}, { status: 403 }); }]]);
+    m.setInvidiousVideoForTests({ fetch: last.fetcher, instances: [BASE], now: () => fakeNow });
+    m.setYoutubeDirectVideoForTests({ client: botClient(), allowInvidiousFallback: true, now: () => fakeNow,
+      anonymousRetryClientFactory: () => { retryCalls++; return okClient(playableDirectInfo()); },
+    });
+    assert.equal((await m.resolveDirectYoutubeVideo(VIDEO_ID, undefined, EXPECTATION)).plans.length, 0);
+    assert.equal(last.calls.length, 1);
+    assert.equal(retryCalls, 1);
   });
 
   await test("مدت واقعی Spotify برای LISA با موزیک‌ویدیوی ۲۱۷ ثانیه‌ای پذیرفته می‌شود", async () => {

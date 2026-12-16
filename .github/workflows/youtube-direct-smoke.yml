@@ -8,6 +8,9 @@ on:
       - "scripts/smoke-youtube-public-resolver.mjs"
       - "scripts/smoke-youtube-bot-relay.mjs"
       - "scripts/test-youtube-bot-relay.mjs"
+      - "scripts/test-spotify-music-video-diagnostics.mjs"
+      - "lib/music/spotifyMusicVideoDiagnostics.ts"
+      - "lib/music/cache.ts"
       - "lib/music/invidiousVideo.ts"
       - "lib/music/youtube.ts"
       - "lib/music/types.ts"
@@ -58,6 +61,16 @@ on:
         required: false
         default: ""
         type: string
+      force_direct_retry:
+        description: "With bot_relay=1, simulate primary BOT_CHECK and relay 403; run the fresh direct retry and media verification over the real network"
+        required: false
+        default: ""
+        type: string
+      alternative_clients:
+        description: "Opt-in anonymous InnerTube client diagnostic (metadata/counts only)"
+        required: false
+        default: ""
+        type: string
       session_escalation:
         description: "Set to 1 to also test BOT_CHECK escalation with repo secrets YOUTUBE_COOKIE/YOUTUBE_PROXY_URL"
         required: false
@@ -83,6 +96,11 @@ jobs:
           cache: npm
       - name: Install dependencies
         run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Diagnose alternate anonymous clients (manual opt-in)
+        if: ${{ inputs.alternative_clients == '1' }}
+        run: |
+          npm install --no-save --package-lock=false --ignore-scripts --no-audit --no-fund youtubei.js@18.3.0
+          node scripts/diagnose-youtube-alternative-clients.mjs
       - name: Build and trace webhook runtime
         if: ${{ inputs.bot_relay != '1' }}
         run: npm run build
@@ -94,6 +112,8 @@ jobs:
           YOUTUBE_SMOKE_SPOTIFY_DURATION_SEC: ${{ inputs.spotify_duration_sec || '' }}
       - name: Offline BOT_CHECK relay gate tests
         run: node scripts/test-youtube-bot-relay.mjs
+      - name: Independent file, Telegram, and cache stage tests (mocked integrations)
+        run: node scripts/test-spotify-music-video-diagnostics.mjs
       - name: Compare YouTube search vs relay identity (manual opt-in)
         if: ${{ inputs.bot_relay == '1' }}
         continue-on-error: true
@@ -109,6 +129,7 @@ jobs:
           YOUTUBE_SMOKE_VIDEO_ID: ${{ inputs.video_id || '-5ZXrO_lYSA' }}
           YOUTUBE_SMOKE_SPOTIFY_DURATION_SEC: ${{ inputs.spotify_duration_sec || '' }}
           SMOKE_FORCE_BOT_CHECK: ${{ inputs.force_bot_check || '' }}
+          SMOKE_FORCE_DIRECT_RETRY: ${{ inputs.force_direct_retry || '' }}
       - name: Download and validate with production client order
         if: ${{ inputs.public_resolver != '1' && inputs.bot_relay != '1' }}
         run: node scripts/smoke-youtube-direct.mjs
