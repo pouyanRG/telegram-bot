@@ -8,6 +8,9 @@ on:
       - "scripts/smoke-youtube-public-resolver.mjs"
       - "scripts/smoke-youtube-bot-relay.mjs"
       - "scripts/test-youtube-bot-relay.mjs"
+      - "scripts/test-spotify-music-video-diagnostics.mjs"
+      - "lib/music/spotifyMusicVideoDiagnostics.ts"
+      - "lib/music/cache.ts"
       - "lib/music/invidiousVideo.ts"
       - "lib/music/youtube.ts"
       - "lib/music/types.ts"
@@ -109,6 +112,8 @@ jobs:
           YOUTUBE_SMOKE_SPOTIFY_DURATION_SEC: ${{ inputs.spotify_duration_sec || '' }}
       - name: Offline BOT_CHECK relay gate tests
         run: node scripts/test-youtube-bot-relay.mjs
+      - name: Independent file, Telegram, and cache stage tests (mocked integrations)
+        run: node scripts/test-spotify-music-video-diagnostics.mjs
       - name: Compare YouTube search vs relay identity (manual opt-in)
         if: ${{ inputs.bot_relay == '1' }}
         continue-on-error: true
