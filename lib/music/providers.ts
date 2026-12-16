@@ -3546,25 +3546,48 @@ async function fetchSpotifyCanvasInternal(trackId: string): Promise<SpotifyCanva
 export async function fetchSpotifyArtistInfoForTrack(
   trackId: string
 ): Promise<SpotifyArtistInfo | null> {
-  if (!/^[A-Za-z0-9]{22}$/.test(trackId)) return null;
-  const doFetch = getFetch();
-  const token = await getSpotifyAccessToken(doFetch);
-  if (!token) return null;
-  const headers = { Authorization: `Bearer ${token}`, Accept: "application/json" };
+  const startedAt = Date.now();
+  const log = (stage: string, result: string, extra: Record<string, unknown> = {}) =>
+    console.info("spotify.artist.lookup", {
+      trackId,
+      stage,
+      result,
+      durationMs: Date.now() - startedAt,
+      ...extra,
+    });
+
+  if (!/^[A-Za-z0-9]{22}$/.test(trackId)) {
+    log("validate-track-id", "invalid");
+    return null;
+  }
 
   try {
+    const doFetch = getFetch();
+    const token = await getSpotifyAccessToken(doFetch);
+    if (!token) {
+      log("access-token", "unavailable");
+      return null;
+    }
+    const headers = { Authorization: `Bearer ${token}`, Accept: "application/json" };
+
     const trackResponse = await doFetch(`https://api.spotify.com/v1/tracks/${trackId}`, {
       headers,
       signal: AbortSignal.timeout(5_000),
     });
-    if (!trackResponse.ok) return null;
+    if (!trackResponse.ok) {
+      log("track-request", "http-error", { status: trackResponse.status });
+      return null;
+    }
     const trackData = (await trackResponse.json().catch(() => null)) as {
       artists?: { id?: string; name?: string }[];
     } | null;
     const primary = trackData?.artists?.find(
       (artist) => /^[A-Za-z0-9]{22}$/.test(artist.id ?? "") && artist.name?.trim()
     );
-    if (!primary?.id || !primary.name) return null;
+    if (!primary?.id || !primary.name) {
+      log("track-response", "primary-artist-missing");
+      return null;
+    }
 
     const fallbackUrl = `https://open.spotify.com/artist/${primary.id}`;
     const profileResponse = await doFetch(`https://api.spotify.com/v1/artists/${primary.id}`, {
@@ -3581,7 +3604,7 @@ export async function fetchSpotifyArtistInfoForTrack(
         } | null)
       : null;
 
-    return {
+    const artist = {
       name: profile?.name?.trim() || primary.name.trim(),
       spotifyUrl: isSafeHttpUrl(profile?.external_urls?.spotify)
         ? profile.external_urls.spotify
@@ -3594,7 +3617,18 @@ export async function fetchSpotifyArtistInfoForTrack(
       popularity:
         typeof profile?.popularity === "number" ? profile.popularity : undefined,
     };
-  } catch {
+    log("complete", "success", {
+      artistId: primary.id,
+      profileStatus: profileResponse?.status ?? "network-error",
+      hasFollowers: typeof artist.followers === "number",
+      genreCount: artist.genres.length,
+      hasPopularity: typeof artist.popularity === "number",
+    });
+    return artist;
+  } catch (error) {
+    log("request", "exception", {
+      error: error instanceof Error ? error.name : "unknown",
+    });
     return null;
   }
 }

@@ -1930,19 +1930,32 @@ async function handleSpotifyArtistButton(ctx: Context, trackId: string) {
   if (!userId || !(await ensureMusicEnabled(ctx))) return;
   const replyToId = callbackMessageId(ctx);
   if (!replyToId) {
+    console.warn("spotify.artist.delivery", { trackId, result: "missing-reply-message" });
     await ctx.reply("این پیام دیگه در دسترس نیست.");
     return;
   }
+
+  console.info("spotify.artist.request", { trackId, stage: "started" });
   const status = await ctx
     .reply("🔎 دارم اطلاعات خواننده رو می‌گیرم…", { reply_parameters: { message_id: replyToId } })
-    .catch(() => null);
+    .catch((error) => {
+      console.warn("spotify.artist.delivery", {
+        trackId,
+        stage: "status-message",
+        result: "failed",
+        error: error instanceof Error ? error.name : "unknown",
+      });
+      return null;
+    });
 
   try {
     const artist = await fetchSpotifyArtistInfoForTrack(trackId);
     if (!artist) {
+      console.warn("spotify.artist.request", { trackId, stage: "complete", result: "no-data" });
       const text = "اطلاعات این خواننده از Spotify در دسترس نیست.";
       if (status && ctx.chat) await ctx.api.editMessageText(ctx.chat.id, status.message_id, text);
       else await ctx.reply(text, { reply_parameters: { message_id: replyToId } });
+      console.info("spotify.artist.delivery", { trackId, result: "unavailable-message-sent" });
       return;
     }
 
@@ -1961,8 +1974,19 @@ async function handleSpotifyArtistButton(ctx: Context, trackId: string) {
     } else {
       await ctx.reply(text, { reply_parameters: { message_id: replyToId }, reply_markup: keyboard });
     }
+    console.info("spotify.artist.delivery", {
+      trackId,
+      result: "sent",
+      detailLines: details.length,
+      hadStatusMessage: Boolean(status),
+    });
   } catch (err) {
-    console.warn("Spotify artist lookup failed:", err instanceof Error ? err.message : "unknown");
+    console.warn("spotify.artist.delivery", {
+      trackId,
+      result: "failed",
+      error: err instanceof Error ? err.name : "unknown",
+      telegramErrorCode: err instanceof GrammyError ? err.error_code : undefined,
+    });
     const errorText = "😕 نتونستم اطلاعات خواننده رو دریافت کنم. بعداً دوباره امتحان کن.";
     if (status && ctx.chat) {
       await ctx.api.editMessageText(ctx.chat.id, status.message_id, errorText).catch(() => {});
