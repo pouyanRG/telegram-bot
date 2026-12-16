@@ -143,6 +143,12 @@ try {
 
   const forceDirectRetry = process.env.SMOKE_FORCE_DIRECT_RETRY === "1";
   const forceBotCheck = process.env.SMOKE_FORCE_BOT_CHECK === "1" || forceDirectRetry;
+  const candidateName = process.env.SMOKE_CANDIDATE_RELAY?.trim() || "";
+  const candidates = { darkness: "https://invidious.darkness.services", ducks: "https://invidious.ducks.party" };
+  if (candidateName && (!forceBotCheck || forceDirectRetry || !Object.hasOwn(candidates, candidateName))) {
+    throw new Error("Candidate relay diagnostic requires a named fixed candidate and a simulated primary BOT_CHECK");
+  }
+  if (candidateName) m.setInvidiousVideoForTests({ instances: [candidates[candidateName]] });
   if (forceBotCheck && process.env.SMOKE_IDENTITY_ONLY !== "1") {
     // The direct-retry diagnostic simulates only the primary BOT_CHECK and the
     // relay's 403; the fresh anonymous Ytdl client and all media work are real.
@@ -192,7 +198,7 @@ try {
     }
   }
   let relayIdentity = null;
-  if (!selected) {
+  if (!selected && !candidateName) {
     identitySource = "invidious_bootstrap";
     selected = await bootstrapIdentity();
     relayIdentity = selected;
@@ -373,6 +379,7 @@ try {
       identitySource,
       forceBotCheck,
       forceDirectRetry,
+      candidateRelay: candidateName || null,
       searchNote,
       selectedDurationSec: selected.durationSec,
       deliveryMode: providerEvent?.deliveryMode ?? null,

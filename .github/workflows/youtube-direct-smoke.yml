@@ -66,6 +66,11 @@ on:
         required: false
         default: ""
         type: string
+      candidate_relay:
+        description: "Diagnostic only: darkness or ducks; must be used with bot_relay=1 and force_bot_check=1"
+        required: false
+        default: ""
+        type: string
       alternative_clients:
         description: "Opt-in anonymous InnerTube client diagnostic (metadata/counts only)"
         required: false
@@ -130,6 +135,7 @@ jobs:
           YOUTUBE_SMOKE_SPOTIFY_DURATION_SEC: ${{ inputs.spotify_duration_sec || '' }}
           SMOKE_FORCE_BOT_CHECK: ${{ inputs.force_bot_check || '' }}
           SMOKE_FORCE_DIRECT_RETRY: ${{ inputs.force_direct_retry || '' }}
+          SMOKE_CANDIDATE_RELAY: ${{ inputs.candidate_relay || '' }}
       - name: Download and validate with production client order
         if: ${{ inputs.public_resolver != '1' && inputs.bot_relay != '1' }}
         run: node scripts/smoke-youtube-direct.mjs
