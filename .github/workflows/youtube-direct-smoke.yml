@@ -83,6 +83,12 @@ jobs:
           YOUTUBE_SMOKE_SPOTIFY_DURATION_SEC: ${{ inputs.spotify_duration_sec || '' }}
       - name: Offline BOT_CHECK relay gate tests
         run: node scripts/test-youtube-bot-relay.mjs
+      - name: Compare YouTube search vs relay identity (manual opt-in)
+        if: ${{ inputs.bot_relay == '1' }}
+        continue-on-error: true
+        run: SMOKE_IDENTITY_ONLY=1 node scripts/smoke-youtube-bot-relay.mjs
+        env:
+          YOUTUBE_SMOKE_VIDEO_ID: ${{ inputs.video_id || '-5ZXrO_lYSA' }}
       - name: Production BOT_CHECK relay end-to-end (manual opt-in)
         if: ${{ inputs.bot_relay == '1' }}
         run: node scripts/smoke-youtube-bot-relay.mjs

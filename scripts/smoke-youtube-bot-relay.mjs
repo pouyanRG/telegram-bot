@@ -60,11 +60,14 @@ function report(result) {
   }
 }
 
-async function bootstrapIdentity() {
-  const registryResponse = await fetch("https://api.invidious.io/instances.json?sort_by=health", {
-    signal: AbortSignal.timeout(4_000),
-  });
-  const registry = registryResponse.ok ? await registryResponse.json() : [];
+async function bootstrapIdentity(notes) {
+  let registry = [];
+  try {
+    const registryResponse = await fetch("https://api.invidious.io/instances.json?sort_by=health", {
+      signal: AbortSignal.timeout(5_000),
+    });
+    registry = registryResponse.ok ? await registryResponse.json() : [];
+  } catch (error) { notes?.push(`registry:${error?.name ?? "error"}`); }
   const bases = ["https://yt.chocolatemoo53.com"];
   if (Array.isArray(registry)) {
     for (const entry of registry) {
@@ -74,18 +77,19 @@ async function bootstrapIdentity() {
       }
     }
   }
-  for (const base of [...new Set(bases)].slice(0, 3)) {
+  for (const base of [...new Set(bases)].slice(0, 5)) {
+    const host = new URL(base).hostname;
     try {
       const response = await fetch(`${base}/api/v1/videos/${encodeURIComponent(videoId)}?local=true`, {
         headers: { Accept: "application/json" },
-        signal: AbortSignal.timeout(6_000),
+        signal: AbortSignal.timeout(8_000),
       });
-      if (!response.ok) continue;
+      if (!response.ok) { notes?.push(`${host}:http_${response.status}`); continue; }
       const data = await response.json();
       if (data?.videoId === videoId && data.title && data.author && Number(data.lengthSeconds) > 0) {
         return { title: String(data.title), channel: String(data.author), durationSec: Number(data.lengthSeconds) };
       }
-    } catch { /* try next instance */ }
+    } catch (error) { notes?.push(`${host}:${error?.name ?? "error"}`); }
   }
   return null;
 }
@@ -123,6 +127,7 @@ try {
   let identitySource = "youtube_search";
   let selected = null;
   let searchNote = null;
+  const bootstrapNotes = [];
   if (track.query) {
     try {
       const found = await m.searchYoutubeTrack(track.query, {
@@ -144,11 +149,26 @@ try {
     identitySource = "invidious_bootstrap";
     selected = await bootstrapIdentity();
     relayIdentity = selected;
-  } else {
+  }
+  if (identitySource === "youtube_search") {
     // Diagnostic-only independent look at what a public relay reports, so an
     // identity mismatch shows the exact differing field/codepoint (public metadata only).
-    relayIdentity = await bootstrapIdentity().catch(() => null);
+    relayIdentity = await bootstrapIdentity(bootstrapNotes).catch(() => null);
   }
+  if (process.env.SMOKE_IDENTITY_ONLY === "1") {
+    report({
+      videoId,
+      identitySource,
+      searchNote,
+      bootstrapNotes,
+      searchTitle: selected?.title ?? null,
+      searchChannel: selected?.channel ?? null,
+      relayTitle: relayIdentity?.title ?? null,
+      relayChannel: relayIdentity?.channel ?? null,
+      titleDiff: selected && relayIdentity ? firstDiff(normIdentity(selected.title), normIdentity(relayIdentity.title)) : null,
+      channelDiff: selected && relayIdentity ? firstDiff(normIdentity(selected.channel), normIdentity(relayIdentity.channel)) : null,
+    });
+  } else
   if (!selected) {
     report({ ok: false, videoId, stage: "identity", identitySource, searchNote });
     process.exitCode = 1;
