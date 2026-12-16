@@ -235,6 +235,7 @@ try {
       forceBotCheck,
       searchNote,
       bootstrapNotes,
+      mediaProbe,
       searchTitle: selected?.title ?? null,
       searchChannel: selected?.channel ?? null,
       relayTitle: relayIdentity?.title ?? null,
@@ -296,6 +297,7 @@ try {
     }
     report({
       identityDiff,
+      mediaProbe,
       ok: Boolean(result && verification?.valid && verification?.packetStreamVerified),
       videoId,
       identitySource,
