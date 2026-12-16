@@ -2564,6 +2564,7 @@ try {
     assert.equal(result.telegram.calls.videos[0].file, CACHED_FILE_ID);
     const cacheEvent = oneEvent(result.events, "spotify_music_video_cache");
     assert.equal(cacheEvent.status, "hit");
+    assert.equal(cacheEvent.cachePolicyVersion, 2);
     assert.equal(cacheEvent.cacheSource, "redis");
     assert.equal(cache.calls.dbRead, 0);
     const upload = oneEvent(result.events, "spotify_music_video_telegram_upload");
@@ -2581,6 +2582,8 @@ try {
     const lookup = byEvent(refreshed.events, "spotify_music_video_cache")[0];
     assert.equal(lookup.status, "invalid");
     assert.equal(lookup.missReason, "unverified_entry");
+    assert.equal(lookup.cachePolicyVersion, 2);
+    assert.equal(lookup.layers.find(layer => layer.layer === "redis").failureReason, "unverified_cache_entry");
     assert.equal(lookup.failureReason, "unverified_cache_entry");
     assert.equal(refreshed.network.search.length, 1);
     assert.equal(refreshed.telegram.calls.videos.length, 1);

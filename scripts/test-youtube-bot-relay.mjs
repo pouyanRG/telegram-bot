@@ -445,16 +445,45 @@ try {
     const first = await m.resolveDirectYoutubeVideo(VIDEO_ID, undefined, EXPECTATION);
     assert.equal(first.plans.length > 0, true);
     assert.equal(first.plans[0].info.client, "invidious:best.example");
+    assert.deepEqual(first.trace.relayDiscovery, { source: "registry", instanceCount: 2 });
+    const logs = [];
+    const diag = m.createSpotifyMusicVideoDiagnostics({ trackId: "test-track", sink: line => logs.push(JSON.parse(line)) });
+    diag.recordDirectYoutubeResolution({ ready: true, deliveryMode: first.plans[0].mode, planCount: first.plans.length, elapsedMs: 1, trace: first.trace });
+    const event = logs[0];
+    assert.equal(event.status, "success");
+    assert.deepEqual(event.relayDiscovery, { source: "registry", instanceCount: 2 });
+    assert.ok(event.attempts.some(a => a.relayPhase === "metadata" && a.status === "success"));
+    console.log(`    ${JSON.stringify({ test: "relay_diagnostics", result: "success", correlationId: event.correlationId, dependencies: "mocked" })}`);
     const discoveryCalls = calls.filter((c) => c.url.startsWith("https://api.invidious.io/")).length;
     assert.equal(discoveryCalls, 1);
     // Second resolve rotates to the next healthy instance and reuses the cache.
     const second = await m.resolveDirectYoutubeVideo(VIDEO_ID, undefined, EXPECTATION);
     assert.equal(second.plans[0].info.client, "invidious:second.example");
+    assert.deepEqual(second.trace.relayDiscovery, { source: "registry_cache", instanceCount: 2 });
     assert.equal(calls.filter((c) => c.url.startsWith("https://api.invidious.io/")).length, 1);
     // Third rotates back, still one discovery call.
     const third = await m.resolveDirectYoutubeVideo(VIDEO_ID, undefined, EXPECTATION);
     assert.equal(third.plans[0].info.client, "invidious:best.example");
     assert.equal(calls.filter((c) => c.url.startsWith("https://api.invidious.io/")).length, 1);
+  });
+
+  await test("discovery: cache قدیمی با HTTP registry failure و وضعیت امن گزارش می‌شود", async () => {
+    let fakeNow = 1_000_000;
+    let registryHits = 0;
+    const registry = [[HOST, { type: "https", api: true, uri: BASE, monitor: { uptime: 99 } }]];
+    const { fetcher } = stubFetch([
+      ["https://api.invidious.io/", () => ++registryHits === 1 ? jsonResponse(registry) : new Response(SECRET, { status: 503 })],
+      [BASE, () => jsonResponse(payload())],
+    ]);
+    m.setInvidiousVideoForTests({ fetch: fetcher, now: () => fakeNow });
+    m.setYoutubeDirectVideoForTests({ client: botClient(), allowInvidiousFallback: true, now: () => fakeNow });
+    const first = await m.resolveDirectYoutubeVideo(VIDEO_ID, undefined, EXPECTATION);
+    assert.deepEqual(first.trace.relayDiscovery, { source: "registry", instanceCount: 1 });
+    fakeNow += 6 * 60 * 60 * 1000 + 1;
+    const stale = await m.resolveDirectYoutubeVideo(VIDEO_ID, undefined, EXPECTATION);
+    assert.deepEqual(stale.trace.relayDiscovery, { source: "stale_cache", instanceCount: 1, failure: "http_error", httpStatus: 503 });
+    assert.equal(stale.plans.length > 0, true);
+    assert.equal(JSON.stringify(stale.trace).includes(SECRET), false);
   });
 
   await test("چرخش و حداکثر دو نمونه: نمونهٔ خراب رد می‌شود و Piped/مقادیر نامعتبر استفاده نمی‌شوند", async () => {
@@ -631,6 +660,57 @@ try {
     enableRelay(fetcher);
     const resolved = await m.resolveDirectYoutubeVideo(VIDEO_ID, undefined, EXPECTATION);
     await assert.rejects(() => m.downloadDirectYoutubePlan(resolved.plans[0]));
+  });
+
+  await test("لاگ امن 403: فاز metadata، challenge، بودجه و علت skip با correlationId ثبت می‌شوند", async () => {
+    const { fetcher } = stubFetch([[BASE, () => new Response(`private body ${SECRET}`, {
+      status: 403,
+      headers: { "content-type": "text/html; charset=utf-8", "server": "cloudflare", "cf-mitigated": "challenge", "x-secret": SECRET },
+    })]]);
+    enableRelay(fetcher);
+    const result = await m.resolveDirectYoutubeVideo(VIDEO_ID, undefined, EXPECTATION);
+    assert.deepEqual(result.trace.relayDiscovery, { source: "test_override", instanceCount: 1 });
+    const attempts = result.trace.attempts.filter(a => a.attempt === `invidious:${HOST}`);
+    assert.equal(attempts.length, 2);
+    assert.deepEqual(attempts.map(a => a.relayRound), [1, 2]);
+    assert.ok(attempts.every(a => a.responsePhase === "after_response" && a.relayPhase === "metadata" && a.relayServer === "cloudflare" && a.relayChallenge === "cloudflare_managed" && a.budgetMsAtStart > 0));
+    assert.equal(result.trace.attempts.find(a => a.attempt === "anonymous_retry_skipped")?.failureReason, "retry_disabled_for_test_client");
+    const lines = [];
+    const diag = m.createSpotifyMusicVideoDiagnostics({ trackId: "test-track", sink: line => lines.push(JSON.parse(line)) });
+    diag.recordDirectYoutubeResolution({ ready: false, deliveryMode: null, planCount: 0, elapsedMs: 12, trace: result.trace });
+    diag.fail("provider_resolution", "youtube_bot_check");
+    const event = lines.find(e => e.event === "spotify_music_video_provider");
+    assert.equal(lines.length, 2);
+    assert.ok(lines.every(e => e.correlationId === event.correlationId));
+    assert.deepEqual(event.relayDiscovery, { source: "test_override", instanceCount: 1 });
+    assert.equal(event.attempts.find(a => a.httpStatus === 403).relayChallenge, "cloudflare_managed");
+    assert.equal(event.failureReason, "youtube_bot_check");
+    console.log(`    ${JSON.stringify({ test: "relay_diagnostics", result: "failure", correlationId: event.correlationId, dependencies: "mocked" })}`);
+    const text = JSON.stringify({ lines, trace: result.trace });
+    assert.ok(!text.includes(SECRET) && !text.includes("private body") && !text.includes("local=true"));
+  });
+
+  await test("لاگ discovery پیش‌فرض و شکست قبل از پاسخ، دادهٔ خام upstream را ثبت نمی‌کند", async () => {
+    const { fetcher } = stubFetch([
+      ["https://api.invidious.io/", () => { throw new TypeError(`failure ${SECRET}`); }],
+      [BASE, () => { throw new DOMException(`timeout ${SECRET}`, "TimeoutError"); }],
+    ]);
+    m.setInvidiousVideoForTests({ fetch: fetcher });
+    m.setYoutubeDirectVideoForTests({ client: botClient(), allowInvidiousFallback: true });
+    const result = await m.resolveDirectYoutubeVideo(VIDEO_ID, undefined, EXPECTATION);
+    assert.deepEqual(result.trace.relayDiscovery, { source: "default", instanceCount: 1, failure: "network_error", httpStatus: null });
+    assert.ok(result.trace.attempts.some(a => a.attempt === `invidious:${HOST}` && a.failureReason === "timeout" && a.responsePhase === "before_response"));
+    assert.equal(JSON.stringify(result.trace).includes(SECRET), false);
+    const badHeaders = stubFetch([[BASE, () => new Response("forbidden", { status: 403, headers: { "content-type": `application/${SECRET}`, "server": SECRET, "cf-mitigated": SECRET } })]]);
+    enableRelay(badHeaders.fetcher);
+    const badResult = await m.resolveDirectYoutubeVideo(VIDEO_ID, undefined, EXPECTATION);
+    const badAttempt = badResult.trace.attempts.find(a => a.httpStatus === 403);
+    assert.equal(badAttempt.contentType, null);
+    assert.equal(badAttempt.relayServer, "other");
+    assert.equal(badAttempt.relayChallenge, "not_indicated");
+    assert.equal(JSON.stringify(badResult.trace).includes(SECRET), false);
+    const sanitized = m.sanitizeDiagnosticAttempt({ attempt: "test", status: "failure", relayServer: SECRET, relayChallenge: SECRET });
+    assert.equal(JSON.stringify(sanitized).includes(SECRET), false);
   });
 
   await test("redaction: هیچ URL، sig، token یا پیام خام upstream در telemetry نشت نمی‌کند", async () => {
