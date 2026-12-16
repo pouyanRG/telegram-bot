@@ -153,7 +153,15 @@ export async function downloadYoutubeMusicVideo(
       inspection: verification.inspection,
       mediaVerification: verification,
     });
-    if (!isVerifiedMusicVideoMedia(verification)) continue;
+    if (!isVerifiedMusicVideoMedia(verification)) {
+      // A missing probe, unavailable temporary storage, or the shared deadline
+      // cannot be fixed by downloading the same video at another quality.
+      // In contrast, a packet/codec/file failure may be specific to this plan.
+      if (verification.failureReason === "probe_unavailable" ||
+          verification.failureReason === "media_probe_timeout" ||
+          verification.probeFailure === "io" || downloadDeadline.aborted) return null;
+      continue;
+    }
     return { buffer: videoBuffer, verification };
   }
   if (lastSizeError) throw lastSizeError;

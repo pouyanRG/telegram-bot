@@ -260,7 +260,8 @@ export interface MusicVideoMediaVerificationTrace {
   videoCodec: string | null;
   audioCodec: string | null;
   probeSource: "ffprobe" | "ffmpeg-header" | null;
-  probeFailure?: "unavailable" | "process_exit" | "packet_read" | "invalid_output" | "io" | "unknown" | null;
+  probeFailure?: "unavailable" | "timeout" | "process_exit" | "packet_read" | "invalid_output" | "io" | "unknown" | null;
+  probeFailureDetail?: import("../ffmpeg").FfprobeUnavailableDetail | null;
 }
 
 export type SpotifyMusicVideoDiagnosticSink = (
@@ -942,7 +943,7 @@ export class SpotifyMusicVideoDiagnostics {
   private readonly providers = new Map<SpotifyMusicVideoProvider, ProviderRecord>();
   private providerCandidateCount = 0;
   private readonly downloads: Array<{ ok: boolean; reason: string | null }> = [];
-  private readonly validations: Array<{ valid: boolean; reason: string | null }> = [];
+  private readonly validations: Array<{ valid: boolean; reason: string | null; probeFailure: MusicVideoMediaVerificationTrace["probeFailure"] }> = [];
   private winningProvider: SpotifyMusicVideoProvider | null = null;
   private telegramAttempts = 0;
   private telegramStatus: "not_attempted" | "success" | "failure" = "not_attempted";
@@ -1339,7 +1340,7 @@ export class SpotifyMusicVideoDiagnostics {
       const reason = !inspection.valid || (media && !inspection.structureValid)
         ? inspection.structureResult
         : safeReason(media?.failureReason);
-      this.validations.push({ valid, reason });
+      this.validations.push({ valid, reason, probeFailure: media?.probeFailure ?? null });
       if (valid) this.winningProvider = input.provider;
       else this.lastFailureReason = reason;
       this.emit("spotify_music_video_mp4_validation", "mp4_validation", valid ? "success" : "failure", diagnosticElapsedMs(input.startedAt), reason, {
@@ -1365,8 +1366,11 @@ export class SpotifyMusicVideoDiagnostics {
         audioDurationSec: safeDurationSeconds(media?.audioDurationSec),
         videoCodec: safeErrorName(media?.videoCodec),
         audioCodec: safeErrorName(media?.audioCodec),
-        probeSource: media?.probeSource ?? null,
-        probeFailure: media?.probeFailure ?? null,
+        probeSource: media?.probeSource === "ffprobe" || media?.probeSource === "ffmpeg-header" ? media.probeSource : null,
+        probeFailure: ["unavailable", "timeout", "process_exit", "packet_read", "invalid_output", "io", "unknown"].includes(media?.probeFailure ?? "")
+          ? media!.probeFailure : null,
+        probeFailureDetail: ["binary_not_found", "package_load_failed", "platform_manifest_missing", "platform_binary_missing", "copy_failed", "copy_permission_denied", "binary_not_executable", "spawn_not_found", "spawn_permission_denied", "binary_runtime_failed"].includes(media?.probeFailureDetail ?? "")
+          ? media!.probeFailureDetail : null,
       });
     });
   }
@@ -1560,11 +1564,17 @@ export class SpotifyMusicVideoDiagnostics {
     }
     const transportSuccesses = this.downloads.filter((download) => download.ok).length;
     if (transportSuccesses > 0 && this.validations.length === transportSuccesses && this.validations.every((v) => !v.valid)) {
-      const mediaReason = this.validations[0]?.reason;
+      // Infrastructure failure terminates the retry loop; report it even when
+      // an earlier candidate failed validation for an unrelated file reason.
+      const terminalProbeFailure = [...this.validations].reverse().find((v) =>
+        v.reason === "probe_unavailable" || v.reason === "media_probe_timeout" || v.probeFailure === "io"
+      );
+      const mediaReason = terminalProbeFailure?.reason ?? this.validations[0]?.reason;
       const exactMediaFailure = mediaReason && [
         "duration_too_short",
         "duration_too_long",
         "media_probe_failed",
+        "probe_unavailable",
         "media_probe_timeout",
         "unverified_media_packet_stream",
         "unsupported_video_codec",

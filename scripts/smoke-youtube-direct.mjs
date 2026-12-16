@@ -56,6 +56,7 @@ function verifyWebhookTrace() {
   if (process.platform === "linux" && process.arch === "x64") {
     assert.ok(files.some((file) => file.includes("@ffmpeg-installer/linux-x64/ffmpeg")), "webhook trace is missing fallback FFmpeg");
     assert.ok(files.some((file) => file.includes("@ffprobe-installer/linux-x64/ffprobe")), "webhook trace is missing FFprobe required for packet verification");
+    assert.ok(files.some((file) => file.endsWith("@ffprobe-installer/linux-x64/package.json")), "webhook trace is missing FFprobe platform metadata required by the installer loader");
   }
   const staticBinary = require("ffmpeg-static");
   if (staticBinary && existsSync(staticBinary)) {

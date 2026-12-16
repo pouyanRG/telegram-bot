@@ -2,7 +2,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { probeMedia } from "../mediaProbe";
-import { FfmpegError, FfmpegTimeoutError } from "../ffmpeg";
+import { FfmpegError, FfmpegTimeoutError, FfprobeUnavailableError, type FfprobeUnavailableDetail } from "../ffmpeg";
 import {
   inspectMp4VideoBuffer,
   type Mp4Inspection,
@@ -51,7 +51,8 @@ export interface MusicVideoMediaVerification {
   audioCodec: string | null;
   probeSource: MusicVideoMediaFacts["probeSource"] | null;
   /** Static, non-sensitive category; never includes paths, stderr or upstream data. */
-  probeFailure?: "unavailable" | "process_exit" | "packet_read" | "invalid_output" | "io" | "unknown" | null;
+  probeFailure?: "unavailable" | "timeout" | "process_exit" | "packet_read" | "invalid_output" | "io" | "unknown" | null;
+  probeFailureDetail?: FfprobeUnavailableDetail | null;
 }
 
 export type VerifiedMusicVideoMedia = MusicVideoMediaVerification & {
@@ -172,10 +173,15 @@ export async function verifyMusicVideoBuffer(
       (requirements.signal.reason as { name?: unknown } | undefined)?.name === "TimeoutError";
     result.failureReason = error instanceof FfmpegTimeoutError || callerTimeout
       ? "media_probe_timeout"
-      : "media_probe_failed";
-    if (error instanceof FfmpegError) {
-      if (error.message === "probe: full packet verification requires ffprobe") result.probeFailure = "unavailable";
-      else if (error.message === "ffprobe reported media packet read errors") result.probeFailure = "packet_read";
+      : error instanceof FfprobeUnavailableError ? "probe_unavailable" : "media_probe_failed";
+    if (result.failureReason === "media_probe_timeout") {
+      result.probeFailure = "timeout";
+    } else if (error instanceof FfprobeUnavailableError) {
+      result.probeFailure = "unavailable";
+      result.probeFailureDetail = error.detail;
+    } else if (error instanceof FfmpegError) {
+      result.probeSource = "ffprobe";
+      if (error.message === "ffprobe reported media packet read errors") result.probeFailure = "packet_read";
       else if (error.message.startsWith("ffmpeg exited with code")) result.probeFailure = "process_exit";
       else result.probeFailure = "invalid_output";
     } else {
