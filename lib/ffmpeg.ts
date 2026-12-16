@@ -134,19 +134,18 @@ export function ffprobeBinary(): string | null {
     if (executable) return executable;
   }
 
-  // مسیر بستهٔ @ffprobe-installer (اختیاری). از require سراسری Node استفاده می‌کنیم تا
-  // webpack باندلش نکند و نبود پکیج هم بی‌صدا نادیده گرفته شود.
+  // Use Node's module resolution, not globalThis.require or process.cwd():
+  // both can differ in a serverless bundle. The package is externalized by
+  // Next and its platform binary is explicitly included in the webhook trace.
   try {
-    const req = globalThis.require;
-    if (typeof req === "function") {
-      const installer = req("@ffprobe-installer/ffprobe") as { path?: string };
-      if (installer?.path && isAbsolute(installer.path)) {
-        const executable = executableFfprobe(installer.path);
-        if (executable) return executable;
-      }
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const installer = require("@ffprobe-installer/ffprobe") as { path?: string };
+    if (installer?.path && isAbsolute(installer.path)) {
+      const executable = executableFfprobe(installer.path);
+      if (executable) return executable;
     }
   } catch {
-    // نصب نشده؛ سراغ گزینهٔ بعدی می‌رویم
+    // A missing/unsupported platform binary still fails closed below.
   }
 
   // در ESM و برخی bundleهای serverless مقدار globalThis.require وجود ندارد.

@@ -2,7 +2,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { probeMedia } from "../mediaProbe";
-import { FfmpegTimeoutError } from "../ffmpeg";
+import { FfmpegError, FfmpegTimeoutError } from "../ffmpeg";
 import {
   inspectMp4VideoBuffer,
   type Mp4Inspection,
@@ -50,6 +50,8 @@ export interface MusicVideoMediaVerification {
   videoCodec: string | null;
   audioCodec: string | null;
   probeSource: MusicVideoMediaFacts["probeSource"] | null;
+  /** Static, non-sensitive category; never includes paths, stderr or upstream data. */
+  probeFailure?: "unavailable" | "process_exit" | "packet_read" | "invalid_output" | "io" | "unknown" | null;
 }
 
 export type VerifiedMusicVideoMedia = MusicVideoMediaVerification & {
@@ -171,6 +173,15 @@ export async function verifyMusicVideoBuffer(
     result.failureReason = error instanceof FfmpegTimeoutError || callerTimeout
       ? "media_probe_timeout"
       : "media_probe_failed";
+    if (error instanceof FfmpegError) {
+      if (error.message === "probe: full packet verification requires ffprobe") result.probeFailure = "unavailable";
+      else if (error.message === "ffprobe reported media packet read errors") result.probeFailure = "packet_read";
+      else if (error.message.startsWith("ffmpeg exited with code")) result.probeFailure = "process_exit";
+      else result.probeFailure = "invalid_output";
+    } else {
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      result.probeFailure = code === "ENOENT" || code === "EACCES" || code === "ENOSPC" || code === "EROFS" ? "io" : "unknown";
+    }
     return result;
   }
 

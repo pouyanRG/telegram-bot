@@ -22,8 +22,8 @@ const videoId = process.env.YOUTUBE_SMOKE_VIDEO_ID?.trim() || "-5ZXrO_lYSA";
 const dir = mkdtempSync(join(root, ".youtube-bot-relay-smoke-"));
 
 const KNOWN = {
-  "-5ZXrO_lYSA": { title: "Tarantino", artist: "LISA", query: "LISA Tarantino Official Music Video", spotifyDurationSec: 217 },
-  pbMwTqkKSps: { title: "when the party's over", artist: "Billie Eilish", query: "Billie Eilish when the party's over Official Music Video", spotifyDurationSec: 194 },
+  "-5ZXrO_lYSA": { title: "Tarantino", artist: "LISA", query: "LISA Tarantino Official Music Video", spotifyDurationSec: 171 },
+  pbMwTqkKSps: { title: "when the party's over", artist: "Billie Eilish", query: "Billie Eilish when the party's over Official Music Video", spotifyDurationSec: 196 },
   dQw4w9WgXcQ: { title: "Never Gonna Give You Up", artist: "Rick Astley", query: "Rick Astley Never Gonna Give You Up Official Music Video", spotifyDurationSec: 213 },
 };
 const track = {

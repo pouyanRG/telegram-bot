@@ -24,6 +24,7 @@
   "dependencies": {
     "@distube/ytdl-core": "^5.2.3",
     "@ffmpeg-installer/ffmpeg": "^1.1.0",
+    "@ffprobe-installer/ffprobe": "^2.1.2",
     "@upstash/ratelimit": "^2.2.0",
     "@upstash/redis": "^1.39.0",
     "cheerio": "^1.2.0",
@@ -48,8 +49,5 @@
     "cross-env": "^10.1.0",
     "drizzle-kit": "^0.28.0",
     "typescript": "^5.6.0"
-  },
-  "optionalDependencies": {
-    "@ffprobe-installer/ffprobe": "^2.1.2"
   }
 }
