@@ -29,6 +29,8 @@ export type MusicVideoDurationRejection =
 export interface MusicVideoExpectation {
   title: string;
   artist: string;
+  /** Known Spotify collaborator/featured credits; they are hints, not required channel names. */
+  featuredArtists?: string[];
   /** Independent Spotify recording duration, when public metadata provides it. */
   durationSec?: number;
   /** Duration of the exact search-selected ID; player metadata must match this too. */
@@ -46,6 +48,73 @@ export interface MusicVideoCandidateMetadata {
   live?: boolean;
   shorts?: boolean;
   music?: Array<{ title?: string; artist?: string }>;
+}
+
+export interface MusicVideoCandidateAssessment {
+  rejectionReason: string | null;
+  titleMatchPercent: number;
+  primaryArtistMatch: boolean | null;
+  featuredArtistMatch: boolean | null;
+  channelMatch: boolean;
+  channelVerified: boolean;
+  durationResult: string | null;
+}
+
+const FEAT_MARKER = /(?:^|[\s([{,])(?:feat(?:uring)?|ft)\.?(?:\s*[:：])?\s*/iu;
+
+/** Parse feat./ft./featuring credits without making the extra name mandatory. */
+export function splitFeaturedArtistCredit(value: string): { primary: string; featured: string[] } {
+  const normalized = normalizeMusicText(value).trim();
+  const match = FEAT_MARKER.exec(normalized);
+  if (!match || match.index < 0) return { primary: normalized, featured: [] };
+  const markerOffset = match[0].search(/(?:feat(?:uring)?|ft)\.?/iu);
+  const markerStart = match.index + Math.max(0, markerOffset);
+  const markerEnd = match.index + match[0].length;
+  const primary = normalized.slice(0, markerStart).replace(/[\s([{,;–—-]+$/u, "").trim();
+  const suffix = normalized.slice(markerEnd).replace(/^[\s)\]}:：,;–—-]+/u, "");
+  const featured = suffix
+    .replace(/(?:\s*[-–—|]\s*)(?:official\b.*|lyrics?\b.*|audio\b.*)$/iu, "")
+    .split(/\s*(?:,|&|\band\b|\bx\b)\s*/iu)
+    .map((name) => cleanMediaTitle(name).trim())
+    .filter(Boolean);
+  return { primary, featured };
+}
+
+/** Remove feature suffixes from Spotify's public title while preserving the credits separately. */
+export function musicVideoTitleWithoutFeatures(title: string): string {
+  return cleanMediaTitle(splitFeaturedArtistCredit(title).primary)
+    .replace(/[()[\]{}]+/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/** Prefer Spotify's structured primary credit; infer from feature notation only as fallback. */
+export function resolvePrimaryMusicVideoArtist(input: {
+  artist: string;
+  primaryArtist?: string | null;
+  title: string;
+  featuredArtists?: string[];
+}): { primaryArtist: string; featuredArtists: string[]; title: string } {
+  const fromTitle = splitFeaturedArtistCredit(input.title);
+  const explicitPrimary = cleanMediaTitle(input.primaryArtist ?? "").trim();
+  const credit = splitFeaturedArtistCredit(input.artist);
+  const featuredArtists = [...new Set([
+    ...fromTitle.featured,
+    ...credit.featured,
+    ...(input.featuredArtists ?? []).map((name) => cleanMediaTitle(name).trim()).filter(Boolean),
+  ])];
+  let primaryArtist = explicitPrimary || credit.primary;
+  if (!explicitPrimary && featuredArtists.length) {
+    const remaining = primaryArtist
+      .split(/\s*,\s*/u)
+      .filter((name) => !featuredArtists.some((featured) => sameArtistName(name, featured)));
+    if (remaining.length) primaryArtist = remaining[0];
+  }
+  return {
+    primaryArtist: cleanMediaTitle(primaryArtist).trim(),
+    featuredArtists,
+    title: musicVideoTitleWithoutFeatures(input.title),
+  };
 }
 
 function validDuration(value: number | null | undefined): value is number {
@@ -101,6 +170,21 @@ export function isAudioOnlyMusicVideoUpload(candidate: {
   return /official audio|lyrics?|audio only|visuali[sz]er/.test(title) || channel.endsWith("- topic");
 }
 
+function artistNameKey(value: string): string {
+  return normalizeMusicText(value)
+    .toLowerCase()
+    .replace(/\s*-\s*topic$/u, "")
+    .replace(/(?:\s+|-)vevo$/u, "")
+    .replace(/\s+official$/u, "")
+    .replace(/[^\p{L}\p{N}]+/gu, "");
+}
+
+function sameArtistName(left: string, right: string): boolean {
+  const a = artistNameKey(left);
+  const b = artistNameKey(right);
+  return Boolean(a && b && a === b);
+}
+
 function variantWords(value: string): string {
   return ` ${normalizeMusicText(value)
     .toLowerCase()
@@ -144,37 +228,145 @@ export function musicVideoVariantRejection(
   return null;
 }
 
+function normalizedTitleCore(value: string): string {
+  return musicVideoTitleWithoutFeatures(value)
+    .toLowerCase()
+    .replace(/\b(?:official|music|video|visualizer|lyrics?|hd|hq|4k|8k|uhd)\b/giu, " ")
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function titleMatchPercent(candidate: MusicVideoCandidateMetadata, expected: MusicVideoExpectation): number {
+  const expectedCore = normalizedTitleCore(expected.title);
+  const expectedTokens = expectedCore.split(/\s+/).filter(Boolean);
+  if (!expectedTokens.length) return 0;
+  const parsed = parseArtistAndTitle(candidate.title ?? "", candidate.channelName);
+  const candidates = [candidate.music?.[0]?.title, parsed.title, candidate.title]
+    .filter((value): value is string => typeof value === "string" && Boolean(value.trim()))
+    .map(normalizedTitleCore);
+  let best = 0;
+  for (const core of candidates) {
+    if (!core) continue;
+    const tokens = core.split(/\s+/).filter(Boolean);
+    const matched = expectedTokens.filter((token) => tokens.includes(token)).length;
+    const overlap = matched / expectedTokens.length;
+    const candidateCoverage = matched / Math.max(1, tokens.length);
+    best = Math.max(best, Math.round(overlap * candidateCoverage * 100));
+    if (core === expectedCore) return 100;
+  }
+  return best;
+}
+
+function artistCreditPrimary(credit: string, featuredArtists: string[]): string | null {
+  const split = splitFeaturedArtistCredit(credit);
+  let primary = split.primary;
+  const knownFeatured = [...featuredArtists, ...split.featured];
+  if (!primary) return null;
+  if (knownFeatured.length) {
+    const credits = primary.split(/\s*(?:,|&|\band\b|\bx\b)\s*/iu).filter(Boolean);
+    const remaining = credits.filter((name) => !knownFeatured.some((featured) => sameArtistName(name, featured)));
+    if (!remaining.length) return null;
+    primary = remaining[0];
+  }
+  return cleanMediaTitle(primary).trim() || null;
+}
+
+function artistMatches(expectedArtist: string, candidateArtist: string): boolean {
+  if (sameArtistName(expectedArtist, candidateArtist)) return true;
+  const identity = {
+    spotifyId: "youtube",
+    spotifyUrl: "",
+    title: "music video identity",
+    artist: candidateArtist,
+  };
+  return Boolean(pickBestSpotifyTrack([identity], { title: "music video identity", artist: expectedArtist }));
+}
+
 export function musicVideoIdentityRejection(
   candidate: MusicVideoCandidateMetadata,
   expected: MusicVideoExpectation
 ): "missing_candidate_identity" | "identity_mismatch" | "expected_title_mismatch" | null {
-  const title = normalizeMusicText(candidate.title ?? "").trim();
-  if (!title) return "missing_candidate_identity";
+  const titleMatches = titleMatchPercent(candidate, expected) === 100;
+  const expectedArtist = cleanMediaTitle(expected.artist).trim();
+  if (!expectedArtist || expectedArtist === "Unknown Artist") return "missing_candidate_identity";
 
-  if (expected.artist && expected.artist !== "Unknown Artist") {
-    const meta = candidate.music?.[0];
-    const parsed = parseArtistAndTitle(title, candidate.channelName);
-    const identity = {
-      spotifyId: "youtube",
-      spotifyUrl: "",
-      title: meta?.title || parsed.title,
-      artist: meta?.artist || parsed.artist,
-    };
-    if (!pickBestSpotifyTrack([identity], { title: expected.title, artist: expected.artist })) {
-      return !identity.title || !identity.artist || identity.artist === "Unknown Artist"
-        ? "missing_candidate_identity"
-        : "identity_mismatch";
-    }
-  }
+  const featuredArtists = [...new Set([
+    ...(expected.featuredArtists ?? []),
+    ...splitFeaturedArtistCredit(expected.title).featured,
+  ].map((name) => cleanMediaTitle(name).trim()).filter(Boolean))];
+  const parsed = parseArtistAndTitle(candidate.title ?? "", candidate.channelName);
+  const hasExplicitTitleArtist = /^.{2,60}?\s+[-–—]\s+.{2,100}$/.test(cleanMediaTitle(candidate.title ?? ""));
+  const credits = [
+    ...(candidate.music ?? []).map((item) => item.artist ?? ""),
+    ...(hasExplicitTitleArtist ? [parsed.artist] : []),
+  ].map((credit) => artistCreditPrimary(credit, featuredArtists));
+  const usableCredits = credits.filter((value): value is string => Boolean(value));
+  const explicitMatch = usableCredits.some((artist) => artistMatches(expectedArtist, artist));
+  const explicitMismatch = usableCredits.some((artist) => !artistMatches(expectedArtist, artist));
+  const channel = candidate.channelName?.trim() ?? "";
+  const channelMatch = Boolean(channel && artistMatches(expectedArtist, channel));
 
-  const expectedTokens = variantWords(expected.title).trim().split(/\s+/).filter((token) => token.length >= 2);
-  const required = expectedTokens.length <= 2 ? 1 : Math.ceil(expectedTokens.length / 2);
-  if (required > 0) {
-    const cleanedTitle = variantWords(cleanMediaTitle(title));
-    const matched = expectedTokens.filter((token) => cleanedTitle.includes(` ${token} `)).length;
-    if (matched < required) return "expected_title_mismatch";
-  }
-  return null;
+  // A verified/name-matched artist channel can fill missing title credits, but
+  // it may not override an explicitly different primary artist in the title.
+  if (explicitMismatch) return "identity_mismatch";
+  if (explicitMatch || channelMatch) return titleMatches ? null : "expected_title_mismatch";
+  if (usableCredits.length || channel) return "identity_mismatch";
+  return "missing_candidate_identity";
+}
+
+/** Detailed, deterministic assessment shared by search scoring and diagnostics. */
+export function assessMusicVideoCandidate(
+  candidate: MusicVideoCandidateMetadata,
+  expected: MusicVideoExpectation
+): MusicVideoCandidateAssessment {
+  const titleMatch = titleMatchPercent(candidate, expected);
+  const expectedArtist = cleanMediaTitle(expected.artist).trim();
+  const featuredArtists = [...new Set([
+    ...(expected.featuredArtists ?? []),
+    ...splitFeaturedArtistCredit(expected.title).featured,
+  ].map((name) => cleanMediaTitle(name).trim()).filter(Boolean))];
+  const parsed = parseArtistAndTitle(candidate.title ?? "", candidate.channelName);
+  const hasExplicitTitleArtist = /^.{2,60}?\s+[-–—]\s+.{2,100}$/.test(cleanMediaTitle(candidate.title ?? ""));
+  const rawCredits = [
+    ...(candidate.music ?? []).map((item) => item.artist ?? ""),
+    ...(hasExplicitTitleArtist ? [parsed.artist] : []),
+  ].filter(Boolean);
+  const credits = rawCredits.map((credit) => artistCreditPrimary(credit, featuredArtists));
+  const usableCredits = credits.filter((value): value is string => Boolean(value));
+  const primaryArtistMatch = !expectedArtist || expectedArtist === "Unknown Artist"
+    ? null
+    : usableCredits.some((artist) => artistMatches(expectedArtist, artist)) ||
+      (!usableCredits.some((artist) => !artistMatches(expectedArtist, artist)) &&
+        Boolean(candidate.channelName && artistMatches(expectedArtist, candidate.channelName)));
+  const channelMatch = Boolean(candidate.channelName && expectedArtist && artistMatches(expectedArtist, candidate.channelName));
+  const candidateFeatureText = [candidate.title ?? "", ...(candidate.music ?? []).map((item) => item.artist ?? "")].join(" ");
+  const candidateFeatured = splitFeaturedArtistCredit(candidateFeatureText).featured;
+  const featuredArtistMatch = featuredArtists.length
+    ? featuredArtists.some((feature) => candidateFeatured.some((candidateFeature) => sameArtistName(feature, candidateFeature)) ||
+      (candidate.music ?? []).some((item) => item.artist && item.artist.split(/\s*,\s*/u).some((name) => sameArtistName(name, feature))))
+    : null;
+  const durationResult = musicVideoDurationRejection(candidate.durationSec, expected.durationSec);
+
+  let rejectionReason: string | null = null;
+  if (!candidate.id) rejectionReason = "missing_candidate_id";
+  else if (!candidate.title) rejectionReason = "missing_candidate_title";
+  else if (candidate.live) rejectionReason = "live_upload";
+  else if (candidate.shorts) rejectionReason = "shorts_upload";
+  else if (isAudioOnlyMusicVideoUpload(candidate)) rejectionReason = "audio_only_upload";
+  else rejectionReason = musicVideoVariantRejection(candidate.title, expected.title);
+  if (!rejectionReason) rejectionReason = musicVideoIdentityRejection(candidate, expected);
+  if (!rejectionReason) rejectionReason = durationResult;
+
+  return {
+    rejectionReason,
+    titleMatchPercent: titleMatch,
+    primaryArtistMatch,
+    featuredArtistMatch,
+    channelMatch,
+    channelVerified: candidate.channelVerified === true,
+    durationResult,
+  };
 }
 
 /** Strict gate shared by search results and the actual InnerTube player metadata. */
@@ -182,13 +374,5 @@ export function validateMusicVideoCandidate(
   candidate: MusicVideoCandidateMetadata,
   expected: MusicVideoExpectation
 ): string | null {
-  if (!candidate.title) return "missing_id_or_title";
-  if (candidate.live) return "live_upload";
-  if (candidate.shorts) return "shorts_upload";
-  if (isAudioOnlyMusicVideoUpload(candidate)) return "audio_only_upload";
-  const variantFailure = musicVideoVariantRejection(candidate.title, expected.title);
-  if (variantFailure) return variantFailure;
-  const identityFailure = musicVideoIdentityRejection(candidate, expected);
-  if (identityFailure) return identityFailure;
-  return musicVideoDurationRejection(candidate.durationSec, expected.durationSec);
+  return assessMusicVideoCandidate(candidate, expected).rejectionReason;
 }

@@ -1,12 +1,15 @@
 import { YouTube, type Video } from "youtube-sr";
 import { pickBestSpotifyTrack } from "./providers";
 import {
+  assessMusicVideoCandidate,
   isAudioOnlyMusicVideoUpload,
   musicVideoDurationRejection,
+  musicVideoTitleWithoutFeatures,
   validateMusicVideoCandidate,
 } from "./musicVideoRules";
 import {
   classifyFetchError,
+  hashDiagnosticId,
   notifyDiagnostic,
   type YoutubeCandidateTrace,
   type YoutubeSearchObserver,
@@ -192,6 +195,289 @@ function combineSignals(
   return typeof anyFn === "function" ? anyFn([timeoutSignal, external]) : timeoutSignal;
 }
 
+type MusicVideoSearchOptions = {
+  signal?: AbortSignal;
+  expectedTitle: string;
+  expectedArtist: string;
+  expectedDurationSec?: number;
+  featuredArtists?: string[];
+  musicVideoObserver?: YoutubeSearchObserver;
+};
+
+type MusicVideoQuery = { source: string; query: string };
+
+async function searchSpotifyMusicVideoCandidates(
+  rawQuery: string,
+  searchFn: YoutubeSearchFn,
+  options: MusicVideoSearchOptions,
+  trace: YoutubeSearchTrace
+): Promise<{ track: IdentifiedTrack | null; failureReason: string | null }> {
+  const expectedTitle = musicVideoTitleWithoutFeatures(options.expectedTitle);
+  const expectedArtist = options.expectedArtist.trim();
+  const features = [...new Set((options.featuredArtists ?? []).map((value) => value.trim()).filter(Boolean))];
+  const queries: MusicVideoQuery[] = [
+    { source: "spotify_primary", query: rawQuery },
+    { source: "spotify_exact_title", query: `${expectedArtist} "${expectedTitle}" official music video` },
+    {
+      source: features.length ? "spotify_featured_artist" : "spotify_official_video",
+      query: features.length
+        ? `${expectedArtist} ${expectedTitle} ${features.join(" ")} official music video`
+        : `${expectedArtist} ${expectedTitle} official video`,
+    },
+  ];
+  const uniqueQueries = [...new Map(queries
+    .map((item) => ({ ...item, key: item.query.trim().toLowerCase().replace(/\s+/g, " ") }))
+    .filter((item) => item.key)
+    .map((item) => [item.key, { source: item.source, query: item.query }])).values()].slice(0, 3);
+
+  const totalBudgetMs = 18_000;
+  const deadlineAt = Date.now() + totalBudgetMs;
+  const candidates = new Map<string, { video: YoutubeVideoLike; source: string }>();
+  const searches: NonNullable<YoutubeSearchTrace["searches"]> = [];
+  let rawResultCount = 0;
+  let duplicateResultCount = 0;
+  let successfulSearchCount = 0;
+  let lastSearchError: unknown;
+
+  for (const query of uniqueQueries) {
+    const remainingMs = deadlineAt - Date.now();
+    if (remainingMs <= 0 || options.signal?.aborted) break;
+    const timeoutMs = Math.min(YT_SEARCH_TIMEOUT_MS, remainingMs);
+    const startedAt = Date.now();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const signal = combineSignals(options.signal, timeoutMs);
+      const timeout = new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(Object.assign(new Error("YouTube search timeout"), { name: "TimeoutError" })), timeoutMs);
+      });
+      const response = await Promise.race([
+        searchFn(query.query, {
+          type: "video",
+          limit: 10,
+          safeSearch: true,
+          requestOptions: { signal },
+        }),
+        timeout,
+      ]);
+      clearTimeout(timer);
+      timer = undefined;
+      const videos = Array.isArray(response) ? response : [];
+      successfulSearchCount++;
+      rawResultCount += videos.length;
+      for (const video of videos) {
+        const key = video.id?.trim() || `missing-id:${query.source}:${candidates.size}`;
+        const previous = candidates.get(key);
+        if (previous) {
+          duplicateResultCount++;
+          candidates.set(key, {
+            source: previous.source,
+            video: {
+              ...previous.video,
+              ...video,
+              title: video.title?.trim() ? video.title : previous.video.title,
+              url: video.url || previous.video.url,
+              duration: typeof video.duration === "number" && video.duration > 0 ? video.duration : previous.video.duration,
+              channel: video.channel?.verified || !previous.video.channel?.name
+                ? video.channel ?? previous.video.channel
+                : previous.video.channel,
+              music: Array.isArray(video.music) && video.music.length ? video.music : previous.video.music,
+              thumbnail: video.thumbnail?.url ? video.thumbnail : previous.video.thumbnail,
+            },
+          });
+          continue;
+        }
+        candidates.set(key, { video, source: query.source });
+      }
+      searches.push({
+        source: query.source,
+        queryHash: hashDiagnosticId(query.query)!,
+        resultCount: videos.length,
+        elapsedMs: Math.max(0, Date.now() - startedAt),
+        failureReason: null,
+      });
+    } catch (error) {
+      if (timer) clearTimeout(timer);
+      lastSearchError = error;
+      searches.push({
+        source: query.source,
+        queryHash: hashDiagnosticId(query.query)!,
+        resultCount: 0,
+        elapsedMs: Math.max(0, Date.now() - startedAt),
+        failureReason: classifyFetchError(error, options.signal).failureReason,
+      });
+    }
+
+    // Validate every unique candidate gathered so far. A successful search
+    // stops the fallback chain immediately; invalid batches proceed to the next query.
+    const evaluations = [...candidates.entries()].map(([key, item], index) => {
+      const video = item.video;
+      const assessment = assessMusicVideoCandidate({
+        id: video.id,
+        title: video.title,
+        channelName: video.channel?.name,
+        channelVerified: video.channel?.verified,
+        durationSec: typeof video.duration === "number" ? video.duration / 1000 : null,
+        live: video.live,
+        shorts: video.shorts,
+        music: video.music,
+      }, {
+        title: expectedTitle,
+        artist: expectedArtist,
+        featuredArtists: features,
+        durationSec: options.expectedDurationSec,
+      });
+      const scored = scoreCandidate(video, `${expectedArtist} ${expectedTitle} official music video`, {
+        titleTokens: expectedTitle.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").split(/\s+/).filter((token) => token.length >= 2),
+        artistTokens: expectedArtist.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").split(/\s+/).filter((token) => token.length >= 2),
+        expectedDurationSec: options.expectedDurationSec,
+        preferMusicVideo: true,
+      });
+      const score = scored.score + (assessment.channelMatch ? 10 : 0) +
+        (assessment.channelMatch && assessment.channelVerified ? 5 : 0) +
+        (assessment.featuredArtistMatch ? 4 : 0);
+      const rejectionReason = assessment.rejectionReason ?? scored.rejectionReason ??
+        (score < YT_MIN_ACCEPT_SCORE ? "low_match_score" : scored.matchedTokens === 0 ? "no_query_token_overlap" : null);
+      return {
+        key,
+        source: item.source,
+        video,
+        index,
+        score,
+        assessment,
+        rejectionReason,
+        matchedTokens: scored.matchedTokens,
+      };
+    });
+
+    const eligible = evaluations.filter((item) => !item.rejectionReason && item.video.id);
+    if (eligible.length) {
+      eligible.sort((a, b) => b.score - a.score);
+      const best = eligible[0];
+      trace.resultCount = candidates.size;
+      trace.rawResultCount = rawResultCount;
+      trace.uniqueCandidateCount = candidates.size;
+      trace.duplicateResultCount = duplicateResultCount;
+      trace.searchAttempts = searches.length;
+      trace.searches = searches;
+      trace.searchError = undefined;
+      trace.candidates = evaluations.map((item): YoutubeCandidateTrace => ({
+        index: item.index,
+        youtubeId: item.video.id,
+        disposition: item === best ? "selected" : item.rejectionReason ? "rejected" : "not_selected",
+        rejectionReason: item === best ? null : item.rejectionReason ?? "lower_match_score",
+        score: item.score,
+        querySource: item.source,
+        candidateTitle: item.video.title ?? "",
+        titleMatchPercent: item.assessment.titleMatchPercent,
+        primaryArtistMatch: item.assessment.primaryArtistMatch,
+        featuredArtistMatch: item.assessment.featuredArtistMatch,
+        channelMatch: item.assessment.channelMatch,
+        channelVerified: item.assessment.channelVerified,
+        durationResult: item.assessment.durationResult,
+      }));
+      const video = best.video;
+      const meta = Array.isArray(video.music) && video.music[0] ? video.music[0] : null;
+      const parsed = parseArtistAndTitle(video.title ?? expectedTitle, video.channel?.name);
+      const title = cleanMediaTitle(musicVideoTitleWithoutFeatures(meta?.title || parsed.title)) || expectedTitle;
+      const youtubeId = video.id!;
+      const youtubeUrl = isSafeHttpUrl(video.url)
+        ? video.url
+        : `https://www.youtube.com/watch?v=${youtubeId}`;
+      const durationSec = typeof video.duration === "number" && video.duration > 0
+        ? Math.round(video.duration / 1000)
+        : undefined;
+      const rawCover = meta?.cover || video.thumbnail?.url || null;
+      const coverUrl = isSafeHttpUrl(rawCover) ? rawCover : undefined;
+      return {
+        track: {
+          title,
+          artist: expectedArtist,
+          cacheKey: buildTrackCacheKey(expectedArtist, title, youtubeId),
+          isPersian: isPersianText(`${expectedArtist} ${title} ${rawQuery}`),
+          youtubeId,
+          youtubeUrl,
+          youtubeTitle: video.title?.trim() || undefined,
+          youtubeChannel: video.channel?.name?.trim() || undefined,
+          durationSec,
+          coverUrl,
+          identifiedBy: "youtube",
+          confidence: "medium",
+        },
+        failureReason: null,
+      };
+    }
+  }
+
+  trace.resultCount = candidates.size;
+  trace.rawResultCount = rawResultCount;
+  trace.uniqueCandidateCount = candidates.size;
+  trace.duplicateResultCount = duplicateResultCount;
+  trace.searchAttempts = searches.length;
+  trace.searches = searches;
+  if (successfulSearchCount === 0 && lastSearchError !== undefined) {
+    trace.searchError = lastSearchError;
+    const failureReason = classifyFetchError(lastSearchError, options.signal).failureReason;
+    trace.candidates = [];
+    return { track: null, failureReason };
+  }
+  trace.searchError = undefined;
+  if (candidates.size === 0) {
+    const failureReason = options.signal?.aborted ? "aborted" : Date.now() >= deadlineAt ? "timeout" : "no_results";
+    trace.candidates = [];
+    return { track: null, failureReason };
+  }
+
+  const rejected = [...candidates.values()].map((item, index) => {
+    const video = item.video;
+    const assessment = assessMusicVideoCandidate({
+      id: video.id,
+      title: video.title,
+      channelName: video.channel?.name,
+      channelVerified: video.channel?.verified,
+      durationSec: typeof video.duration === "number" ? video.duration / 1000 : null,
+      live: video.live,
+      shorts: video.shorts,
+      music: video.music,
+    }, {
+      title: expectedTitle,
+      artist: expectedArtist,
+      featuredArtists: features,
+      durationSec: options.expectedDurationSec,
+    });
+    const scored = scoreCandidate(video, `${expectedArtist} ${expectedTitle} official music video`, {
+      titleTokens: expectedTitle.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").split(/\s+/).filter((token) => token.length >= 2),
+      artistTokens: expectedArtist.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").split(/\s+/).filter((token) => token.length >= 2),
+      expectedDurationSec: options.expectedDurationSec,
+      preferMusicVideo: true,
+    });
+    const score = scored.score + (assessment.channelMatch ? 10 : 0) +
+      (assessment.channelMatch && assessment.channelVerified ? 5 : 0) +
+      (assessment.featuredArtistMatch ? 4 : 0);
+    const reason = assessment.rejectionReason ?? scored.rejectionReason ??
+      (score < YT_MIN_ACCEPT_SCORE ? "low_match_score" : scored.matchedTokens === 0 ? "no_query_token_overlap" : "all_candidates_rejected");
+    return {
+      index,
+      youtubeId: video.id,
+      disposition: "rejected" as const,
+      rejectionReason: reason,
+      score,
+      querySource: item.source,
+      candidateTitle: video.title ?? "",
+      titleMatchPercent: assessment.titleMatchPercent,
+      primaryArtistMatch: assessment.primaryArtistMatch,
+      featuredArtistMatch: assessment.featuredArtistMatch,
+      channelMatch: assessment.channelMatch,
+      channelVerified: assessment.channelVerified,
+      durationResult: assessment.durationResult,
+    };
+  });
+  trace.candidates = rejected;
+  const failureReason = rawResultCount === 0
+    ? "no_results"
+    : "all_candidates_rejected";
+  return { track: null, failureReason };
+}
+
 export async function searchYoutubeTrack(
   rawQuery: string,
   options?: {
@@ -205,6 +491,8 @@ export async function searchYoutubeTrack(
     preferMusicVideo?: boolean;
     /** Active only for Spotify Music Video requests; never changes selection. */
     musicVideoObserver?: YoutubeSearchObserver;
+    /** Non-required collaborators from Spotify; search/ranking hints only. */
+    featuredArtists?: string[];
   }
 ): Promise<IdentifiedTrack | null> {
   const observer = options?.musicVideoObserver;
@@ -242,6 +530,18 @@ export async function searchYoutubeTrack(
     classification.kind === "lyrics" && !SONG_WORD_RE.test(cleaned)
       ? `${cleaned} song`
       : cleaned;
+
+  if (options?.preferMusicVideo && options.expectedTitle) {
+    const result = await searchSpotifyMusicVideoCandidates(queryForSearch, searchFn, {
+      signal: options.signal,
+      expectedTitle: options.expectedTitle,
+      expectedArtist: options.expectedArtist ?? "",
+      expectedDurationSec: options.expectedDurationSec,
+      featuredArtists: options.featuredArtists,
+      musicVideoObserver: observer,
+    }, trace);
+    return finish(result.track, result.failureReason);
+  }
 
   let videos: YoutubeVideoLike[] = [];
   const searchLimit = options?.preferMusicVideo ? 10 : 6;

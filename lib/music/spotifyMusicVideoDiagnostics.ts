@@ -171,12 +171,32 @@ export interface YoutubeCandidateTrace {
   disposition: YoutubeCandidateDisposition;
   rejectionReason: string | null;
   score?: number;
+  querySource?: string;
+  candidateTitle?: string;
+  titleMatchPercent?: number;
+  primaryArtistMatch?: boolean | null;
+  featuredArtistMatch?: boolean | null;
+  channelMatch?: boolean;
+  channelVerified?: boolean;
+  durationResult?: string | null;
+}
+
+export interface YoutubeSearchAttemptTrace {
+  source: string;
+  queryHash: string;
+  resultCount: number;
+  elapsedMs: number;
+  failureReason: string | null;
 }
 
 export interface YoutubeSearchTrace {
   resultCount: number;
   searchAttempts: number;
   candidates: YoutubeCandidateTrace[];
+  rawResultCount?: number;
+  uniqueCandidateCount?: number;
+  duplicateResultCount?: number;
+  searches?: YoutubeSearchAttemptTrace[];
   searchError?: unknown;
   failureReason?: string | null;
 }
@@ -194,12 +214,30 @@ export interface YoutubeSearchLogEvent extends Record<string, unknown> {
   rejectedCandidates: Array<{
     index: number;
     candidateHash: string | null;
+    candidateTitle: string | null;
+    querySource: string | null;
     reason: string;
-    disposition: "rejected" | "not_selected";
+    disposition: "selected" | "rejected" | "not_selected";
     score: number | null;
+    titleMatchPercent: number | null;
+    primaryArtistMatch: boolean | null;
+    featuredArtistMatch: boolean | null;
+    channelMatch: boolean | null;
+    channelVerified: boolean | null;
+    durationResult: string | null;
+  }>;
+  uniqueCandidateCount: number;
+  duplicateResultCount: number;
+  searches: Array<{
+    source: string;
+    queryHash: string;
+    resultCount: number;
+    elapsedMs: number;
+    failureReason: string | null;
   }>;
   selected: boolean;
   selectedVideoHash: string | null;
+  selectedCandidate: YoutubeSearchLogEvent["rejectedCandidates"][number] | null;
   selectionReason: string;
 }
 
@@ -1114,14 +1152,54 @@ export class SpotifyMusicVideoDiagnostics {
       const rejectedCandidates = rawCandidates
         .filter((candidate) => candidate.disposition !== "selected")
         .map((candidate) => ({
-          index: candidate.index,
+          index: Math.max(0, Math.floor(candidate.index)),
           candidateHash: hashDiagnosticId(candidate.youtubeId),
+          candidateTitle: candidate.candidateTitle
+            ? sanitizeMusicVideoSearchQuery(candidate.candidateTitle, [this.rawTrackId, selectedId ?? ""])
+            : null,
+          querySource: typeof candidate.querySource === "string" && /^[a-z0-9_]{1,40}$/i.test(candidate.querySource)
+            ? candidate.querySource
+            : null,
           reason: safeReason(candidate.rejectionReason, "not_selected")!,
           disposition: candidate.disposition === "rejected" ? "rejected" as const : "not_selected" as const,
           score: typeof candidate.score === "number" && Number.isFinite(candidate.score)
-            ? candidate.score
+            ? Math.max(-10_000, Math.min(10_000, candidate.score))
             : null,
+          titleMatchPercent: typeof candidate.titleMatchPercent === "number" && Number.isFinite(candidate.titleMatchPercent)
+            ? Math.max(0, Math.min(100, Math.round(candidate.titleMatchPercent)))
+            : null,
+          primaryArtistMatch: typeof candidate.primaryArtistMatch === "boolean" ? candidate.primaryArtistMatch : null,
+          featuredArtistMatch: typeof candidate.featuredArtistMatch === "boolean" ? candidate.featuredArtistMatch : null,
+          channelMatch: typeof candidate.channelMatch === "boolean" ? candidate.channelMatch : null,
+          channelVerified: typeof candidate.channelVerified === "boolean" ? candidate.channelVerified : null,
+          durationResult: safeReason(candidate.durationResult),
         }));
+      const selectedTrace = rawCandidates.find((candidate) => candidate.disposition === "selected");
+      const selectedCandidate = validSelectedId && selectedTrace
+        ? {
+            index: Math.max(0, Math.floor(selectedTrace.index)),
+            candidateHash: hashDiagnosticId(selectedTrace.youtubeId),
+            candidateTitle: selectedTrace.candidateTitle
+              ? sanitizeMusicVideoSearchQuery(selectedTrace.candidateTitle, [this.rawTrackId, selectedId ?? ""])
+              : null,
+            querySource: typeof selectedTrace.querySource === "string" && /^[a-z0-9_]{1,40}$/i.test(selectedTrace.querySource)
+              ? selectedTrace.querySource
+              : null,
+            reason: "selected",
+            disposition: "selected" as const,
+            score: typeof selectedTrace.score === "number" && Number.isFinite(selectedTrace.score)
+              ? Math.max(-10_000, Math.min(10_000, selectedTrace.score))
+              : null,
+            titleMatchPercent: typeof selectedTrace.titleMatchPercent === "number" && Number.isFinite(selectedTrace.titleMatchPercent)
+              ? Math.max(0, Math.min(100, Math.round(selectedTrace.titleMatchPercent)))
+              : null,
+            primaryArtistMatch: typeof selectedTrace.primaryArtistMatch === "boolean" ? selectedTrace.primaryArtistMatch : null,
+            featuredArtistMatch: typeof selectedTrace.featuredArtistMatch === "boolean" ? selectedTrace.featuredArtistMatch : null,
+            channelMatch: typeof selectedTrace.channelMatch === "boolean" ? selectedTrace.channelMatch : null,
+            channelVerified: typeof selectedTrace.channelVerified === "boolean" ? selectedTrace.channelVerified : null,
+            durationResult: safeReason(selectedTrace.durationResult),
+          }
+        : null;
       const rejectedCount = rawCandidates.filter((candidate) => candidate.disposition === "rejected").length;
       const notSelectedCount = rawCandidates.filter((candidate) => candidate.disposition === "not_selected").length;
       const safeQuery = sanitizeMusicVideoSearchQuery(input.query, [this.rawTrackId, selectedId ?? ""]);
@@ -1130,7 +1208,7 @@ export class SpotifyMusicVideoDiagnostics {
       let selectionReason = validSelectedId ? "best_scoring_music_video" : "no_selection";
       let errorFields: SafeErrorFields | null = null;
 
-      if (input.thrown !== undefined || trace?.searchError !== undefined) {
+      if (!validSelectedId && (input.thrown !== undefined || trace?.searchError !== undefined)) {
         errorFields = classifyFetchError(input.thrown ?? trace?.searchError);
         reason = errorFields.failureReason;
         selectionReason = "search_request_failed";
@@ -1165,8 +1243,18 @@ export class SpotifyMusicVideoDiagnostics {
         rejectedCount,
         notSelectedCount,
         rejectedCandidates,
+        uniqueCandidateCount: Math.max(0, trace?.uniqueCandidateCount ?? trace?.candidates.length ?? 0),
+        duplicateResultCount: Math.max(0, trace?.duplicateResultCount ?? 0),
+        searches: (trace?.searches ?? []).slice(0, 3).map((search) => ({
+          source: /^[a-z0-9_]{1,40}$/i.test(search.source) ? search.source : "unknown",
+          queryHash: /^[a-f0-9]{64}$/i.test(search.queryHash) ? search.queryHash : hashDiagnosticId(search.queryHash)!,
+          resultCount: Math.max(0, search.resultCount),
+          elapsedMs: Math.max(0, Math.round(search.elapsedMs)),
+          failureReason: safeReason(search.failureReason),
+        })),
         selected: validSelectedId,
         selectedVideoHash: validSelectedId ? hashDiagnosticId(selectedId) : null,
+        selectedCandidate,
         selectionReason,
         searchAttempts: Math.max(0, trace?.searchAttempts ?? 0),
         errorName: errorFields?.errorName ?? null,
@@ -1182,6 +1270,10 @@ export class SpotifyMusicVideoDiagnostics {
         rejectedCandidates: event.rejectedCandidates,
         selected: event.selected,
         selectedVideoHash: event.selectedVideoHash,
+        selectedCandidate: event.selectedCandidate,
+        uniqueCandidateCount: event.uniqueCandidateCount,
+        duplicateResultCount: event.duplicateResultCount,
+        searches: event.searches,
         selectionReason: event.selectionReason,
         searchAttempts: event.searchAttempts,
         errorName: event.errorName,

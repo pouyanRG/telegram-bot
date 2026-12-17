@@ -19,6 +19,7 @@ import {
   type YoutubeSearchTrace,
 } from "./spotifyMusicVideoDiagnostics";
 import { searchYoutubeTrack } from "./youtube";
+import { resolvePrimaryMusicVideoArtist } from "./musicVideoRules";
 import {
   isVerifiedMusicVideoMedia,
   verifyMusicVideoBuffer,
@@ -306,14 +307,22 @@ export async function runSpotifyMusicVideo(
     }
 
     diagnostics.enterStage("youtube_search");
-    const query = `${track.artist} ${track.title} official music video`;
+    // Keep Spotify's ordered primary credit separate from optional featured credits.
+    const searchIdentity = resolvePrimaryMusicVideoArtist({
+      artist: track.artist,
+      primaryArtist: track.primaryArtist,
+      title: track.title,
+      featuredArtists: track.featuredArtists,
+    });
+    const query = `${searchIdentity.primaryArtist} ${searchIdentity.title} official music video`;
     const searchStartedAt = Date.now();
     let searchTrace: YoutubeSearchTrace | undefined;
     let video: Awaited<ReturnType<typeof searchYoutubeTrack>>;
     try {
       video = await searchYoutubeTrack(query, {
-        expectedTitle: track.title,
-        expectedArtist: track.artist,
+        expectedTitle: searchIdentity.title,
+        expectedArtist: searchIdentity.primaryArtist,
+        featuredArtists: searchIdentity.featuredArtists,
         expectedDurationSec: track.durationSec,
         preferMusicVideo: true,
         musicVideoObserver: (trace) => { searchTrace = trace; },
@@ -334,8 +343,9 @@ export async function runSpotifyMusicVideo(
     let downloadedVideo: DownloadedYoutubeMusicVideo | null;
     try {
       downloadedVideo = await downloadYoutubeMusicVideo(video.youtubeId, youtubeUrl, diagnostics, {
-        title: track.title,
-        artist: track.artist,
+        title: searchIdentity.title,
+        artist: searchIdentity.primaryArtist,
+        featuredArtists: searchIdentity.featuredArtists,
         durationSec: track.durationSec,
         selectedDurationSec: video.durationSec,
         selectedYoutubeTitle: video.youtubeTitle,
@@ -363,6 +373,18 @@ export async function runSpotifyMusicVideo(
         caption,
         reply_parameters: { message_id: replyToId },
         supports_streaming: true,
+        duration: Number.isFinite(downloadedVideo.verification.actualDurationSec)
+          ? Math.max(1, Math.round(downloadedVideo.verification.actualDurationSec))
+          : undefined,
+        width: downloadedVideo.verification.width && downloadedVideo.verification.height
+          ? downloadedVideo.verification.width
+          : undefined,
+        height: downloadedVideo.verification.width && downloadedVideo.verification.height
+          ? downloadedVideo.verification.height
+          : undefined,
+        thumbnail: downloadedVideo.verification.thumbnail
+          ? new InputFile(downloadedVideo.verification.thumbnail, "music-video-thumbnail.jpg")
+          : undefined,
       });
       diagnostics.recordTelegramUpload({
         source: "buffer",

@@ -501,11 +501,13 @@ await test("Music Video shared rules preserve requested variants and asymmetric 
   assert.equal(m.isCompleteMusicVideoDuration(237, 240), true);
   assert.equal(m.isCompleteMusicVideoDuration(236, 240), false);
   assert.equal(m.validateMusicVideoCandidate({
+    id: "midnightvid1",
     title: "M83 - Midnight City (Official Video)",
     channelName: "M83",
     durationSec: 240,
   }, { title: "Midnight City", artist: "M83", durationSec: 180 }), null);
   assert.equal(m.validateMusicVideoCandidate({
+    id: "midnightlive1",
     title: "M83 - Midnight City (Live)",
     channelName: "M83",
     durationSec: 240,
@@ -514,11 +516,13 @@ await test("Music Video shared rules preserve requested variants and asymmetric 
   assert.equal(m.musicVideoVariantRejection("M83 - Midnight City (Edit)", "Midnight City"), "variant_short_edit");
   assert.equal(m.musicVideoVariantRejection("M83 - Live Forever (Official Video)", "Live Forever"), null);
   assert.equal(m.validateMusicVideoCandidate({
+    id: "liveforever1",
     title: "M83 - Live (Official Video)",
     channelName: "M83",
     durationSec: 240,
   }, { title: "Live", artist: "M83", durationSec: 240 }), null);
   assert.equal(m.validateMusicVideoCandidate({
+    id: "midnightaco1",
     title: "M83 - Midnight City (Acoustic)",
     channelName: "M83",
     durationSec: 240,
