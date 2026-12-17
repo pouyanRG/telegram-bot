@@ -1,4 +1,5 @@
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
+import { promisify } from "node:util";
 import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -10,6 +11,7 @@ import { Bot, GrammyError, InlineKeyboard, InputFile, type Context } from "gramm
 import { isFeatureEnabled, sendButtonIntro } from "../adminControls";
 import { isAdminUser } from "../admins";
 import { UserError } from "../errors";
+import { ffprobeBinary } from "../ffmpeg";
 import { BTN, cancelMenu, mainMenu } from "../menu";
 import { clearMode, getMode, setMusicMode } from "../mode";
 import { logOperationalError } from "../operationalErrors";
@@ -761,8 +763,11 @@ export async function transcodeWebmToM4a(webmBuffer: Buffer): Promise<Buffer | n
   }
 }
 
-/** Write actual container metadata; Telegram's title/performer fields are not file tags. */
-export async function tagNonMp3Audio(buf: Buffer, ext: MusicAudioExtension, meta: { title: string; artist: string }): Promise<Buffer> {
+/** Metadata in the MP4 container is separate from Telegram's sendAudio fields. */
+export async function tagNonMp3Audio(
+  buf: Buffer, ext: MusicAudioExtension,
+  meta: { title: string; artist: string; releaseDate?: string | null }, cover?: Buffer
+): Promise<Buffer> {
   const binary = resolveHandlerFfmpegBinary();
   if (!binary) throw new Error("Cannot tag audio: ffmpeg unavailable");
   const dir = await mkdtemp(join(tmpdir(), "music-tags-"));
@@ -770,9 +775,44 @@ export async function tagNonMp3Audio(buf: Buffer, ext: MusicAudioExtension, meta
     const input = join(dir, `input.${ext}`);
     const output = join(dir, `output.${ext}`);
     await writeFile(input, buf, { flag: "wx" });
-    await runHandlerFfmpeg(binary, ["-i", input, "-map", "0:a:0", "-c:a", "copy",
-      "-metadata", `title=${meta.title}`, "-metadata", `artist=${meta.artist}`,
-      output]);
+    if (ext !== "m4a" && ext !== "mp4") {
+      await runHandlerFfmpeg(binary, ["-i", input, "-map", "0:a:0", "-c:a", "copy",
+        "-metadata", `title=${meta.title}`, "-metadata", `artist=${meta.artist}`, output]);
+    } else {
+      const probe = ffprobeBinary();
+      if (!probe) throw new Error("Cannot safely preserve M4A metadata: ffprobe unavailable");
+      const { stdout } = await promisify(execFile)(probe, ["-v", "error", "-show_entries",
+        "format_tags:stream=index,codec_type:stream_disposition=attached_pic", "-of", "json", input],
+        { timeout: WEBM_TRANSCODE_TIMEOUT_MS, maxBuffer: 1024 * 1024 });
+      const info = JSON.parse(stdout) as {
+        format?: { tags?: Record<string, string> };
+        streams?: { index: number; codec_type?: string; disposition?: { attached_pic?: number } }[];
+      };
+      const tags = Object.fromEntries(Object.entries(info.format?.tags ?? {}).map(([k, v]) => [k.toLowerCase(), v]));
+      const existingArt = info.streams?.find(s => s.codec_type === "video" && s.disposition?.attached_pic === 1);
+      const args = ["-i", input];
+      const useCover = !existingArt && cover && cover.length <= MAX_THUMB_BYTES && isJpegBuffer(cover);
+      if (useCover) {
+        const coverPath = join(dir, "cover.jpg");
+        await writeFile(coverPath, cover);
+        args.push("-i", coverPath);
+      }
+      args.push("-map", "0:a:0", "-map_metadata", "0");
+      if (existingArt) args.push("-map", `0:${existingArt.index}`);
+      else if (useCover) args.push("-map", "1:v:0");
+      args.push("-c", "copy");
+      if (existingArt || useCover) args.push("-disposition:v:0", "attached_pic");
+      const supplied: Record<string, string | null | undefined> = {
+        title: meta.title, artist: meta.artist, date: meta.releaseDate,
+      };
+      for (const [key, value] of Object.entries(supplied)) {
+        if ((!tags[key] || isPlaceholderOrAdTag(tags[key])) && value && !isPlaceholderOrAdTag(value)) {
+          args.push("-metadata", `${key}=${value.trim()}`);
+        }
+      }
+      args.push(output);
+      await runHandlerFfmpeg(binary, args);
+    }
     const tagged = await readFile(output);
     if (!tagged.length || tagged.length > MAX_TELEGRAM_AUDIO_URL_BYTES) throw new Error("Tagged audio has invalid size");
     return tagged;
@@ -858,7 +898,7 @@ async function sendMusicCoverMessage(
 }
 
 /** پیام دوم: فایل صوتی بدون هیچ کپشنی (title/performer/thumbnail روی خود فایل) */
-async function sendMusicAudioMessage(
+export async function sendMusicAudioMessage(
   ctx: Context,
   audio: string | InputFile,
   meta: MusicReplyMeta,
@@ -1069,7 +1109,7 @@ async function prepareAudioUpload(
     if (finalExt === "mp3") {
       finalBuf = applyId3v2ToMp3Buffer(finalBuf, meta, cover.thumb);
     } else {
-      finalBuf = await tagNonMp3Audio(finalBuf, finalExt, meta);
+      finalBuf = await tagNonMp3Audio(finalBuf, finalExt, meta, cover.thumb);
     }
     return new InputFile(finalBuf, safeAudioFilename(meta.artist, meta.title, finalExt));
   };
@@ -1175,11 +1215,12 @@ async function sendSingleAudioCandidate(
   cover: CoverAssets,
   replyToMessageId?: number
 ) {
-  const upload = await prepareAudioUpload(candidate, meta, cover);
+  const uploadMeta = { ...meta, releaseDate: meta.releaseDate ?? candidate.releaseDate };
+  const upload = await prepareAudioUpload(candidate, uploadMeta, cover);
   return await sendMusicAudioMessage(
     ctx,
     upload,
-    { ...meta, durationSec: meta.durationSec ?? candidate.durationSec },
+    { ...uploadMeta, durationSec: meta.durationSec ?? candidate.durationSec },
     cover.thumb,
     replyToMessageId
   );

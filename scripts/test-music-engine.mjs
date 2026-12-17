@@ -47,7 +47,7 @@ await writeFile(
     `export * from ${JSON.stringify(join(root, "lib/music/shazam"))};`,
     `export * from ${JSON.stringify(join(root, "lib/music/cache"))};`,
     `export * from ${JSON.stringify(join(root, "lib/music/pipeline"))};`,
-    `export { detectAudioContainerExt, hasValidAudioSignature, isBogusUpstreamPayload, fetchCoverBuffer, transcodeWebmToM4a, tagNonMp3Audio, setHandlerFfmpegForTests, buildMusicCaptionHtml, detectId3v2TagSize, stripId3v2Tag, buildId3v2Tag, applyId3v2ToMp3Buffer, prepareAudioThumbnail, scaleCoverToJpeg, createId3RewrittenMp3Stream } from ${JSON.stringify(join(root, "lib/music/handler"))};`,
+    `export { detectAudioContainerExt, hasValidAudioSignature, isBogusUpstreamPayload, fetchCoverBuffer, transcodeWebmToM4a, tagNonMp3Audio, sendMusicAudioMessage, setHandlerFfmpegForTests, buildMusicCaptionHtml, detectId3v2TagSize, stripId3v2Tag, buildId3v2Tag, applyId3v2ToMp3Buffer, prepareAudioThumbnail, scaleCoverToJpeg, createId3RewrittenMp3Stream } from ${JSON.stringify(join(root, "lib/music/handler"))};`,
     `export { setDbForTests } from ${JSON.stringify(join(root, "lib/db"))};`,
     `export { setRedisForTests } from ${JSON.stringify(join(root, "lib/rateLimit"))};`,
     `export { Shazam } from "node-shazam";`,
@@ -1993,6 +1993,104 @@ await test("M4A: embedded Unicode title and artist survive remux without transco
   assert.equal(after.format.tags.artist, "خواننده");
   assert.equal(after.streams[0].codec_name, before.streams[0].codec_name);
   assert.equal(after.streams[0].duration, before.streams[0].duration);
+});
+
+await test("M4A: preserve source fields and artwork, fill missing values and copy AAC packets", async () => {
+  const require = createRequire(import.meta.url);
+  const ffmpeg = require("ffmpeg-static");
+  const ffprobe = require("@ffprobe-installer/ffprobe").path;
+  if (!ffmpeg || !existsSync(ffmpeg) || !existsSync(ffprobe)) {
+    console.log("  ffmpeg/ffprobe unavailable; skipping container integration test");
+    return;
+  }
+  const input = join(dir, "m4a-preserve-input.m4a");
+  const output = join(dir, "m4a-preserve-output.m4a");
+  const coverPath = join(dir, "metadata-cover.jpg");
+  execFileSync(ffmpeg, ["-v", "error", "-y", "-f", "lavfi", "-i", "color=c=red:s=32x32", "-frames:v", "1", coverPath]);
+  const cover = await readFile(coverPath);
+  execFileSync(ffmpeg, ["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=1", "-c:a", "aac", "-metadata", "album=Original album", "-metadata", "genre=Jazz", input]);
+  const probe = (path, entries) => JSON.parse(execFileSync(ffprobe, ["-v", "error", "-show_entries", entries, "-of", "json", path], { encoding: "utf8" }));
+  const before = probe(input, "format_tags:stream=codec_name,sample_rate,channels,duration");
+  assert.equal(before.format.tags.title, undefined);
+  assert.equal(before.format.tags.artist, undefined);
+  const hashes = path => JSON.parse(execFileSync(ffprobe, ["-v", "error", "-select_streams", "a:0", "-show_packets", "-show_data_hash", "sha256", "-show_entries", "packet=data_hash", "-of", "json", path], { encoding: "utf8" })).packets.map(p => p.data_hash);
+  const tagged = await m.tagNonMp3Audio(await readFile(input), "m4a", { title: "عنوان", artist: "خواننده", releaseDate: "2020-02-01" }, cover);
+  await writeFile(output, tagged);
+  const after = probe(output, "format_tags:stream=codec_name,sample_rate,channels,duration:stream_disposition=attached_pic");
+  assert.equal(after.format.tags.title, "عنوان");
+  assert.equal(after.format.tags.artist, "خواننده");
+  assert.equal(after.format.tags.date, "2020-02-01");
+  assert.equal(after.format.tags.album, "Original album");
+  assert.equal(after.format.tags.genre, "Jazz");
+  assert.equal(after.streams[0].codec_name, "aac");
+  assert.equal(after.streams[0].sample_rate, before.streams[0].sample_rate);
+  assert.equal(after.streams[0].channels, before.streams[0].channels);
+  assert.equal(after.streams[0].duration, before.streams[0].duration);
+  assert.ok(after.streams.some(stream => stream.disposition?.attached_pic === 1));
+  assert.deepEqual(hashes(output), hashes(input));
+  const retagged = await m.tagNonMp3Audio(tagged, "m4a", { title: "Different", artist: "Different", releaseDate: "2022" }, cover);
+  await writeFile(output, retagged);
+  const again = probe(output, "format_tags:stream=codec_name:stream_disposition=attached_pic");
+  assert.equal(again.format.tags.title, "عنوان");
+  assert.equal(again.format.tags.artist, "خواننده");
+  assert.equal(again.format.tags.date, "2020-02-01");
+  assert.equal(again.streams.filter(stream => stream.disposition?.attached_pic === 1).length, 1);
+  assert.deepEqual(hashes(output), hashes(input));
+  const noInfo = await m.tagNonMp3Audio(await readFile(input), "m4a", { title: "Unknown Track", artist: "Unknown Artist" });
+  await writeFile(output, noInfo);
+  const unknown = probe(output, "format_tags:stream=codec_name:stream_disposition=attached_pic");
+  assert.equal(unknown.format.tags.title, undefined);
+  assert.equal(unknown.format.tags.artist, undefined);
+  assert.equal(unknown.format.tags.date, undefined);
+  assert.ok(!unknown.streams.some(stream => stream.disposition?.attached_pic === 1));
+});
+
+await test("sendAudio passes Telegram title, performer, duration and thumbnail independently", async () => {
+  let captured;
+  const ctx = { replyWithAudio: async (audio, options) => { captured = { audio, options }; return {}; } };
+  const thumb = Buffer.from([0xff, 0xd8, 0xff, 0xd9]);
+  await m.sendMusicAudioMessage(ctx, "file-id", { title: "عنوان", artist: "خواننده", durationSec: 157 }, thumb, 123);
+  assert.equal(captured.audio, "file-id");
+  assert.equal(captured.options.title, "عنوان");
+  assert.equal(captured.options.performer, "خواننده");
+  assert.equal(captured.options.duration, 157);
+  assert.ok(captured.options.thumbnail);
+  assert.equal(captured.options.reply_parameters.message_id, 123);
+  await m.sendMusicAudioMessage(ctx, "file-id", { title: "Track", artist: "Unknown Artist" });
+  assert.equal(captured.options.performer, undefined);
+  assert.equal(captured.options.thumbnail, undefined);
+});
+
+await test("MP3, OGG and FLAC container regression with real audio", async () => {
+  const require = createRequire(import.meta.url);
+  const ffmpeg = require("ffmpeg-static");
+  const ffprobe = require("@ffprobe-installer/ffprobe").path;
+  if (!ffmpeg || !existsSync(ffmpeg) || !existsSync(ffprobe)) return;
+  const probe = path => JSON.parse(execFileSync(ffprobe, ["-v", "error", "-show_entries", "format_tags:stream=codec_name:stream_tags", "-of", "json", path], { encoding: "utf8" }));
+  for (const [ext, codec] of [["mp3", "libmp3lame"], ["ogg", "libvorbis"], ["flac", "flac"]]) {
+    const input = join(dir, `regression.${ext}`), output = join(dir, `regression-out.${ext}`);
+    execFileSync(ffmpeg, ["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=1", "-c:a", codec, input]);
+    const buf = await readFile(input);
+    if (ext === "flac") {
+      // FLAC is not supported by the existing ingestion path; do not relabel it as supported here.
+      assert.equal(m.hasValidAudioSignature(buf), false);
+      assert.equal(probe(input).streams[0].codec_name, "flac");
+      continue;
+    }
+    const result = ext === "mp3"
+      ? m.applyId3v2ToMp3Buffer(buf, { title: "Test Song", artist: "Test Artist" })
+      : await m.tagNonMp3Audio(buf, "ogg", { title: "Test Song", artist: "Test Artist" });
+    await writeFile(output, result);
+    const before = probe(input), after = probe(output);
+    assert.equal(after.streams[0].codec_name, before.streams[0].codec_name);
+    if (ext === "mp3") {
+      assert.equal(after.format.tags.title, "Test Song");
+      assert.equal(after.format.tags.artist, "Test Artist");
+    } else {
+      assert.equal(after.streams[0].tags.title, "Test Song");
+      assert.equal(after.streams[0].tags.artist, "Test Artist");
+    }
+  }
 });
 
 await test("thumbnail تلگرام: JPEG حداکثر 320x320 و کمتر از 200KB (ffmpeg + fallback)", async () => {
