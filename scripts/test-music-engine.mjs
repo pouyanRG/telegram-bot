@@ -45,7 +45,7 @@ await writeFile(
     `export * from ${JSON.stringify(join(root, "lib/music/shazam"))};`,
     `export * from ${JSON.stringify(join(root, "lib/music/cache"))};`,
     `export * from ${JSON.stringify(join(root, "lib/music/pipeline"))};`,
-    `export { detectAudioContainerExt, hasValidAudioSignature, isBogusUpstreamPayload, fetchCoverBuffer, transcodeWebmToM4a, setHandlerFfmpegForTests, buildMusicCaptionHtml, detectId3v2TagSize, stripId3v2Tag, buildId3v2Tag, prepareAudioThumbnail, scaleCoverToJpeg, createId3RewrittenMp3Stream } from ${JSON.stringify(join(root, "lib/music/handler"))};`,
+    `export { detectAudioContainerExt, hasValidAudioSignature, isBogusUpstreamPayload, fetchCoverBuffer, transcodeWebmToM4a, setHandlerFfmpegForTests, buildMusicCaptionHtml, detectId3v2TagSize, stripId3v2Tag, buildId3v2Tag, applyId3v2ToMp3Buffer, prepareAudioThumbnail, scaleCoverToJpeg, createId3RewrittenMp3Stream } from ${JSON.stringify(join(root, "lib/music/handler"))};`,
     `export { setDbForTests } from ${JSON.stringify(join(root, "lib/db"))};`,
     `export { setRedisForTests } from ${JSON.stringify(join(root, "lib/rateLimit"))};`,
     `export { Shazam } from "node-shazam";`,
@@ -1902,13 +1902,22 @@ await test("ID3v2.3: حذف تگ تبلیغاتی و نوشتن TIT2/TPE1/APIC �
   assert.equal(m.detectId3v2TagSize(oversized), 0);
 });
 
-await test("استریم MP3 با بازنویسی تگ: حذف هدر قبلی و درج تگ تازه (stream upload)", async () => {
+await test("استریم MP3: حفظ فریم‌های معتبر و تکمیل هویت ناقص بدون تغییر بایت‌های صوت", async () => {
   const cover = Buffer.from([0xff, 0xd8, 0xff, 0xdb, 0x00, 0x43, 0x11, 0x22, 0xff, 0xd9]);
-  const tag = m.buildId3v2Tag({ title: "Viva La Vida", artist: "Coldplay", coverJpeg: cover });
   const adTag = m.buildId3v2Tag({ title: "MUSIC-FA.TLD", artist: "MUSIC-FA" });
+  const albumText = Buffer.from("Album Name", "latin1");
+  const albumPayload = Buffer.concat([Buffer.from([0]), albumText]);
+  const albumFrame = Buffer.alloc(10 + albumPayload.length);
+  albumFrame.write("TALB", 0, "ascii"); albumFrame.writeUInt32BE(albumPayload.length, 4); albumPayload.copy(albumFrame, 10);
+  const sourceTag = Buffer.concat([adTag.subarray(0, 10), adTag.subarray(10), albumFrame]);
+  sourceTag.writeUInt32BE(sourceTag.length - 10, 6);
+  sourceTag[6] = ((sourceTag.length - 10) >>> 21) & 0x7f;
+  sourceTag[7] = ((sourceTag.length - 10) >>> 14) & 0x7f;
+  sourceTag[8] = ((sourceTag.length - 10) >>> 7) & 0x7f;
+  sourceTag[9] = (sourceTag.length - 10) & 0x7f;
   const frame1 = Buffer.from([0xff, 0xfb, 0x90, 0x00, 0xaa, 0xbb, 0xcc, 0xdd]);
   const frame2 = Buffer.from([0xff, 0xfb, 0x90, 0x01, 0x11, 0x22, 0x33, 0x44]);
-  const dirty = Buffer.concat([adTag, frame1, frame2]);
+  const dirty = Buffer.concat([sourceTag, frame1, frame2]);
 
   async function* source() {
     // قطعات ریز: هدر ID3 روی چند بخش پخش شده تا مسیر «هنوز هدر کامل نشده» هم پوشش داده شود
@@ -1922,10 +1931,40 @@ await test("استریم MP3 با بازنویسی تگ: حذف هدر قبلی 
   const result = Buffer.concat(out);
 
   assert.equal(result.subarray(0, 3).toString("ascii"), "ID3");
-  assert.equal(m.detectId3v2TagSize(result), tag.length - 10);
-  assert.equal(result.subarray(0, tag.length).equals(tag), true, "تگ تازه باید دقیقاً در ابتدای استریم باشد");
-  assert.equal(result.subarray(tag.length).equals(Buffer.concat([frame1, frame2])), true);
-  assert.ok(!result.includes(Buffer.from("MUSIC-FA", "latin1")));
+  const mergedTagSize = 10 + m.detectId3v2TagSize(result);
+  assert.ok(result.subarray(0, mergedTagSize).includes(Buffer.from("TALB", "ascii")), "Album frame must survive tagging");
+  assert.ok(result.subarray(0, mergedTagSize).includes(Buffer.from("Album Name", "latin1")));
+  assert.ok(result.subarray(0, mergedTagSize).includes(Buffer.from("Viva La Vida", "latin1")));
+  assert.ok(result.subarray(0, mergedTagSize).includes(Buffer.from("Coldplay", "latin1")));
+  assert.ok(result.subarray(0, mergedTagSize).includes(cover), "provided artwork should be added");
+  assert.equal(result.subarray(mergedTagSize).equals(Buffer.concat([frame1, frame2])), true, "MPEG audio bytes must remain byte-identical");
+  assert.ok(!result.subarray(0, mergedTagSize).includes(Buffer.from("MUSIC-FA", "latin1")), "obvious provider ad tags should be replaced");
+
+  // If all source identity/artwork is already valid, the original tag and file are untouched.
+  const complete = m.buildId3v2Tag({ title: "Existing Title", artist: "Existing Artist", coverJpeg: cover });
+  const completeFile = Buffer.concat([complete, frame1]);
+  assert.equal(m.applyId3v2ToMp3Buffer(completeFile, { title: "New title", artist: "New artist" }, cover).equals(completeFile), true);
+
+  // ID3v2.4 frame sizes are synchsafe; preserve existing identity and append only missing artwork.
+  const v24 = Buffer.from(m.buildId3v2Tag({ title: "V2.4 Title", artist: "V2.4 Artist" }));
+  v24[3] = 4;
+  let frameOffset = 10;
+  while (frameOffset + 10 <= v24.length) {
+    const frameSize = v24.readUInt32BE(frameOffset + 4);
+    v24[frameOffset + 4] = (frameSize >>> 21) & 0x7f;
+    v24[frameOffset + 5] = (frameSize >>> 14) & 0x7f;
+    v24[frameOffset + 6] = (frameSize >>> 7) & 0x7f;
+    v24[frameOffset + 7] = frameSize & 0x7f;
+    frameOffset += 10 + frameSize;
+  }
+  const v24Size = v24.length - 10;
+  v24[6] = (v24Size >>> 21) & 0x7f; v24[7] = (v24Size >>> 14) & 0x7f;
+  v24[8] = (v24Size >>> 7) & 0x7f; v24[9] = v24Size & 0x7f;
+  const v24File = m.applyId3v2ToMp3Buffer(Buffer.concat([v24, frame1]), { title: "New title", artist: "New artist" }, cover);
+  assert.equal(v24File[3], 4, "ID3 version should remain v2.4");
+  assert.ok(v24File.includes(Buffer.from("V2.4 Title", "latin1")) && v24File.includes(Buffer.from("V2.4 Artist", "latin1")));
+  assert.ok(v24File.includes(Buffer.from("APIC", "ascii")) && v24File.includes(cover));
+  assert.ok(v24File.subarray(10 + m.detectId3v2TagSize(v24File)).equals(frame1), "v2.4 tagging must not alter MPEG frames");
 });
 
 await test("thumbnail تلگرام: JPEG حداکثر 320x320 و کمتر از 200KB (ffmpeg + fallback)", async () => {

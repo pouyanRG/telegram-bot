@@ -863,77 +863,160 @@ async function resolveCoverAssets(
   return { full, thumb };
 }
 
-function applyId3v2ToMp3Buffer(buf: Buffer, meta: MusicReplyMeta, thumb?: Buffer): Buffer {
-  const tag = buildId3v2Tag({ title: meta.title, artist: meta.artist, coverJpeg: thumb ?? null });
-  const stripped = stripId3v2Tag(buf);
-  if (!tag) return stripped === buf ? buf : stripped;
-  return Buffer.concat([tag, stripped]);
+function isPlaceholderOrAdTag(value: string): boolean {
+  return !value.trim() || /^(unknown(?: track| artist)?|download(?:\s+from)?\s+music(?:[- ]?fa)?(?:\.[a-z]{2,})?|music[- ]?fa(?:\.[a-z]{2,})?)$/i.test(value.trim());
 }
 
-/**
- * استریم فایل صوتی با بازنویسی هدر ID3v2 (حذف تگ تبلیغاتی + افزودن TIT2/TPE1/APIC استاندارد).
- */
+function readId3TextFrame(frame: Buffer): string | null {
+  if (frame.length < 11 || frame[8] !== 0) return null;
+  const encoding = frame[10];
+  const payload = frame.subarray(11);
+  try {
+    if (encoding === 0) return payload.toString("latin1").replace(/\0+$/g, "").trim();
+    if (encoding === 3) return payload.toString("utf8").replace(/\0+$/g, "").trim();
+    if (encoding === 1 || encoding === 2) {
+      let data = payload;
+      if (encoding === 1 && data.length >= 2 && data[0] === 0xff && data[1] === 0xfe) data = data.subarray(2);
+      else if (encoding === 1 && data.length >= 2 && data[0] === 0xfe && data[1] === 0xff) {
+        data = Buffer.from(data.subarray(2));
+        for (let i = 0; i + 1 < data.length; i += 2) [data[i], data[i + 1]] = [data[i + 1], data[i]];
+      }
+      return data.toString("utf16le").replace(/\0+$/g, "").trim();
+    }
+  } catch { /* malformed upstream frame: preserve it, don't treat it as reliable metadata */ }
+  return null;
+}
+
+/** Preserve valid source frames; only replace missing/obvious ad identity fields. */
+function mergeId3v2Tag(existing: Buffer, meta: MusicReplyMeta, thumb?: Buffer): { tag?: Buffer; consumed: number } {
+  const bodySize = detectId3v2TagSize(existing);
+  const consumed = bodySize > 0 ? 10 + bodySize : 0;
+  const generated = buildId3v2Tag({ title: meta.title, artist: meta.artist, coverJpeg: thumb ?? null });
+  if (!consumed) return { tag: generated ?? undefined, consumed: 0 };
+
+  const major = existing[3];
+  const flags = existing[5];
+  // Don't rewrite compressed, encrypted, unsynchronized, or extended-header tags.
+  // Keeping the original is safer than losing valid metadata or audio bytes.
+  if ((major !== 3 && major !== 4) || (flags & 0xc0) !== 0 || (flags & 0x20) !== 0) {
+    return { consumed };
+  }
+  const end = consumed;
+  const frames: Buffer[] = [];
+  let offset = 10;
+  let haveTitle = false;
+  let haveArtist = false;
+  let haveArtwork = false;
+  let replacedPlaceholder = false;
+  while (offset + 10 <= end) {
+    const id = existing.toString("ascii", offset, offset + 4);
+    if (!/^[A-Z0-9]{4}$/.test(id)) break;
+    const frameSize = major === 4
+      ? ((existing[offset + 4] & 0x7f) << 21) | ((existing[offset + 5] & 0x7f) << 14) | ((existing[offset + 6] & 0x7f) << 7) | (existing[offset + 7] & 0x7f)
+      : existing.readUInt32BE(offset + 4);
+    const frameEnd = offset + 10 + frameSize;
+    if (frameSize <= 0 || frameEnd > end) break;
+    const raw = Buffer.from(existing.subarray(offset, frameEnd));
+    const value = id === "TIT2" || id === "TPE1" ? readId3TextFrame(raw) : null;
+    if (id === "TIT2") {
+      if (!isPlaceholderOrAdTag(value ?? "")) haveTitle = true;
+      else if (!isPlaceholderOrAdTag(meta.title)) { frames.push(id3Frame(id, encodeId3Text(meta.title.slice(0, 180)))); haveTitle = true; replacedPlaceholder = true; offset = frameEnd; continue; }
+    } else if (id === "TPE1") {
+      if (!isPlaceholderOrAdTag(value ?? "")) haveArtist = true;
+      else if (!isPlaceholderOrAdTag(meta.artist)) { frames.push(id3Frame(id, encodeId3Text(meta.artist.slice(0, 180)))); haveArtist = true; replacedPlaceholder = true; offset = frameEnd; continue; }
+    } else if (id === "APIC" && frameSize > 0) haveArtwork = true;
+    frames.push(raw);
+    offset = frameEnd;
+  }
+  // Preserve any padding/trailing bytes inside the tag exactly.
+  const tail = existing.subarray(offset, end);
+  const needed = buildId3v2Tag({
+    title: haveTitle ? undefined : meta.title,
+    artist: haveArtist ? undefined : meta.artist,
+    coverJpeg: haveArtwork ? null : thumb ?? null,
+  });
+  if (!needed && !replacedPlaceholder) return { consumed };
+  if (needed) {
+    let p = 10;
+    const n = detectId3v2TagSize(needed);
+    const neededEnd = 10 + n;
+    while (p + 10 <= neededEnd) {
+      const size = needed.readUInt32BE(p + 4);
+      if (!size || p + 10 + size > neededEnd) break;
+      const id = needed.toString("ascii", p, p + 4);
+      frames.push(Buffer.from(needed.subarray(p, p + 10 + size)));
+      p += 10 + size;
+    }
+  }
+  const body = Buffer.concat([...frames, tail]);
+  const header = Buffer.from(existing.subarray(0, 10));
+  header[5] = 0;
+  header.writeUInt32BE(body.length, 6);
+  const size = body.length;
+  header[6] = (size >>> 21) & 0x7f; header[7] = (size >>> 14) & 0x7f;
+  header[8] = (size >>> 7) & 0x7f; header[9] = size & 0x7f;
+  return { tag: Buffer.concat([header, body]), consumed };
+}
+
+export function applyId3v2ToMp3Buffer(buf: Buffer, meta: MusicReplyMeta, thumb?: Buffer): Buffer {
+  const merged = mergeId3v2Tag(buf, meta, thumb);
+  const audio = merged.consumed ? buf.subarray(merged.consumed) : buf;
+  if (!merged.tag) return buf;
+  return Buffer.concat([merged.tag, audio]);
+}
+
+/** MP3 stream tagging preserves all parseable source frames and adds only trusted missing fields. */
 export async function* createId3RewrittenMp3Stream(
   source: AsyncIterable<Uint8Array>,
   meta: MusicReplyMeta,
   thumb?: Buffer
 ): AsyncGenerator<Buffer> {
-  const tag = buildId3v2Tag({ title: meta.title, artist: meta.artist, coverJpeg: thumb ?? null });
-  let pending: Uint8Array | null = null;
-  let headerChecked = false;
-  let bytesToSkip = 0;
+  const iterator = source[Symbol.asyncIterator]();
+  let pending = Buffer.alloc(0);
+  let initialized = false;
   let total = 0;
-
-  for await (const raw of source) {
-    if (!raw || raw.byteLength === 0) continue;
-    let chunk = raw;
-
-    if (!headerChecked) {
-      pending = pending ? Buffer.concat([pending, chunk]) : chunk;
-      if (pending.length < 10) {
-        continue; // هنوز هدر کامل نشده
-      }
-      headerChecked = true;
-      const bodySize = tag ? detectId3v2TagSize(pending) : 0;
-      chunk = pending;
-      pending = null;
-      if (tag) {
-        // تگ استاندارد تازه همیشه در ابتدای استریم می‌نشیند و هدر تبلیغاتی رد می‌شود
-        yield tag;
-      }
-      if (bodySize > 0) {
-        bytesToSkip = 10 + bodySize;
-      }
-    }
-
-    if (bytesToSkip > 0) {
-      if (chunk.byteLength <= bytesToSkip) {
-        bytesToSkip -= chunk.byteLength;
-        continue;
-      }
-      chunk = chunk.subarray(bytesToSkip);
-      bytesToSkip = 0;
-    }
-
+  const emit = (chunk: Uint8Array): Buffer => {
     total += chunk.byteLength;
-    if (total > MAX_TELEGRAM_AUDIO_URL_BYTES) {
-      throw new UserError("📦 حجم فایل صوتی از ۵۰ مگابایت تلگرام بیشتره.");
+    if (total > MAX_TELEGRAM_AUDIO_URL_BYTES) throw new UserError("📦 حجم فایل صوتی از ۵۰ مگابایت تلگرام بیشتره.");
+    return Buffer.from(chunk);
+  };
+  while (!initialized) {
+    const next = await iterator.next();
+    if (next.done) break;
+    if (!next.value?.byteLength) continue;
+    pending = Buffer.concat([pending, Buffer.from(next.value)]);
+    if (pending.length < 10) continue;
+    const bodySize = detectId3v2TagSize(pending);
+    if (!bodySize) {
+      initialized = true;
+      const merged = mergeId3v2Tag(pending, meta, thumb);
+      if (merged.tag) yield emit(merged.tag);
+      if (pending.length) yield emit(pending);
+      pending = Buffer.alloc(0);
+      break;
     }
-    yield Buffer.from(chunk);
+    const totalTagSize = 10 + bodySize;
+    if (pending.length < totalTagSize) continue;
+    const merged = mergeId3v2Tag(pending, meta, thumb);
+    if (merged.tag) yield emit(merged.tag);
+    else yield emit(pending.subarray(0, totalTagSize));
+    pending = pending.subarray(totalTagSize);
+    if (pending.length) yield emit(pending);
+    initialized = true;
   }
-
-  if (!headerChecked && pending && pending.byteLength > 0) {
-    const bodySize = tag ? detectId3v2TagSize(pending) : 0;
-    const start = bodySize > 0 ? Math.min(pending.length, 10 + bodySize) : 0;
-    if (tag) yield tag;
-    const rest = pending.subarray(start);
-    if (rest.byteLength > 0) {
-      total += rest.byteLength;
-      if (total > MAX_TELEGRAM_AUDIO_URL_BYTES) {
-        throw new UserError("📦 حجم فایل صوتی از ۵۰ مگابایت تلگرام بیشتره.");
-      }
-      yield Buffer.from(rest);
-    }
+  if (!initialized && pending.length) {
+    const merged = mergeId3v2Tag(pending, meta, thumb);
+    if (merged.tag) yield emit(merged.tag);
+    const rest = merged.consumed ? pending.subarray(merged.consumed) : pending;
+    if (rest.length) yield emit(rest);
+  } else if (!initialized) {
+    const tag = buildId3v2Tag({ title: meta.title, artist: meta.artist, coverJpeg: thumb ?? null });
+    if (tag) yield emit(tag);
+  }
+  while (true) {
+    const next = await iterator.next();
+    if (next.done) break;
+    if (next.value?.byteLength) yield emit(next.value);
   }
 }
 

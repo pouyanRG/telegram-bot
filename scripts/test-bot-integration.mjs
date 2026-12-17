@@ -285,19 +285,28 @@ const autoFetch = (input, init) => {
       })
     );
   }
-  // فایل MP3 با هدر ID3 تبلیغاتی سایت مبدأ (باید حذف و با تگ استاندارد جایگزین شود)
+  // MP3 carries valid album metadata plus provider-promo title/artist frames; only the ad identity is replaced.
   if (
     url === "https://dl.cobalt.example/viva.mp3" ||
     url === "https://dl.cobalt.example/duration-mismatch.mp3" ||
     url === "https://dl.music-fa.com/taghdir-320.mp3"
   ) {
-    const ad = Buffer.alloc(24, 0x41); // «MUSIC-FA» inside the legacy tag
-    const legacyTag = Buffer.concat([
-      Buffer.from("ID3"),
-      Buffer.from([0x03, 0x00, 0x00]),
-      Buffer.from([(ad.length >> 21) & 0x7f, (ad.length >> 14) & 0x7f, (ad.length >> 7) & 0x7f, ad.length & 0x7f]),
-      ad,
+    const makeTextFrame = (id, value) => {
+      const payload = Buffer.concat([Buffer.from([0]), Buffer.from(value, "latin1")]);
+      const frame = Buffer.alloc(10 + payload.length);
+      frame.write(id, 0, "ascii"); frame.writeUInt32BE(payload.length, 4); payload.copy(frame, 10);
+      return frame;
+    };
+    const body = Buffer.concat([
+      makeTextFrame("TIT2", "Download from MUSIC-FA"),
+      makeTextFrame("TPE1", "MUSIC-FA"),
+      makeTextFrame("TALB", "Source Album"),
     ]);
+    const legacyHeader = Buffer.from("ID3\x03\x00\x00\x00\x00\x00\x00", "latin1");
+    const size = body.length;
+    legacyHeader[6] = (size >>> 21) & 0x7f; legacyHeader[7] = (size >>> 14) & 0x7f;
+    legacyHeader[8] = (size >>> 7) & 0x7f; legacyHeader[9] = size & 0x7f;
+    const legacyTag = Buffer.concat([legacyHeader, body]);
     const frames = Buffer.from([0xff, 0xfb, 0x90, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
     return Promise.resolve(
       new Response(Buffer.concat([legacyTag, frames]), {
@@ -1369,11 +1378,12 @@ await test("موتور موزیک: دو پیام متوالی (کاور با ک�
   assert.ok(String(audio.raw).includes('name="thumbnail"'), "تامبنیل باید روی فایل صوتی ست شود");
   assert.ok(String(audio.raw).includes("cover.jpg"), "تصویر کاور به‌عنوان تامبنیل آپلود می‌شود");
 
-  // تگ ID3v2: هدر تبلیغاتی سایت مبدأ حذف و تگ استاندارد (TIT2/TPE1/APIC) جایگزین می‌شود
+  // ID3v2 keeps valid source metadata, replaces promotional identity fields, and adds requested artwork.
   const rawAudio = String(audio.raw);
-  assert.ok(rawAudio.includes("ID3"), "فایل MP3 باید با هدر ID3v2 تازه شروع شود");
+  assert.ok(rawAudio.includes("ID3"), "MP3 should retain a valid ID3v2 header");
   assert.ok(rawAudio.includes("TIT2") && rawAudio.includes("TPE1") && rawAudio.includes("APIC"));
-  assert.ok(!rawAudio.includes("AAAAAAAA"), "تگ تبلیغاتی مبدأ نباید باقی بماند");
+  assert.ok(rawAudio.includes("Source Album"), "existing album metadata should survive tagging");
+  assert.ok(!rawAudio.includes("Download from MUSIC-FA") && !rawAudio.includes("MUSIC-FA"), "promotional identity values should be replaced");
 
   // ── ۲) ویسِ همان آهنگ: کش file_id با همان دو مرحله (بدون دانلود دوبارهٔ کاور) ──
   const voiceBatch = await run(
