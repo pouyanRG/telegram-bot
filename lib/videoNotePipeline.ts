@@ -1,7 +1,8 @@
 import { join } from "node:path";
-import { and, eq, lt } from "drizzle-orm";
+import { and, eq, lt, sql } from "drizzle-orm";
 import { getDb } from "./db";
-import { mediaJobs } from "./schema";
+import { cache, mediaJobs } from "./schema";
+import { missingMediaJobs } from "./mediaJobsOptional";
 import { createDeadline, stepTimeout, type Deadline } from "./mediaBudget";
 import { buildVideoNoteFromFile, VIDEO_NOTE, withTempDir, writeInput } from "./videoNote";
 import { probeMedia, type MediaInfo } from "./mediaProbe";
@@ -118,14 +119,32 @@ export async function claimMediaJob(input: {
       messageId: input.messageId,
       kind: input.kind,
       status: "processing",
-      expiresAt: new Date(Date.now() + MEDIA_BUDGET.leaseMs),
+      expiresAt: sql`now() + (${MEDIA_BUDGET.leaseMs} * interval '1 millisecond')`,
     });
     return true;
   } catch (error) {
     if (isDuplicateError(error)) return false;
-    // نبود جدول (نصب‌نشده) نباید قابلیت را از کار بیندازد، اما باید دیده شود
+    if (missingMediaJobs(error)) {
+      // Reuse the existing cache primary key as a distributed atomic lease.
+      // Keep it until expiry even after completion: a late worker can never
+      // release a newer worker's lock. No schema change or Redis is required.
+      const key = `media_job_lock:${input.chatId}:${input.messageId}`;
+      try {
+        const rows = await getDb().insert(cache)
+          .values({ key, data: { kind: input.kind }, updatedAt: sql`now()` })
+          .onConflictDoUpdate({
+            target: cache.key,
+            set: { data: { kind: input.kind }, updatedAt: sql`now()` },
+            setWhere: sql`${cache.updatedAt} < now() - (${MEDIA_BUDGET.leaseMs} * interval '1 millisecond')`,
+          }).returning({ key: cache.key });
+        return rows.length === 1;
+      } catch (lockError) {
+        console.error("media job fallback lock failed:", lockError instanceof Error ? lockError.message : "unknown");
+        return false; // No distributed lock means no conversion, not double processing.
+      }
+    }
     console.error("media job claim failed:", error instanceof Error ? error.message : "unknown");
-    return true;
+    return false; // Without a durable lock, do not start duplicate processing.
   }
 }
 
@@ -142,6 +161,7 @@ export async function releaseMediaJob(input: {
       .set({ status: input.status, finishedAt: new Date(), durationMs: input.durationMs ?? null })
       .where(and(eq(mediaJobs.chatId, input.chatId), eq(mediaJobs.messageId, input.messageId)));
   } catch (error) {
+    if (missingMediaJobs(error)) return;
     console.error("media job release failed:", error instanceof Error ? error.message : "unknown");
   }
 }
@@ -152,8 +172,9 @@ export async function reapStaleMediaJobs(): Promise<void> {
     await getDb()
       .update(mediaJobs)
       .set({ status: "failed", finishedAt: new Date() })
-      .where(and(eq(mediaJobs.status, "processing"), lt(mediaJobs.expiresAt, new Date())));
+      .where(and(eq(mediaJobs.status, "processing"), lt(mediaJobs.expiresAt, sql`now()`)));
   } catch (error) {
+    if (missingMediaJobs(error)) return;
     console.error("media job reap failed:", error instanceof Error ? error.message : "unknown");
   }
 }

@@ -267,11 +267,44 @@ const SAVETUBE_MP3_BUDGET_MS = 10_000;
 const SAVETUBE_RANDOM_CDN_TIMEOUT_MS = 2_500;
 const SAVETUBE_MIN_STEP_MS = 1_200;
 
+// Retry only transient transport/HTTP failures, never indefinitely or past the caller's deadline.
+function saveTubeFetch(base: FetchLike): FetchLike {
+  return async (url, init = {}) => {
+    for (let attempt = 0; ; attempt++) {
+      const signal = init.signal
+          ? AbortSignal.any([init.signal, AbortSignal.timeout(2_500)])
+          : AbortSignal.timeout(2_500);
+      try {
+        const response = await base(url, { ...init, signal });
+        if (!response.ok) {
+          console.warn("savetube request failed", { type: "http", status: response.status, attempt: attempt + 1 });
+          if (attempt === 0 && !init.signal?.aborted && (response.status === 429 || response.status >= 500)) {
+            void response.body?.cancel().catch(() => undefined);
+            await sleep(150 * 2 ** attempt);
+            continue;
+          }
+        }
+        return response;
+      } catch (error) {
+        const safe = classifyFetchError(error, signal);
+        const code = String(safe.errorCode ?? "");
+        const type = /CERT|TLS|SSL|UNABLE_TO_VERIFY|SELF_SIGNED/i.test(code) ? "tls"
+          : /ENOTFOUND|EAI_AGAIN|DNS/i.test(code) ? "dns"
+          : safe.errorType === "timeout" ? "timeout" : "connection";
+        console.warn("savetube request failed", { type, code: code || null, attempt: attempt + 1 });
+        const transient = type === "timeout" || type === "connection" || code === "EAI_AGAIN";
+        if (attempt >= 1 || !transient || init.signal?.aborted) throw error;
+        await sleep(150 * 2 ** attempt);
+      }
+    }
+  };
+}
+
 export async function fetchSaveTubeMp3(youtubeUrl: string): Promise<SourcedMp3 | null> {
   const videoId = extractYoutubeVideoId(youtubeUrl);
   if (!videoId) return null;
 
-  const doFetch = getFetch();
+  const doFetch = saveTubeFetch(getFetch());
   const canonicalUrl = `https://www.youtube.com/watch?v=${videoId}`;
   const deadlineAt = Date.now() + SAVETUBE_MP3_BUDGET_MS;
   const stepSignal = (wantedMs: number): AbortSignal | null => {
@@ -295,8 +328,9 @@ export async function fetchSaveTubeMp3(youtubeUrl: string): Promise<SourcedMp3 |
           cdnCandidates.push(cdnData.cdn.trim().toLowerCase());
         }
       }
-    } catch {
-      // Use fallback CDNs if lookup endpoint fails
+    } catch (error) {
+      // saveTubeFetch logged a sanitized diagnostic; fallback CDNs remain available.
+      void error;
     }
   }
 
@@ -371,7 +405,7 @@ export async function fetchSaveTubeMp3(youtubeUrl: string): Promise<SourcedMp3 |
         }
       }
     } catch (err) {
-      console.warn("savetube error:", err instanceof Error ? err.message : "unknown");
+      console.warn("savetube resolver failed", classifyFetchError(err));
     }
   }
 
@@ -414,7 +448,7 @@ export async function fetchSaveTubeVideoUrl(
       return null;
     }
     const canonicalUrl = `https://www.youtube.com/watch?v=${videoId}`;
-    const doFetch = getFetch();
+    const doFetch = saveTubeFetch(getFetch());
     const cdnCandidates: string[] = [];
     try {
       const cdnRes = await doFetch("https://media.savetube.vip/api/random-cdn", {
@@ -536,7 +570,7 @@ export async function fetchSaveTubeVideoUrl(
         }
       } catch (err) {
         trace.attempts.push(musicVideoErrorAttempt("video_resolver", err));
-        if (!observer) console.warn("savetube video error:", err instanceof Error ? err.message : "unknown");
+        if (!observer) console.warn("savetube video resolver failed", classifyFetchError(err));
       }
     }
     return null;

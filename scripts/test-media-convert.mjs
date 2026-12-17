@@ -228,7 +228,7 @@ if (ffmpegAvailable && probeAvailable) {
   const pipelineForRealFfmpeg = await bundle("lib/videoNotePipeline.ts", "videoNotePipeline-real.mjs", {
     "./telegramFile": `export async function downloadTelegramFile(){ throw new Error("not used in this test"); }`,
     "./db": `export const getDb=()=>({insert:()=>({values:async()=>{}}),update:()=>({set:()=>({where:async()=>{}})})});`,
-    "./schema": `export const mediaJobs={chatId:1,messageId:2,status:3,expiresAt:4};`,
+    "./schema": `export const mediaJobs={chatId:1,messageId:2,status:3,expiresAt:4}; export const cache={key:1,updatedAt:2};`,
   });
   const { UserError } = await bundle("lib/errors.ts", "errors.mjs");
 
@@ -517,7 +517,7 @@ const pipeline = await bundle("lib/videoNotePipeline.ts", "videoNotePipeline.mjs
    }`,
   "./mediaProbe": `export async function probeMedia(){ globalThis.__probes=(globalThis.__probes||0)+1; if(globalThis.__probeError) throw globalThis.__probeError; return globalThis.__probeResult ?? {path:"p",sizeBytes:10,durationSec:10,containerFormat:"mp4",videoCodec:"h264",pixelFormat:"yuv420p",width:640,height:480,displayWidth:640,displayHeight:480,rotation:0,frameRate:30,hasAudio:true,audioCodec:"aac",audioChannels:2,audioSampleRate:44100,isImage:false,probeSource:"ffprobe",probeMs:3}; }`,
   "./db": `export const getDb=()=>({insert:()=>({values:async()=>{ if(globalThis.__claimFails) throw Object.assign(new Error("dup"),{code:"23505"}); }}), update:()=>({set:()=>({where:async()=>{ globalThis.__released=(globalThis.__released||0)+1; }})}), select:()=>({from:()=>({where:async()=>[]})})});`,
-  "./schema": `export const mediaJobs={chatId:1,messageId:2,status:3,expiresAt:4};`,
+  "./schema": `export const mediaJobs={chatId:1,messageId:2,status:3,expiresAt:4}; export const cache={key:1,updatedAt:2};`,
   "./mediaBudget": `export const createDeadline=(ms)=>({expiresAt:Date.now()+ms});
    export const remainingMs=(d)=>d.expiresAt-Date.now();
    export const stepTimeout=(d,wanted,reserve=1000)=>Math.max(500,Math.min(wanted,remainingMs(d)-reserve));
