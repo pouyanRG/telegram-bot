@@ -10,6 +10,8 @@
  * اجرا: npm run test:music
  */
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { createRequire } from "node:module";
 import { createCipheriv, createHash, randomBytes } from "node:crypto";
 import { mkdtempSync, existsSync, rmSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
@@ -45,7 +47,7 @@ await writeFile(
     `export * from ${JSON.stringify(join(root, "lib/music/shazam"))};`,
     `export * from ${JSON.stringify(join(root, "lib/music/cache"))};`,
     `export * from ${JSON.stringify(join(root, "lib/music/pipeline"))};`,
-    `export { detectAudioContainerExt, hasValidAudioSignature, isBogusUpstreamPayload, fetchCoverBuffer, transcodeWebmToM4a, setHandlerFfmpegForTests, buildMusicCaptionHtml, detectId3v2TagSize, stripId3v2Tag, buildId3v2Tag, applyId3v2ToMp3Buffer, prepareAudioThumbnail, scaleCoverToJpeg, createId3RewrittenMp3Stream } from ${JSON.stringify(join(root, "lib/music/handler"))};`,
+    `export { detectAudioContainerExt, hasValidAudioSignature, isBogusUpstreamPayload, fetchCoverBuffer, transcodeWebmToM4a, tagNonMp3Audio, setHandlerFfmpegForTests, buildMusicCaptionHtml, detectId3v2TagSize, stripId3v2Tag, buildId3v2Tag, applyId3v2ToMp3Buffer, prepareAudioThumbnail, scaleCoverToJpeg, createId3RewrittenMp3Stream } from ${JSON.stringify(join(root, "lib/music/handler"))};`,
     `export { setDbForTests } from ${JSON.stringify(join(root, "lib/db"))};`,
     `export { setRedisForTests } from ${JSON.stringify(join(root, "lib/rateLimit"))};`,
     `export { Shazam } from "node-shazam";`,
@@ -1964,7 +1966,33 @@ await test("استریم MP3: حفظ فریم‌های معتبر و تکمیل 
   assert.equal(v24File[3], 4, "ID3 version should remain v2.4");
   assert.ok(v24File.includes(Buffer.from("V2.4 Title", "latin1")) && v24File.includes(Buffer.from("V2.4 Artist", "latin1")));
   assert.ok(v24File.includes(Buffer.from("APIC", "ascii")) && v24File.includes(cover));
+  const largeCover = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff]), Buffer.alloc(300, 1), Buffer.from([0xff, 0xd9])]);
+  const largeV24 = m.applyId3v2ToMp3Buffer(Buffer.concat([v24, frame1]), { title: "Title", artist: "Artist" }, largeCover);
+  const apic = largeV24.indexOf(Buffer.from("APIC"));
+  const apicSize = (largeV24[apic + 4] << 21) | (largeV24[apic + 5] << 14) | (largeV24[apic + 6] << 7) | largeV24[apic + 7];
+  assert.equal(apicSize, largeCover.length + 14, "v2.4 APIC size must be synchsafe");
   assert.ok(v24File.subarray(10 + m.detectId3v2TagSize(v24File)).equals(frame1), "v2.4 tagging must not alter MPEG frames");
+});
+
+await test("M4A: embedded Unicode title and artist survive remux without transcoding", async () => {
+  const require = createRequire(import.meta.url);
+  const ffmpeg = require("ffmpeg-static");
+  const ffprobe = require("@ffprobe-installer/ffprobe").path;
+  if (!ffmpeg || !existsSync(ffmpeg) || !existsSync(ffprobe)) {
+    console.log("  ffmpeg/ffprobe unavailable; skipping container integration test");
+    return;
+  }
+  const input = join(dir, "metadata-input.m4a");
+  const output = join(dir, "metadata-output.m4a");
+  execFileSync(ffmpeg, ["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=1", "-c:a", "aac", input]);
+  const tagged = await m.tagNonMp3Audio(await readFile(input), "m4a", { title: "آهنگ نمونه", artist: "خواننده" });
+  await writeFile(output, tagged);
+  const probe = path => JSON.parse(execFileSync(ffprobe, ["-v", "error", "-show_entries", "format_tags=title,artist:stream=codec_name,duration", "-of", "json", path], { encoding: "utf8" }));
+  const before = probe(input), after = probe(output);
+  assert.equal(after.format.tags.title, "آهنگ نمونه");
+  assert.equal(after.format.tags.artist, "خواننده");
+  assert.equal(after.streams[0].codec_name, before.streams[0].codec_name);
+  assert.equal(after.streams[0].duration, before.streams[0].duration);
 });
 
 await test("thumbnail تلگرام: JPEG حداکثر 320x320 و کمتر از 200KB (ffmpeg + fallback)", async () => {
@@ -2577,7 +2605,7 @@ await test("music cache: version/identity/duration gate، read-time duration و 
   };
   await m.saveMusicCache(entry, "Example Artist Example Song", { identifiedBy: "spotify" });
   assert.equal(JSON.parse(redis.store.get(`music:track:${cacheKey}`)).cacheVersion, m.MUSIC_CACHE_VERSION);
-  assert.equal(m.MUSIC_CACHE_VERSION, 3);
+  assert.equal(m.MUSIC_CACHE_VERSION, 4);
 
   const closeDuration = await m.lookupMusicCache({ cacheKey, expectedDurationSec: 215 });
   assert.equal(closeDuration?.telegramFileId, "tg_example_high");

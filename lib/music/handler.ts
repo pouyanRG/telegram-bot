@@ -566,10 +566,11 @@ function encodeId3Text(text: string): Buffer {
   return Buffer.concat([Buffer.from([0x01]), bom, Buffer.from(text, "utf16le")]);
 }
 
-function id3Frame(id: string, payload: Buffer): Buffer {
+function id3Frame(id: string, payload: Buffer, version = 3): Buffer {
   const header = Buffer.alloc(10);
   header.write(id, 0, "ascii");
-  header.writeUInt32BE(payload.length, 4); // v2.3: اندازهٔ ساده (نه synchsafe)
+  if (version === 4) synchsafe(payload.length).copy(header, 4);
+  else header.writeUInt32BE(payload.length, 4);
   return Buffer.concat([header, payload]);
 }
 
@@ -760,6 +761,26 @@ export async function transcodeWebmToM4a(webmBuffer: Buffer): Promise<Buffer | n
   }
 }
 
+/** Write actual container metadata; Telegram's title/performer fields are not file tags. */
+export async function tagNonMp3Audio(buf: Buffer, ext: MusicAudioExtension, meta: { title: string; artist: string }): Promise<Buffer> {
+  const binary = resolveHandlerFfmpegBinary();
+  if (!binary) throw new Error("Cannot tag audio: ffmpeg unavailable");
+  const dir = await mkdtemp(join(tmpdir(), "music-tags-"));
+  try {
+    const input = join(dir, `input.${ext}`);
+    const output = join(dir, `output.${ext}`);
+    await writeFile(input, buf, { flag: "wx" });
+    await runHandlerFfmpeg(binary, ["-i", input, "-map", "0:a:0", "-c:a", "copy",
+      "-metadata", `title=${meta.title}`, "-metadata", `artist=${meta.artist}`,
+      output]);
+    const tagged = await readFile(output);
+    if (!tagged.length || tagged.length > MAX_TELEGRAM_AUDIO_URL_BYTES) throw new Error("Tagged audio has invalid size");
+    return tagged;
+  } finally {
+    await rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
 type MusicReplyMeta = {
   title: string;
   artist: string;
@@ -920,10 +941,10 @@ function mergeId3v2Tag(existing: Buffer, meta: MusicReplyMeta, thumb?: Buffer): 
     const value = id === "TIT2" || id === "TPE1" ? readId3TextFrame(raw) : null;
     if (id === "TIT2") {
       if (!isPlaceholderOrAdTag(value ?? "")) haveTitle = true;
-      else if (!isPlaceholderOrAdTag(meta.title)) { frames.push(id3Frame(id, encodeId3Text(meta.title.slice(0, 180)))); haveTitle = true; replacedPlaceholder = true; offset = frameEnd; continue; }
+      else if (!isPlaceholderOrAdTag(meta.title)) { frames.push(id3Frame(id, encodeId3Text(meta.title.slice(0, 180)), major)); haveTitle = true; replacedPlaceholder = true; offset = frameEnd; continue; }
     } else if (id === "TPE1") {
       if (!isPlaceholderOrAdTag(value ?? "")) haveArtist = true;
-      else if (!isPlaceholderOrAdTag(meta.artist)) { frames.push(id3Frame(id, encodeId3Text(meta.artist.slice(0, 180)))); haveArtist = true; replacedPlaceholder = true; offset = frameEnd; continue; }
+      else if (!isPlaceholderOrAdTag(meta.artist)) { frames.push(id3Frame(id, encodeId3Text(meta.artist.slice(0, 180)), major)); haveArtist = true; replacedPlaceholder = true; offset = frameEnd; continue; }
     } else if (id === "APIC" && frameSize > 0) haveArtwork = true;
     frames.push(raw);
     offset = frameEnd;
@@ -944,7 +965,7 @@ function mergeId3v2Tag(existing: Buffer, meta: MusicReplyMeta, thumb?: Buffer): 
       const size = needed.readUInt32BE(p + 4);
       if (!size || p + 10 + size > neededEnd) break;
       const id = needed.toString("ascii", p, p + 4);
-      frames.push(Buffer.from(needed.subarray(p, p + 10 + size)));
+      frames.push(id3Frame(id, needed.subarray(p + 10, p + 10 + size), major));
       p += 10 + size;
     }
   }
@@ -1047,6 +1068,8 @@ async function prepareAudioUpload(
     }
     if (finalExt === "mp3") {
       finalBuf = applyId3v2ToMp3Buffer(finalBuf, meta, cover.thumb);
+    } else {
+      finalBuf = await tagNonMp3Audio(finalBuf, finalExt, meta);
     }
     return new InputFile(finalBuf, safeAudioFilename(meta.artist, meta.title, finalExt));
   };
@@ -1116,8 +1139,8 @@ async function prepareAudioUpload(
     }
   }
 
-  // وب‌ام/اوگ برای پخش بومی تلگرام بافر و ترنسکد می‌شود
-  if (detectedExt === "webm" || detectedExt === "ogg") {
+  // Non-MP3 containers need embedded tags too; buffer them for lossless remuxing.
+  if (detectedExt !== "mp3") {
     const chunks: Buffer[] = [];
     let totalBytes = 0;
     try {
@@ -1142,11 +1165,7 @@ async function prepareAudioUpload(
     return file;
   }
 
-  const plainFile = new InputFile(
-    Readable.from(restOfStream()),
-    safeAudioFilename(meta.artist, meta.title, detectedExt)
-  );
-  return plainFile;
+  throw new Error("Unsupported audio container");
 }
 
 async function sendSingleAudioCandidate(
