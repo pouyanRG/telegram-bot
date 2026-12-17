@@ -11,6 +11,7 @@ import {
   setCtxUserState,
 } from "./ctxCache";
 import { reapAllStaleJobs } from "./jobs";
+import { missingMediaJobs } from "./mediaJobsOptional";
 import { reapStaleMediaJobs } from "./videoNotePipeline";
 import { BTN } from "./menu";
 import { getMode } from "./mode";
@@ -34,7 +35,7 @@ const CRYPTO_MENU_TEXTS = new Set<string>([
 
 // ---------- پاک‌سازی دوره‌ای ----------
 
-async function housekeeping() {
+export async function housekeeping() {
   const db = getDb();
   await expireStaleBans().catch((e) => console.error("housekeeping expireStaleBans error:", e));
   await reapAllStaleJobs().catch((e) => console.error("housekeeping reapAllStaleJobs error:", e));
@@ -54,6 +55,7 @@ async function housekeeping() {
            or (key like 'admin_input:%' and updated_at < now() - interval '1 day')
            or (key like 'admin_search:%' and updated_at < now() - interval '7 days')
            or (key like 'media_conversion:%' and updated_at < now() - interval '10 minutes')
+           or (key like 'media_job_lock:%' and updated_at < now() - interval '7 days')
            or (key like 'music_q:%' and updated_at < now() - interval '30 days')
            or (key like 'voice:result:%' and updated_at < now() - interval '1 day')
            or key like 'report:%'
@@ -64,11 +66,12 @@ async function housekeeping() {
     sql`delete from quotas where day < to_char(now() - interval '30 days', 'YYYY-MM-DD')`,
     sql`delete from voice_jobs
         where status <> 'processing' and created_at < now() - interval '30 days'`,
-    sql`delete from media_jobs
-        where status <> 'processing' and created_at < now() - interval '7 days'`,
     sql`delete from operational_errors
         where last_seen_at < now() - interval '30 days'`,
   ];
+  await db.execute(sql`delete from media_jobs
+    where status <> 'processing' and created_at < now() - interval '7 days'`)
+    .catch((e) => { if (!missingMediaJobs(e)) console.error("housekeeping media_jobs error:", e); });
   for (const s of steps) {
     await db.execute(s).catch((e) => console.error("housekeeping error:", e));
   }

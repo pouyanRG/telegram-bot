@@ -227,7 +227,7 @@ function resolveFfprobeBinary(): { path: string; detail: null } | { path: null; 
 
   // Use Node's module resolution, not globalThis.require or process.cwd():
   // both can differ in a serverless bundle. The package is externalized by
-  // Next and its platform binary is explicitly included in the webhook trace.
+  // Next; this optional older installer may not be present in the deployed trace.
   try {
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     const installer = require("@ffprobe-installer/ffprobe") as { path?: string };
@@ -248,8 +248,8 @@ function resolveFfprobeBinary(): { path: string; detail: null } | { path: null; 
   }
 
   // در ESM و برخی bundleهای serverless مقدار globalThis.require وجود ندارد.
-  // باینری پلتفرم در outputFileTracingIncludes همراه تابع کپی می‌شود، پس مسیر
-  // مستقیم آن را هم مستقل از loader جاوااسکریپت بررسی می‌کنیم.
+  // On non-serverless installations also check the installer binary by path.
+  // Production traces the independently packaged static fallback instead.
   const platformDir = join(
     process.cwd(),
     "node_modules",
@@ -275,8 +275,25 @@ function resolveFfprobeBinary(): { path: string; detail: null } | { path: null; 
   return { path: null, detail };
 }
 
+// This npm tarball contains a 0755 Linux binary; it does not depend on a
+// postinstall chmod or a writable /tmp. It is traced explicitly by Next.
+function staticFfprobeBinary(): string | null {
+  const failures: FfprobeUnavailableDetail[] = [];
+  const name = process.platform === "win32" ? "ffprobe.exe" : "ffprobe";
+  const paths = [join(process.cwd(), "node_modules", "ffprobe-static", "bin", process.platform, process.arch, name)];
+  try {
+    // Resolve the JS entry rather than using the package's process.exit on unsupported platforms.
+    paths.unshift(join(dirname(require.resolve("ffprobe-static")), "bin", process.platform, process.arch, name));
+  } catch { /* cwd trace path is the fallback */ }
+  for (const path of paths) {
+    const executable = executableFfprobe(path, failures);
+    if (executable) return executable;
+  }
+  return null;
+}
+
 export function ffprobeBinary(): string | null {
-  return resolveFfprobeBinary().path;
+  return resolveFfprobeBinary().path ?? (_ffprobeOverride === undefined ? staticFfprobeBinary() : null);
 }
 
 type CaptureResult = SpawnResult & { exitCode: number | null };
@@ -469,33 +486,39 @@ export async function runFfmpeg(args: string[], options: RunOptions): Promise<{ 
 /** بررسی ساختار فایل با FFprobe (یک اجرا برای هر فایل) */
 export async function runFfprobeJson(path: string, options: RunOptions): Promise<{ json: unknown; elapsedMs: number }> {
   const resolved = resolveFfprobeBinary();
-  if (resolved.path === null) throw new FfprobeUnavailableError(resolved.detail);
-  let result: SpawnResult;
-  try {
-    result = await run(
-      resolved.path,
-      [
-        "-hide_banner",
-        "-loglevel", "error",
-        // توجه: -nostdin مخصوص ffmpeg است و ffprobe آن را نمی‌شناسد
-        "-print_format", "json",
-        ...(options.countPackets ? ["-count_packets"] : []),
-        "-show_format",
-        "-show_streams",
-        "-i", path,
-      ],
-      options.timeoutMs,
-      options.signal
-    );
-  } catch (error) {
+  const initial = resolved.path ?? (_ffprobeOverride === undefined ? staticFfprobeBinary() : null);
+  if (!initial) throw new FfprobeUnavailableError(resolved.detail ?? "binary_not_found");
+  const args = [
+    "-hide_banner", "-loglevel", "error", "-print_format", "json",
+    ...(options.countPackets ? ["-count_packets"] : []),
+    "-show_format", "-show_streams", "-i", path,
+  ];
+  const unavailable = (error: unknown): FfprobeUnavailableError | null => {
     const code = (error as NodeJS.ErrnoException | null)?.code;
-    if (code === "ENOENT") throw new FfprobeUnavailableError("spawn_not_found");
-    if (code === "EACCES" || code === "EPERM") throw new FfprobeUnavailableError("spawn_permission_denied");
+    if (code === "ENOENT") return new FfprobeUnavailableError("spawn_not_found");
+    if (code === "EACCES" || code === "EPERM") return new FfprobeUnavailableError("spawn_permission_denied");
     if (code === "ENOEXEC" || (error instanceof FfmpegError &&
         (error.code === 126 || error.code === 127 || /error while loading shared libraries:/i.test(error.stderr)))) {
-      throw new FfprobeUnavailableError("binary_runtime_failed");
+      return new FfprobeUnavailableError("binary_runtime_failed");
     }
-    throw error;
+    return null;
+  };
+  let result: SpawnResult;
+  try {
+    result = await run(initial, args, options.timeoutMs, options.signal);
+  } catch (error) {
+    const failure = unavailable(error);
+    if (!failure) throw error;
+    // Never mistake a successful chmod/access check for proof of execution.
+    // Retry only binary-execution failures, not corrupt files or timeouts.
+    const backup = _ffprobeOverride === undefined ? staticFfprobeBinary() : null;
+    if (!backup || backup === initial) throw failure;
+    console.warn("ffprobe primary execution failed; trying packaged fallback", { detail: failure.detail });
+    try {
+      result = await run(backup, args, options.timeoutMs, options.signal);
+    } catch (fallbackError) {
+      throw unavailable(fallbackError) ?? fallbackError;
+    }
   }
   // FFprobe can exit 0 after a partial-file demux error. In completeness mode,
   // any error-level output therefore fails closed instead of trusting moov/mvhd.

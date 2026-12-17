@@ -5,6 +5,7 @@ const nextConfig: NextConfig = {
     "@distube/ytdl-core",
     "@ffmpeg-installer/ffmpeg",
     "@ffprobe-installer/ffprobe",
+    "ffprobe-static",
     "ffmpeg-static",
     "node-shazam",
     "shazamio-core",
@@ -22,13 +23,11 @@ const nextConfig: NextConfig = {
       "./node_modules/ffmpeg-static/ffmpeg",
       "./node_modules/ffmpeg-static/ffmpeg.exe",
       "./node_modules/@ffmpeg-installer/linux-x64/ffmpeg",
-      // حتی با مسدودبودن install scripts باید همراه تابع باشد. اسکریپت build
-      // (ensure-ffprobe-executable.mjs) بیت اجرا را قبل از trace برمی‌گرداند تا
-      // ffprobe مستقیم از بستهٔ تابع اجرا شود؛ materialization در /tmp فقط fallback است.
-      "./node_modules/@ffprobe-installer/linux-x64/ffprobe",
-      // The installer's dynamic loader also requires this platform manifest.
-      // Tracing only the binary makes require('@ffprobe-installer/ffprobe') fail.
-      "./node_modules/@ffprobe-installer/linux-x64/package.json",
+      // This tarball ships its binary with execute mode already set. Avoid
+      // tracing the additional 79 MB installer binary into the serverless bundle.
+      "./node_modules/ffprobe-static/bin/linux/x64/ffprobe",
+      "./node_modules/ffprobe-static/index.js",
+      "./node_modules/ffprobe-static/package.json",
       "./node_modules/shazamio-core/node/shazamio-core_bg.wasm",
     ],
   },

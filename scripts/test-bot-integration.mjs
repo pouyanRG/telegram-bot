@@ -7,7 +7,8 @@
  */
 import { createServer } from "node:http";
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import { readFile, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -19,6 +20,19 @@ const OWNER_ID = 424242;
 const USER_ID = 777001;
 const root = process.cwd();
 const cjsRequire = createRequire(join(root, "package.json"));
+
+// Actual playable media fixtures: signatures alone do not exercise delivery.
+const fixtureDir = mkdtempSync(join(tmpdir(), "bot-real-media-"));
+const fixtureFfmpeg = cjsRequire("@ffmpeg-installer/ffmpeg").path;
+const makeFixture = (name, args) => {
+  const path = join(fixtureDir, name);
+  execFileSync(fixtureFfmpeg, ["-v", "error", "-y", ...args, path]);
+  return readFileSync(path);
+};
+const voiceFixture = makeFixture("voice.ogg", ["-f", "lavfi", "-i", "sine=frequency=440:duration=3", "-c:a", "libopus"]);
+const m4aFixture = makeFixture("song.m4a", ["-f", "lavfi", "-i", "sine=frequency=440:duration=3", "-c:a", "aac", "-metadata", "album=Original album"]);
+const webmFixture = makeFixture("song.webm", ["-f", "lavfi", "-i", "sine=frequency=440:duration=3", "-c:a", "libopus"]);
+const coverFixture = makeFixture("cover.jpg", ["-f", "lavfi", "-i", "color=c=red:s=64x64", "-frames:v", "1"]);
 
 process.env.BOT_TOKEN = "12345:TEST";
 process.env.DATABASE_URL = "postgres://fake/fake";
@@ -239,7 +253,7 @@ const autoFetch = (input, init) => {
   }
   const f = url.match(/^https:\/\/api\.telegram\.org\/file\/bot([^/]+)\/(.+)/);
   if (f) {
-    return Promise.resolve(new Response(Buffer.from("fake-audio-payload"), { status: 200 }));
+    return Promise.resolve(new Response(voiceFixture, { status: 200 }));
   }
   if (url === "https://stream.example/fallback.mp3") {
     return Promise.resolve(
@@ -250,7 +264,7 @@ const autoFetch = (input, init) => {
     );
   }
   if (url === "https://aac.saavncdn.example/rick_320.mp4") {
-    const ftypM4a = Buffer.from([0x00, 0x00, 0x00, 0x20, 0x66, 0x74, 0x79, 0x70, 0x4d, 0x34, 0x41, 0x20, 0x00, 0x00, 0x00, 0x00]);
+    const ftypM4a = m4aFixture;
     return Promise.resolve(
       new Response(ftypM4a, {
         status: 200,
@@ -267,7 +281,7 @@ const autoFetch = (input, init) => {
   }
   if (url === "https://cdn.example/album-cover.jpg") {
     return Promise.resolve(
-      new Response(Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]), {
+      new Response(coverFixture, {
         status: 200,
         headers: { "content-type": "image/jpeg" },
       })
@@ -279,7 +293,7 @@ const autoFetch = (input, init) => {
   // کاور یوتیوب/موزیک‌فا (برای پیام اول و thumbnail صوت)
   if (url === "https://i.ytimg.com/vi/abc123music/hqdefault.jpg") {
     return Promise.resolve(
-      new Response(Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]), {
+      new Response(coverFixture, {
         status: 200,
         headers: { "content-type": "image/jpeg" },
       })
@@ -330,7 +344,7 @@ const autoFetch = (input, init) => {
   }
   if (url === "https://piped.example/opus-track.webm") {
     return Promise.resolve(
-      new Response(Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42]), {
+      new Response(webmFixture, {
         status: 200,
         headers: { "content-type": "audio/webm" },
       })
@@ -1924,6 +1938,34 @@ await test("موتور موزیک: منبع خراب، استریم webm و کش
   assert.ok(spotifyAudio, "با زدن دانلود باید فایل ارسال شود: " + q(spotifyDownloadBatch).join(" | "));
   assert.ok(String(spotifyAudio.raw).includes(".m4a"), "نام فایل باید پسوند .m4a داشته باشد");
   assert.ok(String(spotifyAudio.raw).includes("ftyp"), "بافر m4a سمت سرور خوانده و دوباره آپلود می‌شود");
+  // Inspect the exact multipart bytes sent to Telegram, not merely a header signature.
+  const multipart = spotifyAudio.raw;
+  const boundary = multipart.slice(0, multipart.indexOf("\r\n"));
+  const attachment = /name="audio"\r\n\r\nattach:\/\/([^\r\n]+)/.exec(multipart)?.[1];
+  assert.ok(attachment);
+  const part = multipart.indexOf(`name="${attachment}"`);
+  assert.ok(part >= 0);
+  const start = multipart.indexOf("\r\n\r\n", part) + 4;
+  const end = multipart.indexOf(`\r\n${boundary}`, start);
+  assert.ok(start >= 4 && end > start);
+  const sentPath = join(fixtureDir, "telegram-upload.m4a");
+  await writeFile(sentPath, Buffer.from(multipart.slice(start, end), "latin1"));
+  const probe = join(root, "node_modules/ffprobe-static/bin/linux/x64/ffprobe");
+  const sentInfo = JSON.parse(execFileSync(probe, ["-v", "error", "-show_format", "-show_streams", "-of", "json", sentPath], { encoding: "utf8" }));
+  assert.equal(sentInfo.format.tags.album, "Original album");
+  assert.equal(sentInfo.format.tags.title, "Never Gonna Give You Up");
+  assert.equal(sentInfo.format.tags.artist, "Rick Astley");
+  assert.ok(sentInfo.streams.some(stream => stream.disposition?.attached_pic === 1));
+  const extractedArtwork = execFileSync(fixtureFfmpeg, ["-v", "error", "-i", sentPath, "-map", "0:v:0", "-c", "copy", "-f", "image2pipe", "pipe:1"]);
+  // The embedded JPEG should be exactly the thumbnail bytes also sent to Telegram.
+  const thumbnailId = /name="thumbnail"\r\n\r\nattach:\/\/([^\r\n]+)/.exec(multipart)?.[1];
+  assert.ok(thumbnailId);
+  const thumbPart = multipart.indexOf(`name="${thumbnailId}"`);
+  const thumbStart = multipart.indexOf("\r\n\r\n", thumbPart) + 4;
+  const thumbEnd = multipart.indexOf(`\r\n${boundary}`, thumbStart);
+  assert.ok(thumbPart >= 0 && thumbStart >= 4 && thumbEnd > thumbStart);
+  assert.deepEqual(extractedArtwork, Buffer.from(multipart.slice(thumbStart, thumbEnd), "latin1"));
+  execFileSync(fixtureFfmpeg, ["-v", "error", "-xerror", "-i", sentPath, "-map", "0:a:0", "-f", "null", "-"]);
   assert.equal(fieldOf(spotifyAudio, "caption"), undefined);
   assert.equal(spotifyDownloadBatch.some((c) => c.method === "sendPhoto"), false, "کاور preview دوباره ارسال نمی‌شود");
   assert.equal(
@@ -1971,22 +2013,11 @@ await test("موتور موزیک: منبع خراب، استریم webm و کش
     }
     return new Response("not found", { status: 404 });
   });
-  setHandlerFfmpegForTests(async (args) => {
-    const out = args[args.length - 1];
-    if (out.endsWith(".m4a")) {
-      await writeFile(
-        out,
-        Buffer.concat([Buffer.from([0x00, 0x00, 0x00, 0x20, 0x66, 0x74, 0x79, 0x70]), Buffer.from("FAKE_M4A")])
-      );
-    } else {
-      await writeFile(out, Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xdb, 0x00, 0x43]), Buffer.alloc(600, 0x21)]));
-    }
-  });
   const webmBatch = await run(msg(musicUser, "Daft Punk Voyager"));
   const webmAudio = webmBatch.find((c) => c.method === "sendAudio");
   assert.ok(webmAudio, "استریم webm باید پس از تبدیل ارسال شود: " + q(webmBatch).join(" | "));
   assert.ok(String(webmAudio.raw).includes(".m4a"), "webm باید به .m4a تبدیل شود");
-  assert.ok(String(webmAudio.raw).includes("FAKE_M4A"), "خروجی ffmpeg همان فایلی است که آپلود می‌شود");
+  assert.ok(String(webmAudio.raw).includes("ftyp"), "real FFmpeg output must be an MP4 container");
   assert.ok(String(webmAudio.raw).includes('name="thumbnail"'), "کاور باید روی تامبنیل صوت بنشیند");
   assert.equal(fieldOf(webmAudio, "caption"), undefined, "فایل صوتی هیچ کپشنی ندارد");
   const webmPhoto = webmBatch.find((c) => c.method === "sendPhoto");
@@ -2093,5 +2124,6 @@ await test("هیچ متن کاربرپسندی به دستور حذف‌شده �
 });
 
 server.close();
+rmSync(fixtureDir, { recursive: true, force: true });
 console.log(failures === 0 ? "\nهمهٔ تست‌ها سبز شدند. ✅" : "\n" + failures + " تست ناموفق ❌");
 process.exit(failures === 0 ? 0 : 1);

@@ -48,6 +48,7 @@ await writeFile(
     `export * from ${JSON.stringify(join(root, "lib/music/cache"))};`,
     `export * from ${JSON.stringify(join(root, "lib/music/pipeline"))};`,
     `export { detectAudioContainerExt, hasValidAudioSignature, isBogusUpstreamPayload, fetchCoverBuffer, transcodeWebmToM4a, tagNonMp3Audio, sendMusicAudioMessage, setHandlerFfmpegForTests, buildMusicCaptionHtml, detectId3v2TagSize, stripId3v2Tag, buildId3v2Tag, applyId3v2ToMp3Buffer, prepareAudioThumbnail, scaleCoverToJpeg, createId3RewrittenMp3Stream } from ${JSON.stringify(join(root, "lib/music/handler"))};`,
+    `export { setFfmpegBinariesForTests } from ${JSON.stringify(join(root, "lib/ffmpeg"))};`,
     `export { setDbForTests } from ${JSON.stringify(join(root, "lib/db"))};`,
     `export { setRedisForTests } from ${JSON.stringify(join(root, "lib/rateLimit"))};`,
     `export { Shazam } from "node-shazam";`,
@@ -1976,12 +1977,9 @@ await test("استریم MP3: حفظ فریم‌های معتبر و تکمیل 
 
 await test("M4A: embedded Unicode title and artist survive remux without transcoding", async () => {
   const require = createRequire(import.meta.url);
-  const ffmpeg = require("ffmpeg-static");
-  const ffprobe = require("@ffprobe-installer/ffprobe").path;
-  if (!ffmpeg || !existsSync(ffmpeg) || !existsSync(ffprobe)) {
-    console.log("  ffmpeg/ffprobe unavailable; skipping container integration test");
-    return;
-  }
+  const ffmpeg = require("@ffmpeg-installer/ffmpeg").path;
+  const ffprobe = require("ffprobe-static").path;
+  assert.ok(existsSync(ffmpeg) && existsSync(ffprobe), "real FFmpeg and FFprobe are required for this test");
   const input = join(dir, "metadata-input.m4a");
   const output = join(dir, "metadata-output.m4a");
   execFileSync(ffmpeg, ["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=1", "-c:a", "aac", input]);
@@ -1997,12 +1995,9 @@ await test("M4A: embedded Unicode title and artist survive remux without transco
 
 await test("M4A: preserve source fields and artwork, fill missing values and copy AAC packets", async () => {
   const require = createRequire(import.meta.url);
-  const ffmpeg = require("ffmpeg-static");
-  const ffprobe = require("@ffprobe-installer/ffprobe").path;
-  if (!ffmpeg || !existsSync(ffmpeg) || !existsSync(ffprobe)) {
-    console.log("  ffmpeg/ffprobe unavailable; skipping container integration test");
-    return;
-  }
+  const ffmpeg = require("@ffmpeg-installer/ffmpeg").path;
+  const ffprobe = require("ffprobe-static").path;
+  assert.ok(existsSync(ffmpeg) && existsSync(ffprobe), "real FFmpeg and FFprobe are required for this test");
   const input = join(dir, "m4a-preserve-input.m4a");
   const output = join(dir, "m4a-preserve-output.m4a");
   const coverPath = join(dir, "metadata-cover.jpg");
@@ -2027,14 +2022,22 @@ await test("M4A: preserve source fields and artwork, fill missing values and cop
   assert.equal(after.streams[0].channels, before.streams[0].channels);
   assert.equal(after.streams[0].duration, before.streams[0].duration);
   assert.ok(after.streams.some(stream => stream.disposition?.attached_pic === 1));
+  const extractArtwork = path => execFileSync(ffmpeg, ["-v", "error", "-i", path, "-map", "0:v:0", "-c", "copy", "-f", "image2pipe", "pipe:1"]);
+  const firstArtwork = extractArtwork(output);
+  assert.deepEqual(firstArtwork, cover, "the embedded artwork bytes must match the actual input image");
   assert.deepEqual(hashes(output), hashes(input));
-  const retagged = await m.tagNonMp3Audio(tagged, "m4a", { title: "Different", artist: "Different", releaseDate: "2022" }, cover);
+  const replacementPath = join(dir, "different-cover.jpg");
+  execFileSync(ffmpeg, ["-v", "error", "-y", "-f", "lavfi", "-i", "color=c=blue:s=32x32", "-frames:v", "1", replacementPath]);
+  const replacementCover = await readFile(replacementPath);
+  assert.notDeepEqual(replacementCover, cover);
+  const retagged = await m.tagNonMp3Audio(tagged, "m4a", { title: "Different", artist: "Different", releaseDate: "2022" }, replacementCover);
   await writeFile(output, retagged);
   const again = probe(output, "format_tags:stream=codec_name:stream_disposition=attached_pic");
   assert.equal(again.format.tags.title, "عنوان");
   assert.equal(again.format.tags.artist, "خواننده");
   assert.equal(again.format.tags.date, "2020-02-01");
   assert.equal(again.streams.filter(stream => stream.disposition?.attached_pic === 1).length, 1);
+  assert.deepEqual(extractArtwork(output), firstArtwork, "retagging must preserve the original artwork bytes");
   assert.deepEqual(hashes(output), hashes(input));
   const noInfo = await m.tagNonMp3Audio(await readFile(input), "m4a", { title: "Unknown Track", artist: "Unknown Artist" });
   await writeFile(output, noInfo);
@@ -3862,6 +3865,108 @@ await test("Canvas cache: remaining TTL, negative entries and old records", asyn
     await m.invalidateSpotifyCanvasFile(id);
     assert.equal(await m.lookupSpotifyCanvasFile(id), null);
   } finally { m.setDbForTests(null); m.setRedisForTests(undefined); }
+});
+
+await test("M4A fails closed when ffprobe is missing or cannot actually execute", async () => {
+  const ffmpeg = createRequire(import.meta.url)("@ffmpeg-installer/ffmpeg").path;
+  const input = join(dir, "no-probe-input.m4a");
+  execFileSync(ffmpeg, ["-v", "error", "-y", "-f", "lavfi", "-i", "sine=duration=1", "-c:a", "aac", input]);
+  const bytes = await readFile(input);
+  try {
+    m.setFfmpegBinariesForTests({ ffprobe: null });
+    await assert.rejects(m.tagNonMp3Audio(bytes, "m4a", { title: "Title", artist: "Artist" }), /ffprobe unavailable/);
+    m.setFfmpegBinariesForTests({ ffprobe: join(dir, "does-not-exist") });
+    await assert.rejects(m.tagNonMp3Audio(bytes, "m4a", { title: "Title", artist: "Artist" }), /spawn_not_found/);
+    m.setFfmpegBinariesForTests({ ffprobe: "/bin/false" });
+    await assert.rejects(m.tagNonMp3Audio(bytes, "m4a", { title: "Title", artist: "Artist" }));
+  } finally { m.setFfmpegBinariesForTests(null); }
+});
+
+await test("SaveTube retries a transient network error once and resolves successfully", async () => {
+  let attempts = 0;
+  const secret = Buffer.from("C5D58EF67A7584E4A29F6C35BBC4EB12", "hex");
+  const iv = Buffer.alloc(16, 1);
+  const cipher = createCipheriv("aes-128-cbc", secret, iv);
+  const data = Buffer.concat([iv, cipher.update(JSON.stringify({ key: "test-key" })), cipher.final()]).toString("base64");
+  m.setProviderFetchForTests(async (url) => {
+    if (url.includes("random-cdn")) {
+      if (++attempts === 1) throw Object.assign(new TypeError("fetch failed"), { cause: { code: "ECONNRESET" } });
+      return Response.json({ cdn: "cdn51.savetube.su" });
+    }
+    if (url.endsWith("/v2/info")) return Response.json({ data });
+    return Response.json({ data: { downloadUrl: "https://example.com/audio.mp3" } });
+  });
+  try {
+    const result = await m.fetchSaveTubeMp3("https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+    assert.equal(attempts, 2);
+    assert.equal(result?.source, "savetube");
+  } finally { m.setProviderFetchForTests(null); }
+});
+
+await test("M4A rejects corrupt input and metadata that the muxer cannot preserve", async () => {
+  const ffmpeg = createRequire(import.meta.url)("@ffmpeg-installer/ffmpeg").path;
+  const path = join(dir, "custom-metadata.m4a");
+  await assert.rejects(m.tagNonMp3Audio(Buffer.from("not an m4a"), "m4a", { title: "Title", artist: "Artist" }));
+  execFileSync(ffmpeg, ["-v", "error", "-y", "-f", "lavfi", "-i", "sine=duration=1", "-c:a", "aac", "-movflags", "use_metadata_tags", "-metadata", "customfield=valuable", path]);
+  await assert.rejects(m.tagNonMp3Audio(await readFile(path), "m4a", { title: "Title", artist: "Artist" }), /metadata verification failed/);
+});
+
+await test("SaveTube DNS and TLS failures are classified and bounded", async () => {
+  const logs = [];
+  const warn = console.warn;
+  console.warn = (...args) => logs.push(args);
+  try {
+    for (const [code, expected] of [["ENOTFOUND", "dns"], ["CERT_HAS_EXPIRED", "tls"]]) {
+      let attempts = 0;
+      m.setProviderFetchForTests(async () => {
+        attempts++;
+        throw Object.assign(new TypeError("fetch failed"), { cause: { code } });
+      });
+      assert.equal(await m.fetchSaveTubeMp3("https://www.youtube.com/watch?v=dQw4w9WgXcQ"), null);
+      assert.equal(attempts, 3, "one random lookup and two fallback CDNs; no retries for permanent failures");
+      assert.ok(logs.some(args => args[1]?.type === expected && args[1]?.code === code));
+    }
+  } finally { console.warn = warn; m.setProviderFetchForTests(null); }
+});
+
+await test("M4A uses a genuinely executable independent FFprobe after primary spawn failure", async () => {
+  const ffmpeg = createRequire(import.meta.url)("@ffmpeg-installer/ffmpeg").path;
+  const backup = join(root, "node_modules/ffprobe-static/bin/linux/x64/ffprobe");
+  assert.match(execFileSync(backup, ["-version"], { encoding: "utf8" }), /ffprobe version/);
+  const input = join(dir, "backup-input.m4a");
+  const broken = join(dir, "unrunnable-primary");
+  await writeFile(broken, Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x00, 0x00]), { mode: 0o755 });
+  execFileSync(ffmpeg, ["-v", "error", "-y", "-f", "lavfi", "-i", "sine=duration=1", "-c:a", "aac", "-metadata", "album=Backup test", input]);
+  const previous = process.env.FFPROBE_PATH;
+  process.env.FFPROBE_PATH = broken;
+  try {
+    const result = await m.tagNonMp3Audio(await readFile(input), "m4a", { title: "Track", artist: "Artist" });
+    const output = join(dir, "backup-output.m4a");
+    await writeFile(output, result);
+    const actual = JSON.parse(execFileSync(backup, ["-v", "error", "-show_format", "-of", "json", output], { encoding: "utf8" }));
+    assert.equal(actual.format.tags.album, "Backup test");
+    assert.equal(actual.format.tags.title, "Track");
+  } finally {
+    if (previous === undefined) delete process.env.FFPROBE_PATH; else process.env.FFPROBE_PATH = previous;
+  }
+});
+
+await test("SaveTube failure does not block a healthy SoundCloud provider", async () => {
+  m.setProviderFetchForTests(async (url) => {
+    if (/savetube/.test(url)) throw Object.assign(new TypeError("fetch failed"), { cause: { code: "ECONNRESET" } });
+    if (url === "https://m.soundcloud.com") return new Response('{"clientId":"scClient1234567890abcdef"}');
+    if (url.startsWith("https://api-v2.soundcloud.com/search/tracks")) return Response.json({ collection: [{
+      id: 2, title: "Daft Punk - Instant Crush", duration: 337000, full_duration: 337000,
+      policy: "ALLOW", streamable: true, user: { username: "Daft Punk" },
+      media: { transcodings: [{ url: "https://api-v2.soundcloud.com/media/prog1", format: { protocol: "progressive", mime_type: "audio/mpeg" } }] },
+    }] });
+    if (url.startsWith("https://api-v2.soundcloud.com/media/prog1")) return Response.json({ url: "https://cf-media.sndcdn.com/song.mp3" });
+    return new Response("not found", { status: 404 });
+  });
+  try {
+    const result = await m.resolveMultiProviderAudio({ artist: "Daft Punk", title: "Instant Crush", durationSec: 337, youtubeUrl: "https://www.youtube.com/watch?v=dQw4w9WgXcQ" });
+    assert.equal(result?.primary.source, "soundcloud");
+  } finally { m.setProviderFetchForTests(null); }
 });
 
 

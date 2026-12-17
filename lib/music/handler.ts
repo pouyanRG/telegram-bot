@@ -1,17 +1,15 @@
-import { execFile, spawn } from "node:child_process";
-import { promisify } from "node:util";
+import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import type { ReadableStream as WebReadableStream } from "node:stream/web";
-import ffmpegPath from "ffmpeg-static";
 import { Bot, GrammyError, InlineKeyboard, InputFile, type Context } from "grammy";
 import { isFeatureEnabled, sendButtonIntro } from "../adminControls";
 import { isAdminUser } from "../admins";
 import { UserError } from "../errors";
-import { ffprobeBinary } from "../ffmpeg";
+import { ffmpegBinary, FfprobeUnavailableError, runFfmpeg, runFfprobeJson } from "../ffmpeg";
 import { BTN, cancelMenu, mainMenu } from "../menu";
 import { clearMode, getMode, setMusicMode } from "../mode";
 import { logOperationalError } from "../operationalErrors";
@@ -689,8 +687,7 @@ export async function prepareAudioThumbnail(
 
 function resolveHandlerFfmpegBinary(): string | null {
   if (_transcodeFfmpegOverride) return "__test_ffmpeg__";
-  if (ffmpegPath && existsSync(ffmpegPath)) return ffmpegPath;
-  return null;
+  try { return ffmpegBinary(); } catch { return null; }
 }
 
 function runHandlerFfmpeg(binary: string, args: string[]): Promise<void> {
@@ -779,15 +776,34 @@ export async function tagNonMp3Audio(
       await runHandlerFfmpeg(binary, ["-i", input, "-map", "0:a:0", "-c:a", "copy",
         "-metadata", `title=${meta.title}`, "-metadata", `artist=${meta.artist}`, output]);
     } else {
-      const probe = ffprobeBinary();
-      if (!probe) throw new Error("Cannot safely preserve M4A metadata: ffprobe unavailable");
-      const { stdout } = await promisify(execFile)(probe, ["-v", "error", "-show_entries",
-        "format_tags:stream=index,codec_type:stream_disposition=attached_pic", "-of", "json", input],
-        { timeout: WEBM_TRANSCODE_TIMEOUT_MS, maxBuffer: 1024 * 1024 });
-      const info = JSON.parse(stdout) as {
+      type AudioProbe = {
         format?: { tags?: Record<string, string> };
-        streams?: { index: number; codec_type?: string; disposition?: { attached_pic?: number } }[];
+        streams?: { index: number; codec_type?: string; codec_name?: string; nb_read_packets?: string; tags?: Record<string, string>; disposition?: { attached_pic?: number } }[];
       };
+      const inspect = async (path: string): Promise<AudioProbe> => {
+        try {
+          return (await runFfprobeJson(path, { timeoutMs: WEBM_TRANSCODE_TIMEOUT_MS, countPackets: true })).json as AudioProbe;
+        } catch (error) {
+          if (error instanceof FfprobeUnavailableError) {
+            throw new Error(`Cannot safely preserve M4A metadata: ffprobe unavailable (${error.detail})`);
+          }
+          throw error;
+        }
+      };
+      const info = await inspect(input);
+      const audioStreams = info.streams?.filter(s => s.codec_type === "audio") ?? [];
+      const artworkStreams = info.streams?.filter(s => s.codec_type === "video" && s.disposition?.attached_pic === 1) ?? [];
+      if (audioStreams.length !== 1 || artworkStreams.length > 1 ||
+          info.streams?.length !== audioStreams.length + artworkStreams.length ||
+          !(Number(audioStreams[0].nb_read_packets) > 0)) {
+        throw new Error("Cannot safely preserve M4A streams");
+      }
+      // A valid header or successful remux alone does not establish decodability.
+      // Decode the complete input and output, failing on any decoding error.
+      const verifyAudio = (path: string) => runFfmpeg([
+        "-xerror", "-err_detect", "explode", "-i", path, "-map", "0:a:0", "-f", "null", "-",
+      ], { timeoutMs: WEBM_TRANSCODE_TIMEOUT_MS });
+      await verifyAudio(input);
       const tags = Object.fromEntries(Object.entries(info.format?.tags ?? {}).map(([k, v]) => [k.toLowerCase(), v]));
       const existingArt = info.streams?.find(s => s.codec_type === "video" && s.disposition?.attached_pic === 1);
       const args = ["-i", input];
@@ -805,13 +821,48 @@ export async function tagNonMp3Audio(
       const supplied: Record<string, string | null | undefined> = {
         title: meta.title, artist: meta.artist, date: meta.releaseDate,
       };
+      const replaced = new Set<string>();
       for (const [key, value] of Object.entries(supplied)) {
-        if ((!tags[key] || isPlaceholderOrAdTag(tags[key])) && value && !isPlaceholderOrAdTag(value)) {
+        if (!(key in tags) && value && !isPlaceholderOrAdTag(value)) {
           args.push("-metadata", `${key}=${value.trim()}`);
+          replaced.add(key);
         }
       }
       args.push(output);
       await runHandlerFfmpeg(binary, args);
+      const result = await inspect(output);
+      await verifyAudio(output);
+      const outputAudio = result.streams?.filter(s => s.codec_type === "audio") ?? [];
+      const outputArt = result.streams?.filter(s => s.codec_type === "video" && s.disposition?.attached_pic === 1) ?? [];
+      if (outputAudio.length !== 1 || outputAudio[0].codec_name !== audioStreams[0].codec_name ||
+          outputAudio[0].nb_read_packets !== audioStreams[0].nb_read_packets ||
+          outputArt.length !== (existingArt || useCover ? 1 : 0) ||
+          result.streams?.length !== outputAudio.length + outputArt.length) {
+        throw new Error("M4A output stream verification failed");
+      }
+      const outTags = Object.fromEntries(Object.entries(result.format?.tags ?? {}).map(([k, v]) => [k.toLowerCase(), v]));
+      for (const key of replaced) {
+        if (outTags[key] !== supplied[key]?.trim()) throw new Error("M4A supplied metadata verification failed");
+      }
+      for (const [key, value] of Object.entries(tags)) {
+        // ISO BMFF structural brands are muxer properties, not user metadata.
+        if (["major_brand", "minor_version", "compatible_brands"].includes(key) || replaced.has(key)) continue;
+        if (outTags[key] !== value) throw new Error("M4A output metadata verification failed");
+      }
+      if (existingArt) {
+        const extractArt = async (path: string) => (await runFfmpeg([
+          "-i", path, "-map", "0:v:0", "-c", "copy", "-f", "image2pipe", "pipe:1",
+        ], { timeoutMs: WEBM_TRANSCODE_TIMEOUT_MS })).stdout;
+        if (!(await extractArt(input)).equals(await extractArt(output))) {
+          throw new Error("M4A artwork verification failed");
+        }
+        for (const [key, value] of Object.entries(existingArt.tags ?? {})) {
+          if (outputArt[0].tags?.[key] !== value) throw new Error("M4A artwork metadata verification failed");
+        }
+      }
+      for (const [key, value] of Object.entries(audioStreams[0].tags ?? {})) {
+        if (outputAudio[0].tags?.[key] !== value) throw new Error("M4A output stream metadata verification failed");
+      }
     }
     const tagged = await readFile(output);
     if (!tagged.length || tagged.length > MAX_TELEGRAM_AUDIO_URL_BYTES) throw new Error("Tagged audio has invalid size");
