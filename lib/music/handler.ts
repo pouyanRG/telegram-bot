@@ -855,13 +855,27 @@ export async function transcodeWebmToM4a(webmBuffer: Buffer): Promise<Buffer | n
   }
 }
 
+/**
+ * Raised when the tagging tooling (ffmpeg/ffprobe) is missing or cannot execute
+ * in this runtime. Unlike a verification failure this says nothing about the
+ * audio bytes themselves: the pristine provider buffer is exactly what a
+ * no-tagging pipeline would deliver, so callers may fall back to it instead of
+ * failing the whole candidate (see {@link tagNonMp3AudioOrKeepOriginal}).
+ */
+export class AudioTagToolUnavailableError extends Error {
+  constructor(message: string, readonly detail?: string) {
+    super(message);
+    this.name = "AudioTagToolUnavailableError";
+  }
+}
+
 /** Metadata in the MP4 container is separate from Telegram's sendAudio fields. */
 export async function tagNonMp3Audio(
   buf: Buffer, ext: MusicAudioExtension,
   meta: { title: string; artist: string; releaseDate?: string | null }, cover?: Buffer
 ): Promise<Buffer> {
   const binary = resolveHandlerFfmpegBinary();
-  if (!binary) throw new Error("Cannot tag audio: ffmpeg unavailable");
+  if (!binary) throw new AudioTagToolUnavailableError("Cannot tag audio: ffmpeg unavailable");
   const dir = await mkdtemp(join(tmpdir(), "music-tags-"));
   try {
     const input = join(dir, `input.${ext}`);
@@ -880,7 +894,10 @@ export async function tagNonMp3Audio(
           return (await runFfprobeJson(path, { timeoutMs: WEBM_TRANSCODE_TIMEOUT_MS, countPackets: true })).json as AudioProbe;
         } catch (error) {
           if (error instanceof FfprobeUnavailableError) {
-            throw new Error(`Cannot safely preserve M4A metadata: ffprobe unavailable (${error.detail})`);
+            throw new AudioTagToolUnavailableError(
+              `Cannot safely preserve M4A metadata: ffprobe unavailable (${error.detail})`,
+              error.detail
+            );
           }
           throw error;
         }
@@ -964,6 +981,44 @@ export async function tagNonMp3Audio(
     return tagged;
   } finally {
     await rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+/**
+ * Delivery-level resilience wrapper around {@link tagNonMp3Audio}.
+ *
+ * When the ffmpeg/ffprobe tooling is unavailable in the runtime, the pristine
+ * provider buffer is delivered untagged instead of failing the candidate:
+ * Telegram's sendAudio `title`/`performer` fields still carry the artist info,
+ * so a missing binary can never take the whole music delivery down again.
+ * Failures that say something about the file itself (verification, corrupt
+ * input) still fail closed and let the candidate loop try the next source.
+ */
+export async function tagNonMp3AudioOrKeepOriginal(
+  buf: Buffer, ext: MusicAudioExtension,
+  meta: { title: string; artist: string; releaseDate?: string | null }, cover?: Buffer,
+  source?: string
+): Promise<Buffer> {
+  try {
+    return await tagNonMp3Audio(buf, ext, meta, cover);
+  } catch (error) {
+    if (!(error instanceof AudioTagToolUnavailableError)) throw error;
+    emitMusicFailure({
+      event: "music_prepare_audio",
+      stage: "tag_audio",
+      error,
+      failureReason: "audio_tag_tools_unavailable",
+      details: {
+        source: source ?? null,
+        format: safeAudioExtension(ext),
+        fallback: "untagged_upload",
+      },
+    });
+    console.warn(
+      "audio tagging skipped (tools unavailable), delivering untagged:",
+      error instanceof Error ? error.message : "unknown"
+    );
+    return buf;
   }
 }
 
@@ -1301,7 +1356,9 @@ async function prepareAudioUpload(
     if (finalExt === "mp3") {
       finalBuf = applyId3v2ToMp3Buffer(finalBuf, meta, cover.thumb);
     } else {
-      finalBuf = await tagNonMp3Audio(finalBuf, finalExt, meta, cover.thumb);
+      // Tagging tools missing at runtime must not fail the candidate: deliver
+      // the untagged original (title/performer still ride on sendAudio fields).
+      finalBuf = await tagNonMp3AudioOrKeepOriginal(finalBuf, finalExt, meta, cover.thumb, candidate.source);
     }
     activeMusicDiagnostics()?.recordPreparedAudio({
       format: finalExt,
