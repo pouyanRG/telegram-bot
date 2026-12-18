@@ -838,13 +838,13 @@ await test("cache & pipeline: کش دولایه Redis + Supabase، مسیر فا
   assert.equal(hitFromDb.entry.telegramFileId, "tg_cached_fa_320");
   assert.ok(redis.store.size > 0, "باید بعد از DB hit ردیس هم گرم شود");
 
-  // 2) Persian fallback to Cobalt when Persian site has no match
+  // 2) A regular YouTube upload is no longer a Cobalt audio source.
   m.setPersianFetchForTests(async () => new Response("<html><body>نتیجه‌ای یافت نشد</body></html>", { status: 200 }));
-  m.setCobaltFetchForTests(async () =>
-    new Response(JSON.stringify({ status: "redirect", url: "https://cdn.cobalt.tools/persian-fallback.mp3" }), {
-      status: 200,
-    })
-  );
+  let cobaltCalledForVideoAudio = false;
+  m.setCobaltFetchForTests(async () => {
+    cobaltCalledForVideoAudio = true;
+    return new Response(JSON.stringify({ status: "redirect", url: "https://cdn.cobalt.tools/persian-fallback.mp3" }), { status: 200 });
+  });
   m.setYoutubeSearchForTests(async () => [
     {
       id: "fa_rare",
@@ -859,9 +859,8 @@ await test("cache & pipeline: کش دولایه Redis + Supabase، مسیر فا
   ]);
 
   const fallbackRes = await m.resolveMusicFromText("حبیب شهلا");
-  assert.equal(fallbackRes.kind, "sourced");
-  assert.equal(fallbackRes.mp3.source, "cobalt");
-  assert.equal(fallbackRes.mp3.mp3Url, "https://cdn.cobalt.tools/persian-fallback.mp3");
+  assert.equal(fallbackRes.kind, "not-found", "a generic YouTube video must not be converted to audio");
+  assert.equal(cobaltCalledForVideoAudio, false);
 
   // 3) Invalidate removes from both DB and Redis
   await m.invalidateMusicCache(faRes.track.cacheKey, faRes.track.youtubeId, "شادمهر عقیلی تقدیر");
@@ -1477,10 +1476,10 @@ await test("link inputs pipeline: لینک‌های YouTube Music، Spotify و S
   assert.equal(ytLinkRes.kind, "sourced");
   assert.equal(ytLinkRes.track.artist, "Coldplay");
   assert.equal(ytLinkRes.track.title, "Paradise");
-  assert.equal(ytLinkRes.mp3.source, "piped");
+  assert.equal(ytLinkRes.mp3.source, "youtube-music");
   assert.equal(ytLinkRes.mp3.mp3Url, "https://piped.example/paradise.m4a");
 
-  // 2) Spotify Track URL -> oembed + embed/track -> YouTube -> CnvMP3
+  // 2) Spotify Track URL -> metadata; a regular YouTube video is not an audio source
   m.setYoutubeSearchForTests(async (q) => {
     assert.ok(q.includes("Blinding Lights"));
     return [
@@ -1496,6 +1495,7 @@ await test("link inputs pipeline: لینک‌های YouTube Music، Spotify و S
       },
     ];
   });
+  let regularYoutubeConverterCalled = false;
   m.setProviderFetchForTests(async (url) => {
     if (url.startsWith("https://open.spotify.com/oembed")) {
       return new Response(
@@ -1513,6 +1513,7 @@ await test("link inputs pipeline: لینک‌های YouTube Music، Spotify و S
       );
     }
     if (url === "https://cnvmp3.com/check_database.php") {
+      regularYoutubeConverterCalled = true;
       return new Response(
         JSON.stringify({ success: true, data: { download_link: "https://cnvmp3.com/dl/blinding.mp3" } }),
         { status: 200 }
@@ -1522,11 +1523,10 @@ await test("link inputs pipeline: لینک‌های YouTube Music، Spotify و S
   });
 
   const spotifyRes = await m.resolveMusicFromText("https://open.spotify.com/intl-de/track/0VjIjW4GlUZAMYd2vXMi3b?si=1234");
-  assert.equal(spotifyRes.kind, "sourced");
-  assert.equal(spotifyRes.track.artist, "The Weeknd");
-  assert.equal(spotifyRes.track.title, "Blinding Lights");
-  assert.equal(spotifyRes.mp3.source, "cnvmp3");
-  assert.equal(spotifyRes.mp3.mp3Url, "https://cnvmp3.com/dl/blinding.mp3");
+  assert.equal(spotifyRes.kind, "not-found");
+  assert.equal(spotifyRes.track?.artist, "The Weeknd");
+  assert.equal(spotifyRes.track?.title, "Blinding Lights");
+  assert.equal(regularYoutubeConverterCalled, false);
 
   // 3) SoundCloud Direct Track URL -> api-v2/resolve -> progressive MP3
   m.setProviderFetchForTests(async (url) => {
@@ -4195,7 +4195,7 @@ await test("M4A uses a genuinely executable independent FFprobe after primary sp
   }
 });
 
-await test("SaveTube failure does not block a healthy SoundCloud provider", async () => {
+await test("SoundCloud can source audio without extracting it from an ordinary YouTube video", async () => {
   m.setProviderFetchForTests(async (url) => {
     if (/savetube/.test(url)) throw Object.assign(new TypeError("fetch failed"), { cause: { code: "ECONNRESET" } });
     if (url === "https://m.soundcloud.com") return new Response('{"clientId":"scClient1234567890abcdef"}');
@@ -4213,6 +4213,23 @@ await test("SaveTube failure does not block a healthy SoundCloud provider", asyn
   } finally { m.setProviderFetchForTests(null); }
 });
 
+
+await test("Shazam media never invokes ordinary YouTube video-to-audio providers", async () => {
+  const requestedUrls = [];
+  m.setProviderFetchForTests(async (url) => {
+    requestedUrls.push(String(url));
+    return new Response("not found", { status: 404 });
+  });
+  try {
+    const result = await m.resolveMultiProviderAudio({
+      artist: "DANZO & Ell3ven", title: "Babydoll", identifiedBy: "shazam",
+      youtubeUrl: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+    });
+    assert.equal(result, null);
+    assert.equal(requestedUrls.some((url) => /savetube|cnvmp3|pipedapi|youtube\.com\/youtubei/i.test(url)), false);
+    assert.equal(requestedUrls.some((url) => /saavn/i.test(url)), false);
+  } finally { m.setProviderFetchForTests(null); }
+});
 
 // ---------- Music diagnostics structured logging ----------
 await test("Music diagnostics: request scope emits correlated JSON lines for resolution", async () => {

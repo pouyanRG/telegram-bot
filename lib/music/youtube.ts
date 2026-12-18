@@ -956,6 +956,10 @@ export async function searchYoutubeTrack(
     youtubeUrl,
     youtubeTitle: bestVideo.title?.trim() || undefined,
     youtubeChannel: bestVideo.channel?.name?.trim() || undefined,
+    youtubeMusicTrack: isAudioOnlyMusicVideoUpload({
+      title: bestVideo.title,
+      channelName: bestVideo.channel?.name,
+    }),
     durationSec,
     coverUrl,
     identifiedBy: "youtube",

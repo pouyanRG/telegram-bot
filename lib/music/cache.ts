@@ -39,7 +39,7 @@ const MAX_CACHED_TRACK_DURATION_SEC = 15 * 60;
 const DB_TRACK_MAX_AGE_MS = 90 * 24 * 60 * 60 * 1000;
 const VALID_AUDIO_SOURCES = new Set([
   "persian", "cobalt", "savetube", "soundcloud", "jiosaavn", "piped", "cnvmp3",
-  "youtube-converter", "youtube-direct",
+  "youtube-converter", "youtube-direct", "youtube-music",
 ]);
 // High-confidence identities map to score 3 (the conservative >=0.85 tier).
 // Medium-confidence YouTube/query guesses must not create a reusable alias.

@@ -2328,7 +2328,10 @@ type PipedAudioStream = {
   videoOnly?: boolean;
 };
 
-export async function fetchPipedAudio(videoIdOrUrl: string): Promise<SourcedMp3 | null> {
+export async function fetchPipedAudio(
+  videoIdOrUrl: string,
+  options?: { youtubeMusic?: boolean }
+): Promise<SourcedMp3 | null> {
   return withinMusicScope(async () => {
   const startedAt = Date.now();
   const attempts: DiagnosticAttempt[] = [];
@@ -2425,7 +2428,7 @@ export async function fetchPipedAudio(videoIdOrUrl: string): Promise<SourcedMp3 
       attempts.push({ attempt: attemptName, status: "success", httpStatus: res.status });
       return finish({
         mp3Url: best.url,
-        source: "piped",
+        source: options?.youtubeMusic ? "youtube-music" : "piped",
         qualityLabel: kbps || best.quality || fileExt.toUpperCase(),
         fileExtension: fileExt,
         preferStreamUpload: true,
@@ -5325,6 +5328,7 @@ function multiProviderRank(c: SourcedMp3): number {
   if (c.source === "soundcloud") return 84;
   if (c.source === "savetube") return 80;
   if (c.source === "cnvmp3") return 78;
+  if (c.source === "youtube-music") return 90;
   if (c.source === "piped") return 70;
   return 50;
 }
@@ -5365,14 +5369,21 @@ export async function resolveMultiProviderAudio(
   const rawQuery = options?.rawQuery;
 
   const primaryTasks: Array<{ name: string; task: Promise<SourcedMp3 | null> }> = [];
+  const musicMediaStrict = track.identifiedBy === "shazam" || track.youtubeMusicTrack === true || Boolean(track.youtubeUrl);
   if (track.youtubeUrl) {
     const vid = extractYoutubeVideoId(track.youtubeUrl);
-    primaryTasks.push({ name: "savetube", task: fetchSaveTubeMp3(track.youtubeUrl) });
-    primaryTasks.push({ name: "cnvmp3", task: fetchCnvMp3(track.youtubeUrl, track.title) });
-    if (vid) primaryTasks.push({ name: "piped", task: fetchPipedAudio(vid) });
+    if (track.youtubeMusicTrack && vid) {
+      // A YouTube Music item is sourced only from the audio-stream API. Never
+      // pass an ordinary Shazam/YouTube result to a video-to-audio converter.
+      primaryTasks.push({ name: "youtube-music", task: fetchPipedAudio(vid, { youtubeMusic: true }) });
+    } else if (!musicMediaStrict) {
+      primaryTasks.push({ name: "savetube", task: fetchSaveTubeMp3(track.youtubeUrl) });
+      primaryTasks.push({ name: "cnvmp3", task: fetchCnvMp3(track.youtubeUrl, track.title) });
+      if (vid) primaryTasks.push({ name: "piped", task: fetchPipedAudio(vid) });
+    }
   }
   primaryTasks.push({ name: "soundcloud", task: searchSoundCloudMp3(track, rawQuery) });
-  primaryTasks.push({ name: "jiosaavn", task: searchJioSaavnMp3(track, rawQuery) });
+  if (!musicMediaStrict) primaryTasks.push({ name: "jiosaavn", task: searchJioSaavnMp3(track, rawQuery) });
   const providerOfCandidate = new Map<SourcedMp3, string>();
 
   // مسابقهٔ سرعت: هیت ساندکلاد مستقیم (رتبهٔ ۱۰۰) بلافاصله برمی‌گردد؛ وگرنه حداکثر
@@ -5436,7 +5447,7 @@ export async function resolveMultiProviderAudio(
 
   candidates.sort((a, b) => multiProviderRank(b) - multiProviderRank(a));
 
-  if (candidates.length === 0 && track.youtubeUrl) {
+  if (candidates.length === 0 && track.youtubeUrl && !musicMediaStrict) {
     const videoId = extractYoutubeVideoId(track.youtubeUrl);
     const secondaryProviders: Array<{ name: string; task: Promise<SourcedMp3 | null> }> = [
       { name: "oceansaver", task: fetchOceanSaverMp3(track.youtubeUrl) },
@@ -5494,11 +5505,12 @@ export async function resolveDirectCatalogAudio(
   return withinMusicScope(async () => {
     const startedAt = Date.now();
     const attempts: DiagnosticAttempt[] = [];
-    const names = ["soundcloud", "jiosaavn"];
-    const settled = await Promise.allSettled([
-      searchSoundCloudMp3(track, rawQuery),
-      searchJioSaavnMp3(track, rawQuery),
-    ]);
+    const soundcloudAndYoutubeMusicOnly = track.identifiedBy === "shazam" || track.youtubeMusicTrack === true || Boolean(track.youtubeUrl);
+    const names = soundcloudAndYoutubeMusicOnly ? ["soundcloud"] : ["soundcloud", "jiosaavn"];
+    const catalogTasks = soundcloudAndYoutubeMusicOnly
+      ? [searchSoundCloudMp3(track, rawQuery)]
+      : [searchSoundCloudMp3(track, rawQuery), searchJioSaavnMp3(track, rawQuery)];
+    const settled = await Promise.allSettled(catalogTasks);
     settled.forEach((r, index) => {
       if (r.status === "rejected") {
         const safe = classifyFetchError(r.reason);
