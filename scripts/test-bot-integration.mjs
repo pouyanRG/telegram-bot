@@ -1741,7 +1741,7 @@ await test("موتور موزیک: منبع خراب، استریم webm و کش
     return new Response("not found", { status: 404 });
   });
   const spotifyTrackId = "4cOdK2wGLETKBW3PvgPWqT";
-  // کاربر ادمین مجزا برای مسیرهای ادمین‌محور (Music Video و اطلاعات خواننده)
+  // کاربر ادمین مجزا برای مسیر اطلاعات خواننده (Music Video برای همه در دسترس است)
   const musicAdmin = USER_ID + 56;
   globalThis.__memory.admins.set(musicAdmin, { userId: musicAdmin, title: "ادمین تست", permissions: [], createdAt: new Date() });
 
@@ -1756,13 +1756,14 @@ await test("موتور موزیک: منبع خراب، استریم webm و کش
   const previewMarkup = JSON.parse(fieldOf(spotifyPreview, "reply_markup"));
   assert.deepEqual(
     previewMarkup.inline_keyboard.map((row) => row.map((button) => button.text)),
-    [["⬇️ دانلود", "📝 متن"]],
-    "کاربر عادی نباید دکمه‌های Music Video و اطلاعات خواننده را ببیند"
+    [["⬇️ دانلود", "📝 متن", "🎬 Music Video"]],
+    "کاربر عادی باید دکمهٔ Music Video را ببیند، اما اطلاعات خواننده نه"
   );
   assert.equal(previewMarkup.inline_keyboard[0][0].callback_data, `music:spotify:download:${spotifyTrackId}`);
   assert.equal(previewMarkup.inline_keyboard[0][1].callback_data, `music:spotify:lyrics:${spotifyTrackId}`);
+  assert.equal(previewMarkup.inline_keyboard[0][2].callback_data, `music:spotify:musicvideo:${spotifyTrackId}`);
 
-  // پیش‌نمایش ادمین هر چهار دکمه را دارد
+  // پیش‌نمایش ادمین دکمهٔ Music Video و اطلاعات خواننده را دارد
   await run(msg(musicAdmin, "🎧 دانلودر Spotify"));
   const adminSpotifyBatch = await run(msg(musicAdmin, `https://open.spotify.com/track/${spotifyTrackId}?si=tracking999`));
   const adminSpotifyPreview = adminSpotifyBatch.find((c) => c.method === "sendPhoto");
@@ -1771,7 +1772,7 @@ await test("موتور موزیک: منبع خراب، استریم webm و کش
   assert.deepEqual(
     adminPreviewMarkup.inline_keyboard[0].map((button) => button.text),
     ["⬇️ دانلود", "📝 متن", "🎬 Music Video"],
-    "ادمین باید دکمهٔ Music Video را ببیند"
+    "ادمین هم باید دکمهٔ Music Video را ببیند"
   );
   assert.equal(adminPreviewMarkup.inline_keyboard[1][0].text, "Rick Astley", "دکمهٔ سوم نام خواننده را نشان می‌دهد");
   assert.equal(adminPreviewMarkup.inline_keyboard[0][2].callback_data, `music:spotify:musicvideo:${spotifyTrackId}`);
@@ -1796,15 +1797,6 @@ await test("موتور موزیک: منبع خراب، استریم webm و کش
   );
   const deniedArtistAnswer = deniedArtistBatch.find((c) => c.method === "answerCallbackQuery");
   assert.ok(deniedArtistAnswer && String(deniedArtistAnswer.body?.text || "").includes("مدیران"), "به کاربر عادی باید پیام ادمین‌محور نشان داده شود");
-  const deniedMusicVideoBatch = await run(spotifyButtonUpdate("musicvideo"));
-  assert.equal(
-    deniedMusicVideoBatch.some((c) => c.method === "sendVideo"),
-    false,
-    "کاربر عادی نباید موزیک ویدیو بگیرد: " + q(deniedMusicVideoBatch).join(" | ")
-  );
-  const deniedMusicVideoAnswer = deniedMusicVideoBatch.find((c) => c.method === "answerCallbackQuery");
-  assert.ok(deniedMusicVideoAnswer && String(deniedMusicVideoAnswer.body?.text || "").includes("مدیران"), "به کاربر عادی باید پیام ادمین‌محور نشان داده شود");
-
   const lyricsBatch = await run(spotifyButtonUpdate("lyrics"));
   assert.ok(
     sent(lyricsBatch).some((call) => textOf(call).includes("We're no strangers to love")),
@@ -1898,7 +1890,7 @@ await test("موتور موزیک: منبع خراب، استریم webm و کش
     cobaltMusicVideoCalls++;
     throw new Error("Cobalt must not be used for Spotify Music Video");
   });
-  const musicVideoBatch = await run(spotifyButtonUpdate("musicvideo", musicAdmin));
+  const musicVideoBatch = await run(spotifyButtonUpdate("musicvideo", musicUser));
   const musicVideoFile = musicVideoBatch.find(call => call.method === "sendVideo");
   assert.ok(musicVideoFile, "دکمهٔ Music Video باید خود فایل ویدیو را بفرستد: " + q(musicVideoBatch).join(" | "));
   assert.match(musicVideoSearchQuery, /official music video/i);
@@ -1908,7 +1900,7 @@ await test("موتور موزیک: منبع خراب، استریم webm و کش
   assert.equal(fieldOf(musicVideoFile, "caption"), "🎬 Never Gonna Give You Up — Rick Astley");
   assert.equal(directMusicVideoLookups, 1);
   assert.equal(cobaltMusicVideoCalls, 0, "مسیر موزیک‌ویدیو نباید Cobalt را صدا بزند");
-  const cachedMusicVideoBatch = await run(spotifyButtonUpdate("musicvideo", musicAdmin));
+  const cachedMusicVideoBatch = await run(spotifyButtonUpdate("musicvideo", musicUser));
   const cachedMusicVideo = cachedMusicVideoBatch.find(call => call.method === "sendVideo");
   assert.equal(cachedMusicVideo?.body.video, "tg_music_video_file", "ارسال بعدی باید از file_id کش‌شده استفاده کند");
   assert.equal(directMusicVideoLookups, 1, "cache hit نباید دوباره YouTube را صدا بزند");
@@ -1917,7 +1909,7 @@ await test("موتور موزیک: منبع خراب، استریم webm و کش
   assert.equal(mem.cache.delete(videoCacheKey), true);
   musicVideoPlayerDuration = 120;
   musicVideoMediaDuration = 120;
-  const mismatchedPlayerBatch = await run(spotifyButtonUpdate("musicvideo", musicAdmin));
+  const mismatchedPlayerBatch = await run(spotifyButtonUpdate("musicvideo", musicUser));
   assert.equal(mismatchedPlayerBatch.some((call) => call.method === "sendVideo"), false,
     "حتی بدون مدت Spotify، مدت Player باید با کاندیدای ۲۱۳ ثانیه‌ای جستجو برابر باشد");
   assert.equal(directMusicVideoLookups, 2);
@@ -1925,7 +1917,7 @@ await test("موتور موزیک: منبع خراب، استریم webm و کش
 
   musicVideoPlayerDuration = 213;
   musicVideoMediaDuration = 120;
-  const shortenedMediaBatch = await run(spotifyButtonUpdate("musicvideo", musicAdmin));
+  const shortenedMediaBatch = await run(spotifyButtonUpdate("musicvideo", musicUser));
   assert.equal(shortenedMediaBatch.some((call) => call.method === "sendVideo"), false,
     "فایل ۱۲۰ ثانیه‌ای دانلودشده به‌جای ویدیوی ۲۱۳ ثانیه‌ای نباید به کاربر فرستاده شود");
   assert.equal(directMusicVideoLookups, 3);
