@@ -3318,7 +3318,7 @@ async function handleSpotifyArtistButton(ctx: Context, trackId: string) {
           level: "warn",
           details: { trackHash, result: "no-data" },
         });
-        const text = "اطلاعات این خواننده از Spotify در دسترس نیست.";
+        const text = "اطلاعات این خواننده فعلاً از هیچ منبعی (Spotify یا کاتالوگ عمومی) در دسترس نیست.";
         if (status && ctx.chat) {
           await ctx.api.editMessageText(ctx.chat.id, status.message_id, text, undefined, textReplySignal());
         } else {
@@ -3328,6 +3328,7 @@ async function handleSpotifyArtistButton(ctx: Context, trackId: string) {
         return;
       }
 
+      const isFallback = artist.source === "deezer";
       const details = [
         `🎤 ${artist.name}`,
         typeof artist.followers === "number"
@@ -3335,9 +3336,14 @@ async function handleSpotifyArtistButton(ctx: Context, trackId: string) {
           : null,
         artist.genres.length ? `🎼 سبک‌ها: ${artist.genres.join("، ")}` : null,
         typeof artist.popularity === "number" ? `⭐ محبوبیت: ${artist.popularity}/100` : null,
+        // Honest provenance: the numbers come from Deezer, not the Spotify API.
+        isFallback ? "ℹ️ منبع: Deezer (Spotify در دسترس نبود)" : null,
       ].filter((line): line is string => Boolean(line));
       const text = details.join("\n");
-      const keyboard = new InlineKeyboard().url("باز کردن صفحه در Spotify", artist.spotifyUrl);
+      const keyboard = new InlineKeyboard().url(
+        isFallback ? "جستجوی خواننده در Spotify" : "باز کردن صفحه در Spotify",
+        artist.spotifyUrl
+      );
       if (status && ctx.chat) {
         await ctx.api.editMessageText(ctx.chat.id, status.message_id, text, { reply_markup: keyboard }, textReplySignal());
       } else {

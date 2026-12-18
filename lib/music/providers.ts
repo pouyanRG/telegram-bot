@@ -64,6 +64,10 @@ export function setProviderFetchForTests(fn: FetchLike | null) {
   _providerFetchOverride = fn;
   _scClientId = null;
   _scClientIdExpiresAt = 0;
+  // A new fetch mock starts a new scenario: never inherit a negative token cache
+  // or a cached artist profile from the previous one.
+  _spotifyTokenFailureUntil = 0;
+  spotifyArtistInfoCache.clear();
 }
 
 /** فقط برای تست‌های خودکار */
@@ -3793,13 +3797,66 @@ let _spotifyTokenExpiresAt = 0;
 let _spotifyTokenPending: Promise<string | null> | null = null;
 let _spotifyTokenFailureStatus: number | undefined;
 let _spotifyTokenFailureReason = "token-missing";
+/**
+ * A denied/blocked token endpoint is not retried on every single request:
+ * failures are remembered for a minute so a WAF/CDN rejection cannot turn into
+ * one blocked round trip per user action. Successes keep their real lifetime.
+ */
+const SPOTIFY_TOKEN_FAILURE_TTL_MS = 60_000;
+let _spotifyTokenFailureUntil = 0;
 
 async function getSpotifyAccessToken(doFetch: FetchLike): Promise<string | null> {
   if (_spotifyToken && Date.now() < _spotifyTokenExpiresAt - 60_000) return _spotifyToken;
   if (_spotifyTokenPending) return _spotifyTokenPending;
+  if (Date.now() < _spotifyTokenFailureUntil) {
+    // Negative-cache hit: no network call happens here, so elapsedMs is ~0.
+    emitMusicEvent({
+      event: "spotify.access_token",
+      stage: "spotify_token",
+      status: "failure",
+      failureReason: "token-failure-cached",
+      startedAt: Date.now(),
+      details: {
+        httpStatus: _spotifyTokenFailureStatus ?? null,
+        cached: true,
+        tokenFailureReason: _spotifyTokenFailureReason,
+        retryAfterSec: Math.max(1, Math.ceil((_spotifyTokenFailureUntil - Date.now()) / 1000)),
+      },
+    });
+    return null;
+  }
   const pending = requestSpotifyAccessToken(doFetch);
   _spotifyTokenPending = pending;
   try { return await pending; } finally { if (_spotifyTokenPending === pending) _spotifyTokenPending = null; }
+}
+
+// TEMP-DIAG: temporary, secret-free fingerprint of a failed token response.
+// Remove this helper and its call site once the production failure is confirmed.
+const SPOTIFY_TOKEN_DIAG_HEADERS = ["server", "via", "x-vercel-id", "cf-ray", "retry-after"] as const;
+
+async function collectSpotifyTokenDiagnostics(
+  res: Response,
+  startedAt: number
+): Promise<Record<string, unknown>> {
+  const out: Record<string, unknown> = {};
+  try {
+    const headers: Record<string, string> = {};
+    for (const name of SPOTIFY_TOKEN_DIAG_HEADERS) {
+      const value = res.headers.get(name);
+      if (value) headers[name.replace(/-/g, "_")] = value.slice(0, 120);
+    }
+    out.responseHeaders = headers;
+    out.finalUrl = typeof res.url === "string" && res.url ? res.url.slice(0, 200) : null;
+    out.redirected = res.redirected === true;
+    out.serverDurationMs = Math.max(0, Date.now() - startedAt);
+    out.vercelRegion = process.env.VERCEL_REGION ?? null;
+    const body = await res.text().catch(() => "");
+    out.bodySnippet = body.replace(/\s+/g, " ").trim().slice(0, 300);
+    out.bodyBytes = body.length;
+  } catch {
+    // Diagnostics must never break the token path.
+  }
+  return out;
 }
 
 async function requestSpotifyAccessToken(doFetch: FetchLike): Promise<string | null> {
@@ -3807,6 +3864,7 @@ async function requestSpotifyAccessToken(doFetch: FetchLike): Promise<string | n
   _spotifyTokenFailureReason = "token-missing";
   const startedAt = Date.now();
   const fail = (eventReason: string, extra: Record<string, unknown> = {}) => {
+    _spotifyTokenFailureUntil = Date.now() + SPOTIFY_TOKEN_FAILURE_TTL_MS;
     emitMusicEvent({
       event: "spotify.access_token",
       stage: "spotify_token",
@@ -3825,9 +3883,16 @@ async function requestSpotifyAccessToken(doFetch: FetchLike): Promise<string | n
     if (!res.ok) {
       _spotifyTokenFailureStatus = res.status;
       _spotifyTokenFailureReason = "token-http-error";
-      return fail("token-http-error", { attempt: "token_http", contentType: responseContentType(res) });
+      // TEMP-DIAG: see collectSpotifyTokenDiagnostics above.
+      const diagnostic = await collectSpotifyTokenDiagnostics(res, startedAt);
+      return fail("token-http-error", {
+        attempt: "token_http",
+        contentType: responseContentType(res),
+        ...diagnostic,
+      });
     }
     _spotifyTokenFailureStatus = undefined;
+    _spotifyTokenFailureUntil = 0;
     let parseFailed = false;
     const json = (await res.json().catch(() => {
       parseFailed = true;
@@ -4102,6 +4167,8 @@ export type SpotifyArtistInfo = {
   followers?: number;
   genres: string[];
   popularity?: number;
+  /** Where the profile came from; `deezer` means the Spotify API was unavailable. */
+  source?: "spotify" | "deezer";
 };
 
 /** Fetch lyrics for a known Spotify track, accepting LRCLIB only after artist/title matching. */
@@ -4319,7 +4386,7 @@ async function getCanvasToken(doFetch: FetchLike): Promise<string | null> {
   return getCanvasWebToken(doFetch);
 }
 
-export function resetSpotifyCanvasForTests() { canvasCooldownUntil = 0; canvasInflight.clear(); _spotifyToken = null; _spotifyTokenExpiresAt = 0; canvasWebToken = null; canvasWebTokenExpiresAt = 0; canvasWebTokenPending = null; }
+export function resetSpotifyCanvasForTests() { canvasCooldownUntil = 0; canvasInflight.clear(); _spotifyToken = null; _spotifyTokenExpiresAt = 0; _spotifyTokenFailureUntil = 0; canvasWebToken = null; canvasWebTokenExpiresAt = 0; canvasWebTokenPending = null; spotifyArtistInfoCache.clear(); }
 
 export function fetchSpotifyTrackCanvas(trackId: string): Promise<SpotifyCanvasResult> {
   if (!/^[A-Za-z0-9]{22}$/.test(trackId)) return Promise.resolve({ kind: "unavailable", stage: "validate", reason: "invalid-track-id" });
@@ -4433,19 +4500,316 @@ async function fetchSpotifyCanvasInternal(trackId: string): Promise<SpotifyCanva
   } catch { return unavailable("parse", "protobuf-invalid"); }
 }
 
-/** Fetch the primary artist profile for a Spotify track ID. */
+// ============================================================================
+// Spotify artist info: result cache + token-denied fallback
+// ============================================================================
+
+/** Successful profiles are stable for hours; "no data" must not stick around. */
+const SPOTIFY_ARTIST_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+const SPOTIFY_ARTIST_FAILURE_TTL_MS = 60_000;
+const SPOTIFY_ARTIST_CACHE_MAX_ENTRIES = 500;
+const SPOTIFY_ARTIST_FALLBACK_TIMEOUT_MS = 4_000;
+
+type SpotifyArtistCacheEntry = { artist: SpotifyArtistInfo | null; expiresAt: number };
+const spotifyArtistInfoCache = new Map<string, SpotifyArtistCacheEntry>();
+
+function readSpotifyArtistCache(trackId: string): SpotifyArtistCacheEntry | null {
+  const hit = spotifyArtistInfoCache.get(trackId);
+  if (!hit) return null;
+  if (Date.now() >= hit.expiresAt) {
+    spotifyArtistInfoCache.delete(trackId);
+    return null;
+  }
+  return hit;
+}
+
+function writeSpotifyArtistCache(trackId: string, artist: SpotifyArtistInfo | null) {
+  if (spotifyArtistInfoCache.size >= SPOTIFY_ARTIST_CACHE_MAX_ENTRIES) {
+    const oldest = spotifyArtistInfoCache.keys().next().value;
+    if (oldest) spotifyArtistInfoCache.delete(oldest);
+  }
+  spotifyArtistInfoCache.set(trackId, {
+    artist,
+    expiresAt:
+      Date.now() + (artist ? SPOTIFY_ARTIST_CACHE_TTL_MS : SPOTIFY_ARTIST_FAILURE_TTL_MS),
+  });
+}
+
+/** فقط برای تست‌های خودکار */
+export function resetSpotifyArtistInfoCacheForTests() {
+  spotifyArtistInfoCache.clear();
+  _spotifyTokenFailureUntil = 0;
+}
+
+type DeezerArtistItem = {
+  id?: number;
+  name?: string;
+  nb_fan?: number;
+  link?: string;
+  picture_xl?: string;
+};
+
+/**
+ * Auth-free artist profile (Deezer public API). Deezer has no Spotify id map, so
+ * the track id is first resolved to an artist name through Spotify's public
+ * embed HTML — the same bridge `resolveSpotifyLinkMeta` already relies on.
+ * Returns null instead of guessing when either step is inconclusive.
+ */
+async function fetchArtistInfoWithoutSpotifyApi(
+  trackId: string,
+  doFetch: FetchLike
+): Promise<SpotifyArtistInfo | null> {
+  let artistName = "";
+  try {
+    const embedRes = await doFetch(`https://open.spotify.com/embed/track/${trackId}`, {
+      headers: { Accept: "text/html", "User-Agent": BROWSER_UA },
+      signal: AbortSignal.timeout(SPOTIFY_ARTIST_FALLBACK_TIMEOUT_MS),
+    });
+    if (embedRes.ok) {
+      const meta = parseSpotifyEmbedHtml(await embedRes.text());
+      artistName = (meta.primaryArtist || meta.artist || "").trim();
+    } else {
+      await embedRes.body?.cancel().catch(() => {});
+    }
+  } catch {
+    // Without an artist name the public catalog cannot be queried safely.
+  }
+  if (artistName.length < 2) return null;
+
+  try {
+    const res = await doFetch(
+      `https://api.deezer.com/search/artist?q=${encodeURIComponent(artistName)}&limit=5`,
+      {
+        headers: { Accept: "application/json", "User-Agent": BROWSER_UA },
+        signal: AbortSignal.timeout(SPOTIFY_ARTIST_FALLBACK_TIMEOUT_MS),
+      }
+    );
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
+      return null;
+    }
+    const json = (await res.json().catch(() => null)) as { data?: DeezerArtistItem[] } | null;
+    const items = Array.isArray(json?.data) ? json.data : [];
+    let best: { item: DeezerArtistItem; score: number } | null = null;
+    for (const item of items) {
+      const name = item?.name?.trim();
+      if (!name) continue;
+      const score = tokenOverlapRatio(artistName, name);
+      if (score < 0.6) continue;
+      if (!best || score > best.score) best = { item, score };
+    }
+    if (!best?.item.name) return null;
+    const matchName = best.item.name.trim();
+    return {
+      name: matchName,
+      // Deezer knows no Spotify artist id; a Spotify search URL stays honest.
+      spotifyUrl: `https://open.spotify.com/search/${encodeURIComponent(matchName)}`,
+      followers:
+        typeof best.item.nb_fan === "number" && best.item.nb_fan >= 0
+          ? best.item.nb_fan
+          : undefined,
+      genres: [],
+      source: "deezer",
+    };
+  } catch {
+    return null;
+  }
+}
+
+type SpotifyArtistEmitInput = {
+  stage: string;
+  status: "success" | "failure" | "empty" | "invalid" | "partial_failure" | "skipped";
+  failureReason?: string | null;
+  details?: Record<string, unknown>;
+};
+
+type SpotifyArtistEmit = (input: SpotifyArtistEmitInput) => void;
+
+/** Spotify Web API profile reads; `emit` is only called with the caller's scope. */
+async function fetchSpotifyArtistInfoFromApi(
+  trackId: string,
+  token: string,
+  emit: SpotifyArtistEmit
+): Promise<SpotifyArtistInfo | null> {
+  const doFetch = getFetch();
+  const headers = { Authorization: `Bearer ${token}`, Accept: "application/json" };
+  let stageName = "track_fetch";
+  try {
+    const trackResponse = await doFetch(`https://api.spotify.com/v1/tracks/${trackId}`, {
+      headers,
+      signal: AbortSignal.timeout(5_000),
+    });
+    if (!trackResponse.ok) {
+      emit({
+        stage: "track_fetch",
+        status: "failure",
+        failureReason: "spotify_api_http_error",
+        details: {
+          attempt: "track_http",
+          httpStatus: trackResponse.status,
+          contentType: responseContentType(trackResponse),
+        },
+      });
+      return null;
+    }
+    let trackParseFailed = false;
+    const trackData = (await trackResponse.json().catch(() => {
+      trackParseFailed = true;
+      return null;
+    })) as {
+      artists?: { id?: string; name?: string }[];
+    } | null;
+    if (trackParseFailed || !trackData || typeof trackData !== "object") {
+      emit({
+        stage: "track_fetch",
+        status: "invalid",
+        failureReason: "spotify_api_invalid_response",
+        details: { attempt: "track_json", httpStatus: trackResponse.status },
+      });
+      return null;
+    }
+    const primary = trackData?.artists?.find(
+      (artist) => /^[A-Za-z0-9]{22}$/.test(artist.id ?? "") && artist.name?.trim()
+    );
+    if (!primary?.id || !primary.name) {
+      emit({
+        stage: "track_fetch",
+        status: "empty",
+        failureReason: "spotify_api_incomplete_data",
+        details: {
+          attempt: "track_payload",
+          httpStatus: trackResponse.status,
+          responseShape: inspectSafeJsonResponseShape(trackData),
+        },
+      });
+      return null;
+    }
+    emit({
+      stage: "track_fetch",
+      status: "success",
+      details: { httpStatus: trackResponse.status, artistHash: hashMusicIdentifier(primary.id) },
+    });
+
+    const fallbackUrl = `https://open.spotify.com/artist/${primary.id}`;
+    stageName = "artist_profile";
+    let profileFailedReason: string | null = null;
+    const profileResponse = await doFetch(`https://api.spotify.com/v1/artists/${primary.id}`, {
+      headers,
+      signal: AbortSignal.timeout(5_000),
+    }).catch((error: unknown) => {
+      const safe = safeFetchErrorFields(error);
+      profileFailedReason = safe.errorType === "timeout" || safe.errorType === "aborted"
+        ? "spotify_api_timeout"
+        : "spotify_api_network_error";
+      emit({
+        stage: "artist_profile",
+        status: "failure",
+        failureReason: profileFailedReason,
+        details: { attempt: "profile_request", ...safe, artistHash: hashMusicIdentifier(primary.id) },
+      });
+      return null;
+    });
+    if (profileResponse && !profileResponse.ok) {
+      profileFailedReason = "spotify_api_http_error";
+      emit({
+        stage: "artist_profile",
+        status: "failure",
+        failureReason: profileFailedReason,
+        details: {
+          attempt: "profile_http",
+          httpStatus: profileResponse.status,
+          contentType: responseContentType(profileResponse),
+          artistHash: hashMusicIdentifier(primary.id),
+        },
+      });
+    }
+    let profileParseFailed = false;
+    const profile = profileResponse?.ok
+      ? ((await profileResponse.json().catch(() => {
+          profileParseFailed = true;
+          return null;
+        })) as {
+          name?: string;
+          followers?: { total?: number };
+          genres?: string[];
+          popularity?: number;
+          external_urls?: { spotify?: string };
+        } | null)
+      : null;
+    if (profileResponse?.ok && (profileParseFailed || !profile)) {
+      profileFailedReason = "spotify_api_invalid_response";
+      emit({
+        stage: "artist_profile",
+        status: "invalid",
+        failureReason: profileFailedReason,
+        details: {
+          attempt: "profile_json",
+          httpStatus: profileResponse.status,
+          artistHash: hashMusicIdentifier(primary.id),
+        },
+      });
+    } else if (profileResponse?.ok && profile) {
+      emit({
+        stage: "artist_profile",
+        status: "success",
+        details: { httpStatus: profileResponse.status, artistHash: hashMusicIdentifier(primary.id) },
+      });
+    }
+
+    const artist: SpotifyArtistInfo = {
+      name: profile?.name?.trim() || primary.name.trim(),
+      spotifyUrl: isSafeHttpUrl(profile?.external_urls?.spotify)
+        ? profile.external_urls.spotify
+        : fallbackUrl,
+      followers:
+        typeof profile?.followers?.total === "number" ? profile.followers.total : undefined,
+      genres: Array.isArray(profile?.genres)
+        ? profile.genres.filter((genre): genre is string => typeof genre === "string").slice(0, 5)
+        : [],
+      popularity:
+        typeof profile?.popularity === "number" ? profile.popularity : undefined,
+      source: "spotify",
+    };
+    emit({
+      stage: "complete",
+      status: profileFailedReason ? "partial_failure" : "success",
+      failureReason: profileFailedReason,
+      details: {
+        artistHash: hashMusicIdentifier(primary.id),
+        profileStatus: profileResponse?.status ?? "network_error",
+        hasFollowers: typeof artist.followers === "number",
+        genreCount: artist.genres.length,
+        hasPopularity: typeof artist.popularity === "number",
+      },
+    });
+    return artist;
+  } catch (error) {
+    const safe = errorFieldsOf(error, "spotify_artist_lookup_failed");
+    emit({
+      stage: stageName,
+      status: "failure",
+      failureReason: safe.errorType === "timeout" || safe.errorType === "aborted"
+        ? "spotify_api_timeout"
+        : "spotify_artist_lookup_failed",
+      details: { attempt: "lookup", ...safe },
+    });
+    return null;
+  }
+}
+
+/**
+ * Fetch the primary artist profile for a Spotify track ID.
+ * Spotify's unofficial token endpoint can be denied for a whole egress IP, so
+ * the profile is cached, a denied token falls back to the web-player token, and
+ * the public Deezer catalog is used when no Spotify API call succeeds.
+ */
 export async function fetchSpotifyArtistInfoForTrack(
   trackId: string
 ): Promise<SpotifyArtistInfo | null> {
   return withinMusicScope(async () => {
     const startedAt = Date.now();
     const trackHash = hashMusicIdentifier(trackId);
-    const emit = (input: {
-      stage: string;
-      status: "success" | "failure" | "empty" | "invalid" | "partial_failure" | "skipped";
-      failureReason?: string | null;
-      details?: Record<string, unknown>;
-    }) =>
+    const emit: SpotifyArtistEmit = (input) =>
       emitMusicEvent({
         event: "spotify.artist.lookup",
         stage: input.stage,
@@ -4460,184 +4824,70 @@ export async function fetchSpotifyArtistInfoForTrack(
       return null;
     }
 
-    let stageName = "access_token";
-    try {
-      const doFetch = getFetch();
-      const token = await getSpotifyAccessToken(doFetch);
-      if (!token) {
-        emit({
-          stage: "access_token",
-          status: "failure",
-          failureReason: "spotify_token_unavailable",
-          details: {
-            tokenFailureReason: _spotifyTokenFailureReason,
-            httpStatus: _spotifyTokenFailureStatus ?? null,
-          },
-        });
-        return null;
-      }
-      const headers = { Authorization: `Bearer ${token}`, Accept: "application/json" };
-
-      stageName = "track_fetch";
-      const trackResponse = await doFetch(`https://api.spotify.com/v1/tracks/${trackId}`, {
-        headers,
-        signal: AbortSignal.timeout(5_000),
-      });
-      if (!trackResponse.ok) {
-        emit({
-          stage: "track_fetch",
-          status: "failure",
-          failureReason: "spotify_api_http_error",
-          details: {
-            attempt: "track_http",
-            httpStatus: trackResponse.status,
-            contentType: responseContentType(trackResponse),
-          },
-        });
-        return null;
-      }
-      let trackParseFailed = false;
-      const trackData = (await trackResponse.json().catch(() => {
-        trackParseFailed = true;
-        return null;
-      })) as {
-        artists?: { id?: string; name?: string }[];
-      } | null;
-      if (trackParseFailed || !trackData || typeof trackData !== "object") {
-        emit({
-          stage: "track_fetch",
-          status: "invalid",
-          failureReason: "spotify_api_invalid_response",
-          details: { attempt: "track_json", httpStatus: trackResponse.status },
-        });
-        return null;
-      }
-      const primary = trackData?.artists?.find(
-        (artist) => /^[A-Za-z0-9]{22}$/.test(artist.id ?? "") && artist.name?.trim()
-      );
-      if (!primary?.id || !primary.name) {
-        emit({
-          stage: "track_fetch",
-          status: "empty",
-          failureReason: "spotify_api_incomplete_data",
-          details: {
-            attempt: "track_payload",
-            httpStatus: trackResponse.status,
-            responseShape: inspectSafeJsonResponseShape(trackData),
-          },
-        });
-        return null;
-      }
+    const cached = readSpotifyArtistCache(trackId);
+    if (cached) {
       emit({
-        stage: "track_fetch",
-        status: "success",
-        details: { httpStatus: trackResponse.status, artistHash: hashMusicIdentifier(primary.id) },
+        stage: "cache",
+        status: cached.artist ? "success" : "empty",
+        failureReason: cached.artist ? null : "artist_info_cached_unavailable",
+        details: { cacheHit: true, hasArtist: Boolean(cached.artist) },
       });
+      return cached.artist;
+    }
 
-      const fallbackUrl = `https://open.spotify.com/artist/${primary.id}`;
-      stageName = "artist_profile";
-      let profileFailedReason: string | null = null;
-      const profileResponse = await doFetch(`https://api.spotify.com/v1/artists/${primary.id}`, {
-        headers,
-        signal: AbortSignal.timeout(5_000),
-      }).catch((error: unknown) => {
-        const safe = safeFetchErrorFields(error);
-        profileFailedReason = safe.errorType === "timeout" || safe.errorType === "aborted"
-          ? "spotify_api_timeout"
-          : "spotify_api_network_error";
+    const doFetch = getFetch();
+    const fallback = async (spotifyFailure: string): Promise<SpotifyArtistInfo | null> => {
+      const publicProfile = await fetchArtistInfoWithoutSpotifyApi(trackId, doFetch);
+      if (publicProfile) {
+        writeSpotifyArtistCache(trackId, publicProfile);
         emit({
-          stage: "artist_profile",
-          status: "failure",
-          failureReason: profileFailedReason,
-          details: { attempt: "profile_request", ...safe, artistHash: hashMusicIdentifier(primary.id) },
-        });
-        return null;
-      });
-      if (profileResponse && !profileResponse.ok) {
-        profileFailedReason = "spotify_api_http_error";
-        emit({
-          stage: "artist_profile",
-          status: "failure",
-          failureReason: profileFailedReason,
-          details: {
-            attempt: "profile_http",
-            httpStatus: profileResponse.status,
-            contentType: responseContentType(profileResponse),
-            artistHash: hashMusicIdentifier(primary.id),
-          },
-        });
-      }
-      let profileParseFailed = false;
-      const profile = profileResponse?.ok
-        ? ((await profileResponse.json().catch(() => {
-            profileParseFailed = true;
-            return null;
-          })) as {
-            name?: string;
-            followers?: { total?: number };
-            genres?: string[];
-            popularity?: number;
-            external_urls?: { spotify?: string };
-          } | null)
-        : null;
-      if (profileResponse?.ok && (profileParseFailed || !profile)) {
-        profileFailedReason = "spotify_api_invalid_response";
-        emit({
-          stage: "artist_profile",
-          status: "invalid",
-          failureReason: profileFailedReason,
-          details: {
-            attempt: "profile_json",
-            httpStatus: profileResponse.status,
-            artistHash: hashMusicIdentifier(primary.id),
-          },
-        });
-      } else if (profileResponse?.ok && profile) {
-        emit({
-          stage: "artist_profile",
+          stage: "fallback",
           status: "success",
-          details: { httpStatus: profileResponse.status, artistHash: hashMusicIdentifier(primary.id) },
+          details: {
+            provider: publicProfile.source ?? "deezer",
+            spotifyFailure,
+            hasFollowers: typeof publicProfile.followers === "number",
+          },
         });
+        return publicProfile;
       }
-
-      const artist = {
-        name: profile?.name?.trim() || primary.name.trim(),
-        spotifyUrl: isSafeHttpUrl(profile?.external_urls?.spotify)
-          ? profile.external_urls.spotify
-          : fallbackUrl,
-        followers:
-          typeof profile?.followers?.total === "number" ? profile.followers.total : undefined,
-        genres: Array.isArray(profile?.genres)
-          ? profile.genres.filter((genre): genre is string => typeof genre === "string").slice(0, 5)
-          : [],
-        popularity:
-          typeof profile?.popularity === "number" ? profile.popularity : undefined,
-      };
+      writeSpotifyArtistCache(trackId, null);
       emit({
-        stage: "complete",
-        status: profileFailedReason ? "partial_failure" : "success",
-        failureReason: profileFailedReason,
-        details: {
-          artistHash: hashMusicIdentifier(primary.id),
-          profileStatus: profileResponse?.status ?? "network_error",
-          hasFollowers: typeof artist.followers === "number",
-          genreCount: artist.genres.length,
-          hasPopularity: typeof artist.popularity === "number",
-        },
-      });
-      return artist;
-    } catch (error) {
-      const safe = errorFieldsOf(error, "spotify_artist_lookup_failed");
-      emit({
-        stage: stageName,
-        status: "failure",
-        failureReason: safe.errorType === "timeout" || safe.errorType === "aborted"
-          ? "spotify_api_timeout"
-          : "spotify_artist_lookup_failed",
-        details: { attempt: "lookup", ...safe },
+        stage: "fallback",
+        status: "empty",
+        failureReason: "artist_info_unavailable_all_sources",
+        details: { spotifyFailure, providersTried: ["spotify_api", "deezer"] },
       });
       return null;
+    };
+
+    let token = await getSpotifyAccessToken(doFetch);
+    let tokenSource = "legacy";
+    if (!token) {
+      // Same Bearer format for api.spotify.com; the canvas path already uses it.
+      token = await getCanvasWebToken(doFetch);
+      if (token) tokenSource = "web";
     }
+    if (!token) {
+      emit({
+        stage: "access_token",
+        status: "failure",
+        failureReason: "spotify_token_unavailable",
+        details: {
+          tokenFailureReason: _spotifyTokenFailureReason,
+          httpStatus: _spotifyTokenFailureStatus ?? null,
+        },
+      });
+      return fallback("spotify_token_unavailable");
+    }
+    emit({ stage: "access_token", status: "success", details: { tokenSource } });
+
+    const artist = await fetchSpotifyArtistInfoFromApi(trackId, token, emit);
+    if (artist) {
+      writeSpotifyArtistCache(trackId, artist);
+      return artist;
+    }
+    return fallback("spotify_api_unavailable");
   });
 }
 

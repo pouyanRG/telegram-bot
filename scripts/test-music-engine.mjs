@@ -3890,6 +3890,102 @@ await test("Canvas cache: remaining TTL, negative entries and old records", asyn
   } finally { m.setDbForTests(null); m.setRedisForTests(undefined); }
 });
 
+await test("Artist info: blocked Spotify token falls back to Deezer and caches briefly", async () => {
+  const id = "4cOdK2wGLETKBW3PvgPWqT";
+  const otherId = "1234567890123456789012";
+  m.resetSpotifyCanvasForTests();
+  m.resetSpotifyArtistInfoCacheForTests();
+  let legacy = 0, web = 0, embed = 0, deezer = 0;
+  m.setProviderFetchForTests(async (url) => {
+    if (url === "https://open.spotify.com/get_access_token") {
+      legacy++;
+      // Shape of the production failure: WAF/CDN HTML page, never a JSON error.
+      return new Response("<html><head><title>Access Denied</title></head><body>Access Denied</body></html>", {
+        status: 403,
+        headers: { "content-type": "text/html; charset=utf-8", server: "envoy", "cf-ray": "9d1f2e3a4b5c-FRA" },
+      });
+    }
+    if (url.includes("api/server-time")) return new Response(null, { status: 403 });
+    if (url.includes("/api/token?")) { web++; return new Response(null, { status: 403 }); }
+    if (url === `https://open.spotify.com/embed/track/${id}`) {
+      embed++;
+      return new Response(
+        `<html><head><meta property="og:title" content="Never Gonna Give You Up - song and lyrics by Rick Astley | Spotify" /></head>`
+        + `<body><script id="__NEXT_DATA__" type="application/json">{"props":{"pageProps":{"state":{"data":{"entity":{"name":"Never Gonna Give You Up","artists":[{"name":"Rick Astley"}]}}}}}}</script></body></html>`,
+        { status: 200, headers: { "content-type": "text/html" } }
+      );
+    }
+    if (url.startsWith("https://api.deezer.com/search/artist")) {
+      deezer++;
+      assert.match(url, /q=Rick%20Astley/);
+      return Response.json({ data: [{ name: "Rick Astley", nb_fan: 1234567 }, { name: "Totally Different", nb_fan: 5 }] });
+    }
+    if (url.startsWith("https://api.spotify.com/")) throw new Error("Spotify API must not be called without a token");
+    throw new Error("unexpected url: " + url);
+  });
+  try {
+    const artist = await m.fetchSpotifyArtistInfoForTrack(id);
+    assert.equal(artist?.name, "Rick Astley");
+    assert.equal(artist?.followers, 1234567);
+    assert.equal(artist?.source, "deezer");
+    assert.equal(artist?.spotifyUrl, "https://open.spotify.com/search/Rick%20Astley");
+    assert.deepEqual(artist?.genres, []);
+    assert.equal(legacy, 1); assert.equal(web, 1); assert.equal(embed, 1); assert.equal(deezer, 1);
+
+    // Success is cached: a second click must not touch any provider again.
+    const again = await m.fetchSpotifyArtistInfoForTrack(id);
+    assert.equal(again?.name, "Rick Astley");
+    assert.equal(legacy, 1); assert.equal(embed, 1); assert.equal(deezer, 1);
+
+    // A denied token endpoint is negative-cached and "no data" stays short-lived.
+    const none = await m.fetchSpotifyArtistInfoForTrack(otherId);
+    assert.equal(none, null);
+    assert.equal(legacy, 1, "denied token endpoint must be negative-cached, not hammered");
+    const noneAgain = await m.fetchSpotifyArtistInfoForTrack(otherId);
+    assert.equal(noneAgain, null);
+    assert.equal(legacy, 1);
+    assert.equal(embed, 1, "cached failure must short-circuit the public fallback too");
+  } finally { m.setProviderFetchForTests(null); m.resetSpotifyArtistInfoCacheForTests(); m.resetSpotifyCanvasForTests(); }
+});
+
+await test("Artist info: Spotify success path is cached for repeat clicks", async () => {
+  const id = "4cOdK2wGLETKBW3PvgPWqT";
+  m.resetSpotifyCanvasForTests();
+  m.resetSpotifyArtistInfoCacheForTests();
+  let tokens = 0, profile = 0;
+  m.setProviderFetchForTests(async (url) => {
+    if (url === "https://open.spotify.com/get_access_token") {
+      tokens++;
+      return Response.json({ accessToken: "spotify-test-token", accessTokenExpirationTimestampMs: Date.now() + 600000 });
+    }
+    if (url === `https://api.spotify.com/v1/tracks/${id}`) {
+      return Response.json({ artists: [{ id: "artistRickAstley123456", name: "Rick Astley" }] });
+    }
+    if (url === "https://api.spotify.com/v1/artists/artistRickAstley123456") {
+      profile++;
+      return Response.json({
+        name: "Rick Astley",
+        followers: { total: 42 },
+        genres: ["pop"],
+        popularity: 84,
+        external_urls: { spotify: "https://open.spotify.com/artist/artistRickAstley123456" },
+      });
+    }
+    throw new Error("unexpected url: " + url);
+  });
+  try {
+    const first = await m.fetchSpotifyArtistInfoForTrack(id);
+    assert.equal(first?.source, "spotify");
+    assert.equal(first?.followers, 42);
+    assert.deepEqual(first?.genres, ["pop"]);
+    assert.equal(first?.spotifyUrl, "https://open.spotify.com/artist/artistRickAstley123456");
+    const second = await m.fetchSpotifyArtistInfoForTrack(id);
+    assert.equal(second?.name, "Rick Astley");
+    assert.equal(tokens, 1);
+    assert.equal(profile, 1);
+  } finally { m.setProviderFetchForTests(null); m.resetSpotifyArtistInfoCacheForTests(); m.resetSpotifyCanvasForTests(); }
+});
+
 await test("M4A fails closed when ffprobe is missing or cannot actually execute", async () => {
   const ffmpeg = createRequire(import.meta.url)("@ffmpeg-installer/ffmpeg").path;
   const input = join(dir, "no-probe-input.m4a");
