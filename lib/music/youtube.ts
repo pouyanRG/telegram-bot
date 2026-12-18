@@ -20,6 +20,7 @@ import {
   buildTrackCacheKey,
   classifyUserInput,
   cleanMediaTitle,
+  isGenericMusicArtist,
   isLikelyPersianTrack,
   isPersianText,
   isSafeHttpUrl,
@@ -795,7 +796,10 @@ export async function searchYoutubeTrack(
         const titleOverlap = expectedTitleTokens.length
           ? expectedTitleTokens.filter((token) => candidateTitleTokens.has(token)).length / expectedTitleTokens.length
           : 0;
-        const artistTokens = normalizeTrackIdentity(options.expectedArtist || "").split(/\s+/).filter((token) => !["music", "official", "topic", "vevo"].includes(token));
+        const usableExpectedArtist = options.expectedArtist && !isGenericMusicArtist(options.expectedArtist)
+          ? options.expectedArtist
+          : "";
+        const artistTokens = normalizeTrackIdentity(usableExpectedArtist).split(/\s+/).filter((token) => Boolean(token) && !["music", "official", "topic", "vevo"].includes(token));
         const candidateArtistTokens = new Set(normalizeTrackIdentity(candidateArtist).split(/\s+/).filter(Boolean));
         const artistMatched = artistTokens.some((token) => candidateArtistTokens.has(token));
         identityMatch = titleOverlap >= 0.6 && (artistTokens.length === 0 || artistMatched);

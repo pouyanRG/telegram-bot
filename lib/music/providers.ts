@@ -36,6 +36,7 @@ import {
   isSafeHttpUrl,
   isDurationWithinTolerance,
   normalizeMusicText,
+  normalizeTrackIdentity,
   normalizeReleaseDate,
   parseArtistAndTitle,
   resolvePersianArtistAlias,
@@ -1159,7 +1160,7 @@ async function resolveSoundCloudStreamFromItem(
 }
 
 export async function searchSoundCloudMp3(
-  track: Pick<IdentifiedTrack, "artist" | "title" | "durationSec">,
+  track: Pick<IdentifiedTrack, "artist" | "title" | "durationSec"> & { identifiedBy?: IdentifiedTrack["identifiedBy"] },
   rawQuery?: string
 ): Promise<SourcedMp3 | null> {
   return withinMusicScope(async () => {
@@ -1184,13 +1185,16 @@ export async function searchSoundCloudMp3(
 
   const doFetch = getFetch();
   const queries: string[] = [];
-  const primary = cleanTrackQuery(track.artist, track.title);
+  const searchArtist = "identifiedBy" in track && track.identifiedBy === "shazam"
+    ? track.artist.replace(/\s+(?:music|official|topic|vevo)$/iu, "").trim()
+    : track.artist;
+  const primary = cleanTrackQuery(searchArtist, track.title);
   if (primary) queries.push(primary);
 
-  const simplifiedQuery = simplifiedMusicSearchQuery(track.artist, track.title);
+  const simplifiedQuery = simplifiedMusicSearchQuery(searchArtist, track.title);
   if (simplifiedQuery && !queries.includes(simplifiedQuery)) queries.push(simplifiedQuery);
 
-  const persianAlias = resolvePersianArtistAlias(track.artist);
+  const persianAlias = resolvePersianArtistAlias(searchArtist);
   if (persianAlias && track.title) {
     const pq = cleanTrackQuery(persianAlias, track.title);
     if (pq && !queries.includes(pq)) queries.push(pq);
@@ -1480,14 +1484,16 @@ function scoreSaavnCandidate(
   targetArtist: string,
   targetTitle: string,
   expectedDurationSec?: number,
-  rawQuery?: string
+  rawQuery?: string,
+  allowArtistCreditedSingleWordTitle = false
 ): number {
-  const sTitle = cleanTrackQuery("", decodeBasicEntities(candidateTitle)).toLowerCase();
-  const sArtists = decodeBasicEntities(candidateArtists).toLowerCase();
-  const titleTokens = extractTokens(cleanTrackQuery("", targetTitle) || targetTitle);
+  const sTitle = normalizeTrackIdentity(cleanTrackQuery("", decodeBasicEntities(candidateTitle)));
+  const sArtists = normalizeTrackIdentity(decodeBasicEntities(candidateArtists));
+  const titleTokens = extractTokens(normalizeTrackIdentity(cleanTrackQuery("", targetTitle) || targetTitle));
+  const cleanTargetArtist = targetArtist.replace(/\s+(?:music|official|topic|vevo)$/iu, "").trim();
   const artistTokens =
-    targetArtist && targetArtist !== "Unknown Artist"
-      ? extractTokens(cleanTrackQuery(targetArtist, ""))
+    cleanTargetArtist && cleanTargetArtist !== "Unknown Artist"
+      ? extractTokens(normalizeTrackIdentity(cleanTrackQuery(cleanTargetArtist, "")))
       : [];
   const queryLower = normalizeMusicText(`${targetArtist} ${targetTitle} ${rawQuery ?? ""}`).toLowerCase();
 
@@ -1498,7 +1504,6 @@ function scoreSaavnCandidate(
   const candidateTitleTokens = extractTokens(sTitle);
   const exactTitleMatches = titleTokens.filter((t) => candidateTitleTokens.includes(t)).length;
   if (titleTokens.length && exactTitleMatches / titleTokens.length < 0.8) return -1_000;
-  if (titleTokens.length === 1 && candidateTitleTokens.length > 1) return -1_000;
 
   let matchedArtist = 0;
   for (const tok of artistTokens) {
@@ -1511,6 +1516,18 @@ function scoreSaavnCandidate(
       targetArtist && targetArtist !== "Unknown Artist" ? cleanTrackQuery(targetArtist, "") : "";
     const haystack = normalizeMusicText(`${sArtists} ${sTitle}`).toLowerCase();
     if (!isAliasEquivalentArtist(cleanArtistStr, haystack)) return -1_000;
+  }
+
+  if (titleTokens.length === 1 && candidateTitleTokens.length > 1) {
+    // Single-word titles are common (e.g. Babydoll). Permit the catalog title
+    // to include credited artist tokens only for acoustically identified Shazam
+    // tracks, while continuing to reject meaningful variants such as Remix.
+    const extras = candidateTitleTokens.filter((token) => token !== titleTokens[0]);
+    const targetArtistTokens = new Set(artistTokens);
+    if (!allowArtistCreditedSingleWordTitle || matchedArtist === 0 ||
+        extras.length === 0 || extras.some((token) => !targetArtistTokens.has(token))) {
+      return -1_000;
+    }
   }
 
   let score = matchedTitle * 30 + matchedArtist * 20;
@@ -1613,7 +1630,7 @@ async function generateJioSaavnAuthUrl(encryptedMediaUrl: string): Promise<strin
 
 async function searchJioSaavnPublicMirrors(
   query: string,
-  track: Pick<IdentifiedTrack, "artist" | "title" | "durationSec">,
+  track: Pick<IdentifiedTrack, "artist" | "title" | "durationSec"> & { identifiedBy?: IdentifiedTrack["identifiedBy"] },
   rawQuery?: string
 ): Promise<SourcedMp3 | null> {
   const doFetch = getFetch();
@@ -1709,7 +1726,8 @@ async function searchJioSaavnPublicMirrors(
             track.artist,
             track.title,
             track.durationSec,
-            rawQuery
+            rawQuery,
+            track.identifiedBy === "shazam"
           );
           if (score < 0) return null;
           return { song, dlList, titleStr, artistsStr, durSec, score };
@@ -1763,7 +1781,7 @@ async function searchJioSaavnPublicMirrors(
 }
 
 export async function searchJioSaavnMp3(
-  track: Pick<IdentifiedTrack, "artist" | "title" | "durationSec" | "isPersian">,
+  track: Pick<IdentifiedTrack, "artist" | "title" | "durationSec" | "isPersian"> & { identifiedBy?: IdentifiedTrack["identifiedBy"] },
   rawQuery?: string
 ): Promise<SourcedMp3 | null> {
   return withinMusicScope(async () => {
@@ -1780,7 +1798,10 @@ export async function searchJioSaavnMp3(
     });
     return result;
   };
-  let query = cleanTrackQuery(track.artist, track.title);
+  const searchArtist = track.identifiedBy === "shazam"
+    ? track.artist.replace(/\s+(?:music|official|topic|vevo)$/iu, "").trim()
+    : track.artist;
+  let query = cleanTrackQuery(searchArtist, track.title);
   if ((!query || isPersianText(query)) && rawQuery && !/^https?:\/\//i.test(rawQuery.trim())) {
     const cleanedRaw = cleanTrackQuery("", rawQuery);
     if (cleanedRaw && !isPersianText(cleanedRaw)) {
@@ -1836,7 +1857,8 @@ export async function searchJioSaavnMp3(
             track.artist,
             track.title,
             track.durationSec,
-            rawQuery
+            rawQuery,
+            track.identifiedBy === "shazam"
           );
           if (score < 0) return null;
           return { song, enc, durSec, score };
@@ -1900,7 +1922,7 @@ export async function searchJioSaavnMp3(
   }
 
   // Method 2 (Public mirrors backup): saavn.dev + jiosaavn-api-privatecvc2.vercel.app
-  const simpleQuery = simplifiedMusicSearchQuery(track.artist, track.title);
+  const simpleQuery = simplifiedMusicSearchQuery(searchArtist, track.title);
   const mirrorQueries = [...new Set([query, simpleQuery].filter(Boolean))];
   let mirrorHit: SourcedMp3 | null = null;
   for (let index = 0; index < mirrorQueries.length && !mirrorHit; index++) {

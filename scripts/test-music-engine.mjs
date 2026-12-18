@@ -411,6 +411,24 @@ await test("Shazam YouTube search continues with fallback queries after youtube-
   m.setYoutubeSearchForTests(null);
 });
 
+await test("Shazam title-only identity does not require a fabricated Unknown Artist match", async () => {
+  m.setYoutubeSearchForTests(async () => [{
+    id: "titleOnly1234",
+    title: "Rare Song (Official Audio)",
+    url: "https://www.youtube.com/watch?v=titleOnly1234",
+    duration: 180000,
+    channel: { name: "Verified Topic", verified: true },
+    music: [{ title: "Rare Song" }],
+  }]);
+  const found = await m.searchYoutubeTrack("Rare Song", {
+    expectedTitle: "Rare Song",
+    expectedArtist: "Unknown Artist",
+    identifiedByShazam: true,
+  });
+  assert.equal(found?.youtubeId, "titleOnly1234");
+  m.setYoutubeSearchForTests(null);
+});
+
 await test("YouTube music-video preference ranks the official video above audio uploads", async () => {
   m.setYoutubeSearchForTests(async () => [
     {
@@ -1185,6 +1203,37 @@ await test("jiosaavn auth & mirrors + soundcloud widget: بدون des-ecb و ب�
     return new Response("not found", { status: 404 });
   });
   assert.equal(await m.fetchJioSaavnMp3("Rema", "Calm Down", 280), null);
+
+  // Shazam single-word tracks may be indexed with artist credits appended to the title.
+  // Accept that shape only when the acoustic artist credit also matches.
+  let shazamSaavnQuery = "";
+  m.setProviderFetchForTests(async (url) => {
+    if (url.includes("search.getResults")) {
+      shazamSaavnQuery = new URL(String(url)).searchParams.get("q") || "";
+      return new Response(JSON.stringify({ results: [{
+        id: "babydoll_shazam",
+        title: "Babydoll - DANZO & Ell3ven",
+        subtitle: "DANZO & Ell3ven",
+        more_info: {
+          encrypted_media_url: "enc_babydoll",
+          duration: "213",
+          singers: "DANZO Ell3ven",
+          artistMap: { primary_artists: [{ name: "DANZO" }, { name: "Ell3ven" }] },
+        },
+      }] }), { status: 200 });
+    }
+    if (url.includes("song.generateAuthToken")) {
+      return new Response(JSON.stringify({ auth_url: "https://aac.saavncdn.com/babydoll_320.mp4" }), { status: 200 });
+    }
+    return new Response("not found", { status: 404 });
+  });
+  const shazamSaavn = await m.searchJioSaavnMp3({
+    artist: "DANZO. & Ell3ven music", title: "Babydoll", isPersian: false, identifiedBy: "shazam",
+  });
+  assert.ok(shazamSaavn, "single-word Shazam title with matching artist credit should be eligible");
+  assert.equal(shazamSaavn.source, "jiosaavn");
+  assert.match(shazamSaavnQuery, /DANZO.*Ell3ven.*Babydoll/i);
+  assert.doesNotMatch(shazamSaavnQuery, /\bmusic\b/i);
 
   // 2) Fallback to saavn.dev mirror when official JioSaavn fails
   m.setProviderFetchForTests(async (url) => {
