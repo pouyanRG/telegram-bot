@@ -48,7 +48,7 @@ await writeFile(
     `export * from ${JSON.stringify(join(root, "lib/music/cache"))};`,
     `export * from ${JSON.stringify(join(root, "lib/music/pipeline"))};`,
     `export * from ${JSON.stringify(join(root, "lib/music/musicDiagnostics"))};`,
-    `export { detectAudioContainerExt, hasValidAudioSignature, isBogusUpstreamPayload, fetchCoverBuffer, transcodeWebmToM4a, tagNonMp3Audio, sendMusicAudioMessage, setHandlerFfmpegForTests, buildMusicCaptionHtml, detectId3v2TagSize, stripId3v2Tag, buildId3v2Tag, applyId3v2ToMp3Buffer, prepareAudioThumbnail, scaleCoverToJpeg, createId3RewrittenMp3Stream } from ${JSON.stringify(join(root, "lib/music/handler"))};`,
+    `export { detectAudioContainerExt, hasValidAudioSignature, isBogusUpstreamPayload, fetchCoverBuffer, transcodeWebmToM4a, tagNonMp3Audio, tagNonMp3AudioOrKeepOriginal, AudioTagToolUnavailableError, sendMusicAudioMessage, setHandlerFfmpegForTests, buildMusicCaptionHtml, detectId3v2TagSize, stripId3v2Tag, buildId3v2Tag, applyId3v2ToMp3Buffer, prepareAudioThumbnail, scaleCoverToJpeg, createId3RewrittenMp3Stream } from ${JSON.stringify(join(root, "lib/music/handler"))};`,
     `export { setFfmpegBinariesForTests } from ${JSON.stringify(join(root, "lib/ffmpeg"))};`,
     `export { setDbForTests } from ${JSON.stringify(join(root, "lib/db"))};`,
     `export { setRedisForTests } from ${JSON.stringify(join(root, "lib/rateLimit"))};`,
@@ -3881,6 +3881,29 @@ await test("M4A fails closed when ffprobe is missing or cannot actually execute"
     m.setFfmpegBinariesForTests({ ffprobe: "/bin/false" });
     await assert.rejects(m.tagNonMp3Audio(bytes, "m4a", { title: "Title", artist: "Artist" }));
   } finally { m.setFfmpegBinariesForTests(null); }
+});
+
+await test("M4A delivery keeps the pristine original when tagging tools are unavailable", async () => {
+  const ffmpeg = createRequire(import.meta.url)("@ffmpeg-installer/ffmpeg").path;
+  const input = join(dir, "untagged-fallback.m4a");
+  execFileSync(ffmpeg, ["-v", "error", "-y", "-f", "lavfi", "-i", "sine=duration=1", "-c:a", "aac", "-metadata", "album=Fallback test", input]);
+  const bytes = await readFile(input);
+  // Failures that say something about the file itself keep failing closed through the wrapper.
+  await assert.rejects(m.tagNonMp3AudioOrKeepOriginal(Buffer.from("not an m4a"), "m4a", { title: "Title", artist: "Artist" }));
+  try {
+    m.setFfmpegBinariesForTests({ ffprobe: null });
+    await assert.rejects(
+      m.tagNonMp3Audio(bytes, "m4a", { title: "Title", artist: "Artist" }),
+      (err) => err instanceof m.AudioTagToolUnavailableError && /ffprobe unavailable/.test(err.message)
+    );
+    const kept = await m.tagNonMp3AudioOrKeepOriginal(bytes, "m4a", { title: "Title", artist: "Artist" }, undefined, "jiosaavn");
+    assert.equal(kept, bytes, "tool unavailability must deliver the untouched provider buffer");
+    m.setFfmpegBinariesForTests({ ffprobe: join(dir, "does-not-exist") });
+    const keptSpawn = await m.tagNonMp3AudioOrKeepOriginal(bytes, "m4a", { title: "Title", artist: "Artist" }, undefined, "soundcloud");
+    assert.equal(keptSpawn, bytes, "spawn failures are tool unavailability too");
+  } finally { m.setFfmpegBinariesForTests(null); }
+  const tagged = await m.tagNonMp3AudioOrKeepOriginal(bytes, "m4a", { title: "Title", artist: "Artist" });
+  assert.notEqual(tagged, bytes, "with working tools the wrapper still tags");
 });
 
 await test("SaveTube retries a transient network error once and resolves successfully", async () => {
