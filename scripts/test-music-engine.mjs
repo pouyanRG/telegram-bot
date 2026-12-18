@@ -3927,12 +3927,15 @@ await test("SaveTube retries a transient network error once and resolves success
   } finally { m.setProviderFetchForTests(null); }
 });
 
-await test("M4A rejects corrupt input and metadata that the muxer cannot preserve", async () => {
+await test("M4A rejects corrupt input but delivers verified original if metadata cannot be preserved", async () => {
   const ffmpeg = createRequire(import.meta.url)("@ffmpeg-installer/ffmpeg").path;
   const path = join(dir, "custom-metadata.m4a");
   await assert.rejects(m.tagNonMp3Audio(Buffer.from("not an m4a"), "m4a", { title: "Title", artist: "Artist" }));
   execFileSync(ffmpeg, ["-v", "error", "-y", "-f", "lavfi", "-i", "sine=duration=1", "-c:a", "aac", "-movflags", "use_metadata_tags", "-metadata", "customfield=valuable", path]);
-  await assert.rejects(m.tagNonMp3Audio(await readFile(path), "m4a", { title: "Title", artist: "Artist" }), /metadata verification failed/);
+  const original = await readFile(path);
+  await assert.rejects(m.tagNonMp3Audio(original, "m4a", { title: "Title", artist: "Artist" }), /metadata verification failed/);
+  const delivered = await m.tagNonMp3AudioOrKeepOriginal(original, "m4a", { title: "Title", artist: "Artist" }, undefined, "soundcloud");
+  assert.equal(delivered, original, "valid audio must remain deliverable when only muxer metadata preservation fails");
 });
 
 await test("SaveTube DNS and TLS failures are classified and bounded", async () => {
