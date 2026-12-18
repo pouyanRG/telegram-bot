@@ -25,6 +25,7 @@ import {
   isSafeHttpUrl,
   isDurationWithinTolerance,
   normalizeMusicText,
+  normalizeTrackIdentity,
   parseArtistAndTitle,
   type IdentifiedTrack,
 } from "./types";
@@ -68,6 +69,7 @@ function scoreCandidate(
     titleTokens: string[];
     artistTokens: string[];
     expectedDurationSec?: number;
+    durationToleranceSec?: number;
     preferMusicVideo?: boolean;
   }
 ): {
@@ -108,7 +110,7 @@ function scoreCandidate(
   } else if (expected?.expectedDurationSec && expected.expectedDurationSec > 0) {
     if (durationMs <= 0) return { ...none, score: -5_000, rejectionReason: "missing_duration" };
     const diff = Math.abs(candidateDurationSec - expected.expectedDurationSec);
-    if (!isDurationWithinTolerance(candidateDurationSec, expected.expectedDurationSec, 45, 0.25)) {
+    if (!isDurationWithinTolerance(candidateDurationSec, expected.expectedDurationSec, expected.durationToleranceSec ?? 45, expected.durationToleranceSec ? undefined : 0.25)) {
       return { ...none, score: -5_000, rejectionReason: "duration_mismatch" };
     }
     if (diff <= 5) score += 45;
@@ -365,7 +367,24 @@ async function searchSpotifyMusicVideoCandidates(
       };
     });
 
-    const eligible = evaluations.filter((item) => !item.rejectionReason && item.video.id);
+    for (const evaluation of evaluations) {
+    if (!evaluation.rejectionReason) continue;
+    const parsed = parseArtistAndTitle(evaluation.video.title || "", evaluation.video.channel?.name);
+    emitMusicEvent({
+      event: "music_resolve", stage: "youtube_search", status: "empty",
+      failureReason: evaluation.rejectionReason,
+      details: {
+        operation: "searchYoutubeTrack_candidate_rejected",
+        candidateTitle: normalizeTrackIdentity(evaluation.video.title || ""),
+        channelName: normalizeTrackIdentity(evaluation.video.channel?.name || ""),
+        comparedTitle: normalizeTrackIdentity(options.expectedTitle || rawQuery),
+        comparedArtist: normalizeTrackIdentity(options?.expectedArtist || parsed.artist),
+        rejectionReason: evaluation.rejectionReason,
+      },
+    });
+  }
+
+  const eligible = evaluations.filter((item) => !item.rejectionReason && item.video.id);
     if (eligible.length) {
       eligible.sort((a, b) => b.score - a.score);
       const best = eligible[0];
@@ -516,6 +535,12 @@ export async function searchYoutubeTrack(
     /** عنوان قطعی ترک (وقتی از اسپاتیفای/شازم/لینک معلوم است) — تطابق عنوان الزامی می‌شود */
     expectedTitle?: string;
     expectedArtist?: string;
+    /** Shazam provides authoritative metadata but must not depend on Spotify's catalog. */
+    identifiedByShazam?: boolean;
+    /** Internal guard for the bounded Shazam fallback query chain. */
+    _fallbackAttempt?: boolean;
+    /** Strict fallback-duration window, in seconds. */
+    durationToleranceSec?: number;
     /** Duration from a separate catalog/Shazam/full-audio source, in seconds. */
     expectedDurationSec?: number;
     /** Prefer an actual music video over audio/lyrics uploads. */
@@ -528,6 +553,7 @@ export async function searchYoutubeTrack(
 ): Promise<IdentifiedTrack | null> {
   const observer = options?.musicVideoObserver;
   const trace: YoutubeSearchTrace = { resultCount: 0, searchAttempts: 0, candidates: [] };
+  let fallbackSearched = Boolean(options?._fallbackAttempt);
   const startedAt = Date.now();
   const finish = (result: IdentifiedTrack | null, failureReason: string | null = null) => {
     trace.failureReason = failureReason;
@@ -547,7 +573,7 @@ export async function searchYoutubeTrack(
           candidateCount: (trace.candidates ?? []).length,
           rejectedCount: rejected.length,
           rejectionReasons: rejected.slice(0, 6).map((candidate) => candidate.rejectionReason ?? "unknown"),
-          fallbackSearched: Boolean(trace.searchError && trace.searchAttempts > 1),
+          fallbackSearched: fallbackSearched || Boolean(trace.searchError && trace.searchAttempts > 1),
         },
       });
     } catch {
@@ -662,10 +688,11 @@ export async function searchYoutubeTrack(
             .split(/\s+/)
             .filter((t) => t.length >= 2),
           expectedDurationSec: options.expectedDurationSec,
+          durationToleranceSec: options.durationToleranceSec,
           preferMusicVideo: options.preferMusicVideo,
         }
       : options?.expectedDurationSec && options.expectedDurationSec > 0
-        ? { titleTokens: [], artistTokens: [], expectedDurationSec: options.expectedDurationSec, preferMusicVideo: options.preferMusicVideo }
+        ? { titleTokens: [], artistTokens: [], expectedDurationSec: options.expectedDurationSec, durationToleranceSec: options.durationToleranceSec, preferMusicVideo: options.preferMusicVideo }
         : undefined;
   const expectedTitleRequired =
     expected && expected.titleTokens.length > 0
@@ -717,12 +744,28 @@ export async function searchYoutubeTrack(
       evaluations.push({ video, matchedTokens: 0, expectedTitleMatched: 0, rejectionReason: "shorts_upload" });
       continue;
     }
-    if (options?.expectedTitle && options.expectedArtist && options.expectedArtist !== "Unknown Artist") {
+    if (options?.expectedTitle && (options.expectedArtist || options.identifiedByShazam)) {
       const meta = video.music?.[0];
       const parsed = parseArtistAndTitle(video.title || "", video.channel?.name);
-      const candidate = { spotifyId: "youtube", spotifyUrl: "", title: meta?.title || parsed.title, artist: meta?.artist || parsed.artist };
-      if (!pickBestSpotifyTrack([candidate], { title: options.expectedTitle, artist: options.expectedArtist })) {
-        const missingIdentity = !candidate.title || !candidate.artist || candidate.artist === "Unknown Artist";
+      const candidateTitle = meta?.title || parsed.title;
+      const candidateArtist = meta?.artist || (parsed.artist !== "Unknown Artist" ? parsed.artist : video.channel?.name || "");
+      let identityMatch = false;
+      if (options.identifiedByShazam) {
+        const expectedTitleTokens = normalizeTrackIdentity(options.expectedTitle).split(/\s+/).filter(Boolean);
+        const candidateTitleTokens = new Set(normalizeTrackIdentity(candidateTitle).split(/\s+/).filter(Boolean));
+        const titleOverlap = expectedTitleTokens.length
+          ? expectedTitleTokens.filter((token) => candidateTitleTokens.has(token)).length / expectedTitleTokens.length
+          : 0;
+        const artistTokens = normalizeTrackIdentity(options.expectedArtist || "").split(/\s+/).filter(Boolean);
+        const candidateArtistTokens = new Set(normalizeTrackIdentity(candidateArtist).split(/\s+/).filter(Boolean));
+        const artistMatched = artistTokens.some((token) => candidateArtistTokens.has(token));
+        identityMatch = titleOverlap >= 0.6 && (artistTokens.length === 0 || artistMatched);
+      } else {
+        const candidate = { spotifyId: "youtube", spotifyUrl: "", title: candidateTitle, artist: candidateArtist };
+        identityMatch = Boolean(pickBestSpotifyTrack([candidate], { title: options.expectedTitle, artist: options.expectedArtist }));
+      }
+      if (!identityMatch) {
+        const missingIdentity = !candidateTitle || (!candidateArtist && !options.identifiedByShazam);
         evaluations.push({ video, matchedTokens: 0, expectedTitleMatched: 0, rejectionReason: missingIdentity ? "missing_candidate_identity" : "identity_mismatch" });
         continue;
       }
@@ -737,7 +780,7 @@ export async function searchYoutubeTrack(
       score,
       matchedTokens,
       expectedTitleMatched,
-      rejectionReason: scored.rejectionReason ?? (titleRejected ? "expected_title_mismatch" : null),
+      rejectionReason: scored.rejectionReason ?? (titleRejected ? "expected_title_mismatch" : score < YT_MIN_ACCEPT_SCORE ? "low_match_score" : matchedTokens === 0 ? "no_query_token_overlap" : null),
     });
     if (titleRejected) continue;
     if (score > bestScore) {
@@ -770,6 +813,22 @@ export async function searchYoutubeTrack(
       : !bestVideo.id
         ? "missing_youtube_id"
         : acceptanceFailure(bestScore, bestMatchedTokens, bestExpectedTitleMatched) ?? "all_candidates_rejected";
+    for (const evaluation of evaluations) {
+      if (!evaluation.rejectionReason && evaluation.score !== undefined && evaluation.score >= YT_MIN_ACCEPT_SCORE) continue;
+      const parsed = parseArtistAndTitle(evaluation.video.title || "", evaluation.video.channel?.name);
+      emitMusicEvent({
+        event: "music_resolve", stage: "youtube_search", status: "empty",
+        failureReason: evaluation.rejectionReason ?? acceptanceFailure(evaluation.score ?? -9999, evaluation.matchedTokens, evaluation.expectedTitleMatched) ?? "all_candidates_rejected",
+        details: {
+          operation: "searchYoutubeTrack_candidate_rejected",
+          candidateTitle: normalizeTrackIdentity(evaluation.video.title || ""),
+          channelName: normalizeTrackIdentity(evaluation.video.channel?.name || ""),
+          comparedTitle: normalizeTrackIdentity(options?.expectedTitle || cleaned),
+          comparedArtist: normalizeTrackIdentity(options?.expectedArtist || parsed.artist),
+          rejectionReason: evaluation.rejectionReason ?? acceptanceFailure(evaluation.score ?? -9999, evaluation.matchedTokens, evaluation.expectedTitleMatched) ?? "all_candidates_rejected",
+        },
+      });
+    }
     trace.candidates = evaluations.map((evaluation, index): YoutubeCandidateTrace => {
       const individualFailure = evaluation.rejectionReason ??
         (evaluation.score === undefined
@@ -782,6 +841,31 @@ export async function searchYoutubeTrack(
         ? { index, youtubeId: evaluation.video.id, disposition: "rejected", rejectionReason: individualFailure, score: evaluation.score }
         : { index, youtubeId: evaluation.video.id, disposition: "not_selected", rejectionReason: "lower_match_score", score: evaluation.score };
     });
+    if (options?.identifiedByShazam && !options._fallbackAttempt && !options.signal?.aborted) {
+      const artist = (options.expectedArtist || "").trim();
+      const title = (options.expectedTitle || "").trim();
+      const fallbackQueries = [
+        `${artist} ${title}`.trim(),
+        `${title} ${artist} official audio`.trim(),
+        `${title} ${artist} lyrics`.trim(),
+        title,
+      ].filter(Boolean);
+      for (let index = 0; index < fallbackQueries.length; index++) {
+        const fallbackQuery = fallbackQueries[index];
+        fallbackSearched = true;
+        emitMusicEvent({
+          event: "music_resolve", stage: "youtube_search", status: "success",
+          details: { operation: "searchYoutubeTrack_fallback", fallbackSearched: true, fallbackIndex: index + 1, query: normalizeTrackIdentity(fallbackQuery) },
+        });
+        const fallback = await searchYoutubeTrack(fallbackQuery, {
+          ...options,
+          _fallbackAttempt: true,
+          // For title-only fallback, keep Shazam duration as a strong independent filter.
+          durationToleranceSec: index === 3 ? 10 : options.expectedDurationSec ? 45 : undefined,
+        });
+        if (fallback) return finish(fallback);
+      }
+    }
     return finish(null, bestFailure);
   }
 

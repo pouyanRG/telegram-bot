@@ -124,11 +124,25 @@ function extractShazamReleaseDate(root: ShazamRoot | null | undefined): string |
 
 export function mapShazamResult(root: ShazamRoot | null | undefined): IdentifiedTrack | null {
   const track = root?.track;
-  if (!track || !track.title || !track.subtitle) return null;
+  if (!track || !track.title) return null;
 
+  emitMusicEvent({
+    event: "music_metadata",
+    stage: "shazam_identify",
+    status: "success",
+    details: {
+      operation: "shazam_raw_metadata",
+      title: track.title,
+      subtitle: track.subtitle,
+      artist: track.subtitle,
+      isrc: (track as typeof track & { isrc?: string }).isrc ?? null,
+    },
+  });
   const title = cleanMediaTitle(track.title) || normalizeMusicText(track.title);
-  const artist = cleanMediaTitle(track.subtitle) || normalizeMusicText(track.subtitle);
-  if (!title || !artist) return null;
+  const artist = track.subtitle
+    ? cleanMediaTitle(track.subtitle) || normalizeMusicText(track.subtitle)
+    : "Unknown Artist";
+  if (!title) return null;
 
   const rawCover = track.images?.coverarthq || track.images?.coverart;
   const coverUrl = isSafeHttpUrl(rawCover) ? toLargeCoverUrl(rawCover) ?? rawCover : undefined;

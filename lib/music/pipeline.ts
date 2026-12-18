@@ -1114,7 +1114,7 @@ async function resolveMusicFromMediaInternal(
   // YouTube matching. Filename hints are accepted only after strict catalog match.
   const catalogQuery = cleanTrackQuery(track.artist, track.title);
   const hasSpecificArtist = !isGenericMusicArtist(track.artist);
-  const catalogCandidates = catalogQuery && hasSpecificArtist
+  const catalogCandidates = catalogQuery && hasSpecificArtist && track.identifiedBy !== "shazam"
     ? await searchSpotifyTracks(catalogQuery).catch((error: unknown) => {
         const safe = classifyFetchError(error);
         emitMusicEvent({
@@ -1179,12 +1179,16 @@ async function resolveMusicFromMediaInternal(
   // duration when a Shazam/catalog/full-audio duration is already available.
   let enrichedTrack = track;
   if (!track.youtubeUrl || !track.durationSec) {
-    const ytMatch = await searchYoutubeTrack(`${track.artist} ${track.title}`, {
-      signal,
-      expectedTitle: track.title,
-      expectedArtist: track.artist,
-      expectedDurationSec: track.durationSec,
-    }).catch((error: unknown) => {
+    const ytMatch = await searchYoutubeTrack(
+      track.artist && track.artist !== "Unknown Artist" ? `${track.artist} ${track.title}` : track.title,
+      {
+        signal,
+        expectedTitle: track.title,
+        expectedArtist: track.artist,
+        identifiedByShazam: track.identifiedBy === "shazam",
+        expectedDurationSec: track.durationSec,
+      }
+    ).catch((error: unknown) => {
       const safe = classifyFetchError(error, signal);
       emitMusicEvent({
         event: "music_resolve",
