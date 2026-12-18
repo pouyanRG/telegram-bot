@@ -13,7 +13,8 @@ export type MusicAudioSource =
   | "piped"
   | "cnvmp3"
   | "youtube-converter"
-  | "youtube-direct";
+  | "youtube-direct"
+  | "youtube-music";
 
 export type MusicAudioExtension = "mp3" | "m4a" | "mp4" | "ogg" | "webm";
 
@@ -41,6 +42,8 @@ export interface IdentifiedTrack {
   youtubeTitle?: string;
   /** Channel/byline name shown by YouTube search for the selected upload. */
   youtubeChannel?: string;
+  /** Selected upload is a YouTube Music catalog/audio item, not a regular video. */
+  youtubeMusicTrack?: boolean;
   durationSec?: number;
   coverUrl?: string;
   /** نسخهٔ کوچک کاور (معمولاً 300x300 JPEG) برای پارامتر thumbnail فایل صوتی */

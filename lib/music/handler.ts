@@ -39,7 +39,6 @@ import {
   type MusicResolution,
 } from "./pipeline";
 import {
-  fetchSecondaryYoutubeMp3,
   fetchSpotifyArtistInfoForTrack,
   fetchSpotifyArtistTracks,
   fetchSpotifyTrackLyrics,
@@ -1928,7 +1927,6 @@ async function deliverMusicResolution(
   let sourceTrack = track;
   const candidateQueue: SourcedMp3[] = [mp3, ...(fallbacks ?? [])];
   let lazyFallbacksLoaded = Boolean(fallbacks && fallbacks.length > 0);
-  let secondaryYoutubeLoaded = false;
 
   let replyMeta: MusicReplyMeta = {
     title: track.title,
@@ -2091,11 +2089,12 @@ async function deliverMusicResolution(
             });
             return null;
           });
-          if (ytMatch) {
+          if (ytMatch && (track.identifiedBy !== "shazam" || ytMatch.youtubeMusicTrack)) {
             sourceTrack = {
               ...track,
               youtubeId: track.youtubeId ?? ytMatch.youtubeId,
-              youtubeUrl: track.youtubeUrl ?? ytMatch.youtubeUrl,
+              youtubeUrl: track.identifiedBy === "shazam" ? ytMatch.youtubeUrl : track.youtubeUrl ?? ytMatch.youtubeUrl,
+              youtubeMusicTrack: track.youtubeMusicTrack || ytMatch.youtubeMusicTrack,
               durationSec: track.durationSec,
               coverUrl: track.coverUrl ?? ytMatch.coverUrl,
             };
@@ -2131,34 +2130,8 @@ async function deliverMusicResolution(
         }
       }
 
-      if (!secondaryYoutubeLoaded && idx >= candidateQueue.length && sourceTrack.youtubeUrl) {
-        secondaryYoutubeLoaded = true;
-        const secondaryHits = await fetchSecondaryYoutubeMp3(sourceTrack.youtubeUrl, track.title).catch(
-          (error: unknown) => {
-            const safeSecondary = safeFetchErrorFields(error);
-            emitMusicEvent({
-              event: "music_download",
-              stage: "lazy_fallback",
-              status: "failure",
-              failureReason: safeSecondary.failureReason,
-              details: { operation: "fetchSecondaryYoutubeMp3", ...safeSecondary },
-            });
-            return [] as SourcedMp3[];
-          }
-        );
-        for (const item of secondaryHits) {
-          if (!candidateQueue.some((c) => c.mp3Url === item.mp3Url)) {
-            candidateQueue.push(item);
-          }
-        }
-        emitMusicEvent({
-          event: "music_download",
-          stage: "lazy_fallback",
-          status: secondaryHits.length ? "success" : "empty",
-          failureReason: secondaryHits.length ? null : "secondary_youtube_empty",
-          details: { operation: "fetchSecondaryYoutubeMp3", addedCandidates: secondaryHits.length },
-        });
-      }
+      // No secondary YouTube video-to-audio fallback: validated YouTube Music
+      // audio is sourced through the dedicated Piped audio-stream branch above.
     }
   }
 

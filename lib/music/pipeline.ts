@@ -1,8 +1,8 @@
 import {
   lookupMusicByQueryAlias,
   lookupMusicCache,
+  invalidateMusicCache,
 } from "./cache";
-import { fetchCobaltMp3, isCobaltConfiguredOrMocked } from "./cobalt";
 import { buildPersianSearchQueries, searchPersianMp3 } from "./persian";
 import {
   enrichTrackMetadata,
@@ -320,28 +320,8 @@ export async function sourceMp3ForTrack(
     }
   }
 
-  // گام ۲: Cobalt اختصاصی (وقتی COBALT_API_URL / COBALT_API_KEY تنظیم شده یا موک تست)
-  if (resolvedTrack.youtubeUrl && isCobaltConfiguredOrMocked()) {
-    const cobaltHit = await fetchCobaltMp3(resolvedTrack.youtubeUrl);
-    if (cobaltHit) {
-      emitStage("success", null, {
-        selectedStage: "cobalt",
-        source: cobaltHit.source,
-        qualityLabel: cobaltHit.qualityLabel ?? null,
-        fileExtension: cobaltHit.fileExtension ?? null,
-      });
-      return {
-        mp3: cobaltHit,
-        track: {
-          ...resolvedTrack,
-          durationSec: resolvedTrack.durationSec,
-          coverUrl: resolvedTrack.coverUrl ?? cobaltHit.coverUrl,
-          coverThumbUrl: resolvedTrack.coverThumbUrl ?? cobaltHit.coverThumbUrl,
-          releaseDate: resolvedTrack.releaseDate ?? cobaltHit.releaseDate,
-        },
-      };
-    }
-  }
+  // Ordinary YouTube video converters (including Cobalt) are intentionally not
+  // invoked here. Audio may come from SoundCloud or a validated YouTube Music item.
 
   // گام ۳: موتور چندمنبعی با مسابقهٔ سرعت (ساندکلاد/جیوساون اول، بعد کانورتورهای یوتیوب)
   const multiHit = await resolveMultiProviderAudio(resolvedTrack, {
@@ -370,7 +350,7 @@ export async function sourceMp3ForTrack(
   }
 
   // گام ۴ (آخرین مرجع): سایت‌های ایرانی با MP3 مستقیم 320kbps
-  if (preferPersian && !instrumental) {
+  if (preferPersian && !instrumental && track.identifiedBy !== "shazam") {
     const persianQueries = buildPersianSearchQueries({
       artist: track.artist,
       title: track.title,
@@ -445,15 +425,25 @@ async function resolveMusicFromLink(
   // or resolved track identity instead of a many-to-one hash of the URL string.
   // 1) YouTube & YouTube Music
   if (link.kind === "youtube") {
+    const isYoutubeMusicUrl = (() => {
+      try { return new URL(link.originalUrl).hostname.toLowerCase() === "music.youtube.com"; }
+      catch { return false; }
+    })();
     if (!bypassCache) {
       const ytCacheHit = await lookupMusicCache({
         youtubeId: link.videoId,
         rawQuery: link.url,
       });
-      if (ytCacheHit) return { kind: "cache-hit", entry: ytCacheHit, rawQuery: link.url };
+      const allowedCachedSource = ytCacheHit && (
+        ytCacheHit.source === "soundcloud" ||
+        (isYoutubeMusicUrl && ytCacheHit.source === "youtube-music")
+      );
+      if (ytCacheHit && allowedCachedSource) return { kind: "cache-hit", entry: ytCacheHit, rawQuery: link.url };
+      if (ytCacheHit) await invalidateMusicCache(ytCacheHit.cacheKey, ytCacheHit.youtubeId, link.url);
     }
 
-    // متادیتا فقط از خودِ همین ویدیو: oEmbed رسمی ← oEmbed جایگزین/تگ‌های صفحه.
+    // Metadata belongs to the linked item, but ordinary YouTube video audio is
+    // never a permitted source. YouTube Music links are marked separately below.: oEmbed رسمی ← oEmbed جایگزین/تگ‌های صفحه.
     // هرگز videoId به‌عنوان کوئری متنی سرچ نمی‌شود (W-09).
     const oembed = await fetchYoutubeOembed(link.videoId);
     const pageMeta = oembed
@@ -480,6 +470,7 @@ async function resolveMusicFromLink(
       isPersian: isLikelyPersianTrack(artist, title),
       youtubeId: link.videoId,
       youtubeUrl: link.url,
+      youtubeMusicTrack: isYoutubeMusicUrl,
       coverUrl: meta?.thumbnailUrl,
       identifiedBy: "youtube",
     };
@@ -573,6 +564,7 @@ async function resolveMusicFromLink(
           ...spotifyTrack,
           youtubeId: ytMatch.youtubeId,
           youtubeUrl: ytMatch.youtubeUrl,
+          youtubeMusicTrack: ytMatch.youtubeMusicTrack,
           durationSec: spotifyTrack.durationSec,
           coverUrl: spotifyTrack.coverUrl ?? ytMatch.coverUrl,
         };
@@ -1173,13 +1165,26 @@ async function resolveMusicFromMediaInternal(
       expectedDurationSec: track.durationSec,
       expectedIdentity: expectedIdentityOf(track),
     });
-    if (cached) return { kind: "cache-hit", entry: cached };
+    if (cached && track.identifiedBy === "shazam" && !["soundcloud", "youtube-music"].includes(cached.source)) {
+      // Old cache entries may point at ordinary YouTube video audio, JioSaavn,
+      // or another disallowed source. Never replay those for an audio-identify request.
+      await invalidateMusicCache(cached.cacheKey, cached.youtubeId);
+      emitMusicEvent({
+        event: "music_cache", stage: "lookup", status: "invalid",
+        failureReason: "disallowed_audio_source",
+        details: { source: cached.source, identifiedBy: "shazam" },
+      });
+    } else if (cached) {
+      return { kind: "cache-hit", entry: cached };
+    }
   }
 
-  // 4) Add a YouTube source URL, but never use its duration as the expected
+  // 4) Add a YouTube Music source URL only after music-catalog validation; never
+  // use a generic video URL as an audio extraction source for Shazam media.
+
   // duration when a Shazam/catalog/full-audio duration is already available.
   let enrichedTrack = track;
-  if (!track.youtubeUrl || !track.durationSec) {
+  if (track.identifiedBy === "shazam" || !track.youtubeUrl || !track.durationSec) {
     const ytMatch = await searchYoutubeTrack(
       track.artist && track.artist !== "Unknown Artist" ? `${track.artist} ${track.title}` : track.title,
       {
@@ -1204,7 +1209,12 @@ async function resolveMusicFromMediaInternal(
       enrichedTrack = {
         ...track,
         youtubeId: ytMatch.youtubeId,
-        youtubeUrl: track.youtubeUrl ?? ytMatch.youtubeUrl,
+        // In media/Shazam resolution, only carry the independently identity-checked
+        // search URL. A Shazam-provided generic YouTube URL is not an audio source.
+        youtubeUrl: track.identifiedBy === "shazam"
+          ? ytMatch.youtubeUrl
+          : track.youtubeUrl ?? ytMatch.youtubeUrl,
+        youtubeMusicTrack: track.youtubeMusicTrack || ytMatch.youtubeMusicTrack,
         durationSec: track.durationSec,
         coverUrl: track.coverUrl ?? ytMatch.coverUrl,
       };
