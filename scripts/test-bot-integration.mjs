@@ -1715,6 +1715,7 @@ await test("موتور موزیک: منبع خراب، استریم webm و کش
           followers: { total: 1234567 },
           genres: ["pop", "synth-pop"],
           popularity: 84,
+          images: [{ url: "https://i.scdn.co/image/artist-test" }],
           external_urls: { spotify: "https://open.spotify.com/artist/artistRickAstley123456" },
         }),
         { status: 200 }
@@ -1789,7 +1790,7 @@ await test("موتور موزیک: منبع خراب، استریم webm و کش
   // دکمهٔ قدیمی/جعلی برای کاربر عادی نباید اجرا شود
   const deniedArtistBatch = await run(spotifyButtonUpdate("artist"));
   assert.equal(
-    deniedArtistBatch.some((c) => textOf(c).includes("دنبال‌کننده‌ها")),
+    deniedArtistBatch.some((c) => textOf(c).includes("Followers")),
     false,
     "کاربر عادی نباید اطلاعات خواننده بگیرد: " + q(deniedArtistBatch).join(" | ")
   );
@@ -1811,9 +1812,12 @@ await test("موتور موزیک: منبع خراب، استریم webm و کش
   );
 
   const artistBatch = await run(spotifyButtonUpdate("artist", musicAdmin));
-  const artistInfoMessage = sent(artistBatch).at(-1);
+  const artistInfoMessage = artistBatch.find((call) => call.method === "sendPhoto");
+  assert.ok(artistInfoMessage, "عکس پروفایل خواننده باید همراه اطلاعات ارسال شود");
+  assert.equal(fieldOf(artistInfoMessage, "photo"), "https://i.scdn.co/image/artist-test");
   assert.ok(textOf(artistInfoMessage).includes("Rick Astley"));
-  assert.ok(textOf(artistInfoMessage).includes("دنبال‌کننده‌ها"));
+  assert.ok(textOf(artistInfoMessage).includes("Followers: 1.23M"));
+  assert.ok(textOf(artistInfoMessage).includes("❞"));
   assert.ok(textOf(artistInfoMessage).includes("pop"));
   assert.ok(textOf(artistInfoMessage).includes("84/100"));
   assert.equal(
@@ -2091,7 +2095,7 @@ await test("تایم‌اوت Bot API و پاسخ وضعیت معلق: تماس 
   const artistInfo = sent(batch).at(-1);
   assert.ok(artistInfo, "پس از لغو پاسخ وضعیت، اطلاعات خواننده باید ارسال شود: " + q(batch).join(" | "));
   assert.ok(textOf(artistInfo).includes("Rick Astley"));
-  assert.ok(textOf(artistInfo).includes("دنبال‌کننده‌ها"));
+  assert.ok(textOf(artistInfo).includes("Followers"));
 });
 
 await test("در کد /start و /help و /comment ثبت شده‌اند", async () => {

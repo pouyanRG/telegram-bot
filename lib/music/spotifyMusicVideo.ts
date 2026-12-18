@@ -219,7 +219,7 @@ export async function runSpotifyMusicVideo(
   });
   const reply = { reply_parameters: { message_id: replyToId } };
   const status = await ctx
-    .reply("🔎 دارم موزیک ویدیوش رو از یوتیوب پیدا می‌کنم…", reply, textReplySignal())
+    .reply("درحال یافتن موزیک ویدئو ...", reply, textReplySignal())
     .catch(() => null);
   const updateStatus = async (text: string) => {
     if (status && ctx.chat) {
@@ -334,7 +334,7 @@ export async function runSpotifyMusicVideo(
     }
     if (!video?.youtubeId || !/^[A-Za-z0-9_-]{11}$/.test(video.youtubeId)) {
       diagnostics.fail("youtube_search", youtubeFailureReason(video, searchTrace));
-      await updateStatus("موزیک ویدیوی این آهنگ رو توی یوتیوب پیدا نکردم.");
+      await updateStatus("موزیک ویدئو یافت نشد !");
       return;
     }
 

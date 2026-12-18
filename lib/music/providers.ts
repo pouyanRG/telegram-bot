@@ -4164,6 +4164,7 @@ export function pickBestSpotifyTrack(
 export type SpotifyArtistInfo = {
   name: string;
   spotifyUrl: string;
+  imageUrl?: string;
   followers?: number;
   genres: string[];
   popularity?: number;
@@ -4604,6 +4605,7 @@ async function fetchArtistInfoWithoutSpotifyApi(
       name: matchName,
       // Deezer knows no Spotify artist id; a Spotify search URL stays honest.
       spotifyUrl: `https://open.spotify.com/search/${encodeURIComponent(matchName)}`,
+      imageUrl: isSafeHttpUrl(best.item.picture_xl) ? best.item.picture_xl : undefined,
       followers:
         typeof best.item.nb_fan === "number" && best.item.nb_fan >= 0
           ? best.item.nb_fan
@@ -4733,6 +4735,7 @@ async function fetchSpotifyArtistInfoFromApi(
           followers?: { total?: number };
           genres?: string[];
           popularity?: number;
+          images?: { url?: string }[];
           external_urls?: { spotify?: string };
         } | null)
       : null;
@@ -4761,6 +4764,7 @@ async function fetchSpotifyArtistInfoFromApi(
       spotifyUrl: isSafeHttpUrl(profile?.external_urls?.spotify)
         ? profile.external_urls.spotify
         : fallbackUrl,
+      imageUrl: profile?.images?.find((image) => isSafeHttpUrl(image.url))?.url,
       followers:
         typeof profile?.followers?.total === "number" ? profile.followers.total : undefined,
       genres: Array.isArray(profile?.genres)

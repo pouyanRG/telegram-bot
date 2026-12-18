@@ -3329,35 +3329,67 @@ async function handleSpotifyArtistButton(ctx: Context, trackId: string) {
       }
 
       const isFallback = artist.source === "deezer";
+      const compactCount = new Intl.NumberFormat("en", {
+        notation: "compact",
+        maximumFractionDigits: 2,
+      });
       const details = [
-        `🎤 ${artist.name}`,
+        `🎤 ${artist.name} ❞`,
         typeof artist.followers === "number"
-          ? `👥 دنبال‌کننده‌ها: ${artist.followers.toLocaleString("fa-IR")}`
+          ? `🔗 Followers: ${compactCount.format(artist.followers)} ❞`
           : null,
-        artist.genres.length ? `🎼 سبک‌ها: ${artist.genres.join("، ")}` : null,
-        typeof artist.popularity === "number" ? `⭐ محبوبیت: ${artist.popularity}/100` : null,
+        artist.genres.length ? `🎼 Genres: ${artist.genres.join(", ")} ❞` : null,
+        typeof artist.popularity === "number" ? `⭐ Popularity: ${artist.popularity}/100 ❞` : null,
         // Honest provenance: the numbers come from Deezer, not the Spotify API.
-        isFallback ? "ℹ️ منبع: Deezer (Spotify در دسترس نبود)" : null,
+        isFallback ? "ℹ️ Source: Deezer (Spotify unavailable)" : null,
       ].filter((line): line is string => Boolean(line));
       const text = details.join("\n");
       const keyboard = new InlineKeyboard().url(
         isFallback ? "جستجوی خواننده در Spotify" : "باز کردن صفحه در Spotify",
         artist.spotifyUrl
       );
-      if (status && ctx.chat) {
-        await ctx.api.editMessageText(ctx.chat.id, status.message_id, text, { reply_markup: keyboard }, textReplySignal());
-      } else {
-        await ctx.reply(
-          text,
-          { reply_parameters: { message_id: replyToId }, reply_markup: keyboard },
-          textReplySignal()
-        );
+      let deliveredWithPhoto = false;
+      if (artist.imageUrl) {
+        try {
+          await ctx.replyWithPhoto(
+            artist.imageUrl,
+            {
+              caption: text,
+              reply_parameters: { message_id: replyToId },
+              reply_markup: keyboard,
+            },
+            textReplySignal()
+          );
+          deliveredWithPhoto = true;
+          if (status && ctx.chat) {
+            await ctx.api.deleteMessage(ctx.chat.id, status.message_id).catch(() => {});
+          }
+        } catch (error) {
+          console.warn("spotify.artist.delivery", {
+            trackHash,
+            stage: "profile-photo",
+            result: "failed",
+            ...telegramErrorFields(error),
+          });
+        }
+      }
+      if (!deliveredWithPhoto) {
+        if (status && ctx.chat) {
+          await ctx.api.editMessageText(ctx.chat.id, status.message_id, text, { reply_markup: keyboard }, textReplySignal());
+        } else {
+          await ctx.reply(
+            text,
+            { reply_parameters: { message_id: replyToId }, reply_markup: keyboard },
+            textReplySignal()
+          );
+        }
       }
       console.info("spotify.artist.delivery", {
         trackHash,
         result: "sent",
         detailLines: details.length,
         hadStatusMessage: Boolean(status),
+        deliveredWithPhoto,
       });
       emitMusicEvent({
         event: "spotify.artist.request",
@@ -3371,6 +3403,7 @@ async function handleSpotifyArtistButton(ctx: Context, trackId: string) {
           hasFollowers: typeof artist.followers === "number",
           hasGenres: artist.genres.length > 0,
           hasPopularity: typeof artist.popularity === "number",
+          deliveredWithPhoto,
         },
       });
     } catch (err) {
