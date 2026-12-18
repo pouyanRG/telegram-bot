@@ -23,6 +23,17 @@ import {
   saveMusicCache,
 } from "./cache";
 import {
+  activeMusicDiagnostics,
+  emitMusicEvent,
+  emitMusicFailure,
+  fileIdHash,
+  hashMusicIdentifier,
+  MusicRequestDiagnostics,
+  runWithMusicDiagnostics,
+  safeAudioExtension,
+  safeFetchErrorFields,
+} from "./musicDiagnostics";
+import {
   resolveMusicFromMedia,
   resolveMusicFromText,
   sourceMp3ForTrack,
@@ -107,6 +118,11 @@ export async function sendMusicGuide(ctx: Context) {
   });
 }
 
+function withMusicRequestScope<T>(route: string, work: () => Promise<T>): Promise<T> {
+  if (activeMusicDiagnostics()) return work();
+  return runWithMusicDiagnostics(() => work(), { route, summarize: false });
+}
+
 async function acquireMusicLock(userId: number): Promise<boolean> {
   const redis = getRedis();
   if (redis) {
@@ -116,8 +132,15 @@ async function acquireMusicLock(userId: number): Promise<boolean> {
         ex: LOCK_TTL_SEC,
       });
       return res === "OK";
-    } catch {
+    } catch (error) {
       // Fail-open to local lock if Redis temporarily fails
+      emitMusicFailure({
+        event: "music_request",
+        stage: "lock",
+        error,
+        failureReason: "music_lock_redis_failed",
+        details: { lock: "music", fallback: "local" },
+      });
     }
   }
   if (localLocks.has(userId)) return false;
@@ -129,7 +152,15 @@ async function releaseMusicLock(userId: number) {
   localLocks.delete(userId);
   const redis = getRedis();
   if (redis) {
-    await redis.del(`music:lock:${userId}`).catch(() => {});
+    await redis.del(`music:lock:${userId}`).catch((error: unknown) => {
+      emitMusicFailure({
+        event: "music_request",
+        stage: "lock",
+        error,
+        failureReason: "music_lock_release_failed",
+        details: { lock: "music" },
+      });
+    });
   }
 }
 
@@ -147,8 +178,15 @@ async function acquireBulkLock(userId: number): Promise<boolean> {
       });
       if (res === "OK") return true;
       if (res === null) return false;
-    } catch {
+    } catch (error) {
       // Fail-open to local lock if Redis temporarily fails
+      emitMusicFailure({
+        event: "music_request",
+        stage: "lock",
+        error,
+        failureReason: "music_bulk_lock_redis_failed",
+        details: { lock: "bulk", fallback: "local" },
+      });
     }
   }
   if (localBulkLocks.has(userId)) return false;
@@ -160,7 +198,15 @@ async function releaseBulkLock(userId: number) {
   localBulkLocks.delete(userId);
   const redis = getRedis();
   if (redis) {
-    await redis.del(`music:bulk:${userId}`).catch(() => {});
+    await redis.del(`music:bulk:${userId}`).catch((error: unknown) => {
+      emitMusicFailure({
+        event: "music_request",
+        stage: "lock",
+        error,
+        failureReason: "music_bulk_lock_release_failed",
+        details: { lock: "bulk" },
+      });
+    });
   }
 }
 
@@ -462,13 +508,30 @@ export async function fetchCoverBuffer(
   maxBytes: number = MAX_COVER_BYTES
 ): Promise<Buffer | undefined> {
   if (!isSafeHttpUrl(coverUrl)) return undefined;
+  const startedAt = Date.now();
+  const skip = (failureReason: string, extra: Record<string, unknown> = {}) => {
+    emitMusicEvent({
+      event: "music_cover",
+      stage: "cover_fetch",
+      status: "empty",
+      failureReason,
+      startedAt,
+      details: { ...extra },
+    });
+    return undefined;
+  };
   try {
     const res = await fetch(coverUrl, {
       redirect: "follow",
       headers: { "User-Agent": DEFAULT_AUDIO_FETCH_UA },
       signal: AbortSignal.timeout(COVER_FETCH_TIMEOUT_MS),
     });
-    if (!res.ok || !res.body) return undefined;
+    if (!res.ok || !res.body) {
+      return skip(res.ok ? "cover_body_missing" : "cover_http_error", {
+        httpStatus: res.status,
+        maxBytes,
+      });
+    }
 
     const contentType = (res.headers.get("content-type") ?? "").toLowerCase();
     if (
@@ -477,13 +540,13 @@ export async function fetchCoverBuffer(
       contentType.includes("xml")
     ) {
       await res.body.cancel().catch(() => {});
-      return undefined;
+      return skip("cover_non_image_content", { httpStatus: res.status });
     }
 
     const declared = Number(res.headers.get("content-length") ?? 0);
     if (declared > maxBytes) {
       await res.body.cancel().catch(() => {});
-      return undefined;
+      return skip("cover_too_large", { httpStatus: res.status, declaredBytes: declared, maxBytes });
     }
 
     const webStream = res.body as unknown as WebReadableStream<Uint8Array>;
@@ -499,7 +562,7 @@ export async function fetchCoverBuffer(
         total += value.byteLength;
         if (total > maxBytes) {
           await reader.cancel().catch(() => {});
-          return undefined;
+          return skip("cover_too_large", { httpStatus: res.status, bytesRead: total, maxBytes });
         }
         chunks.push(Buffer.from(value));
       }
@@ -507,11 +570,31 @@ export async function fetchCoverBuffer(
       reader.releaseLock();
     }
 
-    if (total === 0) return undefined;
+    if (total === 0) return skip("cover_empty", { httpStatus: res.status });
     const buffer = Buffer.concat(chunks, total);
-    if (!isValidImageChunk(buffer, contentType)) return undefined;
+    if (!isValidImageChunk(buffer, contentType)) {
+      return skip("cover_invalid_image", { httpStatus: res.status, bytesRead: total });
+    }
+    emitMusicEvent({
+      event: "music_cover",
+      stage: "cover_fetch",
+      status: "success",
+      startedAt,
+      details: { bytes: total },
+    });
     return buffer;
-  } catch {
+  } catch (error) {
+    const safe = safeFetchErrorFields(error);
+    emitMusicEvent({
+      event: "music_cover",
+      stage: "cover_fetch",
+      status: "failure",
+      failureReason: safe.errorType === "timeout" || safe.errorType === "aborted"
+        ? "cover_fetch_timeout"
+        : "cover_fetch_failed",
+      startedAt,
+      details: { ...safe },
+    });
     return undefined;
   }
 }
@@ -653,7 +736,13 @@ export async function scaleCoverToJpeg(
     if (out.length === 0 || out.length > MAX_COVER_BYTES) return null;
     return out;
   } catch (err) {
-    console.warn("cover thumbnail fallback:", err instanceof Error ? err.message : "unknown");
+    emitMusicFailure({
+      event: "music_cover",
+      stage: "thumbnail",
+      error: err,
+      failureReason: "cover_thumbnail_ffmpeg_failed",
+      details: { maxPx },
+    });
     return null;
   } finally {
     if (tempDir) {
@@ -751,7 +840,13 @@ export async function transcodeWebmToM4a(webmBuffer: Buffer): Promise<Buffer | n
     if (out.length === 0 || out.length > MAX_TELEGRAM_AUDIO_URL_BYTES) return null;
     return out;
   } catch (err) {
-    console.warn("webm->m4a transcode fallback:", err instanceof Error ? err.message : "unknown");
+    emitMusicFailure({
+      event: "music_prepare_audio",
+      stage: "transcode",
+      error: err,
+      failureReason: "webm_to_m4a_transcode_failed",
+      details: { inputBytes: webmBuffer.length },
+    });
     return null;
   } finally {
     if (tempDir) {
@@ -914,6 +1009,7 @@ async function sendMusicCoverMessage(
         : undefined;
 
   if (photo) {
+    const coverStartedAt = Date.now();
     try {
       const msg = await ctx.replyWithPhoto(photo, {
         caption,
@@ -923,6 +1019,16 @@ async function sendMusicCoverMessage(
       });
       const sizes = msg.photo?.length ? msg.photo : undefined;
       const fileId = sizes?.[sizes.length - 1]?.file_id;
+      emitMusicEvent({
+        event: "music_cover",
+        stage: "cover_message",
+        status: "success",
+        startedAt: coverStartedAt,
+        details: {
+          photoSource: cover.fileId ? "cached_file_id" : cover.full ? "uploaded_file" : "remote_url",
+          coverFileIdHash: fileIdHash(typeof fileId === "string" ? fileId : null),
+        },
+      });
       return { messageId: msg.message_id, coverFileId: typeof fileId === "string" ? fileId : undefined };
     } catch (err) {
       if (err instanceof UserError) throw err;
@@ -933,6 +1039,19 @@ async function sendMusicCoverMessage(
         throw err;
       }
       // کاور خراب/بیش‌ازحد بزرگ: پیام اول به‌صورت متن ارسال می‌شود
+      const safe = safeFetchErrorFields(err);
+      emitMusicEvent({
+        event: "music_cover",
+        stage: "cover_message",
+        status: "failure",
+        failureReason: safe.failureReason,
+        startedAt: coverStartedAt,
+        details: {
+          fallback: "text",
+          photoSource: cover.fileId ? "cached_file_id" : cover.full ? "uploaded_file" : "remote_url",
+          ...safe,
+        },
+      });
       console.warn(
         "music cover photo failed, falling back to text:",
         err instanceof Error ? err.message : "unknown"
@@ -1142,8 +1261,30 @@ async function prepareAudioUpload(
   meta: MusicReplyMeta,
   cover: CoverAssets
 ): Promise<InputFile> {
+  const startedAt = Date.now();
   const mp3Url = candidate.mp3Url;
+  emitMusicEvent({
+    event: "music_prepare_audio",
+    stage: "prepare_audio",
+    status: "success",
+    details: {
+      phase: "started",
+      source: candidate.source,
+      qualityLabel: candidate.qualityLabel ?? null,
+      fileExtension: safeAudioExtension(candidate.fileExtension),
+      hasCover: Boolean(cover.thumb),
+      isHls: isHlsPlaylistUrl(mp3Url),
+    },
+  });
   if (!isSafeHttpUrl(mp3Url)) {
+    emitMusicEvent({
+      event: "music_prepare_audio",
+      stage: "prepare_audio",
+      status: "failure",
+      failureReason: "unsafe_audio_url",
+      startedAt,
+      details: { source: candidate.source },
+    });
     throw new Error("Unsafe MP3 URL");
   }
 
@@ -1162,6 +1303,11 @@ async function prepareAudioUpload(
     } else {
       finalBuf = await tagNonMp3Audio(finalBuf, finalExt, meta, cover.thumb);
     }
+    activeMusicDiagnostics()?.recordPreparedAudio({
+      format: finalExt,
+      bytes: finalBuf.length,
+      streamed: false,
+    });
     return new InputFile(finalBuf, safeAudioFilename(meta.artist, meta.title, finalExt));
   };
 
@@ -1176,12 +1322,41 @@ async function prepareAudioUpload(
     ...(candidate.requestHeaders ?? {}),
   };
 
-  const response = await fetch(mp3Url, {
-    redirect: "follow",
-    signal: AbortSignal.timeout(STREAM_FALLBACK_TIMEOUT_MS),
-    headers,
-  });
+  let response: Response;
+  try {
+    response = await fetch(mp3Url, {
+      redirect: "follow",
+      signal: AbortSignal.timeout(STREAM_FALLBACK_TIMEOUT_MS),
+      headers,
+    });
+  } catch (error) {
+    const safe = safeFetchErrorFields(error);
+    emitMusicEvent({
+      event: "music_prepare_audio",
+      stage: "stream_fetch",
+      status: "failure",
+      failureReason: safe.errorType === "timeout" || safe.errorType === "aborted"
+        ? "audio_upstream_timeout"
+        : "audio_upstream_fetch_failed",
+      startedAt,
+      details: { source: candidate.source, ...safe },
+    });
+    throw error;
+  }
   if (!response.ok || !response.body) {
+    emitMusicEvent({
+      event: "music_prepare_audio",
+      stage: "stream_fetch",
+      status: "failure",
+      failureReason: "audio_upstream_http_error",
+      startedAt,
+      details: {
+        source: candidate.source,
+        attempt: "stream_fetch",
+        httpStatus: response.status,
+        contentType: response.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase() ?? null,
+      },
+    });
     throw new Error(`Stream fetch failed (${response.status})`);
   }
 
@@ -1194,14 +1369,49 @@ async function prepareAudioUpload(
     await response.body.cancel().catch(() => {});
     const hlsBuffer = await assembleHlsMp3Buffer(finalPlaylistUrl, candidate.requestHeaders);
     const hlsExt = detectAudioContainerExt(hlsBuffer, "audio/mpeg", candidate.fileExtension);
-    return await bufferedToFile(hlsBuffer, hlsExt);
+    const file = await bufferedToFile(hlsBuffer, hlsExt);
+    emitMusicEvent({
+      event: "music_prepare_audio",
+      stage: "prepare_audio",
+      status: "success",
+      startedAt,
+      details: {
+        source: candidate.source,
+        format: hlsExt,
+        bytes: hlsBuffer.length,
+        streamed: false,
+        hls: true,
+      },
+    });
+    return file;
   }
   if (contentType.includes("text/html") || contentType.includes("application/json")) {
+    emitMusicEvent({
+      event: "music_prepare_audio",
+      stage: "stream_fetch",
+      status: "failure",
+      failureReason: "audio_upstream_non_audio_content",
+      startedAt,
+      details: { source: candidate.source, httpStatus: response.status },
+    });
     throw new Error(`Upstream returned non-audio (${contentType})`);
   }
 
   const contentLength = Number(response.headers.get("content-length") ?? 0);
   if (contentLength > MAX_TELEGRAM_AUDIO_URL_BYTES) {
+    emitMusicEvent({
+      event: "music_prepare_audio",
+      stage: "stream_fetch",
+      status: "failure",
+      failureReason: "audio_file_too_large",
+      startedAt,
+      details: {
+        source: candidate.source,
+        httpStatus: response.status,
+        declaredBytes: Number.isFinite(contentLength) ? contentLength : null,
+      },
+      level: "warn",
+    });
     throw new UserError("📦 حجم فایل صوتی از ۵۰ مگابایت تلگرام بیشتره.");
   }
 
@@ -1211,6 +1421,16 @@ async function prepareAudioUpload(
 
   if (firstRead.done || !firstRead.value || isBogusUpstreamPayload(firstRead.value, contentType)) {
     await reader.cancel().catch(() => {});
+    emitMusicEvent({
+      event: "music_prepare_audio",
+      stage: "stream_fetch",
+      status: "failure",
+      failureReason: firstRead.done || !firstRead.value
+        ? "audio_upstream_empty_body"
+        : "audio_upstream_invalid_payload",
+      startedAt,
+      details: { source: candidate.source, httpStatus: response.status },
+    });
     throw new Error("Upstream returned empty or HTML/error payload instead of audio");
   }
 
@@ -1238,6 +1458,14 @@ async function prepareAudioUpload(
       for await (const part of restOfStream()) {
         totalBytes += part.length;
         if (totalBytes > MAX_TELEGRAM_AUDIO_URL_BYTES) {
+          emitMusicEvent({
+            event: "music_prepare_audio",
+            stage: "stream_fetch",
+            status: "failure",
+            failureReason: "audio_file_too_large",
+            startedAt,
+            details: { source: candidate.source, bytesRead: totalBytes },
+          });
           throw new UserError("📦 حجم فایل صوتی از ۵۰ مگابایت تلگرام بیشتره.");
         }
         chunks.push(part);
@@ -1245,7 +1473,21 @@ async function prepareAudioUpload(
     } finally {
       await reader.cancel().catch(() => {});
     }
-    return await bufferedToFile(Buffer.concat(chunks, totalBytes), detectedExt);
+    const buffered = Buffer.concat(chunks, totalBytes);
+    const file = await bufferedToFile(buffered, detectedExt);
+    emitMusicEvent({
+      event: "music_prepare_audio",
+      stage: "prepare_audio",
+      status: "success",
+      startedAt,
+      details: {
+        source: candidate.source,
+        format: safeAudioExtension(detectedExt),
+        bytes: buffered.length,
+        streamed: false,
+      },
+    });
+    return file;
   }
 
   if (detectedExt === "mp3") {
@@ -1253,9 +1495,34 @@ async function prepareAudioUpload(
       Readable.from(createId3RewrittenMp3Stream(restOfStream(), meta, cover.thumb)),
       safeAudioFilename(meta.artist, meta.title, "mp3")
     );
+    activeMusicDiagnostics()?.recordPreparedAudio({
+      format: "mp3",
+      bytes: Number.isFinite(contentLength) && contentLength > 0 ? contentLength : null,
+      streamed: true,
+    });
+    emitMusicEvent({
+      event: "music_prepare_audio",
+      stage: "prepare_audio",
+      status: "success",
+      startedAt,
+      details: {
+        source: candidate.source,
+        format: "mp3",
+        declaredBytes: Number.isFinite(contentLength) && contentLength > 0 ? contentLength : null,
+        streamed: true,
+      },
+    });
     return file;
   }
 
+  emitMusicEvent({
+    event: "music_prepare_audio",
+    stage: "prepare_audio",
+    status: "failure",
+    failureReason: "unsupported_audio_container",
+    startedAt,
+    details: { source: candidate.source },
+  });
   throw new Error("Unsupported audio container");
 }
 
@@ -1300,7 +1567,26 @@ async function deliverMusicResolution(
   retryFresh?: () => Promise<MusicResolution>,
   options: DeliveryOptions = {}
 ): Promise<{ ok: boolean; errorText?: string; youtubeUrl?: string }> {
+  const startedAt = Date.now();
+  const emitDelivery = (
+    status: "success" | "failure" | "empty" | "skipped" | "partial_failure",
+    failureReason: string | null,
+    details: Record<string, unknown> = {}
+  ) =>
+    emitMusicEvent({
+      event: "music_delivery",
+      stage: "delivery",
+      status,
+      failureReason,
+      startedAt,
+      details: {
+        resolutionKind: resolution.kind,
+        ...details,
+      },
+    });
+
   if (resolution.kind === "unsupported_playlist") {
+    emitDelivery("skipped", "unsupported_playlist", { provider: resolution.provider });
     return {
       ok: false,
       errorText:
@@ -1309,6 +1595,9 @@ async function deliverMusicResolution(
   }
 
   if (resolution.kind === "not-found") {
+    emitDelivery("empty", resolution.reason, {
+      identifiedBy: resolution.track?.identifiedBy ?? null,
+    });
     if (resolution.reason === "timeout") {
       return {
         ok: false,
@@ -1347,7 +1636,16 @@ async function deliverMusicResolution(
     // تامبنیل صوت از کش‌فایلید خوانده نمی‌شود (سایز تلگرام برای thumbnail محدود است)
     const cachedThumbSource = meta.coverThumbUrl
       ? undefined
-      : await fetchCoverBuffer(entry.coverUrl ?? undefined, MAX_THUMB_BYTES).catch(() => undefined);
+      : await fetchCoverBuffer(entry.coverUrl ?? undefined, MAX_THUMB_BYTES).catch((error: unknown) => {
+          emitMusicFailure({
+            event: "music_cover",
+            stage: "thumbnail",
+            error,
+            failureReason: "cover_thumbnail_fetch_failed",
+            details: { cached: true },
+          });
+          return undefined;
+        });
     const cover: CoverAssets = {
       fileId: entry.coverFileId ?? undefined,
       thumb: await prepareAudioThumbnail(cachedThumbSource, meta.coverThumbUrl),
@@ -1366,9 +1664,25 @@ async function deliverMusicResolution(
         coverMessage.messageId
       );
       if (!isDeliveredMusicDurationValid(cachedAudio.audio?.duration, entry.durationSec)) {
+        emitDelivery("failure", "cached_audio_duration_mismatch", {
+          cached: true,
+          source: entry.source,
+          expectedDurationSec: entry.durationSec ?? null,
+          actualDurationSec: cachedAudio.audio?.duration ?? null,
+          fileIdHash: fileIdHash(cachedAudio.audio?.file_id ?? entry.telegramFileId),
+        });
         console.warn("cached Telegram audio duration mismatch; invalidating:", entry.cacheKey);
         if (ctx.chat) {
-          await ctx.api.deleteMessage(ctx.chat.id, cachedAudio.message_id).catch(() => {});
+          await ctx.api.deleteMessage(ctx.chat.id, cachedAudio.message_id).catch((error: unknown) => {
+            const safe = safeFetchErrorFields(error);
+            emitMusicEvent({
+              event: "music_delivery",
+              stage: "cleanup",
+              status: "failure",
+              failureReason: safe.failureReason,
+              details: { operation: "delete_mismatched_audio", ...safe },
+            });
+          });
           if (coverWasCreated) {
             await ctx.api.deleteMessage(ctx.chat.id, coverMessage.messageId).catch(() => {});
           }
@@ -1380,9 +1694,45 @@ async function deliverMusicResolution(
         return { ok: false, errorText: "🎵 فایل صوتی کش‌شده معتبر نبود؛ لطفاً دوباره تلاش کن." };
       }
       await recordMusicCacheHit(entry.cacheKey);
+      const deliveredFileId = cachedAudio.audio?.file_id ?? entry.telegramFileId;
+      activeMusicDiagnostics()?.recordDelivery({
+        cached: true,
+        source: entry.source,
+        fileSizeBytes: cachedAudio.audio?.file_size ?? null,
+        mediaDurationSec: cachedAudio.audio?.duration ?? null,
+        fileIdHash: fileIdHash(deliveredFileId),
+      });
+      emitMusicEvent({
+        event: "music_telegram_upload",
+        stage: "telegram_upload",
+        status: "success",
+        startedAt,
+        details: {
+          cached: true,
+          source: entry.source,
+          format: safeAudioExtension(entry.source === "jiosaavn" ? "m4a" : "mp3"),
+          fileSizeBytes: cachedAudio.audio?.file_size ?? null,
+          mediaDurationSec: cachedAudio.audio?.duration ?? null,
+          fileIdHash: fileIdHash(deliveredFileId),
+        },
+      });
+      emitDelivery("success", null, {
+        cached: true,
+        source: entry.source,
+        format: safeAudioExtension(entry.source === "jiosaavn" ? "m4a" : "mp3"),
+        fileSizeBytes: cachedAudio.audio?.file_size ?? null,
+        mediaDurationSec: cachedAudio.audio?.duration ?? null,
+        fileIdHash: fileIdHash(deliveredFileId),
+      });
       return { ok: true };
     } catch (err) {
       if (err instanceof GrammyError && err.error_code === 400 && retryFresh) {
+        emitDelivery("failure", "stale_cached_file_id", {
+          cached: true,
+          source: entry.source,
+          fileIdHash: fileIdHash(entry.telegramFileId),
+          telegramErrorCode: err.error_code,
+        });
         console.warn("stale cached file_id invalidated:", entry.cacheKey);
         if (coverWasCreated && coverMessage && ctx.chat) {
           await ctx.api.deleteMessage(ctx.chat.id, coverMessage.messageId).catch(() => {});
@@ -1391,6 +1741,20 @@ async function deliverMusicResolution(
         const fresh = await retryFresh();
         return await deliverMusicResolution(ctx, fresh, replyToId, retryFresh, options);
       }
+      const safe = safeFetchErrorFields(err);
+      emitMusicEvent({
+        event: "music_telegram_upload",
+        stage: "telegram_upload",
+        status: "failure",
+        failureReason: safe.failureReason,
+        startedAt,
+        details: {
+          cached: true,
+          source: entry.source,
+          fileIdHash: fileIdHash(entry.telegramFileId),
+          ...safe,
+        },
+      });
       throw err;
     }
   }
@@ -1425,11 +1789,14 @@ async function deliverMusicResolution(
 
   let sent = null;
   let deliveredSource: SourcedMp3 = mp3;
+  let deliveredCandidateIndex = 0;
   let idx = 0;
   let lastTooLargeError: UserError | null = null;
+  const failures: Array<Record<string, unknown>> = [];
 
   while (idx < candidateQueue.length) {
     const current = candidateQueue[idx++];
+    const attemptStartedAt = Date.now();
     try {
       if (!sharedCover.full && !sharedCover.thumb && current.coverUrl && current.coverUrl !== replyMeta.coverUrl) {
         const extra = await resolveCoverAssets(
@@ -1457,10 +1824,33 @@ async function deliverMusicResolution(
           `Telegram audio duration mismatch: expected ${track.durationSec ?? "unknown"}, received ${actualDuration ?? "unknown"}`
         );
       }
+      deliveredCandidateIndex = idx - 1;
       deliveredSource = current;
+      emitMusicEvent({
+        event: "music_download",
+        stage: "candidate_delivery",
+        status: "success",
+        startedAt: attemptStartedAt,
+        details: {
+          attemptIndex: idx - 1,
+          candidateCount: candidateQueue.length,
+          source: current.source,
+          qualityLabel: current.qualityLabel ?? null,
+        },
+      });
       break;
     } catch (err) {
       if (err instanceof UserError && !(err.message.includes("۵۰") || err.message.includes("50"))) {
+        const safe = safeFetchErrorFields(err);
+        emitMusicEvent({
+          event: "music_download",
+          stage: "candidate_delivery",
+          status: "failure",
+          failureReason: safe.failureReason,
+          startedAt: attemptStartedAt,
+          level: "error",
+          details: { attemptIndex: idx - 1, source: current.source, fatal: true, ...safe },
+        });
         throw err;
       }
       // فایل بزرگ‌تر از سقف تلگرام (>۵۰MB) این نامزد را رد می‌کند، نه کل تحویل را؛
@@ -1473,8 +1863,46 @@ async function deliverMusicResolution(
         err instanceof GrammyError &&
         (err.error_code === 401 || err.error_code === 403 || err.error_code === 429)
       ) {
+        const safe = safeFetchErrorFields(err);
+        emitMusicEvent({
+          event: "music_download",
+          stage: "candidate_delivery",
+          status: "failure",
+          failureReason: safe.failureReason,
+          startedAt: attemptStartedAt,
+          level: "error",
+          details: { attemptIndex: idx - 1, source: current.source, fatal: true, ...safe },
+        });
         throw err;
       }
+      const safe = safeFetchErrorFields(err, undefined);
+      const failureReason = isTooLarge
+        ? "audio_file_too_large"
+        : err instanceof Error && err.message.startsWith("Telegram audio duration mismatch")
+          ? "telegram_audio_duration_mismatch"
+          : safe.failureReason;
+      failures.push({
+        attemptIndex: idx - 1,
+        source: current.source,
+        failureReason,
+        httpStatus: safe.httpStatus,
+        telegramErrorCode: safe.telegramErrorCode,
+        errorName: safe.errorName,
+        errorType: safe.errorType,
+      });
+      emitMusicEvent({
+        event: "music_download",
+        stage: "candidate_delivery",
+        status: "failure",
+        failureReason,
+        startedAt: attemptStartedAt,
+        details: {
+          attemptIndex: idx - 1,
+          candidateCount: candidateQueue.length,
+          source: current.source,
+          ...safe,
+        },
+      });
       console.warn(
         `music candidate delivery failed (${current.source}):`,
         err instanceof Error ? err.message : "unknown"
@@ -1491,7 +1919,17 @@ async function deliverMusicResolution(
               expectedArtist: track.artist,
               expectedDurationSec: track.durationSec,
             }
-          ).catch(() => null);
+          ).catch((error: unknown) => {
+            const safeYt = safeFetchErrorFields(error);
+            emitMusicEvent({
+              event: "music_download",
+              stage: "lazy_fallback",
+              status: "failure",
+              failureReason: safeYt.failureReason,
+              details: { operation: "searchYoutubeTrack", ...safeYt },
+            });
+            return null;
+          });
           if (ytMatch) {
             sourceTrack = {
               ...track,
@@ -1502,26 +1940,63 @@ async function deliverMusicResolution(
             };
           }
         }
-        const extra = await resolveMultiProviderAudio(sourceTrack, { rawQuery }).catch(() => null);
+        const extra = await resolveMultiProviderAudio(sourceTrack, { rawQuery }).catch((error: unknown) => {
+          const safeExtra = safeFetchErrorFields(error);
+          emitMusicEvent({
+            event: "music_download",
+            stage: "lazy_fallback",
+            status: "failure",
+            failureReason: safeExtra.failureReason,
+            details: { operation: "resolveMultiProviderAudio", ...safeExtra },
+          });
+          return null;
+        });
         if (extra) {
           for (const item of [extra.primary, ...extra.fallbacks]) {
             if (!candidateQueue.some((c) => c.mp3Url === item.mp3Url)) {
               candidateQueue.push(item);
             }
           }
+          emitMusicEvent({
+            event: "music_download",
+            stage: "lazy_fallback",
+            status: "success",
+            details: {
+              operation: "resolveMultiProviderAudio",
+              addedCandidates: candidateQueue.length - idx,
+              source: extra.primary.source,
+            },
+          });
         }
       }
 
       if (!secondaryYoutubeLoaded && idx >= candidateQueue.length && sourceTrack.youtubeUrl) {
         secondaryYoutubeLoaded = true;
         const secondaryHits = await fetchSecondaryYoutubeMp3(sourceTrack.youtubeUrl, track.title).catch(
-          () => []
+          (error: unknown) => {
+            const safeSecondary = safeFetchErrorFields(error);
+            emitMusicEvent({
+              event: "music_download",
+              stage: "lazy_fallback",
+              status: "failure",
+              failureReason: safeSecondary.failureReason,
+              details: { operation: "fetchSecondaryYoutubeMp3", ...safeSecondary },
+            });
+            return [] as SourcedMp3[];
+          }
         );
         for (const item of secondaryHits) {
           if (!candidateQueue.some((c) => c.mp3Url === item.mp3Url)) {
             candidateQueue.push(item);
           }
         }
+        emitMusicEvent({
+          event: "music_download",
+          stage: "lazy_fallback",
+          status: secondaryHits.length ? "success" : "empty",
+          failureReason: secondaryHits.length ? null : "secondary_youtube_empty",
+          details: { operation: "fetchSecondaryYoutubeMp3", addedCandidates: secondaryHits.length },
+        });
       }
     }
   }
@@ -1531,6 +2006,12 @@ async function deliverMusicResolution(
     if (coverWasCreated && ctx.chat) {
       await ctx.api.deleteMessage(ctx.chat.id, coverMessage.messageId).catch(() => {});
     }
+    emitDelivery("failure", lastTooLargeError ? "audio_file_too_large" : "all_candidates_failed", {
+      cached: false,
+      candidateCount: candidateQueue.length,
+      attemptedCandidates: idx,
+      attempts: failures,
+    });
     if (lastTooLargeError) {
       return { ok: false, errorText: lastTooLargeError.message };
     }
@@ -1576,7 +2057,20 @@ async function deliverMusicResolution(
         expectedIdentity: { artist: track.artist, title: track.title, durationSec: track.durationSec },
       }
     );
+    emitMusicEvent({
+      event: "music_cache",
+      stage: "cache_save",
+      status: "success",
+      details: { cached: true, source: deliveredSource.source },
+    });
   } else if (telegramFileId) {
+    emitDelivery("partial_failure", "cache_save_skipped_unvalidated_duration", {
+      cached: false,
+      source: deliveredSource.source,
+      expectedDurationSec: track.durationSec ?? null,
+      actualDurationSec: actualDurationSec ?? null,
+      identifiedBy: track.identifiedBy,
+    });
     console.warn("music cache save skipped: delivered duration/identity was not validated", {
       cacheKey: track.cacheKey,
       actualDurationSec,
@@ -1585,74 +2079,188 @@ async function deliverMusicResolution(
     });
   }
 
+  const finalFormat = safeAudioExtension(deliveredSource.fileExtension ?? null);
+  const fileSizeBytes = sent.audio?.file_size ?? null;
+  activeMusicDiagnostics()?.recordDelivery({
+    cached: false,
+    source: deliveredSource.source,
+    format: finalFormat,
+    fileSizeBytes,
+    mediaDurationSec: actualDurationSec ?? null,
+    fileIdHash: fileIdHash(telegramFileId ?? null),
+    qualityLabel: deliveredSource.qualityLabel ?? null,
+    attemptIndex: deliveredCandidateIndex,
+  });
+  emitMusicEvent({
+    event: "music_telegram_upload",
+    stage: "telegram_upload",
+    status: "success",
+    startedAt,
+    details: {
+      cached: false,
+      source: deliveredSource.source,
+      format: finalFormat,
+      fileSizeBytes,
+      mediaDurationSec: actualDurationSec ?? null,
+      fileIdHash: fileIdHash(telegramFileId ?? null),
+      attemptIndex: deliveredCandidateIndex,
+    },
+  });
+  emitDelivery("success", null, {
+    cached: false,
+    source: deliveredSource.source,
+    format: finalFormat,
+    fileSizeBytes,
+    mediaDurationSec: actualDurationSec ?? null,
+    fileIdHash: fileIdHash(telegramFileId ?? null),
+    attemptIndex: deliveredCandidateIndex,
+    failedAttempts: failures.length,
+  });
   return { ok: true };
 }
 
 async function runWithSearchStatus(
   ctx: Context,
   replyToId: number,
-  work: () => Promise<{ ok: boolean; errorText?: string; youtubeUrl?: string }>
+  work: () => Promise<{ ok: boolean; errorText?: string; youtubeUrl?: string }>,
+  options: { route?: string } = {}
 ) {
-  const statusMsg = await ctx
-    .reply(
-      "🎧 دارم می‌گردم…",
-      { reply_parameters: { message_id: replyToId } },
-      textReplySignal()
-    )
-    .catch(() => null);
-
-  await ctx.replyWithChatAction("upload_voice").catch(() => {});
-
-  try {
-    const outcome = await work();
-    if (outcome.ok) {
-      if (statusMsg && ctx.chat) {
-        await ctx.api.deleteMessage(ctx.chat.id, statusMsg.message_id).catch(() => {});
-      }
-      return;
-    }
-
-    const kb = outcome.youtubeUrl
-      ? new InlineKeyboard().url("🎬 گوش دادن در یوتیوب", outcome.youtubeUrl)
-      : undefined;
-    const text = outcome.errorText ?? "🤔 چیزی پیدا نشد.";
-
-    if (statusMsg && ctx.chat) {
-      await ctx.api
-        .editMessageText(
-          ctx.chat.id,
-          statusMsg.message_id,
-          text,
-          { ...HTML, reply_markup: kb },
+  const execute = async () => {
+      const diagnostics = activeMusicDiagnostics() ?? new MusicRequestDiagnostics();
+      const statusMsg = await ctx
+        .reply(
+          "🎧 دارم می‌گردم…",
+          { reply_parameters: { message_id: replyToId } },
           textReplySignal()
         )
-        .catch(async () => {
-          await ctx.reply(text, { ...HTML, reply_markup: kb }, textReplySignal()).catch(() => {});
+        .catch((error: unknown) => {
+          const safe = safeFetchErrorFields(error);
+          emitMusicEvent({
+            event: "music_request",
+            stage: "status_message",
+            status: "failure",
+            failureReason: safe.failureReason,
+            details: { operation: "send_status", ...safe },
+          });
+          return null;
         });
-    } else {
-      await ctx.reply(text, { ...HTML, reply_markup: kb });
-    }
-  } catch (err) {
-    const userMessage =
-      err instanceof UserError
-        ? err.message
-        : "😕 یه خطایی توی پردازش افتاد.\nچند لحظه دیگه دوباره امتحان کن.";
 
-    if (!(err instanceof UserError)) {
-      console.error("music handler error:", err instanceof Error ? err.message : "unknown");
-      await logOperationalError("music.pipeline", err);
-    }
-
-    if (statusMsg && ctx.chat) {
-      await ctx.api
-        .editMessageText(ctx.chat.id, statusMsg.message_id, userMessage, undefined, textReplySignal())
-        .catch(async () => {
-          await ctx.reply(userMessage, undefined, textReplySignal()).catch(() => {});
+      await ctx.replyWithChatAction("upload_voice").catch((error: unknown) => {
+        const safe = safeFetchErrorFields(error);
+        emitMusicEvent({
+          event: "music_request",
+          stage: "status_message",
+          status: "failure",
+          failureReason: safe.failureReason,
+          details: { operation: "chat_action", ...safe },
         });
-    } else {
-      await ctx.reply(userMessage);
-    }
-  }
+      });
+
+      try {
+        const outcome = await work();
+        if (outcome.ok) {
+          if (statusMsg && ctx.chat) {
+            await ctx.api.deleteMessage(ctx.chat.id, statusMsg.message_id).catch((error: unknown) => {
+              const safe = safeFetchErrorFields(error);
+              emitMusicEvent({
+                event: "music_request",
+                stage: "status_message",
+                status: "failure",
+                failureReason: safe.failureReason,
+                details: { operation: "delete_status", ...safe },
+              });
+            });
+          }
+          emitMusicEvent({
+            event: "music_request",
+            stage: "request",
+            status: "success",
+            details: { phase: "handled", route: options.route ?? "music" },
+          });
+          diagnostics.finish("delivered");
+          return;
+        }
+
+        const kb = outcome.youtubeUrl
+          ? new InlineKeyboard().url("🎬 گوش دادن در یوتیوب", outcome.youtubeUrl)
+          : undefined;
+        const text = outcome.errorText ?? "🤔 چیزی پیدا نشد.";
+
+        if (statusMsg && ctx.chat) {
+          await ctx.api
+            .editMessageText(
+              ctx.chat.id,
+              statusMsg.message_id,
+              text,
+              { ...HTML, reply_markup: kb },
+              textReplySignal()
+            )
+            .catch(async (editError: unknown) => {
+              const safe = safeFetchErrorFields(editError);
+              emitMusicEvent({
+                event: "music_request",
+                stage: "status_message",
+                status: "failure",
+                failureReason: safe.failureReason,
+                details: { operation: "edit_status_result", fallback: "reply", ...safe },
+              });
+              await ctx.reply(text, { ...HTML, reply_markup: kb }, textReplySignal()).catch(() => {});
+            });
+        } else {
+          await ctx.reply(text, { ...HTML, reply_markup: kb });
+        }
+        diagnostics.finish("not_found");
+      } catch (err) {
+        const userMessage =
+          err instanceof UserError
+            ? err.message
+            : "😕 یه خطایی توی پردازش افتاد.\nچند لحظه دیگه دوباره امتحان کن.";
+
+        if (!(err instanceof UserError)) {
+          const safe = safeFetchErrorFields(err);
+          emitMusicEvent({
+            event: "music_request",
+            stage: "request",
+            status: "failure",
+            failureReason: safe.failureReason,
+            level: "error",
+            details: { phase: "threw", route: options.route ?? "music", ...safe },
+          });
+          console.error("music handler error:", err instanceof Error ? err.message : "unknown");
+          await logOperationalError("music.pipeline", err);
+          diagnostics.finish("failed", safe.failureReason);
+        } else {
+          emitMusicEvent({
+            event: "music_request",
+            stage: "request",
+            status: "failure",
+            failureReason: "user_error",
+            details: { phase: "rejected", route: options.route ?? "music", errorName: err.name },
+          });
+          diagnostics.finish("failed", "user_error");
+        }
+
+        if (statusMsg && ctx.chat) {
+          await ctx.api
+            .editMessageText(ctx.chat.id, statusMsg.message_id, userMessage, undefined, textReplySignal())
+            .catch(async (editError: unknown) => {
+              const safe = safeFetchErrorFields(editError);
+              emitMusicEvent({
+                event: "music_request",
+                stage: "status_message",
+                status: "failure",
+                failureReason: safe.failureReason,
+                details: { operation: "edit_status_error", fallback: "reply", ...safe },
+              });
+              await ctx.reply(userMessage, undefined, textReplySignal()).catch(() => {});
+            });
+        } else {
+          await ctx.reply(userMessage);
+        }
+      }
+  };
+  if (activeMusicDiagnostics()) return execute();
+  return runWithMusicDiagnostics(execute, { route: options.route ?? "music" });
 }
 
 async function ensureMusicEnabled(ctx: Context): Promise<boolean> {
@@ -1677,168 +2285,364 @@ async function handleSpotifyArtistBulk(
   const userId = ctx.from?.id;
   if (!userId || !ctx.chat) return;
 
-  if (!(await acquireBulkLock(userId))) {
-    await ctx
-      .reply("⏳ یک عملیات بالک دیگر در حال اجراست؛ صبر کن تموم بشه.", {
-        reply_parameters: { message_id: replyToId },
-      })
-      .catch(() => {});
-    return;
-  }
+  const chat = ctx.chat;
+  return withMusicRequestScope("spotify_artist_bulk", async () => {
+    const startedAt = Date.now();
+    const artistHash = hashMusicIdentifier(artistId);
+    emitMusicEvent({
+      event: "music_request",
+      stage: "request",
+      status: "success",
+      details: { phase: "received", route: "spotify_artist_bulk", artistHash },
+    });
 
-  const statusMsg = await ctx
-    .reply("🎧 دارم آهنگ‌های آرتیست رو از اسپاتیفای می‌گیرم…", {
-      reply_parameters: { message_id: replyToId },
-    })
-    .catch(() => null);
-
-  const editStatus = async (text: string) => {
-    if (statusMsg && ctx.chat) {
-      await ctx.api
-        .editMessageText(ctx.chat.id, statusMsg.message_id, text, { ...HTML })
+    if (!(await acquireBulkLock(userId))) {
+      emitMusicEvent({
+        event: "spotify.artist.tracks",
+        stage: "artist_bulk",
+        status: "skipped",
+        failureReason: "bulk_lock_busy",
+        startedAt,
+        details: { artistHash },
+      });
+      await ctx
+        .reply("⏳ یک عملیات بالک دیگر در حال اجراست؛ صبر کن تموم بشه.", {
+          reply_parameters: { message_id: replyToId },
+        })
         .catch(() => {});
-    }
-  };
-
-  try {
-    const fetched = await fetchSpotifyArtistTracks(artistId, 10).catch(() => null);
-    if (!fetched || !fetched.tracks.length) {
-      await editStatus("❌ آهنگی از این آرتیست پیدا نشد.");
       return;
     }
 
-    const { artist, tracks } = fetched;
+    const statusMsg = await ctx
+      .reply("🎧 دارم آهنگ‌های آرتیست رو از اسپاتیفای می‌گیرم…", {
+        reply_parameters: { message_id: replyToId },
+      })
+      .catch((error: unknown) => {
+        const safe = safeFetchErrorFields(error);
+        emitMusicEvent({
+          event: "spotify.artist.tracks",
+          stage: "status_message",
+          status: "failure",
+          failureReason: safe.failureReason,
+          details: { artistHash, operation: "send_status", ...safe },
+        });
+        return null;
+      });
+
+    const editStatus = async (text: string) => {
+      if (statusMsg && ctx.chat) {
+        await ctx.api
+          .editMessageText(ctx.chat.id, statusMsg.message_id, text, { ...HTML })
+          .catch((error: unknown) => {
+            const safe = safeFetchErrorFields(error);
+            emitMusicEvent({
+              event: "spotify.artist.tracks",
+              stage: "status_message",
+              status: "failure",
+              failureReason: safe.failureReason,
+              details: { artistHash, operation: "edit_status", ...safe },
+            });
+          });
+      }
+    };
+
+    let totalTracks = 0;
     let cachedCount = 0;
     let skipped = 0;
     let failed = 0;
-    await editStatus(
-      `🎧 بالک <b>${escapeHtml(artist)}</b>: ۰/${tracks.length} — در حال دانلود…`
-    );
+    try {
+      const fetched = await fetchSpotifyArtistTracks(artistId, 10).catch((error: unknown) => {
+        const safe = safeFetchErrorFields(error);
+        emitMusicEvent({
+          event: "spotify.artist.tracks",
+          stage: "artist_bulk",
+          status: "failure",
+          failureReason: safe.failureReason,
+          startedAt,
+          level: "warn",
+          details: { artistHash, operation: "fetchSpotifyArtistTracks", ...safe },
+        });
+        return null;
+      });
+      if (!fetched || !fetched.tracks.length) {
+        emitMusicEvent({
+          event: "spotify.artist.tracks",
+          stage: "artist_bulk",
+          status: "empty",
+          failureReason: "artist_has_no_tracks",
+          startedAt,
+          details: { artistHash, hasResponse: Boolean(fetched) },
+        });
+        await editStatus("❌ آهنگی از این آرتیست پیدا نشد.");
+        return;
+      }
 
-    for (let i = 0; i < tracks.length; i++) {
-      const ref = tracks[i];
-      try {
-        const cacheKey = buildTrackCacheKey(ref.artist, ref.title, undefined, ref.spotifyId);
-        const existing = await lookupMusicCache({
-          cacheKey,
-          spotifyId: ref.spotifyId,
-          expectedDurationSec: ref.durationSec,
-        }).catch(() => null);
-        if (existing) {
-          skipped++;
-        } else {
-          const track: IdentifiedTrack = {
-            title: ref.title,
-            artist: ref.artist,
-            spotifyId: ref.spotifyId,
+      const { artist, tracks } = fetched;
+      totalTracks = tracks.length;
+      await editStatus(
+        `🎧 بالک <b>${escapeHtml(artist)}</b>: ۰/${tracks.length} — در حال دانلود…`
+      );
+
+      for (let i = 0; i < tracks.length; i++) {
+        const ref = tracks[i];
+        const itemStartedAt = Date.now();
+        const itemHash = hashMusicIdentifier(ref.spotifyId ?? `${ref.artist}|${ref.title}`);
+        try {
+          const cacheKey = buildTrackCacheKey(ref.artist, ref.title, undefined, ref.spotifyId);
+          const existing = await lookupMusicCache({
             cacheKey,
-            isPersian:
-              isPersianText(`${ref.artist} ${ref.title}`) ||
-              isLikelyPersianTrack(ref.artist, ref.title),
-            durationSec: ref.durationSec,
-            coverUrl: ref.coverUrl,
-            identifiedBy: "spotify",
-            confidence: "high",
-          };
-          const sourced = await sourceMp3ForTrack(track, {
-            rawQuery: `${ref.artist} - ${ref.title}`,
-          }).catch(() => null);
-
-          let delivered: SourcedMp3 | null = null;
-          let telegramFileId: string | null = null;
-          let sentDuration: number | undefined;
-          if (sourced) {
-            const meta: MusicReplyMeta = {
-              title: sourced.track.title,
-              artist: sourced.track.artist,
-              releaseDate: sourced.track.releaseDate ?? null,
-              durationSec: sourced.track.durationSec ?? sourced.mp3.durationSec,
-              coverUrl: sourced.track.coverUrl ?? sourced.mp3.coverUrl ?? null,
-              coverThumbUrl: sourced.track.coverThumbUrl ?? sourced.mp3.coverThumbUrl ?? null,
+            spotifyId: ref.spotifyId,
+            expectedDurationSec: ref.durationSec,
+          }).catch((error: unknown) => {
+            const safe = safeFetchErrorFields(error);
+            emitMusicEvent({
+              event: "music_cache",
+              stage: "cache_lookup",
+              status: "failure",
+              failureReason: safe.failureReason,
+              startedAt: itemStartedAt,
+              details: { artistBulk: true, trackHash: itemHash, ...safe },
+            });
+            return null;
+          });
+          if (existing) {
+            skipped++;
+            emitMusicEvent({
+              event: "music_cache",
+              stage: "cache_lookup",
+              status: "hit",
+              startedAt: itemStartedAt,
+              details: { artistBulk: true, trackHash: itemHash, source: existing.source },
+            });
+          } else {
+            const track: IdentifiedTrack = {
+              title: ref.title,
+              artist: ref.artist,
+              spotifyId: ref.spotifyId,
+              cacheKey,
+              isPersian:
+                isPersianText(`${ref.artist} ${ref.title}`) ||
+                isLikelyPersianTrack(ref.artist, ref.title),
+              durationSec: ref.durationSec,
+              coverUrl: ref.coverUrl,
+              identifiedBy: "spotify",
+              confidence: "high",
             };
-            const cover = await resolveCoverAssets(meta, sourced.mp3.coverUrl).catch(
-              () => ({}) as CoverAssets
-            );
-            const queue = [sourced.mp3, ...(sourced.fallbacks ?? [])].slice(0, 3);
-            for (const candidate of queue) {
-              try {
-                const sent = await sendSingleAudioCandidate(ctx, candidate, meta, cover);
-                const fid = sent.audio?.file_id;
-                const candidateDuration = sent.audio?.duration;
-                if (fid && isDeliveredMusicDurationValid(candidateDuration, sourced.track.durationSec)) {
-                  telegramFileId = fid;
-                  delivered = candidate;
-                  sentDuration = candidateDuration;
-                  // پیام فایل در چت ادمین می‌ماند فقط تا ذخیره روی تلگرام؛ بعد حذفش می‌کنیم
-                  await ctx.api.deleteMessage(ctx.chat.id, sent.message_id).catch(() => {});
-                  break;
-                }
-                if (fid) {
-                  await ctx.api.deleteMessage(ctx.chat.id, sent.message_id).catch(() => {});
-                }
-              } catch {
-                // نامزد بعدی را امتحان می‌کنیم
-              }
-            }
-          }
+            const sourced = await sourceMp3ForTrack(track, {
+              rawQuery: `${ref.artist} - ${ref.title}`,
+            }).catch((error: unknown) => {
+              const safe = safeFetchErrorFields(error);
+              emitMusicEvent({
+                event: "music_resolve",
+                stage: "source_mp3",
+                status: "failure",
+                failureReason: safe.failureReason,
+                startedAt: itemStartedAt,
+                details: { artistBulk: true, trackHash: itemHash, ...safe },
+              });
+              return null;
+            });
 
-          const durationValidated = isDeliveredMusicDurationValid(
-            sentDuration,
-            sourced?.track.durationSec
-          );
-          if (sourced && delivered && telegramFileId && durationValidated) {
-            await saveMusicCache(
-              {
-                cacheKey: sourced.track.cacheKey,
+            let delivered: SourcedMp3 | null = null;
+            let telegramFileId: string | null = null;
+            let sentDuration: number | undefined;
+            if (sourced) {
+              const meta: MusicReplyMeta = {
                 title: sourced.track.title,
                 artist: sourced.track.artist,
-                source: delivered.source,
-                spotifyId: sourced.track.spotifyId ?? null,
-                youtubeId: sourced.track.youtubeId ?? null,
-                youtubeUrl: sourced.track.youtubeUrl ?? null,
-                mp3Url: delivered.mp3Url,
-                telegramFileId,
-                durationSec: sentDuration ?? null,
-                coverUrl: sourced.track.coverUrl ?? delivered.coverUrl ?? null,
-                coverThumbUrl: sourced.track.coverThumbUrl ?? delivered.coverThumbUrl ?? null,
-                coverFileId: null,
-                releaseDate: sourced.track.releaseDate ?? delivered.releaseDate ?? null,
-              },
-              undefined,
-              {
-                identifiedBy: sourced.track.identifiedBy,
-                confidence: sourced.track.confidence,
-                expectedDurationSec: sourced.track.durationSec,
-                expectedIdentity: {
-                  artist: sourced.track.artist,
-                  title: sourced.track.title,
-                  durationSec: sourced.track.durationSec,
-                },
+                releaseDate: sourced.track.releaseDate ?? null,
+                durationSec: sourced.track.durationSec ?? sourced.mp3.durationSec,
+                coverUrl: sourced.track.coverUrl ?? sourced.mp3.coverUrl ?? null,
+                coverThumbUrl: sourced.track.coverThumbUrl ?? sourced.mp3.coverThumbUrl ?? null,
+              };
+              const cover = await resolveCoverAssets(meta, sourced.mp3.coverUrl).catch(
+                (error: unknown) => {
+                  const safe = safeFetchErrorFields(error);
+                  emitMusicEvent({
+                    event: "music_cover",
+                    stage: "cover_assets",
+                    status: "failure",
+                    failureReason: safe.failureReason,
+                    startedAt: itemStartedAt,
+                    details: { artistBulk: true, trackHash: itemHash, ...safe },
+                  });
+                  return {} as CoverAssets;
+                }
+              );
+              const queue = [sourced.mp3, ...(sourced.fallbacks ?? [])].slice(0, 3);
+              for (const candidate of queue) {
+                try {
+                  const sent = await sendSingleAudioCandidate(ctx, candidate, meta, cover);
+                  const fid = sent.audio?.file_id;
+                  const candidateDuration = sent.audio?.duration;
+                  if (fid && isDeliveredMusicDurationValid(candidateDuration, sourced.track.durationSec)) {
+                    telegramFileId = fid;
+                    delivered = candidate;
+                    sentDuration = candidateDuration;
+                    // پیام فایل در چت ادمین می‌ماند فقط تا ذخیره روی تلگرام؛ بعد حذفش می‌کنیم
+                    await ctx.api.deleteMessage(chat.id, sent.message_id).catch(() => {});
+                    break;
+                  }
+                  if (fid) {
+                    await ctx.api.deleteMessage(chat.id, sent.message_id).catch(() => {});
+                  }
+                  emitMusicEvent({
+                    event: "music_download",
+                    stage: "candidate_delivery",
+                    status: "failure",
+                    failureReason: fid ? "telegram_audio_duration_mismatch" : "telegram_audio_missing",
+                    startedAt: itemStartedAt,
+                    details: {
+                      artistBulk: true,
+                      trackHash: itemHash,
+                      source: candidate.source,
+                      expectedDurationSec: sourced.track.durationSec ?? null,
+                      actualDurationSec: candidateDuration ?? null,
+                    },
+                  });
+                } catch (error: unknown) {
+                  // نامزد بعدی را امتحان می‌کنیم
+                  const safe = safeFetchErrorFields(error);
+                  emitMusicEvent({
+                    event: "music_download",
+                    stage: "candidate_delivery",
+                    status: "failure",
+                    failureReason: safe.failureReason,
+                    startedAt: itemStartedAt,
+                    details: {
+                      artistBulk: true,
+                      trackHash: itemHash,
+                      source: candidate.source,
+                      ...safe,
+                    },
+                  });
+                }
               }
-            ).catch(() => {});
-            cachedCount++;
-          } else {
-            failed++;
+            }
+
+            const durationValidated = isDeliveredMusicDurationValid(
+              sentDuration,
+              sourced?.track.durationSec
+            );
+            if (sourced && delivered && telegramFileId && durationValidated) {
+              await saveMusicCache(
+                {
+                  cacheKey: sourced.track.cacheKey,
+                  title: sourced.track.title,
+                  artist: sourced.track.artist,
+                  source: delivered.source,
+                  spotifyId: sourced.track.spotifyId ?? null,
+                  youtubeId: sourced.track.youtubeId ?? null,
+                  youtubeUrl: sourced.track.youtubeUrl ?? null,
+                  mp3Url: delivered.mp3Url,
+                  telegramFileId,
+                  durationSec: sentDuration ?? null,
+                  coverUrl: sourced.track.coverUrl ?? delivered.coverUrl ?? null,
+                  coverThumbUrl: sourced.track.coverThumbUrl ?? delivered.coverThumbUrl ?? null,
+                  coverFileId: null,
+                  releaseDate: sourced.track.releaseDate ?? delivered.releaseDate ?? null,
+                },
+                undefined,
+                {
+                  identifiedBy: sourced.track.identifiedBy,
+                  confidence: sourced.track.confidence,
+                  expectedDurationSec: sourced.track.durationSec,
+                  expectedIdentity: {
+                    artist: sourced.track.artist,
+                    title: sourced.track.title,
+                    durationSec: sourced.track.durationSec,
+                  },
+                }
+              ).catch((error: unknown) => {
+                const safe = safeFetchErrorFields(error);
+                emitMusicEvent({
+                  event: "music_cache",
+                  stage: "cache_save",
+                  status: "failure",
+                  failureReason: safe.failureReason,
+                  startedAt: itemStartedAt,
+                  details: { artistBulk: true, trackHash: itemHash, ...safe },
+                });
+              });
+              cachedCount++;
+              emitMusicEvent({
+                event: "music_delivery",
+                stage: "artist_bulk_item",
+                status: "success",
+                startedAt: itemStartedAt,
+                details: {
+                  artistBulk: true,
+                  trackHash: itemHash,
+                  cached: false,
+                  source: delivered.source,
+                  format: safeAudioExtension(delivered.fileExtension ?? null),
+                  mediaDurationSec: sentDuration ?? null,
+                  fileIdHash: fileIdHash(telegramFileId),
+                  attemptIndex: i,
+                },
+              });
+            } else {
+              failed++;
+              emitMusicEvent({
+                event: "music_delivery",
+                stage: "artist_bulk_item",
+                status: "failure",
+                failureReason: sourced ? "delivery_not_validated" : "mp3_not_sourced",
+                startedAt: itemStartedAt,
+                details: {
+                  artistBulk: true,
+                  trackHash: itemHash,
+                  attemptIndex: i,
+                  hasSourced: Boolean(sourced),
+                  hasDelivered: Boolean(delivered),
+                  durationValidated,
+                },
+              });
+            }
           }
+        } catch (error: unknown) {
+          failed++;
+          const safe = safeFetchErrorFields(error);
+          emitMusicEvent({
+            event: "music_delivery",
+            stage: "artist_bulk_item",
+            status: "failure",
+            failureReason: safe.failureReason,
+            startedAt: itemStartedAt,
+            level: "error",
+            details: { artistBulk: true, trackHash: itemHash, attemptIndex: i, ...safe },
+          });
         }
-      } catch {
-        failed++;
+
+        await editStatus(
+          `🎧 بالک <b>${escapeHtml(artist)}</b>: ${i + 1}/${tracks.length}\n` +
+            `✅ کش‌شده: ${cachedCount} · ⏭ از قبل: ${skipped} · ❌ ناموفق: ${failed}\n` +
+            `آخرین: ${escapeHtml(ref.title)}`
+        );
       }
 
       await editStatus(
-        `🎧 بالک <b>${escapeHtml(artist)}</b>: ${i + 1}/${tracks.length}\n` +
-          `✅ کش‌شده: ${cachedCount} · ⏭ از قبل: ${skipped} · ❌ ناموفق: ${failed}\n` +
-          `آخرین: ${escapeHtml(ref.title)}`
+        `✅ بالک <b>${escapeHtml(artist)}</b> تمام شد (${tracks.length} آهنگ):\n` +
+          `✅ کش‌شده: ${cachedCount} · ⏭ از قبل موجود: ${skipped} · ❌ ناموفق: ${failed}`
       );
+    } finally {
+      emitMusicEvent({
+        event: "spotify.artist.tracks",
+        stage: "artist_bulk",
+        status: failed === 0 && cachedCount + skipped > 0 ? "success" : "partial_failure",
+        failureReason: failed > 0 ? "some_tracks_failed" : null,
+        startedAt,
+        details: {
+          artistHash,
+          totalTracks,
+          cachedCount,
+          skippedCount: skipped,
+          failedCount: failed,
+        },
+      });
+      await releaseBulkLock(userId);
     }
-
-    await editStatus(
-      `✅ بالک <b>${escapeHtml(artist)}</b> تمام شد (${tracks.length} آهنگ):\n` +
-        `✅ کش‌شده: ${cachedCount} · ⏭ از قبل موجود: ${skipped} · ❌ ناموفق: ${failed}`
-    );
-  } finally {
-    await releaseBulkLock(userId);
-  }
+  });
 }
 
 export async function handleMusicText(ctx: Context): Promise<void> {
@@ -1853,11 +2657,32 @@ export async function handleMusicText(ctx: Context): Promise<void> {
 
   const query = msg.text.trim();
   if (query.length < 2 || query.length > MAX_MUSIC_TEXT_CHARS) {
+    emitMusicEvent({
+      event: "music_request",
+      stage: "validation",
+      status: "failure",
+      failureReason: "query_length_out_of_range",
+      level: "warn",
+      details: { queryLength: query.length, minChars: 2, maxChars: MAX_MUSIC_TEXT_CHARS },
+    });
     await ctx.reply("🎵 اسم آهنگ، اسم خواننده، لینک یا یه تیکه از شعر رو بفرست (۲ تا ۲۰۰۰ نویسه).", {
       reply_parameters: { message_id: msg.message_id },
     });
     return;
   }
+
+  return withMusicRequestScope("music_text", async () => {
+  emitMusicEvent({
+    event: "music_request",
+    stage: "request",
+    status: "success",
+    details: {
+      phase: "received",
+      route: "music_text",
+      linkKind: parseMusicLink(query)?.kind ?? "text_query",
+      queryLength: query.length,
+    },
+  });
 
   // لینک آرتیست اسپاتیفای: ادمین ← بالک دانلود و کش روی تلگرام؛ کاربر عادی ← راهنما
   const parsedLink = parseMusicLink(query);
@@ -1923,10 +2748,36 @@ export async function handleMusicText(ctx: Context): Promise<void> {
           ? err.message
           : "😕 نتونستم اطلاعات این آهنگ اسپاتیفای رو بگیرم. یه بار دیگه امتحان کن.";
       if (!(err instanceof UserError)) {
+        const safe = safeFetchErrorFields(err);
+        emitMusicEvent({
+          event: "music_request",
+          stage: "spotify_preview",
+          status: "failure",
+          failureReason: safe.failureReason,
+          level: "error",
+          details: { ...safe },
+        });
         console.error("Spotify preview failed:", err instanceof Error ? err.message : "unknown");
         await logOperationalError("music.spotify_preview", err);
+      } else {
+        emitMusicEvent({
+          event: "music_request",
+          stage: "spotify_preview",
+          status: "failure",
+          failureReason: "user_error",
+          details: { errorName: err.name },
+        });
       }
-      await ctx.reply(userMessage, { reply_parameters: { message_id: msg.message_id } }).catch(() => {});
+      await ctx.reply(userMessage, { reply_parameters: { message_id: msg.message_id } }).catch((error: unknown) => {
+        const safe = safeFetchErrorFields(error);
+        emitMusicEvent({
+          event: "music_request",
+          stage: "request",
+          status: "failure",
+          failureReason: safe.failureReason,
+          details: { operation: "reply_spotify_preview_error", ...safe },
+        });
+      });
     } finally {
       await releaseMusicLock(userId);
     }
@@ -1946,10 +2797,11 @@ export async function handleMusicText(ctx: Context): Promise<void> {
       return await deliverMusicResolution(ctx, resolution, msg.message_id, () =>
         resolveMusicFromText(query, { bypassCache: true })
       );
-    });
+    }, { route: "music_text" });
   } finally {
     await releaseMusicLock(userId);
   }
+  });
 }
 
 async function handleMusicMedia(
@@ -1972,6 +2824,16 @@ async function handleMusicMedia(
   }
 
   if (file.fileSize !== undefined && file.fileSize > MAX_MUSIC_INPUT_BYTES) {
+    if (activeMusicDiagnostics()) {
+      emitMusicEvent({
+        event: "music_request",
+        stage: "validation",
+        status: "failure",
+        failureReason: "input_file_too_large",
+        level: "warn",
+        details: { fileSizeBytes: file.fileSize, maxBytes: MAX_MUSIC_INPUT_BYTES },
+      });
+    }
     await ctx.reply("📦 فایل صدا یا ویدیو نباید بیشتر از ۲۰ مگابایت باشه.", {
       reply_parameters: { message_id: msg.message_id },
     });
@@ -1985,6 +2847,20 @@ async function handleMusicMedia(
     return;
   }
 
+  return withMusicRequestScope("music_media", async () => {
+  emitMusicEvent({
+    event: "music_request",
+    stage: "request",
+    status: "success",
+    details: {
+      phase: "received",
+      route: "music_media",
+      fileSizeBytes: file.fileSize ?? null,
+      mediaDurationSec: file.durationSec ?? null,
+      fullTrack: Boolean(file.fullTrack),
+      hasFilenameHint: Boolean(file.filenameHint),
+    },
+  });
   try {
     await runWithSearchStatus(ctx, msg.message_id, async () => {
       const buffer = await downloadTelegramFile(
@@ -1993,6 +2869,12 @@ async function handleMusicMedia(
         MAX_MUSIC_INPUT_BYTES,
         25_000
       );
+      emitMusicEvent({
+        event: "music_download",
+        stage: "telegram_download",
+        status: "success",
+        details: { operation: "downloadTelegramFile", bytes: buffer.length },
+      });
       const resolution = await resolveMusicFromMedia(buffer, {
         durationSec: file.durationSec,
         filenameHint: file.filenameHint,
@@ -2006,10 +2888,11 @@ async function handleMusicMedia(
           bypassCache: true,
         })
       );
-    });
+    }, { route: "music_media" });
   } finally {
     await releaseMusicLock(userId);
   }
+  });
 }
 
 function callbackMessageId(ctx: Context): number | undefined {
@@ -2053,15 +2936,28 @@ async function handleSpotifyDownloadButton(ctx: Context, trackId: string) {
   const spotifyUrl = `https://open.spotify.com/track/${trackId}`;
   const existingCoverMessage = callbackCoverMessage(ctx);
   try {
-    await runWithSearchStatus(ctx, replyToId, async () => {
-      const resolution = await resolveMusicFromText(spotifyUrl);
-      return await deliverMusicResolution(
-        ctx,
-        resolution,
-        replyToId,
-        () => resolveMusicFromText(spotifyUrl, { bypassCache: true }),
-        existingCoverMessage ? { existingCoverMessage } : {}
-      );
+    await withMusicRequestScope("spotify_download", async () => {
+      emitMusicEvent({
+        event: "music_request",
+        stage: "request",
+        status: "success",
+        details: {
+          phase: "received",
+          route: "spotify_download",
+          trackHash: hashMusicIdentifier(trackId),
+          hasExistingCoverMessage: Boolean(existingCoverMessage),
+        },
+      });
+      await runWithSearchStatus(ctx, replyToId, async () => {
+        const resolution = await resolveMusicFromText(spotifyUrl);
+        return await deliverMusicResolution(
+          ctx,
+          resolution,
+          replyToId,
+          () => resolveMusicFromText(spotifyUrl, { bypassCache: true }),
+          existingCoverMessage ? { existingCoverMessage } : {}
+        );
+      }, { route: "spotify_download" });
     });
   } finally {
     await releaseMusicLock(userId);
@@ -2076,13 +2972,32 @@ async function handleSpotifyLyricsButton(ctx: Context, trackId: string) {
     await ctx.reply("این پیام دیگه در دسترس نیست.");
     return;
   }
+  return withMusicRequestScope("spotify_lyrics", async () => {
+  const startedAt = Date.now();
+  const trackHash = hashMusicIdentifier(trackId);
+  emitMusicEvent({
+    event: "music_request",
+    stage: "request",
+    status: "success",
+    details: { phase: "received", route: "spotify_lyrics", trackHash },
+  });
   const status = await ctx
     .reply(
       "🔎 دارم متن آهنگ رو پیدا می‌کنم…",
       { reply_parameters: { message_id: replyToId } },
       textReplySignal()
     )
-    .catch(() => null);
+    .catch((error: unknown) => {
+      const safe = safeFetchErrorFields(error);
+      emitMusicEvent({
+        event: "music_request",
+        stage: "status_message",
+        status: "failure",
+        failureReason: safe.failureReason,
+        details: { operation: "send_status", ...safe },
+      });
+      return null;
+    });
 
   try {
     const spotifyUrl = `https://open.spotify.com/track/${trackId}`;
@@ -2097,6 +3012,19 @@ async function handleSpotifyLyricsButton(ctx: Context, trackId: string) {
       ? `🎵 ${track.title} — ${track.artist}\n\n${lyrics}`
       : "متن این آهنگ در منبع متن پیدا نشد.";
     const chunks = splitTelegramText(text);
+    emitMusicEvent({
+      event: "music_metadata",
+      stage: "lyrics",
+      status: lyrics ? "success" : "empty",
+      failureReason: lyrics ? null : track ? "lyrics_not_found" : "track_metadata_unavailable",
+      startedAt,
+      details: {
+        trackHash,
+        hasTrack: Boolean(track),
+        lyricsChars: lyrics ? lyrics.length : 0,
+        chunks: chunks.length,
+      },
+    });
 
     if (status && ctx.chat) {
       await ctx.api.editMessageText(ctx.chat.id, status.message_id, chunks[0], undefined, textReplySignal());
@@ -2110,16 +3038,45 @@ async function handleSpotifyLyricsButton(ctx: Context, trackId: string) {
       }
     }
   } catch (err) {
+    const safe = safeFetchErrorFields(err);
+    emitMusicEvent({
+      event: "music_metadata",
+      stage: "lyrics",
+      status: "failure",
+      failureReason: "lyrics_lookup_failed",
+      startedAt,
+      level: "error",
+      details: { trackHash, ...safe },
+    });
     console.warn("Spotify lyrics lookup failed:", err instanceof Error ? err.message : "unknown");
     const errorText = "😕 نتونستم متن این آهنگ رو دریافت کنم. بعداً دوباره امتحان کن.";
     if (status && ctx.chat) {
       await ctx.api
         .editMessageText(ctx.chat.id, status.message_id, errorText, undefined, textReplySignal())
-        .catch(() => {});
+        .catch((deliveryError: unknown) => {
+          const deliverySafe = safeFetchErrorFields(deliveryError);
+          emitMusicEvent({
+            event: "music_request",
+            stage: "request",
+            status: "failure",
+            failureReason: deliverySafe.failureReason,
+            details: { operation: "edit_error_message", ...deliverySafe },
+          });
+        });
     } else {
-      await ctx.reply(errorText, { reply_parameters: { message_id: replyToId } }, textReplySignal()).catch(() => {});
+      await ctx.reply(errorText, { reply_parameters: { message_id: replyToId } }, textReplySignal()).catch((deliveryError: unknown) => {
+        const deliverySafe = safeFetchErrorFields(deliveryError);
+        emitMusicEvent({
+          event: "music_request",
+          stage: "request",
+          status: "failure",
+          failureReason: deliverySafe.failureReason,
+          details: { operation: "reply_error_message", ...deliverySafe },
+        });
+      });
     }
   }
+  });
 }
 
 const musicVideoUserLocks = new Set<string>();
@@ -2132,7 +3089,19 @@ async function handleSpotifyMusicVideoButton(ctx: Context, trackId: string) {
     await ctx.reply("این پیام دیگه در دسترس نیست.").catch(() => {});
     return;
   }
-  await runSpotifyMusicVideo(ctx, trackId, replyToId);
+  return withMusicRequestScope("spotify_music_video", async () => {
+    emitMusicEvent({
+      event: "music_request",
+      stage: "request",
+      status: "success",
+      details: {
+        phase: "received",
+        route: "spotify_music_video",
+        trackHash: hashMusicIdentifier(trackId),
+      },
+    });
+    await runSpotifyMusicVideo(ctx, trackId, replyToId);
+  });
 }
 
 async function handleSpotifyArtistButton(ctx: Context, trackId: string) {
@@ -2140,89 +3109,149 @@ async function handleSpotifyArtistButton(ctx: Context, trackId: string) {
   if (!userId || !(await ensureMusicEnabled(ctx))) return;
   const replyToId = callbackMessageId(ctx);
   if (!replyToId) {
-    console.warn("spotify.artist.delivery", { trackId, result: "missing-reply-message" });
-    await ctx.reply("این پیام دیگه در دسترس نیست.");
+    console.warn("spotify.artist.delivery", {
+      trackHash: hashMusicIdentifier(trackId),
+      result: "missing-reply-message",
+    });
+    await ctx.reply("این پیام دیگه در دسترس نیست.").catch(() => {});
     return;
   }
 
-  console.info("spotify.artist.request", { trackId, stage: "started" });
-  const status = await ctx
-    .reply(
-      "🔎 دارم اطلاعات خواننده رو می‌گیرم…",
-      { reply_parameters: { message_id: replyToId } },
-      textReplySignal()
-    )
-    .catch((error) => {
-      console.warn("spotify.artist.delivery", {
-        trackId,
-        stage: "status-message",
-        result: "failed",
-        ...telegramErrorFields(error),
-      });
-      return null;
-    });
-  if (status) {
-    console.info("spotify.artist.delivery", {
-      trackId,
-      stage: "status-message",
-      result: "sent",
-    });
-  }
-
-  try {
-    const artist = await fetchSpotifyArtistInfoForTrack(trackId);
-    if (!artist) {
-      console.warn("spotify.artist.request", { trackId, stage: "complete", result: "no-data" });
-      const text = "اطلاعات این خواننده از Spotify در دسترس نیست.";
-      if (status && ctx.chat) {
-        await ctx.api.editMessageText(ctx.chat.id, status.message_id, text, undefined, textReplySignal());
-      } else {
-        await ctx.reply(text, { reply_parameters: { message_id: replyToId } }, textReplySignal());
-      }
-      console.info("spotify.artist.delivery", { trackId, result: "unavailable-message-sent" });
-      return;
-    }
-
-    const details = [
-      `🎤 ${artist.name}`,
-      typeof artist.followers === "number"
-        ? `👥 دنبال‌کننده‌ها: ${artist.followers.toLocaleString("fa-IR")}`
-        : null,
-      artist.genres.length ? `🎼 سبک‌ها: ${artist.genres.join("، ")}` : null,
-      typeof artist.popularity === "number" ? `⭐ محبوبیت: ${artist.popularity}/100` : null,
-    ].filter((line): line is string => Boolean(line));
-    const text = details.join("\n");
-    const keyboard = new InlineKeyboard().url("باز کردن صفحه در Spotify", artist.spotifyUrl);
-    if (status && ctx.chat) {
-      await ctx.api.editMessageText(ctx.chat.id, status.message_id, text, { reply_markup: keyboard }, textReplySignal());
-    } else {
-      await ctx.reply(
-        text,
-        { reply_parameters: { message_id: replyToId }, reply_markup: keyboard },
+  return withMusicRequestScope("spotify_artist", async () => {
+    const startedAt = Date.now();
+    const trackHash = hashMusicIdentifier(trackId);
+    console.info("spotify.artist.request", { trackHash, stage: "started" });
+    const status = await ctx
+      .reply(
+        "🔎 دارم اطلاعات خواننده رو می‌گیرم…",
+        { reply_parameters: { message_id: replyToId } },
         textReplySignal()
-      );
+      )
+      .catch((error) => {
+        console.warn("spotify.artist.delivery", {
+          trackHash,
+          stage: "status-message",
+          result: "failed",
+          ...telegramErrorFields(error),
+        });
+        return null;
+      });
+    if (status) {
+      console.info("spotify.artist.delivery", {
+        trackHash,
+        stage: "status-message",
+        result: "sent",
+      });
     }
-    console.info("spotify.artist.delivery", {
-      trackId,
-      result: "sent",
-      detailLines: details.length,
-      hadStatusMessage: Boolean(status),
-    });
-  } catch (err) {
-    console.warn("spotify.artist.delivery", {
-      trackId,
-      result: "failed",
-      ...telegramErrorFields(err),
-    });
-    const errorText = "😕 نتونستم اطلاعات خواننده رو دریافت کنم. بعداً دوباره امتحان کن.";
-    if (status && ctx.chat) {
-      await ctx.api
-        .editMessageText(ctx.chat.id, status.message_id, errorText, undefined, textReplySignal())
-        .catch(() => {});
-    } else {
-      await ctx.reply(errorText, { reply_parameters: { message_id: replyToId } }, textReplySignal()).catch(() => {});
+
+    try {
+      const artist = await fetchSpotifyArtistInfoForTrack(trackId);
+      if (!artist) {
+        console.warn("spotify.artist.request", { trackHash, stage: "complete", result: "no-data" });
+        emitMusicEvent({
+          event: "spotify.artist.request",
+          stage: "artist_info",
+          status: "empty",
+          failureReason: "artist_info_unavailable",
+          startedAt,
+          level: "warn",
+          details: { trackHash, result: "no-data" },
+        });
+        const text = "اطلاعات این خواننده از Spotify در دسترس نیست.";
+        if (status && ctx.chat) {
+          await ctx.api.editMessageText(ctx.chat.id, status.message_id, text, undefined, textReplySignal());
+        } else {
+          await ctx.reply(text, { reply_parameters: { message_id: replyToId } }, textReplySignal());
+        }
+        console.info("spotify.artist.delivery", { trackHash, result: "unavailable-message-sent" });
+        return;
+      }
+
+      const details = [
+        `🎤 ${artist.name}`,
+        typeof artist.followers === "number"
+          ? `👥 دنبال‌کننده‌ها: ${artist.followers.toLocaleString("fa-IR")}`
+          : null,
+        artist.genres.length ? `🎼 سبک‌ها: ${artist.genres.join("، ")}` : null,
+        typeof artist.popularity === "number" ? `⭐ محبوبیت: ${artist.popularity}/100` : null,
+      ].filter((line): line is string => Boolean(line));
+      const text = details.join("\n");
+      const keyboard = new InlineKeyboard().url("باز کردن صفحه در Spotify", artist.spotifyUrl);
+      if (status && ctx.chat) {
+        await ctx.api.editMessageText(ctx.chat.id, status.message_id, text, { reply_markup: keyboard }, textReplySignal());
+      } else {
+        await ctx.reply(
+          text,
+          { reply_parameters: { message_id: replyToId }, reply_markup: keyboard },
+          textReplySignal()
+        );
+      }
+      console.info("spotify.artist.delivery", {
+        trackHash,
+        result: "sent",
+        detailLines: details.length,
+        hadStatusMessage: Boolean(status),
+      });
+      emitMusicEvent({
+        event: "spotify.artist.request",
+        stage: "artist_info",
+        status: "success",
+        startedAt,
+        details: {
+          trackHash,
+          detailLines: details.length,
+          hadStatusMessage: Boolean(status),
+          hasFollowers: typeof artist.followers === "number",
+          hasGenres: artist.genres.length > 0,
+          hasPopularity: typeof artist.popularity === "number",
+        },
+      });
+    } catch (err) {
+      console.warn("spotify.artist.delivery", {
+        trackHash,
+        result: "failed",
+        ...telegramErrorFields(err),
+      });
+      const safe = safeFetchErrorFields(err);
+      emitMusicEvent({
+        event: "spotify.artist.request",
+        stage: "artist_info",
+        status: "failure",
+        failureReason: safe.failureReason,
+        startedAt,
+        level: "error",
+        details: { trackHash, ...safe },
+      });
+      const errorText = "😕 نتونستم اطلاعات خواننده رو دریافت کنم. بعداً دوباره امتحان کن.";
+      if (status && ctx.chat) {
+        await ctx.api
+          .editMessageText(ctx.chat.id, status.message_id, errorText, undefined, textReplySignal())
+          .catch((editError: unknown) => {
+            const editSafe = safeFetchErrorFields(editError);
+            emitMusicEvent({
+              event: "spotify.artist.request",
+              stage: "artist_delivery",
+              status: "failure",
+              failureReason: editSafe.failureReason,
+              level: "warn",
+              details: { trackHash, operation: "edit_error_message", ...editSafe },
+            });
+          });
+      } else {
+        await ctx.reply(errorText, { reply_parameters: { message_id: replyToId } }, textReplySignal()).catch((replyError: unknown) => {
+          const replySafe = safeFetchErrorFields(replyError);
+          emitMusicEvent({
+            event: "spotify.artist.request",
+            stage: "artist_delivery",
+            status: "failure",
+            failureReason: replySafe.failureReason,
+            level: "warn",
+            details: { trackHash, operation: "reply_error_message", ...replySafe },
+          });
+        });
+      }
     }
-  }
+  });
 }
 
 export function registerMusic(
@@ -2232,10 +3261,19 @@ export function registerMusic(
   const enterMusicMode = async (ctx: Context) => {
     const uid = ctx.from?.id;
     if (!uid) return;
+    const logHookFailure = (operation: string) => (error: unknown) => {
+      emitMusicFailure({
+        event: "music_request",
+        stage: "mode",
+        error,
+        failureReason: "music_mode_transition_failed",
+        details: { operation },
+      });
+    };
     if (options?.beforeEnter) {
-      await options.beforeEnter(ctx).catch(() => {});
+      await options.beforeEnter(ctx).catch(logHookFailure("before_enter"));
     } else {
-      await clearMode(uid).catch(() => {});
+      await clearMode(uid).catch(logHookFailure("clear_mode"));
     }
     await setMusicMode(uid);
     if (await sendButtonIntro(ctx, "music", cancelMenu("اسم آهنگ، شعر، ویس یا لینک بفرست 🎵"))) return;
@@ -2251,8 +3289,24 @@ export function registerMusic(
 
   bot.callbackQuery("music:cancel", async (ctx) => {
     await ctx.answerCallbackQuery({ text: "✖️ لغو شد" });
-    await clearMode(ctx.from.id).catch(() => {});
-    await ctx.deleteMessage().catch(async () => {
+    await clearMode(ctx.from.id).catch((error: unknown) => {
+      emitMusicFailure({
+        event: "music_request",
+        stage: "mode",
+        error,
+        failureReason: "music_mode_transition_failed",
+        details: { operation: "clear_mode" },
+      });
+    });
+    await ctx.deleteMessage().catch(async (error: unknown) => {
+      const safe = safeFetchErrorFields(error);
+      emitMusicEvent({
+        event: "music_request",
+        stage: "menu",
+        status: "failure",
+        failureReason: safe.failureReason,
+        details: { operation: "delete_menu_message", ...safe },
+      });
       await ctx.reply("🏠 برگشتی به منوی اصلی.", {
         reply_markup: mainMenu(await isAdminUser(ctx.from.id)),
       });

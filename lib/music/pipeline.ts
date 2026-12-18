@@ -38,6 +38,16 @@ import {
   type ParsedMusicLink,
   type SourcedMp3,
 } from "./types";
+import {
+  emitMusicEvent,
+  emitMusicFailure,
+  emitProviderOutcome,
+  withinMusicScope,
+} from "./musicDiagnostics";
+import {
+  classifyFetchError,
+  type DiagnosticAttempt,
+} from "./spotifyMusicVideoDiagnostics";
 import { searchYoutubeTrack } from "./youtube";
 
 export type MusicResolution =
@@ -190,6 +200,13 @@ function startMetadataEnrichment(
       "music metadata enrichment skipped:",
       err instanceof Error ? err.message : "unknown"
     );
+    emitMusicFailure({
+      event: "music_metadata",
+      stage: "metadata_enrichment",
+      error: err,
+      failureReason: "metadata_enrichment_failed",
+      details: { operation: "enrich_track_metadata" },
+    });
     return null;
   });
 }
@@ -203,6 +220,27 @@ export async function sourceMp3ForTrack(
     signal?: AbortSignal;
   }
 ): Promise<{ mp3: SourcedMp3; fallbacks?: SourcedMp3[]; track: IdentifiedTrack } | null> {
+  return withinMusicScope(async () => {
+  const startedAt = Date.now();
+  const emitStage = (
+    status: "success" | "failure" | "empty" | "skipped",
+    failureReason: string | null,
+    extra: Record<string, unknown> = {}
+  ) =>
+    emitMusicEvent({
+      event: "music_resolve",
+      stage: "source_mp3",
+      status,
+      failureReason,
+      startedAt,
+      details: {
+        operation: "sourceMp3ForTrack",
+        preferredPersian: Boolean(options.preferPersian ?? track.isPersian),
+        instrumental: Boolean(options.instrumental),
+        hasYoutubeUrl: Boolean(track.youtubeUrl),
+        ...extra,
+      },
+    });
   const { rawQuery, instrumental = false } = options;
   const preferPersian =
     options.preferPersian ??
@@ -218,17 +256,46 @@ export async function sourceMp3ForTrack(
       cleanTrackQuery(track.artist, track.title) ||
       `${track.artist !== "Unknown Artist" ? track.artist : ""} ${track.title}`.trim();
     const [catalogHit, ytTrack] = await Promise.all([
-      resolveDirectCatalogAudio(track, rawQuery).catch(() => null),
+      resolveDirectCatalogAudio(track, rawQuery).catch((error: unknown) => {
+        const safe = classifyFetchError(error);
+        emitMusicEvent({
+          event: "music_resolve",
+          stage: "catalog_lookup",
+          status: "failure",
+          failureReason: safe.failureReason,
+          startedAt,
+          details: { operation: "resolveDirectCatalogAudio", ...safe },
+        });
+        return null;
+      }),
       ytQuery
         ? searchYoutubeTrack(ytQuery, {
             signal: options.signal,
             expectedTitle: track.title,
             expectedArtist: track.artist,
             expectedDurationSec: track.durationSec,
-          }).catch(() => null)
+          }).catch((error: unknown) => {
+            const safe = classifyFetchError(error);
+            emitMusicEvent({
+              event: "music_resolve",
+              stage: "youtube_search",
+              status: "failure",
+              failureReason: safe.failureReason,
+              startedAt,
+              details: { operation: "searchYoutubeTrack", ...safe },
+            });
+            return null;
+          })
         : Promise.resolve(null),
     ]);
     if (catalogHit) {
+      emitStage("success", null, {
+        selectedStage: "direct_catalog",
+        source: catalogHit.primary.source,
+        qualityLabel: catalogHit.primary.qualityLabel ?? null,
+        fileExtension: catalogHit.primary.fileExtension ?? null,
+        fallbackCount: catalogHit.fallbacks.length,
+      });
       return {
         mp3: catalogHit.primary,
         fallbacks: catalogHit.fallbacks,
@@ -256,6 +323,12 @@ export async function sourceMp3ForTrack(
   if (resolvedTrack.youtubeUrl && isCobaltConfiguredOrMocked()) {
     const cobaltHit = await fetchCobaltMp3(resolvedTrack.youtubeUrl);
     if (cobaltHit) {
+      emitStage("success", null, {
+        selectedStage: "cobalt",
+        source: cobaltHit.source,
+        qualityLabel: cobaltHit.qualityLabel ?? null,
+        fileExtension: cobaltHit.fileExtension ?? null,
+      });
       return {
         mp3: cobaltHit,
         track: {
@@ -275,6 +348,13 @@ export async function sourceMp3ForTrack(
     instrumental,
   });
   if (multiHit) {
+    emitStage("success", null, {
+      selectedStage: "multi_provider",
+      source: multiHit.primary.source,
+      qualityLabel: multiHit.primary.qualityLabel ?? null,
+      fileExtension: multiHit.primary.fileExtension ?? null,
+      fallbackCount: multiHit.fallbacks.length,
+    });
     return {
       mp3: multiHit.primary,
       fallbacks: multiHit.fallbacks,
@@ -297,7 +377,18 @@ export async function sourceMp3ForTrack(
     });
 
     if (persianQueries.length > 0) {
-      const persianHit = await searchPersianMp3(persianQueries);
+      const persianHit = await searchPersianMp3(persianQueries).catch((error: unknown) => {
+        const safe = classifyFetchError(error);
+        emitMusicEvent({
+          event: "music_resolve",
+          stage: "persian_search",
+          status: "failure",
+          failureReason: safe.failureReason,
+          startedAt,
+          details: { operation: "searchPersianMp3", ...safe },
+        });
+        return null;
+      });
       if (
         persianHit &&
         matchesRequestedTrack(persianHit, {
@@ -306,6 +397,12 @@ export async function sourceMp3ForTrack(
           durationSec: track.durationSec,
         })
       ) {
+        emitStage("success", null, {
+          selectedStage: "persian_sites",
+          source: persianHit.source,
+          qualityLabel: persianHit.qualityLabel ?? null,
+          fileExtension: persianHit.fileExtension ?? null,
+        });
         return {
           mp3: persianHit,
           track: {
@@ -322,7 +419,12 @@ export async function sourceMp3ForTrack(
     }
   }
 
+  emitStage("empty", "mp3_not_sourced", {
+    selectedStage: null,
+    persianQueries: 0,
+  });
   return null;
+  });
 }
 
 async function resolveMusicFromLink(
@@ -353,7 +455,19 @@ async function resolveMusicFromLink(
     // متادیتا فقط از خودِ همین ویدیو: oEmbed رسمی ← oEmbed جایگزین/تگ‌های صفحه.
     // هرگز videoId به‌عنوان کوئری متنی سرچ نمی‌شود (W-09).
     const oembed = await fetchYoutubeOembed(link.videoId);
-    const pageMeta = oembed ? null : await fetchYoutubePageMeta(link.videoId).catch(() => null);
+    const pageMeta = oembed
+      ? null
+      : await fetchYoutubePageMeta(link.videoId).catch((error: unknown) => {
+          const safe = classifyFetchError(error);
+          emitMusicEvent({
+            event: "music_metadata",
+            stage: "metadata_lookup",
+            status: "failure",
+            failureReason: safe.failureReason,
+            details: { operation: "fetchYoutubePageMeta", ...safe },
+          });
+          return null;
+        });
     const meta = oembed ?? pageMeta;
 
     const title = meta?.title || `Track ${link.videoId}`;
@@ -442,7 +556,17 @@ async function resolveMusicFromLink(
         expectedTitle: spotifyTrack.title,
         expectedArtist: spotifyTrack.artist,
         expectedDurationSec: spotifyTrack.durationSec,
-      }).catch(() => null);
+      }).catch((error: unknown) => {
+        const safe = classifyFetchError(error, signal);
+        emitMusicEvent({
+          event: "music_resolve",
+          stage: "youtube_search",
+          status: "failure",
+          failureReason: safe.failureReason,
+          details: { operation: "searchYoutubeTrack", ...safe },
+        });
+        return null;
+      });
       if (ytMatch) {
         enrichedTrack = {
           ...spotifyTrack,
@@ -562,11 +686,54 @@ export async function resolveMusicFromText(
   rawQuery: string,
   options?: { bypassCache?: boolean; deadlineMs?: number }
 ): Promise<MusicResolution> {
-  return withDeadline(
-    (signal) => resolveMusicFromTextInternal(rawQuery, options, signal),
-    options?.deadlineMs ?? MUSIC_RESOLVE_DEADLINE_MS,
-    () => ({ kind: "not-found", reason: "timeout" }) as MusicResolution
-  );
+  return withinMusicScope(async () => {
+    const startedAt = Date.now();
+    const resolution = await withDeadline(
+      (signal) => resolveMusicFromTextInternal(rawQuery, options, signal),
+      options?.deadlineMs ?? MUSIC_RESOLVE_DEADLINE_MS,
+      () => ({ kind: "not-found", reason: "timeout" }) as MusicResolution
+    );
+    summarizeResolution(resolution, startedAt, "resolveMusicFromText", Boolean(options?.bypassCache));
+    return resolution;
+  });
+}
+
+/** One terminal event per resolution so failed resolutions never vanish from logs. */
+function summarizeResolution(
+  resolution: MusicResolution,
+  startedAt: number,
+  operation: string,
+  bypassCache: boolean
+): void {
+  const status =
+    resolution.kind === "sourced" || resolution.kind === "cache-hit"
+      ? "success"
+      : resolution.kind === "unsupported_playlist"
+        ? "skipped"
+        : resolution.reason === "timeout"
+          ? "failure"
+          : "empty";
+  const failureReason =
+    resolution.kind === "not-found"
+      ? resolution.reason
+      : resolution.kind === "unsupported_playlist"
+        ? "unsupported_playlist"
+        : null;
+  emitMusicEvent({
+    event: "music_resolve",
+    stage: "resolve_result",
+    status,
+    failureReason,
+    startedAt,
+    details: {
+      operation,
+      resolutionKind: resolution.kind,
+      bypassCache,
+      identifiedBy: resolution.kind === "sourced" ? resolution.track.identifiedBy : null,
+      source: resolution.kind === "sourced" ? resolution.mp3.source : resolution.kind === "cache-hit" ? resolution.entry.source : null,
+      fallbackCount: resolution.kind === "sourced" ? resolution.fallbacks?.length ?? 0 : 0,
+    },
+  });
 }
 
 async function resolveMusicFromTextInternal(
@@ -630,7 +797,17 @@ async function resolveMusicFromTextInternal(
   // گام ۰ (شعر): شناسایی قطعی از LRCLIB روی متن شعر، قبل از حدس یوتیوب
   if (lyrics) {
     const lrTrack = await resolveTrackFromLyricsLrclib(classification.cleanQuery).catch(
-      () => null
+      (error: unknown) => {
+        const safe = classifyFetchError(error);
+        emitMusicEvent({
+          event: "music_resolve",
+          stage: "lyrics_lookup",
+          status: "failure",
+          failureReason: safe.failureReason,
+          details: { operation: "resolveTrackFromLyricsLrclib", ...safe },
+        });
+        return null;
+      }
     );
     if (lrTrack) {
       if (!bypassCache) {
@@ -668,13 +845,33 @@ async function resolveMusicFromTextInternal(
   // عنوان و خوانندهٔ دقیق از اسپاتیفای می‌آید تا آهنگ اشتباهِ هم‌خواننده انتخاب نشود.
   if (!lyrics) {
     const spExpected = expectedRequest || { rawQuery: query };
-    const spCandidates = await searchSpotifyTracks(query).catch(() => []);
+    const spCandidates = await searchSpotifyTracks(query).catch((error: unknown) => {
+      const safe = classifyFetchError(error);
+      emitMusicEvent({
+        event: "music_resolve",
+        stage: "spotify_search",
+        status: "failure",
+        failureReason: safe.failureReason,
+        details: { operation: "searchSpotifyTracks", ...safe },
+      });
+      return [];
+    });
     let spBest = pickBestSpotifyTrack(spCandidates, spExpected);
     const artistAlias = requested ? resolveLatinArtistAlias(requested.artist) : resolveLatinArtistAlias(query);
     if (!spBest && artistAlias) {
       const aliasQuery = requested ? `${artistAlias} ${requested.title}` : artistAlias;
       const aliasExpected = expectedRequest || { rawQuery: aliasQuery };
-      spBest = pickBestSpotifyTrack(await searchSpotifyTracks(aliasQuery).catch(() => []), aliasExpected);
+      spBest = pickBestSpotifyTrack(await searchSpotifyTracks(aliasQuery).catch((error: unknown) => {
+        const safe = classifyFetchError(error);
+        emitMusicEvent({
+          event: "music_resolve",
+          stage: "spotify_search",
+          status: "failure",
+          failureReason: safe.failureReason,
+          details: { operation: "searchSpotifyTracks", aliasQuery: true, ...safe },
+        });
+        return [];
+      }), aliasExpected);
     }
     if (spBest) {
       const spTrack: IdentifiedTrack = {
@@ -873,11 +1070,16 @@ export async function resolveMusicFromMedia(
     fullTrack?: boolean;
   }
 ): Promise<MusicResolution> {
-  return withDeadline(
-    (signal) => resolveMusicFromMediaInternal(mediaBuffer, options, signal),
-    MUSIC_RESOLVE_DEADLINE_MS,
-    () => ({ kind: "not-found", reason: "timeout" }) as MusicResolution
-  );
+  return withinMusicScope(async () => {
+    const startedAt = Date.now();
+    const resolution = await withDeadline(
+      (signal) => resolveMusicFromMediaInternal(mediaBuffer, options, signal),
+      MUSIC_RESOLVE_DEADLINE_MS,
+      () => ({ kind: "not-found", reason: "timeout" }) as MusicResolution
+    );
+    summarizeResolution(resolution, startedAt, "resolveMusicFromMedia", Boolean(options?.bypassCache));
+    return resolution;
+  });
 }
 
 async function resolveMusicFromMediaInternal(
@@ -913,7 +1115,17 @@ async function resolveMusicFromMediaInternal(
   const catalogQuery = cleanTrackQuery(track.artist, track.title);
   const hasSpecificArtist = !isGenericMusicArtist(track.artist);
   const catalogCandidates = catalogQuery && hasSpecificArtist
-    ? await searchSpotifyTracks(catalogQuery).catch(() => [])
+    ? await searchSpotifyTracks(catalogQuery).catch((error: unknown) => {
+        const safe = classifyFetchError(error);
+        emitMusicEvent({
+          event: "music_resolve",
+          stage: "spotify_search",
+          status: "failure",
+          failureReason: safe.failureReason,
+          details: { operation: "searchSpotifyTracks", catalog: true, ...safe },
+        });
+        return [];
+      })
     : [];
   const catalogMatch = hasSpecificArtist
     ? pickBestSpotifyTrack(catalogCandidates, {
@@ -972,7 +1184,17 @@ async function resolveMusicFromMediaInternal(
       expectedTitle: track.title,
       expectedArtist: track.artist,
       expectedDurationSec: track.durationSec,
-    }).catch(() => null);
+    }).catch((error: unknown) => {
+      const safe = classifyFetchError(error, signal);
+      emitMusicEvent({
+        event: "music_resolve",
+        stage: "youtube_search",
+        status: "failure",
+        failureReason: safe.failureReason,
+        details: { operation: "searchYoutubeTrack", ...safe },
+      });
+      return null;
+    });
     if (ytMatch) {
       enrichedTrack = {
         ...track,
