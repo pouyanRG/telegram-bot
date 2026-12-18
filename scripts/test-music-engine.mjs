@@ -274,6 +274,7 @@ console.log("\n--- تست‌های واحد و پایپ‌لاین موتور م
 
 await test("types: نرمال‌سازی فارسی، تشخیص بی‌کلام، شعر و پارس خواننده/عنوان", async () => {
   assert.equal(m.normalizeMusicText("موسيقي  يک  بي\u200cکلام"), "موسیقی یک بی کلام");
+  assert.equal(m.normalizeTrackIdentity("𝐁𝐚𝐛𝐲𝐝𝐨𝐥𝐥 [Official Audio]"), "babydoll");
   assert.equal(m.isPersianText("محسن چاوشی"), true);
   assert.equal(m.isPersianText("Coldplay"), false);
   assert.equal(m.isLikelyInstrumental("آهنگ بی کلام پیانو"), true);
@@ -381,6 +382,32 @@ await test("youtube-sr wrapper: امتیازدهی دقیق، حذف لایو و
   assert.equal(track.artist, "Daft Punk");
   assert.equal(track.title, "Instant Crush");
   assert.equal(track.durationSec, 337);
+  m.setYoutubeSearchForTests(null);
+});
+
+await test("Shazam YouTube search continues with fallback queries after youtube-sr browseId parser errors", async () => {
+  const queries = [];
+  m.setYoutubeSearchForTests(async (query) => {
+    queries.push(query);
+    if (queries.length === 1) throw new TypeError("Cannot read properties of undefined (reading 'browseId')");
+    return [{
+      id: "shazamHit001",
+      title: "Babydoll (Official Audio)",
+      url: "https://www.youtube.com/watch?v=shazamHit001",
+      duration: 213000,
+      channel: { name: "DANZO Topic", verified: true },
+      music: [{ title: "Babydoll", artist: "DANZO. & Ell3ven" }],
+    }];
+  });
+  const found = await m.searchYoutubeTrack("DANZO. & Ell3ven music Babydoll", {
+    expectedTitle: "Babydoll",
+    expectedArtist: "DANZO. & Ell3ven music",
+    identifiedByShazam: true,
+  });
+  assert.ok(found, "a transient youtube-sr parsing error must not abort Shazam resolution");
+  assert.equal(found.youtubeId, "shazamHit001");
+  assert.ok(queries.length >= 2);
+  assert.equal(queries[0], "danzo ell3ven Babydoll", "generic Shazam artist suffixes should not pollute the search query");
   m.setYoutubeSearchForTests(null);
 });
 
