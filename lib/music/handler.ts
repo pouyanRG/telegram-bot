@@ -1002,12 +1002,17 @@ export async function tagNonMp3AudioOrKeepOriginal(
   try {
     return await tagNonMp3Audio(buf, ext, meta, cover);
   } catch (error) {
-    if (!(error instanceof AudioTagToolUnavailableError)) throw error;
+    const metadataPreservationFailed =
+      ext === "m4a" && error instanceof Error && /metadata verification failed$/i.test(error.message);
+    if (!(error instanceof AudioTagToolUnavailableError) && !metadataPreservationFailed) throw error;
+    const failureReason = metadataPreservationFailed
+      ? "audio_metadata_preservation_failed"
+      : "audio_tag_tools_unavailable";
     emitMusicFailure({
       event: "music_prepare_audio",
       stage: "tag_audio",
       error,
-      failureReason: "audio_tag_tools_unavailable",
+      failureReason,
       details: {
         source: source ?? null,
         format: safeAudioExtension(ext),
@@ -1015,7 +1020,9 @@ export async function tagNonMp3AudioOrKeepOriginal(
       },
     });
     console.warn(
-      "audio tagging skipped (tools unavailable), delivering untagged:",
+      metadataPreservationFailed
+        ? "audio metadata could not be preserved, delivering verified original:"
+        : "audio tagging skipped (tools unavailable), delivering untagged:",
       error instanceof Error ? error.message : "unknown"
     );
     return buf;
