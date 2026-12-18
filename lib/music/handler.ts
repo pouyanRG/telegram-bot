@@ -2343,7 +2343,7 @@ async function runWithSearchStatus(
         }
 
         const kb = outcome.youtubeUrl
-          ? new InlineKeyboard().url("🎬 گوش دادن در یوتیوب", outcome.youtubeUrl)
+          ? new InlineKeyboard().url("گوش دادن در یوتیوب", outcome.youtubeUrl)
           : undefined;
         const text = outcome.errorText ?? "🤔 چیزی پیدا نشد.";
 
@@ -2879,18 +2879,18 @@ export async function handleMusicText(ctx: Context): Promise<void> {
           coverUrl: track.coverUrl ?? null,
           coverThumbUrl: track.coverThumbUrl ?? null,
         };
-        // Music Video و اطلاعات خواننده فعلاً فقط برای ادمین‌ها نمایش داده می‌شوند.
+        // «موزیک ویدیو» برای همهٔ کاربران نمایش داده می‌شود؛ «اطلاعات خواننده» فعلاً فقط برای ادمین‌ها.
+        // چیدمان: ردیف ۱ «دانلود» و «متن» کنار هم، ردیف ۲ «موزیک ویدیو»، ردیف ۳ «اطلاعات خواننده».
         const isAdmin = await isAdminUser(userId);
         const keyboard = new InlineKeyboard()
-          .text("⬇️ دانلود", `music:spotify:download:${track.spotifyId}`)
-          .text("📝 متن", `music:spotify:lyrics:${track.spotifyId}`);
+          .text("دانلود", `music:spotify:download:${track.spotifyId}`)
+          .text("متن", `music:spotify:lyrics:${track.spotifyId}`)
+          .row()
+          .text("موزیک ویدیو", `music:spotify:musicvideo:${track.spotifyId}`);
         if (isAdmin) {
-          keyboard.text("🎬 Music Video", `music:spotify:musicvideo:${track.spotifyId}`);
-          keyboard.row()
-            .text(
-              (track.artist && track.artist !== "Unknown Artist" ? track.artist : "اطلاعات خواننده").slice(0, 64),
-              `music:spotify:artist:${track.spotifyId}`
-            );
+          keyboard
+            .row()
+            .text("اطلاعات خواننده", `music:spotify:artist:${track.spotifyId}`);
         }
         const cover = await resolveCoverAssets(meta, meta.coverUrl);
         await sendMusicCoverMessage(ctx, meta, msg.message_id, cover, keyboard);
@@ -3340,8 +3340,6 @@ async function handleSpotifyArtistButton(ctx: Context, trackId: string) {
           : null,
         artist.genres.length ? `🎼 Genres: ${artist.genres.join(", ")} ❞` : null,
         typeof artist.popularity === "number" ? `⭐ Popularity: ${artist.popularity}/100 ❞` : null,
-        // Honest provenance: the numbers come from Deezer, not the Spotify API.
-        isFallback ? "ℹ️ Source: Deezer (Spotify unavailable)" : null,
       ].filter((line): line is string => Boolean(line));
       const text = details.join("\n");
       const keyboard = new InlineKeyboard().url(
@@ -3517,9 +3515,9 @@ export function registerMusic(
     const match = /^music:spotify:(download|lyrics|artist|musicvideo):([A-Za-z0-9]{22})$/.exec(ctx.callbackQuery.data);
     if (!match) { await ctx.answerCallbackQuery().catch(() => {}); return; }
     const [, action, trackId] = match;
-    // Music Video و اطلاعات خواننده فعلاً ادمین‌محورند؛ دکمهٔ قدیمیِ باقی‌مانده هم
-    // برای کاربر عادی اجرا نمی‌شود.
-    if (action === "musicvideo" || action === "artist") {
+    // اطلاعات خواننده فعلاً ادمین‌محور است؛ دکمهٔ قدیمیِ باقی‌مانده هم
+    // برای کاربر عادی اجرا نمی‌شود. (موزیک ویدیو برای همه باز است.)
+    if (action === "artist") {
       const requesterId = ctx.from?.id;
       if (!requesterId || !(await isAdminUser(requesterId))) {
         await ctx.answerCallbackQuery({ text: "این قابلیت فعلاً فقط برای مدیران فعال است." }).catch(() => {});

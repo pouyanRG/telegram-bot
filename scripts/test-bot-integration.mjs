@@ -1741,7 +1741,7 @@ await test("موتور موزیک: منبع خراب، استریم webm و کش
     return new Response("not found", { status: 404 });
   });
   const spotifyTrackId = "4cOdK2wGLETKBW3PvgPWqT";
-  // کاربر ادمین مجزا برای مسیرهای ادمین‌محور (Music Video و اطلاعات خواننده)
+  // کاربر ادمین مجزا برای مسیر ادمین‌محور (اطلاعات خواننده)
   const musicAdmin = USER_ID + 56;
   globalThis.__memory.admins.set(musicAdmin, { userId: musicAdmin, title: "ادمین تست", permissions: [], createdAt: new Date() });
 
@@ -1756,11 +1756,12 @@ await test("موتور موزیک: منبع خراب، استریم webm و کش
   const previewMarkup = JSON.parse(fieldOf(spotifyPreview, "reply_markup"));
   assert.deepEqual(
     previewMarkup.inline_keyboard.map((row) => row.map((button) => button.text)),
-    [["⬇️ دانلود", "📝 متن"]],
-    "کاربر عادی نباید دکمه‌های Music Video و اطلاعات خواننده را ببیند"
+    [["دانلود", "متن"], ["موزیک ویدیو"]],
+    "کاربر عادی باید دکمهٔ موزیک ویدیو را ببیند ولی دکمهٔ اطلاعات خواننده را نه"
   );
   assert.equal(previewMarkup.inline_keyboard[0][0].callback_data, `music:spotify:download:${spotifyTrackId}`);
   assert.equal(previewMarkup.inline_keyboard[0][1].callback_data, `music:spotify:lyrics:${spotifyTrackId}`);
+  assert.equal(previewMarkup.inline_keyboard[1][0].callback_data, `music:spotify:musicvideo:${spotifyTrackId}`);
 
   // پیش‌نمایش ادمین هر چهار دکمه را دارد
   await run(msg(musicAdmin, "🎧 دانلودر Spotify"));
@@ -1769,13 +1770,16 @@ await test("موتور موزیک: منبع خراب، استریم webm و کش
   assert.ok(adminSpotifyPreview, "لینک Spotify برای ادمین هم باید کارت کاوردار بفرستد: " + q(adminSpotifyBatch).join(" | "));
   const adminPreviewMarkup = JSON.parse(fieldOf(adminSpotifyPreview, "reply_markup"));
   assert.deepEqual(
-    adminPreviewMarkup.inline_keyboard[0].map((button) => button.text),
-    ["⬇️ دانلود", "📝 متن", "🎬 Music Video"],
-    "ادمین باید دکمهٔ Music Video را ببیند"
+    adminPreviewMarkup.inline_keyboard.map((row) => row.map((button) => button.text)),
+    [
+      ["دانلود", "متن"],
+      ["موزیک ویدیو"],
+      ["اطلاعات خواننده"],
+    ],
+    "ادمین باید چیدمان سه‌ردیفی دکمه‌ها را ببیند"
   );
-  assert.equal(adminPreviewMarkup.inline_keyboard[1][0].text, "Rick Astley", "دکمهٔ سوم نام خواننده را نشان می‌دهد");
-  assert.equal(adminPreviewMarkup.inline_keyboard[0][2].callback_data, `music:spotify:musicvideo:${spotifyTrackId}`);
-  assert.equal(adminPreviewMarkup.inline_keyboard[1][0].callback_data, `music:spotify:artist:${spotifyTrackId}`);
+  assert.equal(adminPreviewMarkup.inline_keyboard[1][0].callback_data, `music:spotify:musicvideo:${spotifyTrackId}`);
+  assert.equal(adminPreviewMarkup.inline_keyboard[2][0].callback_data, `music:spotify:artist:${spotifyTrackId}`);
 
   const spotifyButtonUpdate = (action, userId = musicUser) => {
     const update = cb(userId, `music:spotify:${action}:${spotifyTrackId}`);
@@ -1796,14 +1800,6 @@ await test("موتور موزیک: منبع خراب، استریم webm و کش
   );
   const deniedArtistAnswer = deniedArtistBatch.find((c) => c.method === "answerCallbackQuery");
   assert.ok(deniedArtistAnswer && String(deniedArtistAnswer.body?.text || "").includes("مدیران"), "به کاربر عادی باید پیام ادمین‌محور نشان داده شود");
-  const deniedMusicVideoBatch = await run(spotifyButtonUpdate("musicvideo"));
-  assert.equal(
-    deniedMusicVideoBatch.some((c) => c.method === "sendVideo"),
-    false,
-    "کاربر عادی نباید موزیک ویدیو بگیرد: " + q(deniedMusicVideoBatch).join(" | ")
-  );
-  const deniedMusicVideoAnswer = deniedMusicVideoBatch.find((c) => c.method === "answerCallbackQuery");
-  assert.ok(deniedMusicVideoAnswer && String(deniedMusicVideoAnswer.body?.text || "").includes("مدیران"), "به کاربر عادی باید پیام ادمین‌محور نشان داده شود");
 
   const lyricsBatch = await run(spotifyButtonUpdate("lyrics"));
   assert.ok(
@@ -1898,9 +1894,10 @@ await test("موتور موزیک: منبع خراب، استریم webm و کش
     cobaltMusicVideoCalls++;
     throw new Error("Cobalt must not be used for Spotify Music Video");
   });
-  const musicVideoBatch = await run(spotifyButtonUpdate("musicvideo", musicAdmin));
+  // موزیک ویدیو برای کاربر عادی هم فعال است (بدون نیاز به ادمین بودن)
+  const musicVideoBatch = await run(spotifyButtonUpdate("musicvideo"));
   const musicVideoFile = musicVideoBatch.find(call => call.method === "sendVideo");
-  assert.ok(musicVideoFile, "دکمهٔ Music Video باید خود فایل ویدیو را بفرستد: " + q(musicVideoBatch).join(" | "));
+  assert.ok(musicVideoFile, "دکمهٔ موزیک ویدیو برای کاربر عادی باید خود فایل ویدیو را بفرستد: " + q(musicVideoBatch).join(" | "));
   assert.match(musicVideoSearchQuery, /official music video/i);
   assert.ok(hasField(musicVideoFile, "video"), "آپلود فایل باید با متد sendVideo انجام شود");
   assert.ok(String(musicVideoFile.raw).includes("music-video-dQw4w9WgXcQ.mp4"));
