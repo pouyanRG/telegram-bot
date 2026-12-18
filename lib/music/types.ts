@@ -226,7 +226,7 @@ export function normalizeTrackIdentity(input: string): string {
     .replace(/[يى]/g, "ی").replace(/ك/g, "ک")
     .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06f0))
     .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660));
-  return digits.normalize("NFD")
+  return digits.normalize("NFKD")
     .replace(/[\u0300-\u036f\u064b-\u065f\u0670]/g, "")
     .replace(/\([^)]*\)|\[[^\]]*\]|\{[^}]*\}/g, " ")
     .toLowerCase()

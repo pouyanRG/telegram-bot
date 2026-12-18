@@ -41,6 +41,12 @@ const SONG_WORD_RE =
 const MAX_SONG_DURATION_MS = 15 * 60 * 1000; // 15 minutes
 const MIN_SONG_DURATION_MS = 20 * 1000; // 20 seconds
 
+function shazamArtistSearchText(artist: string): string {
+  return normalizeTrackIdentity(artist)
+    .replace(/\b(?:music|official|topic|vevo)\b/gu, " ")
+    .replace(/\s+/g, " ").trim();
+}
+
 export type YoutubeVideoLike = Pick<
   Video,
   "id" | "title" | "url" | "duration" | "live" | "shorts" | "views"
@@ -605,8 +611,9 @@ export async function searchYoutubeTrack(
 
   // طبقه‌بندی روی متن خام (حفظ ZWNJ/خط جدید) — فقط برای ورودی شعری پسوند song اضافه می‌شود
   const classification = classifyUserInput(rawQuery);
-  const queryForSearch =
-    classification.kind === "lyrics" && !SONG_WORD_RE.test(cleaned)
+  const queryForSearch = options?.identifiedByShazam
+    ? `${shazamArtistSearchText(options.expectedArtist || "")} ${normalizeMusicText(options.expectedTitle || cleaned)}`.trim()
+    : classification.kind === "lyrics" && !SONG_WORD_RE.test(cleaned)
       ? `${cleaned} song`
       : cleaned;
 
@@ -623,7 +630,7 @@ export async function searchYoutubeTrack(
   }
 
   let videos: YoutubeVideoLike[] = [];
-  const searchLimit = options?.preferMusicVideo ? 10 : 6;
+  const searchLimit = options?.preferMusicVideo ? 10 : options?.identifiedByShazam ? 12 : 6;
   try {
     trace.searchAttempts += 1;
     videos = await searchFn(queryForSearch, {
@@ -644,7 +651,39 @@ export async function searchYoutubeTrack(
       failureReason: searchSafe.failureReason,
       details: { operation: "searchYoutubeTrack", attempt: trace.searchAttempts, observer: Boolean(observer) },
     });
-    return finish(null, searchSafe.failureReason);
+    if (!options?.identifiedByShazam || options._fallbackAttempt || options.signal?.aborted) {
+      return finish(null, searchSafe.failureReason);
+    }
+    // youtube-sr may throw while parsing a malformed/missing channel browseId.
+    // Treat that as a failed query, not a failed Shazam resolution: try the
+    // remaining bounded query variants before giving up.
+    const artist = shazamArtistSearchText(options.expectedArtist || "");
+    const title = (options.expectedTitle || "").trim();
+    const recoveryQueries = [
+      `${artist} ${title} official audio`.trim(),
+      `${title} ${artist} lyrics`.trim(),
+      title,
+    ].filter(Boolean);
+    for (let index = 0; index < recoveryQueries.length; index++) {
+      if (options.signal?.aborted) break;
+      fallbackSearched = true;
+      emitMusicEvent({
+        event: "music_resolve", stage: "youtube_search", status: "success",
+        details: { operation: "searchYoutubeTrack_fallback", fallbackSearched: true, fallbackIndex: index + 1, afterSearchError: true, query: normalizeTrackIdentity(recoveryQueries[index]) },
+      });
+      try {
+        trace.searchAttempts += 1;
+        videos = await searchFn(recoveryQueries[index], {
+          type: "video", limit: 12, safeSearch: false,
+          requestOptions: { signal: combineSignals(options.signal) },
+        });
+        trace.searchError = undefined;
+        if (videos?.length) break;
+      } catch (fallbackError) {
+        trace.searchError = fallbackError;
+      }
+    }
+    if (!videos?.length) return finish(null, trace.searchError ? classifyFetchError(trace.searchError, options.signal).failureReason : searchSafe.failureReason);
   }
 
   // Fallback to exact query if adding "song" yielded nothing
@@ -756,7 +795,7 @@ export async function searchYoutubeTrack(
         const titleOverlap = expectedTitleTokens.length
           ? expectedTitleTokens.filter((token) => candidateTitleTokens.has(token)).length / expectedTitleTokens.length
           : 0;
-        const artistTokens = normalizeTrackIdentity(options.expectedArtist || "").split(/\s+/).filter(Boolean);
+        const artistTokens = normalizeTrackIdentity(options.expectedArtist || "").split(/\s+/).filter((token) => !["music", "official", "topic", "vevo"].includes(token));
         const candidateArtistTokens = new Set(normalizeTrackIdentity(candidateArtist).split(/\s+/).filter(Boolean));
         const artistMatched = artistTokens.some((token) => candidateArtistTokens.has(token));
         identityMatch = titleOverlap >= 0.6 && (artistTokens.length === 0 || artistMatched);
@@ -842,7 +881,7 @@ export async function searchYoutubeTrack(
         : { index, youtubeId: evaluation.video.id, disposition: "not_selected", rejectionReason: "lower_match_score", score: evaluation.score };
     });
     if (options?.identifiedByShazam && !options._fallbackAttempt && !options.signal?.aborted) {
-      const artist = (options.expectedArtist || "").trim();
+      const artist = shazamArtistSearchText(options.expectedArtist || "");
       const title = (options.expectedTitle || "").trim();
       const fallbackQueries = [
         `${artist} ${title}`.trim(),
