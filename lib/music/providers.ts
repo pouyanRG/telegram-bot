@@ -84,6 +84,38 @@ function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
 }
 
+function isTransientDnsBusy(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const value = error as { code?: unknown; syscall?: unknown; cause?: unknown };
+  const code = String(value.code ?? "");
+  const syscall = String(value.syscall ?? "");
+  if (["EBUSY", "EAI_AGAIN", "ENOTFOUND"].includes(code) || syscall === "getaddrinfo") return true;
+  return value.cause ? isTransientDnsBusy(value.cause) : false;
+}
+
+async function fetchWithTransientRetry(fetcher: FetchLike, url: string, init?: RequestInit): Promise<Response> {
+  const delays = [0, 200, 500];
+  let lastError: unknown;
+  for (const delay of delays) {
+    if (delay) await sleep(delay);
+    try { return await fetcher(url, init); }
+    catch (error) {
+      lastError = error;
+      if (!isTransientDnsBusy(error) || delay === delays[delays.length - 1]) throw error;
+    }
+  }
+  throw lastError;
+}
+
+function simplifiedMusicSearchQuery(artist: string, title: string): string {
+  const simplified = (value: string) => cleanMediaTitle(value)
+    .replace(/\s*(?:\(|\[)?\s*(?:feat(?:uring)?|ft)\.?\s+.*$/iu, " ")
+    .replace(/\([^)]*\)|\[[^\]]*\]/g, " ")
+    .replace(/\b(?:official|audio|lyrics?|visualizer|remix)\b/giu, " ")
+    .replace(/[^\p{L}\p{N}]+/gu, " ").replace(/\s+/g, " ").trim();
+  return `${simplified(artist)} ${simplified(title)}`.trim();
+}
+
 function musicVideoErrorAttempt(
   attempt: string,
   error: unknown,
@@ -1155,6 +1187,9 @@ export async function searchSoundCloudMp3(
   const primary = cleanTrackQuery(track.artist, track.title);
   if (primary) queries.push(primary);
 
+  const simplifiedQuery = simplifiedMusicSearchQuery(track.artist, track.title);
+  if (simplifiedQuery && !queries.includes(simplifiedQuery)) queries.push(simplifiedQuery);
+
   const persianAlias = resolvePersianArtistAlias(track.artist);
   if (persianAlias && track.title) {
     const pq = cleanTrackQuery(persianAlias, track.title);
@@ -1591,7 +1626,7 @@ async function searchJioSaavnPublicMirrors(
   for (const endpoint of endpoints) {
     const attemptName = `mirror_${++mirrorIndex}`;
     try {
-      const res = await doFetch(endpoint, {
+      const res = await fetchWithTransientRetry(doFetch, endpoint, {
         headers: { "User-Agent": BROWSER_UA, Accept: "application/json" },
         signal: AbortSignal.timeout(5_500),
       });
@@ -1768,7 +1803,7 @@ export async function searchJioSaavnMp3(
   apiUrl.searchParams.set("q", query);
 
   try {
-    const res = await doFetch(apiUrl.toString(), {
+    const res = await fetchWithTransientRetry(doFetch, apiUrl.toString(), {
       headers: { "User-Agent": BROWSER_UA, Accept: "application/json" },
       signal: AbortSignal.timeout(5_500),
     });
@@ -1865,7 +1900,16 @@ export async function searchJioSaavnMp3(
   }
 
   // Method 2 (Public mirrors backup): saavn.dev + jiosaavn-api-privatecvc2.vercel.app
-  const mirrorHit = await searchJioSaavnPublicMirrors(query, track, rawQuery);
+  const simpleQuery = simplifiedMusicSearchQuery(track.artist, track.title);
+  const mirrorQueries = [...new Set([query, simpleQuery].filter(Boolean))];
+  let mirrorHit: SourcedMp3 | null = null;
+  for (let index = 0; index < mirrorQueries.length && !mirrorHit; index++) {
+    if (index > 0) emitMusicEvent({
+      event: "music_provider", stage: "provider_resolution", status: "success",
+      details: { provider: "jiosaavn", operation: "simplified_fallback_query", fallbackSearched: true, fallbackIndex: index },
+    });
+    mirrorHit = await searchJioSaavnPublicMirrors(mirrorQueries[index], track, rawQuery);
+  }
   if (mirrorHit) {
     attempts.push({ attempt: "public_mirror", status: "success" });
     return finish(mirrorHit);
@@ -2177,7 +2221,7 @@ export async function fetchCnvMp3(
     return result;
   };
   try {
-    const checkRes = await doFetch("https://cnvmp3.com/check_database.php", {
+    const checkRes = await fetchWithTransientRetry(doFetch, "https://cnvmp3.com/check_database.php", {
       method: "POST",
       headers,
       body: JSON.stringify({ youtube_id: videoId, quality: 1, formatValue: 1 }),
@@ -2206,7 +2250,7 @@ export async function fetchCnvMp3(
       attempts.push(musicHttpAttempt("check_database", checkRes));
     }
 
-    const dlRes = await doFetch("https://cnvmp3.com/download_video_ucep.php", {
+    const dlRes = await fetchWithTransientRetry(doFetch, "https://cnvmp3.com/download_video_ucep.php", {
       method: "POST",
       headers,
       body: JSON.stringify({
@@ -2291,7 +2335,7 @@ export async function fetchPipedAudio(videoIdOrUrl: string): Promise<SourcedMp3 
   for (const base of instances) {
     const attemptName = `instance_${++instanceIndex}`;
     try {
-      const res = await doFetch(`${base}/streams/${encodeURIComponent(videoId)}`, {
+      const res = await fetchWithTransientRetry(doFetch, `${base}/streams/${encodeURIComponent(videoId)}`, {
         headers: { Accept: "application/json", "User-Agent": BROWSER_UA },
         signal: AbortSignal.timeout(5_000),
       });
@@ -3864,7 +3908,10 @@ async function requestSpotifyAccessToken(doFetch: FetchLike): Promise<string | n
   _spotifyTokenFailureReason = "token-missing";
   const startedAt = Date.now();
   const fail = (eventReason: string, extra: Record<string, unknown> = {}) => {
-    _spotifyTokenFailureUntil = Date.now() + SPOTIFY_TOKEN_FAILURE_TTL_MS;
+    // 403 URL-block responses are a strong signal of an environment/WAF block;
+    // cache them longer so failed music requests cannot amplify the denial.
+    const failureTtl = _spotifyTokenFailureStatus === 403 ? 3 * 60_000 : SPOTIFY_TOKEN_FAILURE_TTL_MS;
+    _spotifyTokenFailureUntil = Date.now() + failureTtl;
     emitMusicEvent({
       event: "spotify.access_token",
       stage: "spotify_token",
