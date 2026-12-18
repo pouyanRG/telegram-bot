@@ -273,6 +273,7 @@ export async function sourceMp3ForTrack(
             signal: options.signal,
             expectedTitle: track.title,
             expectedArtist: track.artist,
+            identifiedByShazam: track.identifiedBy === "shazam",
             expectedDurationSec: track.durationSec,
           }).catch((error: unknown) => {
             const safe = classifyFetchError(error);
