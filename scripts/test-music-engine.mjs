@@ -3918,7 +3918,16 @@ await test("Artist info: blocked Spotify token falls back to Deezer and caches b
     if (url.startsWith("https://api.deezer.com/search/artist")) {
       deezer++;
       assert.match(url, /q=Rick%20Astley/);
-      return Response.json({ data: [{ name: "Rick Astley", nb_fan: 1234567 }, { name: "Totally Different", nb_fan: 5 }] });
+      return Response.json({
+        data: [
+          {
+            name: "Rick Astley",
+            nb_fan: 1234567,
+            picture_xl: "https://e-cdns-images.dzcdn.net/images/artist/test/1000x1000-000000-80-0-0.jpg",
+          },
+          { name: "Totally Different", nb_fan: 5 },
+        ],
+      });
     }
     if (url.startsWith("https://api.spotify.com/")) throw new Error("Spotify API must not be called without a token");
     throw new Error("unexpected url: " + url);
@@ -3929,6 +3938,7 @@ await test("Artist info: blocked Spotify token falls back to Deezer and caches b
     assert.equal(artist?.followers, 1234567);
     assert.equal(artist?.source, "deezer");
     assert.equal(artist?.spotifyUrl, "https://open.spotify.com/search/Rick%20Astley");
+    assert.equal(artist?.imageUrl, "https://e-cdns-images.dzcdn.net/images/artist/test/1000x1000-000000-80-0-0.jpg");
     assert.deepEqual(artist?.genres, []);
     assert.equal(legacy, 1); assert.equal(web, 1); assert.equal(embed, 1); assert.equal(deezer, 1);
 
@@ -3968,6 +3978,7 @@ await test("Artist info: Spotify success path is cached for repeat clicks", asyn
         followers: { total: 42 },
         genres: ["pop"],
         popularity: 84,
+        images: [{ url: "https://i.scdn.co/image/artist-test" }],
         external_urls: { spotify: "https://open.spotify.com/artist/artistRickAstley123456" },
       });
     }
@@ -3979,6 +3990,7 @@ await test("Artist info: Spotify success path is cached for repeat clicks", asyn
     assert.equal(first?.followers, 42);
     assert.deepEqual(first?.genres, ["pop"]);
     assert.equal(first?.spotifyUrl, "https://open.spotify.com/artist/artistRickAstley123456");
+    assert.equal(first?.imageUrl, "https://i.scdn.co/image/artist-test");
     const second = await m.fetchSpotifyArtistInfoForTrack(id);
     assert.equal(second?.name, "Rick Astley");
     assert.equal(tokens, 1);
