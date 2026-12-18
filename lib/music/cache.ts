@@ -32,7 +32,7 @@ import {
   type IdentifiedTrack,
 } from "./types";
 
-export const MUSIC_CACHE_VERSION = 4;
+export const MUSIC_CACHE_VERSION = 5;
 const CURRENT_CACHE_VERSION = MUSIC_CACHE_VERSION;
 const MIN_CACHED_TRACK_DURATION_SEC = 35;
 const MAX_CACHED_TRACK_DURATION_SEC = 15 * 60;
