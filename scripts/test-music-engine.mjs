@@ -48,7 +48,7 @@ await writeFile(
     `export * from ${JSON.stringify(join(root, "lib/music/cache"))};`,
     `export * from ${JSON.stringify(join(root, "lib/music/pipeline"))};`,
     `export * from ${JSON.stringify(join(root, "lib/music/musicDiagnostics"))};`,
-    `export { detectAudioContainerExt, hasValidAudioSignature, isBogusUpstreamPayload, fetchCoverBuffer, transcodeWebmToM4a, tagNonMp3Audio, tagNonMp3AudioOrKeepOriginal, AudioTagToolUnavailableError, sendMusicAudioMessage, setHandlerFfmpegForTests, buildMusicCaptionHtml, detectId3v2TagSize, stripId3v2Tag, buildId3v2Tag, applyId3v2ToMp3Buffer, prepareAudioThumbnail, scaleCoverToJpeg, createId3RewrittenMp3Stream } from ${JSON.stringify(join(root, "lib/music/handler"))};`,
+    `export { detectAudioContainerExt, hasValidAudioSignature, isBogusUpstreamPayload, fetchCoverBuffer, transcodeWebmToM4a, tagNonMp3Audio, tagNonMp3AudioOrKeepOriginal, AudioTagToolUnavailableError, sendMusicAudioMessage, setHandlerFfmpegForTests, buildMusicCaptionHtml, detectId3v2TagSize, stripId3v2Tag, buildId3v2Tag, applyId3v2ToMp3Buffer, inspectId3v23Output, prepareAudioThumbnail, scaleCoverToJpeg, createId3RewrittenMp3Stream } from ${JSON.stringify(join(root, "lib/music/handler"))};`,
     `export { setFfmpegBinariesForTests } from ${JSON.stringify(join(root, "lib/ffmpeg"))};`,
     `export { setDbForTests } from ${JSON.stringify(join(root, "lib/db"))};`,
     `export { setRedisForTests } from ${JSON.stringify(join(root, "lib/rateLimit"))};`,
@@ -1860,8 +1860,8 @@ await test("ID3v2.3: حذف تگ تبلیغاتی و نوشتن TIT2/TPE1/APIC �
   assert.equal(tag.subarray(0, 3).toString("ascii"), "ID3");
   assert.equal(tag[3], 0x03, "نسخهٔ تگ باید ID3v2.3 باشد");
   assert.equal(tag.subarray(10, 14).toString("ascii"), "TIT2");
-  assert.ok(tag.includes(Buffer.from("Shape of You", "latin1")));
-  assert.ok(tag.includes(Buffer.from("Ed Sheeran", "latin1")));
+  assert.ok(tag.includes(Buffer.from("Shape of You", "utf16le")));
+  assert.ok(tag.includes(Buffer.from("Ed Sheeran", "utf16le")));
   const apicIdx = tag.indexOf("APIC", "ascii");
   assert.ok(apicIdx > 0);
   assert.ok(tag.subarray(apicIdx).includes(Buffer.from("image/jpeg", "latin1")));
@@ -1875,7 +1875,21 @@ await test("ID3v2.3: حذف تگ تبلیغاتی و نوشتن TIT2/TPE1/APIC �
   const faTag = m.buildId3v2Tag({ title: "تقدیر", artist: "شادمهر عقیلی" });
   assert.ok(faTag.includes(Buffer.from([0x01, 0xff, 0xfe])));
   assert.ok(faTag.includes(Buffer.from("تقدیر", "utf16le")));
-  assert.equal(m.buildId3v2Tag({ title: "Unknown Track", artist: "Unknown Artist" }), null);
+  assert.ok(m.buildId3v2Tag({ title: "Unknown Track", artist: "Unknown Artist" }), "fallback metadata should always produce required ID3 fields");
+
+  const audioBytes = Buffer.from([0xff, 0xfb, 0x90, 0x00, 0x11, 0x22]);
+  const outputBytes = m.applyId3v2ToMp3Buffer(audioBytes, {
+    title: "Billie Eilish - ocean eyes", artist: "Billie Eilish", releaseDate: "2015-11-18",
+  }, jpeg);
+  const outputTags = m.inspectId3v23Output(outputBytes);
+  assert.equal(outputTags.title, "ocean eyes", "TIT2 must contain track title only");
+  assert.equal(outputTags.artist, "Billie Eilish");
+  assert.equal(outputTags.album, "ocean eyes");
+  assert.equal(outputTags.albumArtist, "Billie Eilish");
+  assert.equal(outputTags.year, "2015");
+  assert.equal(outputTags.trackNumber, "1");
+  assert.equal(outputTags.hasCover, true);
+  assert.equal(outputTags.coverBytes, jpeg.length);
 
   // 4) تگ تبلیغاتی قبلی باید رد شود و تگ تازه جایش بنشیند
   const adTag = m.buildId3v2Tag({ title: "DOWNLOAD FROM MUSIC-FA", artist: "MUSIC-FA" });
@@ -1936,20 +1950,23 @@ await test("استریم MP3: حفظ فریم‌های معتبر و تکمیل 
 
   assert.equal(result.subarray(0, 3).toString("ascii"), "ID3");
   const mergedTagSize = 10 + m.detectId3v2TagSize(result);
-  assert.ok(result.subarray(0, mergedTagSize).includes(Buffer.from("TALB", "ascii")), "Album frame must survive tagging");
-  assert.ok(result.subarray(0, mergedTagSize).includes(Buffer.from("Album Name", "latin1")));
-  assert.ok(result.subarray(0, mergedTagSize).includes(Buffer.from("Viva La Vida", "latin1")));
-  assert.ok(result.subarray(0, mergedTagSize).includes(Buffer.from("Coldplay", "latin1")));
+  assert.equal(result[3], 0x03, "output must always use ID3v2.3");
+  assert.ok(result.subarray(0, mergedTagSize).includes(Buffer.from("TALB", "ascii")), "Album frame must be present");
+  assert.ok(result.subarray(0, mergedTagSize).includes(Buffer.from("Viva La Vida", "utf16le")), "title/album use track title only");
+  assert.ok(result.subarray(0, mergedTagSize).includes(Buffer.from("Coldplay", "utf16le")));
   assert.ok(result.subarray(0, mergedTagSize).includes(cover), "provided artwork should be added");
   assert.equal(result.subarray(mergedTagSize).equals(Buffer.concat([frame1, frame2])), true, "MPEG audio bytes must remain byte-identical");
   assert.ok(!result.subarray(0, mergedTagSize).includes(Buffer.from("MUSIC-FA", "latin1")), "obvious provider ad tags should be replaced");
 
-  // If all source identity/artwork is already valid, the original tag and file are untouched.
+  // Source identity is untrusted: output always replaces it with verified ID3v2.3 metadata.
   const complete = m.buildId3v2Tag({ title: "Existing Title", artist: "Existing Artist", coverJpeg: cover });
   const completeFile = Buffer.concat([complete, frame1]);
-  assert.equal(m.applyId3v2ToMp3Buffer(completeFile, { title: "New title", artist: "New artist" }, cover).equals(completeFile), true);
+  const rewritten = m.applyId3v2ToMp3Buffer(completeFile, { title: "New title", artist: "New artist" }, cover);
+  assert.equal(rewritten[3], 0x03);
+  assert.ok(rewritten.includes(Buffer.from("New title", "utf16le")));
+  assert.ok(!rewritten.includes(Buffer.from("Existing Title", "utf16le")));
 
-  // ID3v2.4 frame sizes are synchsafe; preserve existing identity and append only missing artwork.
+  // ID3v2.4 inputs are rewritten to v2.3 for Android compatibility.
   const v24 = Buffer.from(m.buildId3v2Tag({ title: "V2.4 Title", artist: "V2.4 Artist" }));
   v24[3] = 4;
   let frameOffset = 10;
@@ -1965,14 +1982,14 @@ await test("استریم MP3: حفظ فریم‌های معتبر و تکمیل 
   v24[6] = (v24Size >>> 21) & 0x7f; v24[7] = (v24Size >>> 14) & 0x7f;
   v24[8] = (v24Size >>> 7) & 0x7f; v24[9] = v24Size & 0x7f;
   const v24File = m.applyId3v2ToMp3Buffer(Buffer.concat([v24, frame1]), { title: "New title", artist: "New artist" }, cover);
-  assert.equal(v24File[3], 4, "ID3 version should remain v2.4");
-  assert.ok(v24File.includes(Buffer.from("V2.4 Title", "latin1")) && v24File.includes(Buffer.from("V2.4 Artist", "latin1")));
+  assert.equal(v24File[3], 3, "ID3 version should be normalized to v2.3");
+  assert.ok(v24File.includes(Buffer.from("New title", "utf16le")) && v24File.includes(Buffer.from("New artist", "utf16le")));
   assert.ok(v24File.includes(Buffer.from("APIC", "ascii")) && v24File.includes(cover));
   const largeCover = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff]), Buffer.alloc(300, 1), Buffer.from([0xff, 0xd9])]);
   const largeV24 = m.applyId3v2ToMp3Buffer(Buffer.concat([v24, frame1]), { title: "Title", artist: "Artist" }, largeCover);
   const apic = largeV24.indexOf(Buffer.from("APIC"));
-  const apicSize = (largeV24[apic + 4] << 21) | (largeV24[apic + 5] << 14) | (largeV24[apic + 6] << 7) | largeV24[apic + 7];
-  assert.equal(apicSize, largeCover.length + 14, "v2.4 APIC size must be synchsafe");
+  const apicSize = largeV24.readUInt32BE(apic + 4);
+  assert.equal(apicSize, largeCover.length + 17, "APIC must include UTF-16 description encoding and JPEG front-cover fields");
   assert.ok(v24File.subarray(10 + m.detectId3v2TagSize(v24File)).equals(frame1), "v2.4 tagging must not alter MPEG frames");
 });
 
@@ -2015,9 +2032,10 @@ await test("M4A: preserve source fields and artwork, fill missing values and cop
   const after = probe(output, "format_tags:stream=codec_name,sample_rate,channels,duration:stream_disposition=attached_pic");
   assert.equal(after.format.tags.title, "عنوان");
   assert.equal(after.format.tags.artist, "خواننده");
-  assert.equal(after.format.tags.date, "2020-02-01");
-  assert.equal(after.format.tags.album, "Original album");
-  assert.equal(after.format.tags.genre, "Jazz");
+  assert.equal(after.format.tags.date, "2020");
+  assert.equal(after.format.tags.album, "عنوان", "album defaults to title when source album is not trusted");
+  assert.equal(after.format.tags.album_artist, "خواننده");
+  assert.equal(after.format.tags.track, "1");
   assert.equal(after.streams[0].codec_name, "aac");
   assert.equal(after.streams[0].sample_rate, before.streams[0].sample_rate);
   assert.equal(after.streams[0].channels, before.streams[0].channels);
@@ -2034,17 +2052,21 @@ await test("M4A: preserve source fields and artwork, fill missing values and cop
   const retagged = await m.tagNonMp3Audio(tagged, "m4a", { title: "Different", artist: "Different", releaseDate: "2022" }, replacementCover);
   await writeFile(output, retagged);
   const again = probe(output, "format_tags:stream=codec_name:stream_disposition=attached_pic");
-  assert.equal(again.format.tags.title, "عنوان");
-  assert.equal(again.format.tags.artist, "خواننده");
-  assert.equal(again.format.tags.date, "2020-02-01");
+  assert.equal(again.format.tags.title, "Different");
+  assert.equal(again.format.tags.artist, "Different");
+  assert.equal(again.format.tags.album, "Different");
+  assert.equal(again.format.tags.album_artist, "Different");
+  assert.equal(again.format.tags.date, "2022");
   assert.equal(again.streams.filter(stream => stream.disposition?.attached_pic === 1).length, 1);
-  assert.deepEqual(extractArtwork(output), firstArtwork, "retagging must preserve the original artwork bytes");
+  assert.deepEqual(extractArtwork(output), replacementCover, "the selected cover must be embedded in the actual output");
   assert.deepEqual(hashes(output), hashes(input));
   const noInfo = await m.tagNonMp3Audio(await readFile(input), "m4a", { title: "Unknown Track", artist: "Unknown Artist" });
   await writeFile(output, noInfo);
   const unknown = probe(output, "format_tags:stream=codec_name:stream_disposition=attached_pic");
-  assert.equal(unknown.format.tags.title, undefined);
-  assert.equal(unknown.format.tags.artist, undefined);
+  assert.equal(unknown.format.tags.title, "Unknown Track");
+  assert.equal(unknown.format.tags.artist, "Unknown Artist");
+  assert.equal(unknown.format.tags.album, "Unknown Track");
+  assert.equal(unknown.format.tags.track, "1");
   assert.equal(unknown.format.tags.date, undefined);
   assert.ok(!unknown.streams.some(stream => stream.disposition?.attached_pic === 1));
 });
@@ -2707,7 +2729,7 @@ await test("music cache: version/identity/duration gate، read-time duration و 
   };
   await m.saveMusicCache(entry, "Example Artist Example Song", { identifiedBy: "spotify" });
   assert.equal(JSON.parse(redis.store.get(`music:track:${cacheKey}`)).cacheVersion, m.MUSIC_CACHE_VERSION);
-  assert.equal(m.MUSIC_CACHE_VERSION, 4);
+  assert.equal(m.MUSIC_CACHE_VERSION, 5);
 
   const closeDuration = await m.lookupMusicCache({ cacheKey, expectedDurationSec: 215 });
   assert.equal(closeDuration?.telegramFileId, "tg_example_high");
@@ -3927,15 +3949,24 @@ await test("SaveTube retries a transient network error once and resolves success
   } finally { m.setProviderFetchForTests(null); }
 });
 
-await test("M4A rejects corrupt input but delivers verified original if metadata cannot be preserved", async () => {
+await test("M4A drops unsupported source atoms and verifies complete output metadata", async () => {
   const ffmpeg = createRequire(import.meta.url)("@ffmpeg-installer/ffmpeg").path;
+  const ffprobe = createRequire(import.meta.url)("ffprobe-static").path;
   const path = join(dir, "custom-metadata.m4a");
   await assert.rejects(m.tagNonMp3Audio(Buffer.from("not an m4a"), "m4a", { title: "Title", artist: "Artist" }));
   execFileSync(ffmpeg, ["-v", "error", "-y", "-f", "lavfi", "-i", "sine=duration=1", "-c:a", "aac", "-movflags", "use_metadata_tags", "-metadata", "customfield=valuable", path]);
   const original = await readFile(path);
-  await assert.rejects(m.tagNonMp3Audio(original, "m4a", { title: "Title", artist: "Artist" }), /metadata verification failed/);
-  const delivered = await m.tagNonMp3AudioOrKeepOriginal(original, "m4a", { title: "Title", artist: "Artist" }, undefined, "soundcloud");
-  assert.equal(delivered, original, "valid audio must remain deliverable when only muxer metadata preservation fails");
+  const delivered = await m.tagNonMp3AudioOrKeepOriginal(original, "m4a", { title: "Artist - Title", artist: "Artist", releaseDate: "2015-06-01" }, undefined, "soundcloud");
+  assert.notEqual(delivered, original, "successful retagging must upload a new output buffer");
+  const outputPath = join(dir, "custom-metadata-output.m4a");
+  await writeFile(outputPath, delivered);
+  const output = JSON.parse(execFileSync(ffprobe, ["-v", "error", "-show_entries", "format_tags", "-of", "json", outputPath], { encoding: "utf8" }));
+  assert.equal(output.format.tags.title, "Title", "artist must not be embedded into title");
+  assert.equal(output.format.tags.artist, "Artist");
+  assert.equal(output.format.tags.album, "Title");
+  assert.equal(output.format.tags.album_artist, "Artist");
+  assert.equal(output.format.tags.date, "2015");
+  assert.equal(output.format.tags.track, "1");
 });
 
 await test("SaveTube DNS and TLS failures are classified and bounded", async () => {
@@ -3971,7 +4002,9 @@ await test("M4A uses a genuinely executable independent FFprobe after primary sp
     const output = join(dir, "backup-output.m4a");
     await writeFile(output, result);
     const actual = JSON.parse(execFileSync(backup, ["-v", "error", "-show_format", "-of", "json", output], { encoding: "utf8" }));
-    assert.equal(actual.format.tags.album, "Backup test");
+    assert.equal(actual.format.tags.album, "Track");
+    assert.equal(actual.format.tags.album_artist, "Artist");
+    assert.equal(actual.format.tags.track, "1");
     assert.equal(actual.format.tags.title, "Track");
   } finally {
     if (previous === undefined) delete process.env.FFPROBE_PATH; else process.env.FFPROBE_PATH = previous;

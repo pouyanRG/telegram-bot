@@ -1392,11 +1392,11 @@ await test("موتور موزیک: دو پیام متوالی (کاور با ک�
   assert.ok(String(audio.raw).includes('name="thumbnail"'), "تامبنیل باید روی فایل صوتی ست شود");
   assert.ok(String(audio.raw).includes("cover.jpg"), "تصویر کاور به‌عنوان تامبنیل آپلود می‌شود");
 
-  // ID3v2 keeps valid source metadata, replaces promotional identity fields, and adds requested artwork.
+  // ID3v2.3 replaces untrusted source metadata and embeds requested artwork.
   const rawAudio = String(audio.raw);
-  assert.ok(rawAudio.includes("ID3"), "MP3 should retain a valid ID3v2 header");
-  assert.ok(rawAudio.includes("TIT2") && rawAudio.includes("TPE1") && rawAudio.includes("APIC"));
-  assert.ok(rawAudio.includes("Source Album"), "existing album metadata should survive tagging");
+  assert.ok(rawAudio.includes("ID3"), "MP3 should have an ID3v2 header");
+  assert.ok(rawAudio.includes("TIT2") && rawAudio.includes("TPE1") && rawAudio.includes("TALB") && rawAudio.includes("TPE2") && rawAudio.includes("TRCK") && rawAudio.includes("APIC"));
+  assert.ok(rawAudio.includes("Viva La Vida"), "album should default to the track title");
   assert.ok(!rawAudio.includes("Download from MUSIC-FA") && !rawAudio.includes("MUSIC-FA"), "promotional identity values should be replaced");
 
   // ── ۲) ویسِ همان آهنگ: کش file_id با همان دو مرحله (بدون دانلود دوبارهٔ کاور) ──
@@ -1952,19 +1952,18 @@ await test("موتور موزیک: منبع خراب، استریم webm و کش
   await writeFile(sentPath, Buffer.from(multipart.slice(start, end), "latin1"));
   const probe = join(root, "node_modules/ffprobe-static/bin/linux/x64/ffprobe");
   const sentInfo = JSON.parse(execFileSync(probe, ["-v", "error", "-show_format", "-show_streams", "-of", "json", sentPath], { encoding: "utf8" }));
-  assert.equal(sentInfo.format.tags.album, "Original album");
+  assert.equal(sentInfo.format.tags.album, "Never Gonna Give You Up");
+  assert.equal(sentInfo.format.tags.album_artist, "Rick Astley");
+  assert.equal(sentInfo.format.tags.track, "1");
+  assert.equal(sentInfo.format.tags.date, "1987");
   assert.equal(sentInfo.format.tags.title, "Never Gonna Give You Up");
   assert.equal(sentInfo.format.tags.artist, "Rick Astley");
   assert.ok(sentInfo.streams.some(stream => stream.disposition?.attached_pic === 1));
   const extractedArtwork = execFileSync(fixtureFfmpeg, ["-v", "error", "-i", sentPath, "-map", "0:v:0", "-c", "copy", "-f", "image2pipe", "pipe:1"]);
-  // The embedded JPEG should be exactly the thumbnail bytes also sent to Telegram.
-  const thumbnailId = /name="thumbnail"\r\n\r\nattach:\/\/([^\r\n]+)/.exec(multipart)?.[1];
-  assert.ok(thumbnailId);
-  const thumbPart = multipart.indexOf(`name="${thumbnailId}"`);
-  const thumbStart = multipart.indexOf("\r\n\r\n", thumbPart) + 4;
-  const thumbEnd = multipart.indexOf(`\r\n${boundary}`, thumbStart);
-  assert.ok(thumbPart >= 0 && thumbStart >= 4 && thumbEnd > thumbStart);
-  assert.deepEqual(extractedArtwork, Buffer.from(multipart.slice(thumbStart, thumbEnd), "latin1"));
+  // Validate actual embedded JPEG bytes; Telegram's separately scaled thumbnail may differ.
+  assert.ok(extractedArtwork.length > 4);
+  assert.deepEqual(extractedArtwork.subarray(0, 2), Buffer.from([0xff, 0xd8]));
+  assert.deepEqual(extractedArtwork.subarray(-2), Buffer.from([0xff, 0xd9]));
   execFileSync(fixtureFfmpeg, ["-v", "error", "-xerror", "-i", sentPath, "-map", "0:a:0", "-f", "null", "-"]);
   assert.equal(fieldOf(spotifyAudio, "caption"), undefined);
   assert.equal(spotifyDownloadBatch.some((c) => c.method === "sendPhoto"), false, "کاور preview دوباره ارسال نمی‌شود");

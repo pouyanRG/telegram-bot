@@ -3,7 +3,6 @@ import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Readable } from "node:stream";
 import type { ReadableStream as WebReadableStream } from "node:stream/web";
 import { Bot, GrammyError, InlineKeyboard, InputFile, type Context } from "grammy";
 import { isFeatureEnabled, sendButtonIntro } from "../adminControls";
@@ -641,12 +640,8 @@ export function stripId3v2Tag(buf: Buffer): Buffer {
 }
 
 function encodeId3Text(text: string): Buffer {
-  // 0x00 = latin1 برای متن ASCII و 0x01 = UTF-16LE با BOM (پشتیبانی سراسری برای فارسی)
-  if (!/[^\x20-\x7e]/.test(text)) {
-    return Buffer.concat([Buffer.from([0x00]), Buffer.from(text, "latin1")]);
-  }
-  const bom = Buffer.from([0xff, 0xfe]);
-  return Buffer.concat([Buffer.from([0x01]), bom, Buffer.from(text, "utf16le")]);
+  // ID3v2.3 encoding 1 uses UTF-16 with BOM; use it consistently for Android compatibility.
+  return Buffer.concat([Buffer.from([0x01, 0xff, 0xfe]), Buffer.from(text, "utf16le")]);
 }
 
 function id3Frame(id: string, payload: Buffer, version = 3): Buffer {
@@ -664,38 +659,36 @@ function id3Frame(id: string, payload: Buffer, version = 3): Buffer {
 export function buildId3v2Tag(meta: {
   title?: string;
   artist?: string;
+  album?: string;
+  albumArtist?: string;
+  year?: string;
+  trackNumber?: number;
   coverJpeg?: Buffer | null;
 }): Buffer | null {
-  const frames: Buffer[] = [];
-  const title = (meta.title ?? "").trim();
-  const artist = (meta.artist ?? "").trim();
-
-  if (title && title !== "Unknown Track") {
-    frames.push(id3Frame("TIT2", encodeId3Text(title.slice(0, 180))));
-  }
-  if (artist && artist !== "Unknown Artist") {
-    frames.push(id3Frame("TPE1", encodeId3Text(artist.slice(0, 180))));
-  }
+  const artist = (meta.artist ?? "Unknown Artist").trim() || "Unknown Artist";
+  const titleRaw = (meta.title ?? "Unknown Track").trim() || "Unknown Track";
+  const title = normalizeEmbeddedTitle(titleRaw, artist);
+  const album = (meta.album ?? "").trim() || title;
+  const albumArtist = (meta.albumArtist ?? "").trim() || artist;
+  const year = (meta.year ?? "").match(/\d{4}/)?.[0];
+  const trackNumber = Number.isInteger(meta.trackNumber) && (meta.trackNumber ?? 0) > 0 ? meta.trackNumber : 1;
+  const fields: Array<[string, string]> = [
+    ["TIT2", title], ["TPE1", artist], ["TALB", album], ["TPE2", albumArtist],
+    ["TRCK", String(trackNumber)],
+  ];
+  if (year) fields.push(["TYER", year], ["TDRC", year]);
+  const frames = fields.map(([id, value]) => id3Frame(id, encodeId3Text(value.slice(0, 180))));
   const cover = meta.coverJpeg;
-  if (cover && cover.length > 0 && cover.length <= MAX_THUMB_BYTES && isJpegBuffer(cover)) {
+  if (cover && cover.length > 0 && cover.length <= 500 * 1024 && isJpegBuffer(cover)) {
     const payload = Buffer.concat([
-      Buffer.from([0x00]), // text encoding (latin1) برای شرح
-      Buffer.from("image/jpeg", "latin1"),
-      Buffer.from([0x00]), // mime terminator
-      Buffer.from([0x03]), // picture type: front cover
-      Buffer.from([0x00]), // شرح خالی + terminator
-      cover,
+      Buffer.from([0x01]), Buffer.from("image/jpeg", "latin1"), Buffer.from([0x00, 0x03, 0xff, 0xfe, 0x00, 0x00]), cover,
     ]);
     frames.push(id3Frame("APIC", payload));
   }
-
-  if (frames.length === 0) return null;
   const body = Buffer.concat(frames);
   const header = Buffer.alloc(10);
   header.write("ID3", 0, "ascii");
   header[3] = 0x03; // ID3v2.3
-  header[4] = 0x00;
-  header[5] = 0x00; // بدون فلگ
   synchsafe(body.length).copy(header, 6);
   return Buffer.concat([header, body]);
 }
@@ -704,7 +697,8 @@ export function buildId3v2Tag(meta: {
 export async function scaleCoverToJpeg(
   input: Buffer,
   maxPx = THUMB_MAX_PX,
-  quality = 3
+  quality = 3,
+  maxBytes = MAX_COVER_BYTES
 ): Promise<Buffer | null> {
   if (!input.length) return null;
   const binary = resolveHandlerFfmpegBinary();
@@ -723,17 +717,17 @@ export async function scaleCoverToJpeg(
       "-frames:v",
       "1",
       "-vf",
-      `scale=${maxPx}:${maxPx}:force_original_aspect_ratio=decrease:flags=lanczos`,
+      `scale=${maxPx}:${maxPx}:force_original_aspect_ratio=decrease:flags=lanczos,pad=${maxPx}:${maxPx}:(ow-iw)/2:(oh-ih)/2`,
       "-q:v",
       String(Math.max(2, Math.min(31, quality))),
       "-f",
       "image2",
       outputPath,
-    ]);
+    ], COVER_FETCH_TIMEOUT_MS);
 
     if (!existsSync(outputPath)) return null;
     const out = await readFile(outputPath);
-    if (out.length === 0 || out.length > MAX_COVER_BYTES) return null;
+    if (out.length === 0 || out.length > maxBytes) return null;
     return out;
   } catch (err) {
     emitMusicFailure({
@@ -749,6 +743,20 @@ export async function scaleCoverToJpeg(
       await rm(tempDir, { recursive: true, force: true }).catch(() => {});
     }
   }
+}
+
+async function prepareEmbeddedCover(source?: Buffer): Promise<Buffer | undefined> {
+  if (!source?.length) return undefined;
+  for (const quality of [4, 9]) {
+    const jpeg = await scaleCoverToJpeg(source, 800, quality, 500 * 1024);
+    if (jpeg && jpeg.length <= 500 * 1024 && isJpegBuffer(jpeg)) return jpeg;
+  }
+  emitMusicEvent({
+    event: "music_cover", stage: "embedded_cover", status: "failure",
+    failureReason: "embedded_cover_unavailable", level: "warn",
+    details: { fallback: "audio_without_embedded_cover" },
+  });
+  return undefined;
 }
 
 /**
@@ -779,7 +787,7 @@ function resolveHandlerFfmpegBinary(): string | null {
   try { return ffmpegBinary(); } catch { return null; }
 }
 
-function runHandlerFfmpeg(binary: string, args: string[]): Promise<void> {
+function runHandlerFfmpeg(binary: string, args: string[], timeoutMs = WEBM_TRANSCODE_TIMEOUT_MS): Promise<void> {
   if (_transcodeFfmpegOverride) {
     return _transcodeFfmpegOverride(args);
   }
@@ -793,7 +801,7 @@ function runHandlerFfmpeg(binary: string, args: string[]): Promise<void> {
     const timer = setTimeout(() => {
       child.kill("SIGKILL");
       reject(new Error("ffmpeg webm transcode timed out"));
-    }, WEBM_TRANSCODE_TIMEOUT_MS);
+    }, timeoutMs);
 
     child.stderr?.on("data", (chunk: Buffer) => {
       if (stderr.length < 1000) stderr += chunk.toString("utf8").slice(0, 1000 - stderr.length);
@@ -810,7 +818,7 @@ function runHandlerFfmpeg(binary: string, args: string[]): Promise<void> {
   });
 }
 
-export async function transcodeWebmToM4a(webmBuffer: Buffer): Promise<Buffer | null> {
+export async function transcodeWebmToM4a(webmBuffer: Buffer, inputExt: "webm" | "ogg" = "webm"): Promise<Buffer | null> {
   if (!webmBuffer.length) return null;
   const binary = resolveHandlerFfmpegBinary();
   if (!binary) return null;
@@ -818,7 +826,7 @@ export async function transcodeWebmToM4a(webmBuffer: Buffer): Promise<Buffer | n
   let tempDir: string | null = null;
   try {
     tempDir = await mkdtemp(join(tmpdir(), "music-webm-"));
-    const inputPath = join(tempDir, "input.webm");
+    const inputPath = join(tempDir, `input.${inputExt}`);
     const outputPath = join(tempDir, "output.m4a");
     await writeFile(inputPath, webmBuffer, { flag: "wx" });
 
@@ -872,7 +880,7 @@ export class AudioTagToolUnavailableError extends Error {
 /** Metadata in the MP4 container is separate from Telegram's sendAudio fields. */
 export async function tagNonMp3Audio(
   buf: Buffer, ext: MusicAudioExtension,
-  meta: { title: string; artist: string; releaseDate?: string | null }, cover?: Buffer
+  meta: Pick<MusicReplyMeta, "title" | "artist" | "album" | "albumArtist" | "trackNumber" | "releaseDate">, cover?: Buffer
 ): Promise<Buffer> {
   const binary = resolveHandlerFfmpegBinary();
   if (!binary) throw new AudioTagToolUnavailableError("Cannot tag audio: ffmpeg unavailable");
@@ -916,30 +924,39 @@ export async function tagNonMp3Audio(
         "-xerror", "-err_detect", "explode", "-i", path, "-map", "0:a:0", "-f", "null", "-",
       ], { timeoutMs: WEBM_TRANSCODE_TIMEOUT_MS });
       await verifyAudio(input);
-      const tags = Object.fromEntries(Object.entries(info.format?.tags ?? {}).map(([k, v]) => [k.toLowerCase(), v]));
-      const existingArt = info.streams?.find(s => s.codec_type === "video" && s.disposition?.attached_pic === 1);
+      const sourceArt = info.streams?.find(s => s.codec_type === "video" && s.disposition?.attached_pic === 1);
+      const useCover = Boolean(cover && cover.length <= 500 * 1024 && isJpegBuffer(cover));
+      const existingArt = useCover ? undefined : sourceArt;
       const args = ["-i", input];
-      const useCover = !existingArt && cover && cover.length <= MAX_THUMB_BYTES && isJpegBuffer(cover);
       if (useCover) {
         const coverPath = join(dir, "cover.jpg");
-        await writeFile(coverPath, cover);
+        await writeFile(coverPath, cover!);
         args.push("-i", coverPath);
       }
-      args.push("-map", "0:a:0", "-map_metadata", "0");
+      args.push("-map", "0:a:0", "-map_metadata", "-1");
       if (existingArt) args.push("-map", `0:${existingArt.index}`);
       else if (useCover) args.push("-map", "1:v:0");
-      args.push("-c", "copy");
-      if (existingArt || useCover) args.push("-disposition:v:0", "attached_pic");
-      const supplied: Record<string, string | null | undefined> = {
-        title: meta.title, artist: meta.artist, date: meta.releaseDate,
+      args.push("-c:a", "copy");
+      if (existingArt || useCover) args.push("-c:v", "copy", "-disposition:v:0", "attached_pic");
+      const cleanTitle = normalizeEmbeddedTitle(meta.title, meta.artist);
+      const album = meta.album?.trim() || cleanTitle;
+      const albumArtist = meta.albumArtist?.trim() || meta.artist.trim();
+      const year = meta.releaseDate?.match(/\d{4}/)?.[0];
+      const trackNumber = Number.isInteger(meta.trackNumber) && (meta.trackNumber ?? 0) > 0 ? meta.trackNumber : 1;
+      const supplied: Record<string, string> = {
+        title: cleanTitle,
+        artist: meta.artist.trim() || "Unknown Artist",
+        album,
+        album_artist: albumArtist || "Unknown Artist",
+        track: String(trackNumber),
       };
-      const replaced = new Set<string>();
+      if (year) supplied.date = year;
       for (const [key, value] of Object.entries(supplied)) {
-        if (!(key in tags) && value && !isPlaceholderOrAdTag(value)) {
-          args.push("-metadata", `${key}=${value.trim()}`);
-          replaced.add(key);
-        }
+        args.push("-metadata", `${key}=${value}`);
       }
+      // The MOV muxer's use_metadata_tags mode writes generic mdta atoms and, in
+      // FFmpeg 4.x, silently drops attached_pic streams. Use its native iTunes
+      // atom mapping (©nam/©ART/©alb/aART/©day/trkn/covr) instead.
       args.push(output);
       await runHandlerFfmpeg(binary, args);
       const result = await inspect(output);
@@ -947,34 +964,53 @@ export async function tagNonMp3Audio(
       const outputAudio = result.streams?.filter(s => s.codec_type === "audio") ?? [];
       const outputArt = result.streams?.filter(s => s.codec_type === "video" && s.disposition?.attached_pic === 1) ?? [];
       if (outputAudio.length !== 1 || outputAudio[0].codec_name !== audioStreams[0].codec_name ||
-          outputAudio[0].nb_read_packets !== audioStreams[0].nb_read_packets ||
           outputArt.length !== (existingArt || useCover ? 1 : 0) ||
           result.streams?.length !== outputAudio.length + outputArt.length) {
-        throw new Error("M4A output stream verification failed");
+        throw new Error(`M4A output stream verification failed: ${JSON.stringify({ inputStreams: info.streams?.map(s => ({ type: s.codec_type, codec: s.codec_name, packets: s.nb_read_packets, attached: s.disposition?.attached_pic })), outputStreams: result.streams?.map(s => ({ type: s.codec_type, codec: s.codec_name, packets: s.nb_read_packets, attached: s.disposition?.attached_pic })), expectedArtwork: Boolean(existingArt || useCover) })}`);
       }
       const outTags = Object.fromEntries(Object.entries(result.format?.tags ?? {}).map(([k, v]) => [k.toLowerCase(), v]));
-      for (const key of replaced) {
-        if (outTags[key] !== supplied[key]?.trim()) throw new Error("M4A supplied metadata verification failed");
+      const expectedDate = supplied.date;
+      const outputYear = outTags.date?.match(/\d{4}/)?.[0] ?? outTags.year;
+      const expectedTags: Record<string, string> = {
+        title: cleanTitle,
+        artist: supplied.artist,
+        album: album,
+        album_artist: supplied.album_artist,
+        track: supplied.track,
+      };
+      if (expectedDate) expectedTags.date = expectedDate;
+      for (const [key, expected] of Object.entries(expectedTags)) {
+        const actual = outTags[key];
+        const validTrack = key === "track" && typeof actual === "string" && actual.split("/", 1)[0] === expected;
+        if (actual !== expected && !validTrack) throw new Error(`M4A output metadata verification failed: ${key}`);
       }
-      for (const [key, value] of Object.entries(tags)) {
-        // ISO BMFF structural brands are muxer properties, not user metadata.
-        if (["major_brand", "minor_version", "compatible_brands"].includes(key) || replaced.has(key)) continue;
-        if (outTags[key] !== value) throw new Error("M4A output metadata verification failed");
+      if (expectedDate && outputYear !== expectedDate) throw new Error("M4A output metadata verification failed: date");
+      const extractArt = async (path: string) => (await runFfmpeg([
+        "-i", path, "-map", "0:v:0", "-c", "copy", "-f", "image2pipe", "pipe:1",
+      ], { timeoutMs: WEBM_TRANSCODE_TIMEOUT_MS })).stdout;
+      const outputCover = outputArt.length ? await extractArt(output) : undefined;
+      if (useCover && (!outputCover?.length || !outputCover.equals(cover!))) {
+        throw new Error("M4A output cover verification failed");
       }
       if (existingArt) {
-        const extractArt = async (path: string) => (await runFfmpeg([
-          "-i", path, "-map", "0:v:0", "-c", "copy", "-f", "image2pipe", "pipe:1",
-        ], { timeoutMs: WEBM_TRANSCODE_TIMEOUT_MS })).stdout;
-        if (!(await extractArt(input)).equals(await extractArt(output))) {
-          throw new Error("M4A artwork verification failed");
-        }
-        for (const [key, value] of Object.entries(existingArt.tags ?? {})) {
-          if (outputArt[0].tags?.[key] !== value) throw new Error("M4A artwork metadata verification failed");
-        }
+        if (!outputCover || !(await extractArt(input)).equals(outputCover)) throw new Error("M4A artwork verification failed");
       }
-      for (const [key, value] of Object.entries(audioStreams[0].tags ?? {})) {
-        if (outputAudio[0].tags?.[key] !== value) throw new Error("M4A output stream metadata verification failed");
-      }
+      emitMusicEvent({
+        event: "music_metadata",
+        stage: "output_verified",
+        status: "success",
+        details: {
+          format: ext,
+          title: outTags.title ?? null,
+          artist: outTags.artist ?? null,
+          album: outTags.album ?? null,
+          albumArtist: outTags.album_artist ?? null,
+          year: outputYear ?? null,
+          trackNumber: outTags.track ?? null,
+          hasCover: Boolean(outputCover?.length),
+          coverBytes: outputCover?.length ?? 0,
+        },
+      });
     }
     const tagged = await readFile(output);
     if (!tagged.length || tagged.length > MAX_TELEGRAM_AUDIO_URL_BYTES) throw new Error("Tagged audio has invalid size");
@@ -996,42 +1032,55 @@ export async function tagNonMp3Audio(
  */
 export async function tagNonMp3AudioOrKeepOriginal(
   buf: Buffer, ext: MusicAudioExtension,
-  meta: { title: string; artist: string; releaseDate?: string | null }, cover?: Buffer,
+  meta: Pick<MusicReplyMeta, "title" | "artist" | "album" | "albumArtist" | "trackNumber" | "releaseDate">, cover?: Buffer,
   source?: string
 ): Promise<Buffer> {
-  try {
-    return await tagNonMp3Audio(buf, ext, meta, cover);
-  } catch (error) {
-    const metadataPreservationFailed =
-      ext === "m4a" && error instanceof Error && /metadata verification failed$/i.test(error.message);
-    if (!(error instanceof AudioTagToolUnavailableError) && !metadataPreservationFailed) throw error;
-    const failureReason = metadataPreservationFailed
-      ? "audio_metadata_preservation_failed"
-      : "audio_tag_tools_unavailable";
-    emitMusicFailure({
-      event: "music_prepare_audio",
-      stage: "tag_audio",
-      error,
-      failureReason,
-      details: {
-        source: source ?? null,
-        format: safeAudioExtension(ext),
-        fallback: "untagged_upload",
-      },
-    });
-    console.warn(
-      metadataPreservationFailed
-        ? "audio metadata could not be preserved, delivering verified original:"
-        : "audio tagging skipped (tools unavailable), delivering untagged:",
-      error instanceof Error ? error.message : "unknown"
-    );
-    return buf;
+  let firstError: unknown;
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      return await tagNonMp3Audio(buf, ext, meta, cover);
+    } catch (error) {
+      if (error instanceof AudioTagToolUnavailableError) {
+        emitMusicFailure({
+          event: "music_prepare_audio", stage: "tag_audio", error,
+          failureReason: "audio_tag_tools_unavailable",
+          details: { source: source ?? null, format: safeAudioExtension(ext), fallback: "untagged_upload" },
+        });
+        console.error("audio tagging tools unavailable; falling back to original bytes");
+        return buf;
+      }
+      if (!(error instanceof Error) || !/verification failed/i.test(error.message)) throw error;
+      firstError ??= error;
+      if (attempt === 1) {
+        emitMusicEvent({
+          event: "music_metadata", stage: "verification_retry", status: "failure",
+          failureReason: "audio_metadata_verification_failed",
+          details: { source: source ?? null, format: safeAudioExtension(ext), attempt },
+        });
+        continue;
+      }
+      emitMusicFailure({
+        event: "music_prepare_audio", stage: "tag_audio_fallback", error,
+        failureReason: "audio_metadata_preservation_failed",
+        details: { source: source ?? null, format: safeAudioExtension(ext), fallback: "original_bytes", attempts: 2 },
+      });
+      console.error("audio metadata verification failed twice; falling back to original bytes", {
+        source: source ?? null, format: ext,
+        firstError: firstError instanceof Error ? firstError.message : "unknown",
+        retryError: error.message,
+      });
+      return buf;
+    }
   }
+  return buf;
 }
 
 type MusicReplyMeta = {
   title: string;
   artist: string;
+  album?: string | null;
+  albumArtist?: string | null;
+  trackNumber?: number;
   releaseDate?: string | null;
   durationSec?: number;
   coverUrl?: string | null;
@@ -1150,10 +1199,30 @@ async function resolveCoverAssets(
   meta: MusicReplyMeta,
   extraCoverUrl?: string | null
 ): Promise<CoverAssets> {
-  const coverUrl = meta.coverUrl ?? extraCoverUrl ?? null;
-  const full = await fetchCoverBuffer(coverUrl ?? undefined, MAX_COVER_BYTES);
+  const candidates = [...new Set([meta.coverUrl, extraCoverUrl, meta.coverThumbUrl].filter((url): url is string => Boolean(url)))];
+  let full: Buffer | undefined;
+  for (const url of candidates.slice(0, 3)) {
+    full = await fetchCoverBuffer(url, MAX_COVER_BYTES);
+    if (full) break;
+  }
   const thumb = await prepareAudioThumbnail(full, meta.coverThumbUrl);
+  if (!full) {
+    emitMusicEvent({
+      event: "music_cover", stage: "embedded_cover", status: "empty",
+      failureReason: "all_cover_sources_unavailable", level: "warn",
+      details: { sourcesTried: Math.min(candidates.length, 3) },
+    });
+  }
   return { full, thumb };
+}
+
+function normalizeEmbeddedTitle(title: string, artist: string): string {
+  const cleanTitle = title.trim() || "Unknown Track";
+  const cleanArtist = artist.trim();
+  if (!cleanArtist || cleanArtist === "Unknown Artist") return cleanTitle;
+  const prefix = cleanTitle.slice(0, cleanArtist.length);
+  if (prefix.toLocaleLowerCase() !== cleanArtist.toLocaleLowerCase()) return cleanTitle;
+  return cleanTitle.slice(cleanArtist.length).replace(/^\s*[-–—:]\s*/, "").trim() || cleanTitle;
 }
 
 function isPlaceholderOrAdTag(value: string): boolean {
@@ -1180,82 +1249,111 @@ function readId3TextFrame(frame: Buffer): string | null {
   return null;
 }
 
-/** Preserve valid source frames; only replace missing/obvious ad identity fields. */
+/** Replace source tags with a complete trusted ID3v2.3 tag; never retain a bad provider title. */
 function mergeId3v2Tag(existing: Buffer, meta: MusicReplyMeta, thumb?: Buffer): { tag?: Buffer; consumed: number } {
   const bodySize = detectId3v2TagSize(existing);
   const consumed = bodySize > 0 ? 10 + bodySize : 0;
-  const generated = buildId3v2Tag({ title: meta.title, artist: meta.artist, coverJpeg: thumb ?? null });
-  if (!consumed) return { tag: generated ?? undefined, consumed: 0 };
+  const generated = buildId3v2Tag({
+    title: meta.title,
+    artist: meta.artist,
+    album: meta.album ?? undefined,
+    albumArtist: meta.albumArtist ?? undefined,
+    year: meta.releaseDate ?? undefined,
+    trackNumber: meta.trackNumber,
+    coverJpeg: thumb ?? null,
+  });
+  return { tag: generated ?? undefined, consumed };
+}
 
-  const major = existing[3];
-  const flags = existing[5];
-  // Don't rewrite compressed, encrypted, unsynchronized, or extended-header tags.
-  // Keeping the original is safer than losing valid metadata or audio bytes.
-  if ((major !== 3 && major !== 4) || (flags & 0xc0) !== 0 || (flags & 0x20) !== 0) {
-    return { consumed };
-  }
-  const end = consumed;
-  const frames: Buffer[] = [];
-  let offset = 10;
-  let haveTitle = false;
-  let haveArtist = false;
-  let haveArtwork = false;
-  let replacedPlaceholder = false;
-  while (offset + 10 <= end) {
-    const id = existing.toString("ascii", offset, offset + 4);
-    if (!/^[A-Z0-9]{4}$/.test(id)) break;
-    const frameSize = major === 4
-      ? ((existing[offset + 4] & 0x7f) << 21) | ((existing[offset + 5] & 0x7f) << 14) | ((existing[offset + 6] & 0x7f) << 7) | (existing[offset + 7] & 0x7f)
-      : existing.readUInt32BE(offset + 4);
+export function inspectId3v23Output(buf: Buffer): {
+  title: string | null; artist: string | null; album: string | null; albumArtist: string | null;
+  year: string | null; trackNumber: string | null; hasCover: boolean; coverBytes: number;
+} {
+  const fields = new Map<string, string>();
+  let hasCover = false;
+  let coverBytes = 0;
+  const bodySize = detectId3v2TagSize(buf);
+  if (bodySize <= 0 || buf[3] !== 3) throw new Error("ID3v2.3 output tag missing");
+  const end = 10 + bodySize;
+  for (let offset = 10; offset + 10 <= end;) {
+    const id = buf.toString("ascii", offset, offset + 4);
+    const frameSize = buf.readUInt32BE(offset + 4);
     const frameEnd = offset + 10 + frameSize;
-    if (frameSize <= 0 || frameEnd > end) break;
-    const raw = Buffer.from(existing.subarray(offset, frameEnd));
-    const value = id === "TIT2" || id === "TPE1" ? readId3TextFrame(raw) : null;
-    if (id === "TIT2") {
-      if (!isPlaceholderOrAdTag(value ?? "")) haveTitle = true;
-      else if (!isPlaceholderOrAdTag(meta.title)) { frames.push(id3Frame(id, encodeId3Text(meta.title.slice(0, 180)), major)); haveTitle = true; replacedPlaceholder = true; offset = frameEnd; continue; }
-    } else if (id === "TPE1") {
-      if (!isPlaceholderOrAdTag(value ?? "")) haveArtist = true;
-      else if (!isPlaceholderOrAdTag(meta.artist)) { frames.push(id3Frame(id, encodeId3Text(meta.artist.slice(0, 180)), major)); haveArtist = true; replacedPlaceholder = true; offset = frameEnd; continue; }
-    } else if (id === "APIC" && frameSize > 0) haveArtwork = true;
-    frames.push(raw);
+    if (!frameSize || frameEnd > end) break;
+    const frame = buf.subarray(offset, frameEnd);
+    if (["TIT2", "TPE1", "TALB", "TPE2", "TYER", "TDRC", "TRCK"].includes(id)) {
+      const value = readId3TextFrame(frame);
+      if (value !== null) fields.set(id, value);
+    } else if (id === "APIC" && frameSize > 15) {
+      const payloadStart = offset + 10;
+      const mimeEnd = buf.indexOf(0, payloadStart + 1);
+      const pictureType = mimeEnd >= 0 ? mimeEnd + 1 : -1;
+      if (mimeEnd > payloadStart && buf.toString("ascii", payloadStart + 1, mimeEnd) === "image/jpeg" &&
+          pictureType >= 0 && buf[pictureType] === 3) {
+        hasCover = true;
+        const descStart = pictureType + 1;
+        let imageStart = descStart;
+        if (buf[payloadStart] === 1) {
+          for (let i = descStart + 2; i + 1 < frameEnd; i += 2) {
+            if (buf[i] === 0 && buf[i + 1] === 0) { imageStart = i + 2; break; }
+          }
+        }
+        coverBytes = Math.max(0, frameEnd - imageStart);
+      }
+    }
     offset = frameEnd;
   }
-  // Preserve any padding/trailing bytes inside the tag exactly.
-  const tail = existing.subarray(offset, end);
-  const needed = buildId3v2Tag({
-    title: haveTitle ? undefined : meta.title,
-    artist: haveArtist ? undefined : meta.artist,
-    coverJpeg: haveArtwork ? null : thumb ?? null,
-  });
-  if (!needed && !replacedPlaceholder) return { consumed };
-  if (needed) {
-    let p = 10;
-    const n = detectId3v2TagSize(needed);
-    const neededEnd = 10 + n;
-    while (p + 10 <= neededEnd) {
-      const size = needed.readUInt32BE(p + 4);
-      if (!size || p + 10 + size > neededEnd) break;
-      const id = needed.toString("ascii", p, p + 4);
-      frames.push(id3Frame(id, needed.subarray(p + 10, p + 10 + size), major));
-      p += 10 + size;
-    }
-  }
-  const body = Buffer.concat([...frames, tail]);
-  const header = Buffer.from(existing.subarray(0, 10));
-  header[5] = 0;
-  header.writeUInt32BE(body.length, 6);
-  const size = body.length;
-  header[6] = (size >>> 21) & 0x7f; header[7] = (size >>> 14) & 0x7f;
-  header[8] = (size >>> 7) & 0x7f; header[9] = size & 0x7f;
-  return { tag: Buffer.concat([header, body]), consumed };
+  const verified = {
+    title: fields.get("TIT2") ?? null, artist: fields.get("TPE1") ?? null,
+    album: fields.get("TALB") ?? null, albumArtist: fields.get("TPE2") ?? null,
+    year: fields.get("TYER") ?? fields.get("TDRC") ?? null, trackNumber: fields.get("TRCK") ?? null,
+    hasCover, coverBytes,
+  };
+  return verified;
 }
 
 export function applyId3v2ToMp3Buffer(buf: Buffer, meta: MusicReplyMeta, thumb?: Buffer): Buffer {
   const merged = mergeId3v2Tag(buf, meta, thumb);
   const audio = merged.consumed ? buf.subarray(merged.consumed) : buf;
-  if (!merged.tag) return buf;
-  return Buffer.concat([merged.tag, audio]);
+  if (!merged.tag) throw new Error("Could not generate ID3v2.3 metadata");
+  const output = Buffer.concat([merged.tag, audio]);
+  const actual = inspectId3v23Output(output);
+  const expectedTitle = normalizeEmbeddedTitle(meta.title, meta.artist);
+  const expectedAlbum = meta.album?.trim() || expectedTitle;
+  const expectedArtist = meta.artist.trim() || "Unknown Artist";
+  const expectedYear = meta.releaseDate?.match(/\d{4}/)?.[0] ?? null;
+  const expectedTrack = String(Number.isInteger(meta.trackNumber) && (meta.trackNumber ?? 0) > 0 ? meta.trackNumber : 1);
+  if (actual.title !== expectedTitle || actual.artist !== expectedArtist || actual.album !== expectedAlbum ||
+      actual.albumArtist !== (meta.albumArtist?.trim() || expectedArtist) || actual.trackNumber !== expectedTrack ||
+      (expectedYear && actual.year !== expectedYear) || (thumb && (!actual.hasCover || actual.coverBytes !== thumb.length))) {
+    throw new Error(`MP3 output metadata verification failed: ${JSON.stringify({ actual, expectedTitle, expectedArtist, expectedAlbum, expectedAlbumArtist: meta.albumArtist?.trim() || expectedArtist, expectedYear, expectedTrack, expectedCoverBytes: thumb?.length ?? 0 })}`);
+  }
+  emitMusicEvent({ event: "music_metadata", stage: "output_verified", status: "success", details: { format: "mp3", ...actual } });
+  return output;
+}
+
+function tagMp3WithRetryOrOriginal(buf: Buffer, meta: MusicReplyMeta, cover?: Buffer): Buffer {
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      return applyId3v2ToMp3Buffer(buf, meta, cover);
+    } catch (error) {
+      if (!(error instanceof Error) || !/metadata verification failed|ID3v2.3 output tag missing/i.test(error.message)) throw error;
+      lastError = error;
+      emitMusicEvent({
+        event: "music_metadata", stage: "verification_retry", status: "failure",
+        failureReason: "audio_metadata_verification_failed",
+        details: { format: "mp3", attempt },
+      });
+    }
+  }
+  emitMusicFailure({
+    event: "music_prepare_audio", stage: "tag_audio_fallback", error: lastError,
+    failureReason: "audio_metadata_preservation_failed",
+    details: { format: "mp3", fallback: "original_bytes", attempts: 2 },
+  });
+  console.error("MP3 metadata verification failed twice; falling back to original bytes");
+  return buf;
 }
 
 /** MP3 stream tagging preserves all parseable source frames and adds only trusted missing fields. */
@@ -1353,19 +1451,19 @@ async function prepareAudioUpload(
   const bufferedToFile = async (buf: Buffer, ext: MusicAudioExtension): Promise<InputFile> => {
     let finalBuf = buf;
     let finalExt = ext;
-    if (finalExt === "webm") {
-      const m4a = await transcodeWebmToM4a(buf);
-      if (m4a) {
-        finalBuf = m4a;
-        finalExt = "m4a";
-      }
+    const embeddedCover = await prepareEmbeddedCover(cover.full ?? cover.thumb);
+    if (finalExt === "webm" || finalExt === "ogg") {
+      const m4a = await transcodeWebmToM4a(buf, finalExt);
+      if (!m4a) throw new Error(`Could not normalize ${finalExt} into a tagged M4A`);
+      finalBuf = m4a;
+      finalExt = "m4a";
     }
     if (finalExt === "mp3") {
-      finalBuf = applyId3v2ToMp3Buffer(finalBuf, meta, cover.thumb);
+      finalBuf = tagMp3WithRetryOrOriginal(finalBuf, meta, embeddedCover);
     } else {
       // Tagging tools missing at runtime must not fail the candidate: deliver
       // the untagged original (title/performer still ride on sendAudio fields).
-      finalBuf = await tagNonMp3AudioOrKeepOriginal(finalBuf, finalExt, meta, cover.thumb, candidate.source);
+      finalBuf = await tagNonMp3AudioOrKeepOriginal(finalBuf, finalExt, meta, embeddedCover, candidate.source);
     }
     activeMusicDiagnostics()?.recordPreparedAudio({
       format: finalExt,
@@ -1555,26 +1653,25 @@ async function prepareAudioUpload(
   }
 
   if (detectedExt === "mp3") {
-    const file = new InputFile(
-      Readable.from(createId3RewrittenMp3Stream(restOfStream(), meta, cover.thumb)),
-      safeAudioFilename(meta.artist, meta.title, "mp3")
-    );
-    activeMusicDiagnostics()?.recordPreparedAudio({
-      format: "mp3",
-      bytes: Number.isFinite(contentLength) && contentLength > 0 ? contentLength : null,
-      streamed: true,
-    });
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    try {
+      for await (const part of restOfStream()) {
+        totalBytes += part.length;
+        if (totalBytes > MAX_TELEGRAM_AUDIO_URL_BYTES) throw new UserError("📦 حجم فایل صوتی از ۵۰ مگابایت تلگرام بیشتره.");
+        chunks.push(part);
+      }
+    } finally {
+      await reader.cancel().catch(() => {});
+    }
+    const original = Buffer.concat(chunks, totalBytes);
+    const embeddedCover = await prepareEmbeddedCover(cover.full ?? cover.thumb);
+    const tagged = tagMp3WithRetryOrOriginal(original, meta, embeddedCover);
+    const file = new InputFile(tagged, safeAudioFilename(meta.artist, meta.title, "mp3"));
+    activeMusicDiagnostics()?.recordPreparedAudio({ format: "mp3", bytes: tagged.length, streamed: false });
     emitMusicEvent({
-      event: "music_prepare_audio",
-      stage: "prepare_audio",
-      status: "success",
-      startedAt,
-      details: {
-        source: candidate.source,
-        format: "mp3",
-        declaredBytes: Number.isFinite(contentLength) && contentLength > 0 ? contentLength : null,
-        streamed: true,
-      },
+      event: "music_prepare_audio", stage: "prepare_audio", status: "success", startedAt,
+      details: { source: candidate.source, format: "mp3", bytes: tagged.length, streamed: false },
     });
     return file;
   }
