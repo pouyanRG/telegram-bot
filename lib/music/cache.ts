@@ -16,6 +16,11 @@ import {
   type YoutubeVideoCacheTrace,
 } from "./spotifyMusicVideoDiagnostics";
 import {
+  emitMusicEvent,
+  emitMusicFailure,
+  hashMusicIdentifier,
+} from "./musicDiagnostics";
+import {
   buildQueryHashKey,
   buildTrackCacheKey,
   classifyUserInput,
@@ -265,7 +270,15 @@ function parseCachedPayload(raw: unknown): CachedMusicEntry | null {
   if (typeof raw === "string") {
     try {
       obj = JSON.parse(raw);
-    } catch {
+    } catch (error) {
+      emitMusicFailure({
+        event: "music_cache",
+        stage: "cache_lookup",
+        error,
+        failureReason: "cache_payload_invalid_json",
+        level: "warn",
+        details: { operation: "parseCachedPayload" },
+      });
       return null;
     }
   }
@@ -308,6 +321,13 @@ async function loadTrackMeta(cacheKey: string): Promise<MusicTrackMeta | null> {
     return coerceMetaObject(row?.data);
   } catch (err) {
     console.warn("music meta lookup error:", err instanceof Error ? err.message : "unknown");
+    emitMusicFailure({
+      event: "music_cache",
+      stage: "track_meta",
+      error: err,
+      failureReason: "track_meta_load_failed",
+      details: { cacheKeyHash: hashMusicIdentifier(cacheKey) },
+    });
     return null;
   }
 }
@@ -325,6 +345,13 @@ async function saveTrackMeta(cacheKey: string, meta: MusicTrackMeta): Promise<vo
       });
   } catch (err) {
     console.warn("music meta save error:", err instanceof Error ? err.message : "unknown");
+    emitMusicFailure({
+      event: "music_cache",
+      stage: "track_meta",
+      error: err,
+      failureReason: "track_meta_save_failed",
+      details: { cacheKeyHash: hashMusicIdentifier(cacheKey) },
+    });
   }
 }
 
@@ -345,7 +372,16 @@ async function warmRedis(entry: CachedMusicEntry, rawQuery?: string) {
     );
     if (aliasAllowed) {
       const key = queryRedisKey(rawQuery!);
-      const oldTarget = await redis.get<string>(key).catch(() => null);
+      const oldTarget = await redis.get<string>(key).catch((error: unknown) => {
+        emitMusicFailure({
+          event: "music_cache",
+          stage: "redis_warm",
+          error,
+          failureReason: "redis_alias_target_read_failed",
+          details: { cacheKeyHash: hashMusicIdentifier(entry.cacheKey) },
+        });
+        return null;
+      });
       const redisIndex = redis as unknown as {
         sadd?: (key: string, ...members: string[]) => Promise<unknown>;
         srem?: (key: string, ...members: string[]) => Promise<unknown>;
@@ -365,6 +401,13 @@ async function warmRedis(entry: CachedMusicEntry, rawQuery?: string) {
     await Promise.all(ops);
   } catch (err) {
     console.warn("music redis warm error:", err instanceof Error ? err.message : "unknown");
+    emitMusicFailure({
+      event: "music_cache",
+      stage: "redis_warm",
+      error: err,
+      failureReason: "redis_warm_failed",
+      details: { cacheKeyHash: hashMusicIdentifier(entry.cacheKey) },
+    });
   }
 }
 
@@ -388,11 +431,25 @@ async function deleteQueryAlias(
       }
     } catch (err) {
       console.warn("music redis alias delete error:", err instanceof Error ? err.message : "unknown");
+      emitMusicFailure({
+        event: "music_cache",
+        stage: "query_alias",
+        error: err,
+        failureReason: "redis_alias_delete_failed",
+        details: { operation: "deleteQueryAlias" },
+      });
     }
   }
   if (removeDatabase) {
     await getDb().delete(cache).where(eq(cache.key, queryDbAliasKey(rawQuery))).catch((err) => {
       console.warn("music db alias delete error:", err instanceof Error ? err.message : "unknown");
+      emitMusicFailure({
+        event: "music_cache",
+        stage: "query_alias",
+        error: err,
+        failureReason: "db_alias_delete_failed",
+        details: { operation: "deleteQueryAlias" },
+      });
     });
   }
 }
@@ -434,6 +491,13 @@ export async function lookupMusicByQueryAlias(
       }
     } catch (err) {
       console.warn("music redis query lookup error:", err instanceof Error ? err.message : "unknown");
+      emitMusicFailure({
+        event: "music_cache",
+        stage: "query_alias",
+        error: err,
+        failureReason: "redis_query_lookup_failed",
+        details: { operation: "lookupMusicByQueryAlias" },
+      });
     }
   }
 
@@ -474,6 +538,13 @@ export async function lookupMusicByQueryAlias(
     return hit;
   } catch (err) {
     console.warn("music db query lookup error:", err instanceof Error ? err.message : "unknown");
+    emitMusicFailure({
+      event: "music_cache",
+      stage: "query_alias",
+      error: err,
+      failureReason: "db_query_lookup_failed",
+      details: { operation: "lookupMusicByQueryAlias" },
+    });
     return null;
   }
 }
@@ -545,6 +616,17 @@ export async function lookupMusicCache(params: {
       }
     } catch (err) {
       console.warn("music redis lookup error:", err instanceof Error ? err.message : "unknown");
+      emitMusicFailure({
+        event: "music_cache",
+        stage: "cache_lookup",
+        error: err,
+        failureReason: "redis_lookup_failed",
+        details: {
+          operation: "lookupMusicCache",
+          cacheKeyHash: hashMusicIdentifier(cacheKey ?? null),
+          youtubeHash: hashMusicIdentifier(youtubeId ?? null),
+        },
+      });
     }
   }
 
@@ -617,6 +699,17 @@ export async function lookupMusicCache(params: {
     return entry;
   } catch (err) {
     console.warn("music db lookup error:", err instanceof Error ? err.message : "unknown");
+    emitMusicFailure({
+      event: "music_cache",
+      stage: "cache_lookup",
+      error: err,
+      failureReason: "db_lookup_failed",
+      details: {
+        operation: "lookupMusicCache",
+        cacheKeyHash: hashMusicIdentifier(cacheKey ?? null),
+        youtubeHash: hashMusicIdentifier(youtubeId ?? null),
+      },
+    });
     return null;
   }
 }
@@ -632,6 +725,13 @@ export async function recordMusicCacheHit(cacheKey: string) {
       .where(eq(musicCache.cacheKey, cacheKey));
   } catch (err) {
     console.warn("music hit increment error:", err instanceof Error ? err.message : "unknown");
+    emitMusicFailure({
+      event: "music_cache",
+      stage: "cache_hit",
+      error: err,
+      failureReason: "hit_increment_failed",
+      details: { cacheKeyHash: hashMusicIdentifier(cacheKey) },
+    });
   }
 }
 
@@ -670,15 +770,31 @@ async function aliasCanBeWritten(
   const dbKey = queryDbAliasKey(rawQuery);
   const targets = new Set<string>();
   if (redis) {
-    const mapped = await redis.get<string>(redisKey).catch(() => null);
+    const mapped = await redis.get<string>(redisKey).catch((error: unknown) => {
+      emitMusicFailure({
+        event: "music_cache",
+        stage: "query_alias",
+        error,
+        failureReason: "redis_alias_read_failed",
+        details: { operation: "aliasCanBeWritten" },
+      });
+      return null;
+    });
     if (typeof mapped === "string" && mapped) targets.add(mapped);
   }
   try {
     const [row] = await getDb().select().from(cache).where(eq(cache.key, dbKey)).limit(1);
     const mapped = (row?.data as { cacheKey?: unknown } | undefined)?.cacheKey;
     if (typeof mapped === "string" && mapped) targets.add(mapped);
-  } catch {
+  } catch (error) {
     // Redis/DB write paths below remain independently best-effort.
+    emitMusicFailure({
+      event: "music_cache",
+      stage: "query_alias",
+      error,
+      failureReason: "db_alias_read_failed",
+      details: { operation: "aliasCanBeWritten" },
+    });
   }
 
   for (const targetKey of targets) {
@@ -725,7 +841,16 @@ export async function saveMusicCache(
 
   // Once a cache key has a verified identity, neither weaker nor conflicting
   // same-tier metadata may relabel it (provider IDs can make keys identity-stable).
-  const existing = await lookupMusicCache({ cacheKey: validatedEntry.cacheKey }).catch(() => null);
+  const existing = await lookupMusicCache({ cacheKey: validatedEntry.cacheKey }).catch((error: unknown) => {
+    emitMusicFailure({
+      event: "music_cache",
+      stage: "cache_save",
+      error,
+      failureReason: "existing_entry_check_failed",
+      details: { operation: "saveMusicCache", cacheKeyHash: hashMusicIdentifier(validatedEntry.cacheKey) },
+    });
+    return null;
+  });
   if (
     existing &&
     ((existing.qualityScore ?? 0) > qualityScore ||
@@ -766,6 +891,14 @@ export async function saveMusicCache(
       });
   } catch (err) {
     console.error("music db save error:", err instanceof Error ? err.message : "unknown");
+    emitMusicFailure({
+      event: "music_cache",
+      stage: "cache_save",
+      error: err,
+      failureReason: "db_save_failed",
+      level: "error",
+      details: { cacheKeyHash: hashMusicIdentifier(validatedEntry.cacheKey) },
+    });
   }
 
   await saveTrackMeta(validatedEntry.cacheKey, {
@@ -794,6 +927,13 @@ export async function saveMusicCache(
         });
     } catch (err) {
       console.warn("music db query alias save error:", err instanceof Error ? err.message : "unknown");
+      emitMusicFailure({
+        event: "music_cache",
+        stage: "query_alias",
+        error: err,
+        failureReason: "db_alias_save_failed",
+        details: { cacheKeyHash: hashMusicIdentifier(validatedEntry.cacheKey) },
+      });
     }
   }
 
@@ -826,6 +966,13 @@ export async function invalidateMusicCache(
     );
   } catch (err) {
     console.warn("music db delete error:", err instanceof Error ? err.message : "unknown");
+    emitMusicFailure({
+      event: "music_cache",
+      stage: "cache_invalidate",
+      error: err,
+      failureReason: "db_invalidate_failed",
+      details: { cacheKeyHash: hashMusicIdentifier(cacheKey) },
+    });
   }
 
   const redis = getRedis();
@@ -836,14 +983,32 @@ export async function invalidateMusicCache(
       srem?: (key: string, ...members: string[]) => Promise<unknown>;
     };
     const reverseKey = aliasReverseRedisKey(cacheKey);
-    const reverseMembers = (await redisIndex.smembers?.(reverseKey).catch(() => [])) ?? [];
+    const reverseMembers = (await redisIndex.smembers?.(reverseKey).catch((error: unknown) => {
+      emitMusicFailure({
+        event: "music_cache",
+        stage: "cache_invalidate",
+        error,
+        failureReason: "redis_reverse_index_read_failed",
+        details: { cacheKeyHash: hashMusicIdentifier(cacheKey) },
+      });
+      return [] as string[];
+    })) ?? [];
     const aliasKeys = new Set(reverseMembers.filter((key) => typeof key === "string"));
     if (rawQuery?.trim()) aliasKeys.add(queryRedisKey(rawQuery));
 
     const keys = [trackRedisKey(cacheKey)];
     if (youtubeId) keys.push(ytRedisKey(youtubeId));
     for (const aliasKey of aliasKeys) {
-      const mappedKey = await redis.get<string>(aliasKey).catch(() => null);
+      const mappedKey = await redis.get<string>(aliasKey).catch((error: unknown) => {
+        emitMusicFailure({
+          event: "music_cache",
+          stage: "cache_invalidate",
+          error,
+          failureReason: "redis_alias_read_failed",
+          details: { cacheKeyHash: hashMusicIdentifier(cacheKey) },
+        });
+        return null;
+      });
       if (mappedKey === cacheKey) {
         keys.push(aliasKey);
         await redisIndex.srem?.(reverseKey, aliasKey);
@@ -853,6 +1018,13 @@ export async function invalidateMusicCache(
     await redis.del(...keys);
   } catch (err) {
     console.warn("music redis delete error:", err instanceof Error ? err.message : "unknown");
+    emitMusicFailure({
+      event: "music_cache",
+      stage: "cache_invalidate",
+      error: err,
+      failureReason: "redis_invalidate_failed",
+      details: { cacheKeyHash: hashMusicIdentifier(cacheKey) },
+    });
   }
 }
 
@@ -884,19 +1056,87 @@ export async function lookupSpotifyCanvasFile(trackId: string): Promise<SpotifyC
   const key = canvasCacheKey(trackId), redis = getRedis();
   try {
     const hit = parseCanvasCache(await redis?.get(key));
-    if (hit && hit.expiresAt > Date.now()) return hit;
-  } catch { /* try database */ }
+    if (hit) {
+      if (hit.expiresAt > Date.now()) {
+        emitMusicEvent({
+          event: "music_cache",
+          stage: "canvas_cache",
+          status: "hit",
+          level: "info",
+          details: { cacheLayer: "redis", kind: hit.kind, trackHash: hashMusicIdentifier(trackId) },
+        });
+        return hit;
+      }
+      emitMusicEvent({
+        event: "music_cache",
+        stage: "canvas_cache",
+        status: "empty",
+        failureReason: "expired_cache_entry",
+        details: { cacheLayer: "redis", kind: hit.kind, trackHash: hashMusicIdentifier(trackId) },
+      });
+    }
+  } catch (error) {
+    /* try database */
+    emitMusicFailure({
+      event: "music_cache",
+      stage: "canvas_cache",
+      error,
+      failureReason: "canvas_redis_lookup_failed",
+      details: { cacheLayer: "redis", trackHash: hashMusicIdentifier(trackId) },
+    });
+  }
   try {
     const [row] = await getDb().select().from(cache).where(eq(cache.key, key)).limit(1);
     const updated = row?.updatedAt instanceof Date ? row.updatedAt.getTime() : NaN;
-    if (!Number.isFinite(updated) || updated > Date.now()) return null;
+    if (!Number.isFinite(updated) || updated > Date.now()) {
+      emitMusicEvent({
+        event: "music_cache",
+        stage: "canvas_cache",
+        status: "empty",
+        failureReason: row ? "invalid_cache_timestamp" : "not_found",
+        details: { cacheLayer: "database", trackHash: hashMusicIdentifier(trackId) },
+      });
+      return null;
+    }
     const hit = parseCanvasCache(row.data, updated + CANVAS_LEGACY_TTL_SEC * 1000);
-    if (!hit) return null;
+    if (!hit) {
+      emitMusicEvent({
+        event: "music_cache",
+        stage: "canvas_cache",
+        status: "invalid",
+        failureReason: "canvas_cache_invalid_payload",
+        details: { cacheLayer: "database", trackHash: hashMusicIdentifier(trackId) },
+      });
+      return null;
+    }
     const remaining = Math.floor((hit.expiresAt - Date.now()) / 1000);
     if (remaining <= 0) return null;
-    await redis?.set(key, hit, { ex: remaining }).catch(() => {});
+    await redis?.set(key, hit, { ex: remaining }).catch((error: unknown) => {
+      emitMusicFailure({
+        event: "music_cache",
+        stage: "canvas_cache",
+        error,
+        failureReason: "canvas_redis_warm_failed",
+        details: { cacheLayer: "redis", trackHash: hashMusicIdentifier(trackId) },
+      });
+    });
+    emitMusicEvent({
+      event: "music_cache",
+      stage: "canvas_cache",
+      status: "hit",
+      details: { cacheLayer: "database", kind: hit.kind, trackHash: hashMusicIdentifier(trackId) },
+    });
     return hit;
-  } catch { return null; }
+  } catch (error) {
+    emitMusicFailure({
+      event: "music_cache",
+      stage: "canvas_cache",
+      error,
+      failureReason: "canvas_db_lookup_failed",
+      details: { cacheLayer: "database", trackHash: hashMusicIdentifier(trackId) },
+    });
+    return null;
+  }
 }
 
 export async function saveSpotifyCanvasFile(trackId: string, value: { kind: "animation" | "video" | "document"; fileId: string } | { kind: "not-found" }, ttlSeconds?: number): Promise<void> {
@@ -905,17 +1145,70 @@ export async function saveSpotifyCanvasFile(trackId: string, value: { kind: "ani
   const maxTtl = value.kind === "not-found" ? CANVAS_NEGATIVE_TTL_SEC : CANVAS_TTL_SEC;
   const ttl = typeof ttlSeconds === "number" && Number.isFinite(ttlSeconds) && ttlSeconds > 0 ? Math.max(1, Math.min(maxTtl, Math.floor(ttlSeconds))) : maxTtl;
   const key = canvasCacheKey(trackId), data: SpotifyCanvasCache = { ...value, expiresAt: Date.now() + ttl * 1000 };
-  await getRedis()?.set(key, data, { ex: ttl }).catch(() => {});
+  let redisWritten = false;
+  await getRedis()?.set(key, data, { ex: ttl }).then(
+    () => { redisWritten = true; },
+    (error: unknown) => {
+      emitMusicFailure({
+        event: "music_cache",
+        stage: "canvas_cache",
+        error,
+        failureReason: "canvas_redis_save_failed",
+        details: { cacheLayer: "redis", trackHash: hashMusicIdentifier(trackId) },
+      });
+    }
+  );
   try {
     await getDb().insert(cache).values({ key, data }).onConflictDoUpdate({ target: cache.key, set: { data, updatedAt: new Date() } });
-  } catch { /* cache is optional */ }
+    emitMusicEvent({
+      event: "music_cache",
+      stage: "canvas_cache",
+      status: "success",
+      details: {
+        operation: "save",
+        kind: value.kind,
+        ttlSec: ttl,
+        cacheLayer: "database",
+        redisWritten,
+        trackHash: hashMusicIdentifier(trackId),
+      },
+    });
+  } catch (error) {
+    /* cache is optional */
+    emitMusicFailure({
+      event: "music_cache",
+      stage: "canvas_cache",
+      error,
+      failureReason: "canvas_db_save_failed",
+      details: { cacheLayer: "database", kind: value.kind, trackHash: hashMusicIdentifier(trackId) },
+    });
+  }
 }
 
 export async function invalidateSpotifyCanvasFile(trackId: string): Promise<void> {
   if (!/^[A-Za-z0-9]{22}$/.test(trackId)) return;
   const key = canvasCacheKey(trackId);
-  await getRedis()?.del(key).catch(() => {});
-  try { await getDb().delete(cache).where(eq(cache.key, key)); } catch { /* cache is optional */ }
+  await getRedis()?.del(key).catch((error: unknown) => {
+    emitMusicFailure({
+      event: "music_cache",
+      stage: "canvas_cache",
+      error,
+      failureReason: "canvas_redis_delete_failed",
+      details: { cacheLayer: "redis", trackHash: hashMusicIdentifier(trackId) },
+    });
+  });
+  try {
+    await getDb().delete(cache).where(eq(cache.key, key));
+  } catch (error) {
+    /* cache is optional */
+    emitMusicFailure({
+      event: "music_cache",
+      stage: "canvas_cache",
+      error,
+      failureReason: "canvas_db_delete_failed",
+      details: { cacheLayer: "database", trackHash: hashMusicIdentifier(trackId) },
+    });
+  }
 }
 
 const youtubeVideoFileCacheKey = (trackId: string) => `music:video:spotify:${trackId}`;
@@ -1064,6 +1357,45 @@ function cacheMissReason(trace: YoutubeVideoCacheTrace): YoutubeVideoCacheTrace[
   return "not_found";
 }
 
+function emitYoutubeVideoCacheTrace(trackId: string, trace: YoutubeVideoCacheTrace): void {
+  try {
+    const failedLayers = (trace.layers ?? []).filter((layer) => layer.status === "failure");
+    const status: "hit" | "miss" | "success" | "failure" =
+      trace.operation === "lookup"
+        ? trace.hit
+          ? "hit"
+          : "miss"
+        : failedLayers.length > 0
+          ? "failure"
+          : "success";
+    emitMusicEvent({
+      event: "music_cache",
+      stage: "video_cache",
+      status,
+      failureReason:
+        trace.operation === "lookup"
+          ? trace.hit
+            ? null
+            : trace.missReason ?? "not_found"
+          : failedLayers[0]?.failureReason ?? null,
+      details: {
+        operation: trace.operation,
+        source: trace.source ?? null,
+        cachePolicyVersion: trace.cachePolicyVersion ?? null,
+        missReason: trace.missReason ?? null,
+        layers: (trace.layers ?? []).map((layer) => ({
+          layer: layer.layer,
+          status: layer.status,
+          failureReason: layer.failureReason ?? null,
+        })),
+        trackHash: hashMusicIdentifier(trackId),
+      },
+    });
+  } catch {
+    // Logging must stay fail-open.
+  }
+}
+
 export async function lookupYoutubeMusicVideoFile(
   trackId: string,
   expectedDurationSecOrObserver?: number | YoutubeVideoCacheObserver,
@@ -1165,6 +1497,7 @@ export async function lookupYoutubeMusicVideoFile(
   } finally {
     if (!trace.hit && !trace.missReason) trace.missReason = cacheMissReason(trace);
     notifyDiagnostic(observer, trace);
+    emitYoutubeVideoCacheTrace(trackId, trace);
   }
 }
 
@@ -1214,6 +1547,7 @@ export async function saveYoutubeMusicVideoFile(
     }
   } finally {
     notifyDiagnostic(observer, trace);
+    emitYoutubeVideoCacheTrace(trackId, trace);
   }
 }
 
@@ -1252,5 +1586,6 @@ export async function invalidateYoutubeMusicVideoFile(
     }
   } finally {
     notifyDiagnostic(observer, trace);
+    emitYoutubeVideoCacheTrace(trackId, trace);
   }
 }

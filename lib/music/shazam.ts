@@ -17,6 +17,7 @@ import {
   toSmallCoverUrl,
   type IdentifiedTrack,
 } from "./types";
+import { emitMusicEvent, emitMusicFailure } from "./musicDiagnostics";
 
 const SHAZAM_FFMPEG_TIMEOUT_MS = 18_000;
 const SHAZAM_API_TIMEOUT_MS = 12_000;
@@ -153,15 +154,35 @@ async function recognizeWav(
   shazam: ShazamClientLike,
   wavPath: string
 ): Promise<ShazamRoot | null> {
+  const startedAt = Date.now();
+  let primaryFailureReason: string | null = null;
   try {
     const res = await withTimeout(
       shazam.recognise(wavPath, "en-US", false),
       SHAZAM_API_TIMEOUT_MS,
       "shazam.recognise"
     );
-    if (res?.track?.title) return res;
+    if (res?.track?.title) {
+      emitMusicEvent({
+        event: "music_metadata",
+        stage: "shazam_identify",
+        status: "success",
+        startedAt,
+        details: { operation: "shazam.recognise", matched: true },
+      });
+      return res;
+    }
+    primaryFailureReason = "shazam_no_match";
   } catch (err) {
     console.warn("shazam.recognise warning:", err instanceof Error ? err.message : "unknown");
+    emitMusicFailure({
+      event: "music_metadata",
+      stage: "shazam_identify",
+      error: err,
+      failureReason: "shazam_recognise_failed",
+      startedAt,
+      details: { operation: "shazam.recognise" },
+    });
   }
 
   // Fallback to pure-JS FFT signature generator using PCM bytes after 44-byte WAV header
@@ -175,10 +196,40 @@ async function recognizeWav(
           SHAZAM_API_TIMEOUT_MS,
           "shazam.recognizeSong"
         );
-        if (res?.track?.title) return res;
+        if (res?.track?.title) {
+          emitMusicEvent({
+            event: "music_metadata",
+            stage: "shazam_identify",
+            status: "success",
+            startedAt,
+            details: {
+              operation: "shazam.recognizeSong",
+              matched: true,
+              fallback: true,
+              primaryFailureReason,
+            },
+          });
+          return res;
+        }
+        emitMusicEvent({
+          event: "music_metadata",
+          stage: "shazam_identify",
+          status: "empty",
+          failureReason: "shazam_no_match",
+          startedAt,
+          details: { operation: "shazam.recognizeSong", fallback: true, wavBytes: wavBuf.length },
+        });
       }
     } catch (err) {
       console.warn("shazam.recognizeSong warning:", err instanceof Error ? err.message : "unknown");
+      emitMusicFailure({
+        event: "music_metadata",
+        stage: "shazam_identify",
+        error: err,
+        failureReason: "shazam_recognize_song_failed",
+        startedAt,
+        details: { operation: "shazam.recognizeSong", fallback: true },
+      });
     }
   }
 
@@ -233,11 +284,27 @@ export async function identifyWithShazam(
     const ffmpegBin = resolveFfmpegBinary();
     if (!ffmpegBin) {
       // Fallback when ffmpeg binary is unavailable: pass raw file directly to shazamio-core
+      emitMusicEvent({
+        event: "music_metadata",
+        stage: "shazam_identify",
+        status: "skipped",
+        failureReason: "ffmpeg_unavailable",
+        details: { operation: "resolveFfmpegBinary", fallback: "raw_file" },
+      });
       const rawRes = await withTimeout(
         shazam.recognise(inputPath, "en-US", false),
         SHAZAM_API_TIMEOUT_MS,
         "shazam.recognise(raw)"
-      ).catch(() => null);
+      ).catch((error: unknown) => {
+        emitMusicFailure({
+          event: "music_metadata",
+          stage: "shazam_identify",
+          error,
+          failureReason: "shazam_recognise_raw_failed",
+          details: { operation: "shazam.recognise", rawFile: true },
+        });
+        return null;
+      });
       return mapShazamResult(rawRes);
     }
 
@@ -275,7 +342,16 @@ export async function identifyWithShazam(
         "-c:a", "pcm_s16le",
         "-f", "wav",
         wav2,
-      ]).catch(() => undefined);
+      ]).catch((error: unknown) => {
+        emitMusicFailure({
+          event: "music_metadata",
+          stage: "shazam_identify",
+          error,
+          failureReason: "shazam_ffmpeg_window_failed",
+          details: { operation: "runFfmpeg", window: 2, startSec: startSec2 },
+        });
+        return undefined;
+      });
 
       if (existsSync(wav2)) {
         const secondHit = await recognizeWav(shazam, wav2);
@@ -299,7 +375,16 @@ export async function identifyWithShazam(
           "-c:a", "pcm_s16le",
           "-f", "wav",
           wav3,
-        ]).catch(() => undefined);
+        ]).catch((error: unknown) => {
+          emitMusicFailure({
+            event: "music_metadata",
+            stage: "shazam_identify",
+            error,
+            failureReason: "shazam_ffmpeg_window_failed",
+            details: { operation: "runFfmpeg", window: 3, startSec: startSec3 },
+          });
+          return undefined;
+        });
 
         if (existsSync(wav3)) {
           const thirdHit = await recognizeWav(shazam, wav3);
@@ -314,10 +399,26 @@ export async function identifyWithShazam(
     return null;
   } catch (err) {
     console.error("shazam identification error:", err instanceof Error ? err.message : "unknown");
+    emitMusicFailure({
+      event: "music_metadata",
+      stage: "shazam_identify",
+      error: err,
+      failureReason: "shazam_identification_failed",
+      level: "error",
+      details: { operation: "identifyWithShazam", mediaBytes: mediaBuffer.length },
+    });
     return null;
   } finally {
     if (tempDir) {
-      await rm(tempDir, { recursive: true, force: true }).catch(() => {});
+      await rm(tempDir, { recursive: true, force: true }).catch((error: unknown) => {
+        emitMusicFailure({
+          event: "music_metadata",
+          stage: "shazam_identify",
+          error,
+          failureReason: "shazam_temp_cleanup_failed",
+          details: { operation: "rm_temp_dir" },
+        });
+      });
     }
   }
 }

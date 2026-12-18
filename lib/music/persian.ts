@@ -11,6 +11,13 @@ import {
   toSmallCoverUrl,
   type SourcedMp3,
 } from "./types";
+import {
+  emitMusicEvent,
+  emitMusicFailure,
+  emitProviderOutcome,
+  withinMusicScope,
+} from "./musicDiagnostics";
+import type { DiagnosticAttempt } from "./spotifyMusicVideoDiagnostics";
 
 const PERSIAN_SCRAPE_TIMEOUT_MS = 6_500;
 
@@ -65,23 +72,61 @@ function getCustomBaseUrls(): string[] {
   return [...new Set(urls)];
 }
 
+function safeHostLabel(url: string): string {
+  try {
+    const host = new URL(url).hostname.toLowerCase().replace(/^www\./, "");
+    return /^[a-z0-9][a-z0-9.-]{0,63}$/.test(host) ? host : "unknown";
+  } catch {
+    return "unknown";
+  }
+}
+
 async function fetchHtml(
   url: string
 ): Promise<{ html: string; finalUrl: string } | null> {
   if (!isSafeHttpUrl(url)) return null;
   const doFetch: FetchLike = _fetchOverride ?? ((u, init) => fetch(u, init));
+  const startedAt = Date.now();
   try {
     const res = await doFetch(url, {
       headers: DEFAULT_HEADERS,
       redirect: "follow",
       signal: AbortSignal.timeout(PERSIAN_SCRAPE_TIMEOUT_MS),
     });
-    if (!res.ok) return null;
+    if (!res.ok) {
+      emitMusicEvent({
+        event: "music_provider",
+        stage: "persian_fetch",
+        status: "failure",
+        failureReason: "http_error",
+        startedAt,
+        details: {
+          provider: "persian",
+          site: safeHostLabel(url),
+          operation: "fetch_html",
+          httpStatus: res.status,
+          contentType: res.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase() ?? null,
+        },
+      });
+      return null;
+    }
     const html = await res.text();
     const finalUrl = res.url && isSafeHttpUrl(res.url) ? res.url : url;
     return { html, finalUrl };
   } catch (err) {
     console.warn("persian fetchHtml error:", err instanceof Error ? err.message : "unknown");
+    emitMusicFailure({
+      event: "music_provider",
+      stage: "persian_fetch",
+      error: err,
+      failureReason: "persian_fetch_failed",
+      startedAt,
+      details: {
+        provider: "persian",
+        site: safeHostLabel(url),
+        operation: "fetch_html",
+      },
+    });
     return null;
   }
 }
@@ -447,8 +492,15 @@ export async function searchSingleSiteWpRest(
         }
       }
     }
-  } catch {
+  } catch (error) {
     // Site may disable WP REST API; HTML search handles it
+    emitMusicFailure({
+      event: "music_provider",
+      stage: "persian_wp_rest",
+      error,
+      failureReason: "persian_wp_rest_failed",
+      details: { provider: "persian", site: safeHostLabel(baseUrl), operation: "search_wp_rest" },
+    });
   }
   return null;
 }
@@ -522,6 +574,8 @@ export function buildPersianSearchQueries(params: {
 export async function searchPersianMp3(
   queryOrQueries: string | string[]
 ): Promise<SourcedMp3 | null> {
+  return withinMusicScope(async () => {
+  const startedAt = Date.now();
   const rawList = Array.isArray(queryOrQueries) ? queryOrQueries : [queryOrQueries];
   const queries = [
     ...new Set(rawList.map((q) => normalizeMusicText(q)).filter((q) => q.length >= 2)),
@@ -554,6 +608,14 @@ export async function searchPersianMp3(
         consider(await searchSinglePersianSite(baseUrl, q));
       }
     }
+    emitProviderOutcome({
+      provider: "persian",
+      startedAt,
+      aggregate: true,
+      result: best ? { source: "persian", qualityLabel: (best as SourcedMp3).qualityLabel, fileExtension: (best as SourcedMp3).fileExtension } : null,
+      failureReason: best ? null : "persian_sites_no_match",
+      details: { queryCount: queries.length, siteCount: uniqueTestBases.length, mockTransport: true },
+    });
     return best;
   }
 
@@ -562,17 +624,49 @@ export async function searchPersianMp3(
     ? [customUrls, ...PERSIAN_SITE_WAVES.map((w) => w.filter((u) => !customUrls.includes(u)))]
     : PERSIAN_SITE_WAVES.map((w) => [...w]);
 
+  const rejectedSites: DiagnosticAttempt[] = [];
   for (const q of queries) {
     for (const wave of waves) {
       if (wave.length === 0) continue;
       const results = await Promise.allSettled(
         wave.map((baseUrl) => searchSinglePersianSite(baseUrl, q))
       );
-      for (const r of results) {
-        if (r.status === "fulfilled") consider(r.value);
-      }
+      results.forEach((r, index) => {
+        if (r.status === "fulfilled") {
+          consider(r.value);
+        } else {
+          const site = safeHostLabel(wave[index] ?? "");
+          rejectedSites.push({
+            attempt: site,
+            status: "failure",
+            failureReason: "persian_site_rejected",
+            errorName: r.reason instanceof Error ? r.reason.name : null,
+          });
+          emitMusicFailure({
+            event: "music_provider",
+            stage: "persian_search",
+            error: r.reason,
+            failureReason: "persian_site_rejected",
+            details: { provider: "persian", site, operation: "search_single_site", queryIndex: queries.indexOf(q) },
+          });
+        }
+      });
     }
   }
 
+  emitProviderOutcome({
+    provider: "persian",
+    startedAt,
+    aggregate: true,
+    attempts: rejectedSites,
+    result: best ? { source: "persian", qualityLabel: (best as SourcedMp3).qualityLabel, fileExtension: (best as SourcedMp3).fileExtension } : null,
+    failureReason: best ? null : rejectedSites.length > 0 ? "persian_sites_failed" : "persian_sites_no_match",
+    details: {
+      queryCount: queries.length,
+      waveCount: waves.length,
+      rejectedSiteCount: rejectedSites.length,
+    },
+  });
   return best;
+  });
 }

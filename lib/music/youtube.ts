@@ -15,6 +15,7 @@ import {
   type YoutubeSearchObserver,
   type YoutubeSearchTrace,
 } from "./spotifyMusicVideoDiagnostics";
+import { emitMusicEvent, emitMusicFailure } from "./musicDiagnostics";
 import {
   buildTrackCacheKey,
   classifyUserInput,
@@ -298,12 +299,27 @@ async function searchSpotifyMusicVideoCandidates(
     } catch (error) {
       if (timer) clearTimeout(timer);
       lastSearchError = error;
+      const searchSafe = classifyFetchError(error, options.signal);
       searches.push({
         source: query.source,
         queryHash: hashDiagnosticId(query.query)!,
         resultCount: 0,
         elapsedMs: Math.max(0, Date.now() - startedAt),
-        failureReason: classifyFetchError(error, options.signal).failureReason,
+        failureReason: searchSafe.failureReason,
+      });
+      emitMusicEvent({
+        event: "music_resolve",
+        stage: "youtube_search",
+        status: "failure",
+        failureReason: searchSafe.failureReason,
+        startedAt,
+        details: {
+          operation: "searchSpotifyMusicVideoCandidates",
+          querySource: query.source,
+          priorSuccessfulSearches: successfulSearchCount,
+          elapsedMs: Math.max(0, Date.now() - startedAt),
+          ...searchSafe,
+        },
       });
     }
 
@@ -475,6 +491,21 @@ async function searchSpotifyMusicVideoCandidates(
   const failureReason = rawResultCount === 0
     ? "no_results"
     : "all_candidates_rejected";
+  emitMusicEvent({
+    event: "music_resolve",
+    stage: "youtube_search",
+    status: "empty",
+    failureReason,
+    details: {
+      operation: "searchSpotifyMusicVideoCandidates",
+      rawResultCount,
+      uniqueCandidates: candidates.size,
+      successfulSearchCount,
+      duplicateResultCount,
+      rejectedCandidates: rejected.length,
+      searchFailures: searches.filter((search) => search.failureReason).length,
+    },
+  });
   return { track: null, failureReason };
 }
 
@@ -497,9 +528,31 @@ export async function searchYoutubeTrack(
 ): Promise<IdentifiedTrack | null> {
   const observer = options?.musicVideoObserver;
   const trace: YoutubeSearchTrace = { resultCount: 0, searchAttempts: 0, candidates: [] };
+  const startedAt = Date.now();
   const finish = (result: IdentifiedTrack | null, failureReason: string | null = null) => {
     trace.failureReason = failureReason;
     notifyDiagnostic(observer, trace);
+    try {
+      const rejected = (trace.candidates ?? []).filter((candidate) => candidate.disposition === "rejected");
+      emitMusicEvent({
+        event: "music_resolve",
+        stage: "youtube_search",
+        status: result ? "success" : "empty",
+        failureReason: result ? null : failureReason ?? "no_results",
+        startedAt,
+        details: {
+          operation: "searchYoutubeTrack",
+          resultCount: trace.resultCount,
+          searchAttempts: trace.searchAttempts,
+          candidateCount: (trace.candidates ?? []).length,
+          rejectedCount: rejected.length,
+          rejectionReasons: rejected.slice(0, 6).map((candidate) => candidate.rejectionReason ?? "unknown"),
+          fallbackSearched: Boolean(trace.searchError && trace.searchAttempts > 1),
+        },
+      });
+    } catch {
+      // Logging must stay fail-open.
+    }
     return result;
   };
   const cleaned = normalizeMusicText(rawQuery);
@@ -556,7 +609,16 @@ export async function searchYoutubeTrack(
   } catch (err) {
     trace.searchError = err;
     if (!observer) console.warn("youtube-sr search error:", err instanceof Error ? err.message : "unknown");
-    return finish(null, classifyFetchError(err, options?.signal).failureReason);
+    const searchSafe = classifyFetchError(err, options?.signal);
+    emitMusicFailure({
+      event: "music_resolve",
+      stage: "youtube_search",
+      error: err,
+      signal: options?.signal,
+      failureReason: searchSafe.failureReason,
+      details: { operation: "searchYoutubeTrack", attempt: trace.searchAttempts, observer: Boolean(observer) },
+    });
+    return finish(null, searchSafe.failureReason);
   }
 
   // Fallback to exact query if adding "song" yielded nothing
@@ -572,6 +634,14 @@ export async function searchYoutubeTrack(
     } catch (err) {
       trace.searchError = err;
       videos = [];
+      emitMusicFailure({
+        event: "music_resolve",
+        stage: "youtube_search",
+        error: err,
+        signal: options?.signal,
+        failureReason: "youtube_fallback_search_failed",
+        details: { operation: "searchYoutubeTrack", fallbackQuery: true, attempt: trace.searchAttempts },
+      });
     }
   }
 

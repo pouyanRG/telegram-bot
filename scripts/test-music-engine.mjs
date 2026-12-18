@@ -47,6 +47,7 @@ await writeFile(
     `export * from ${JSON.stringify(join(root, "lib/music/shazam"))};`,
     `export * from ${JSON.stringify(join(root, "lib/music/cache"))};`,
     `export * from ${JSON.stringify(join(root, "lib/music/pipeline"))};`,
+    `export * from ${JSON.stringify(join(root, "lib/music/musicDiagnostics"))};`,
     `export { detectAudioContainerExt, hasValidAudioSignature, isBogusUpstreamPayload, fetchCoverBuffer, transcodeWebmToM4a, tagNonMp3Audio, sendMusicAudioMessage, setHandlerFfmpegForTests, buildMusicCaptionHtml, detectId3v2TagSize, stripId3v2Tag, buildId3v2Tag, applyId3v2ToMp3Buffer, prepareAudioThumbnail, scaleCoverToJpeg, createId3RewrittenMp3Stream } from ${JSON.stringify(join(root, "lib/music/handler"))};`,
     `export { setFfmpegBinariesForTests } from ${JSON.stringify(join(root, "lib/ffmpeg"))};`,
     `export { setDbForTests } from ${JSON.stringify(join(root, "lib/db"))};`,
@@ -3969,6 +3970,118 @@ await test("SaveTube failure does not block a healthy SoundCloud provider", asyn
   } finally { m.setProviderFetchForTests(null); }
 });
 
+
+// ---------- Music diagnostics structured logging ----------
+await test("Music diagnostics: request scope emits correlated JSON lines for resolution", async () => {
+  const lines = [];
+  const capture = (level) => (...args) => {
+    if (typeof args[0] === "string" && args[0].startsWith("{")) {
+      try {
+        const parsed = JSON.parse(args[0]);
+        if (parsed && typeof parsed.event === "string") {
+          lines.push({ level, parsed });
+          return;
+        }
+      } catch { /* fall through */ }
+    }
+    // Keep unrelated console output quiet during this test.
+  };
+  const orig = { info: console.info, warn: console.warn, error: console.error };
+  console.info = capture("info");
+  console.warn = capture("warn");
+  console.error = capture("error");
+  try {
+    m.setDbForTests(createMockDb());
+    m.setRedisForTests(createMockRedis());
+    m.setProviderFetchForTests(async (url) => {
+      if (url.includes("itunes.apple.com") || url.includes("api.deezer.com")) {
+        return Response.json({});
+      }
+      if (url.includes("api.spotify.com")) {
+        return Response.json({ tracks: { items: [] } });
+      }
+      if (url.includes("soundcloud")) return new Response("denied", { status: 403 });
+      return new Response("not found", { status: 404 });
+    });
+    m.setPersianFetchForTests?.(async () => new Response("nope", { status: 404 }));
+    m.setYoutubeSearchForTests?.(async () => []);
+
+    const resolution = await m.resolveMusicFromText("diagnostic correlation query");
+    assert.equal(resolution.kind, "not-found");
+    const musicLines = lines.map((line) => line.parsed);
+    assert.ok(musicLines.length > 0, "expected structured music log lines");
+    assert.ok(
+      musicLines.some((line) => line.event === "music_resolve" && line.stage === "resolve_result"),
+      "resolution must end with a music_resolve result event"
+    );
+    const requestIds = new Set(musicLines.map((line) => line.correlationId).filter(Boolean));
+    assert.ok(requestIds.size >= 1, "every line carries a correlationId");
+    assert.equal(requestIds.size, 1, "all events from one resolution share one correlationId");
+    for (const line of musicLines) {
+      assert.equal(typeof line.event, "string");
+      assert.equal(typeof line.stage, "string");
+      assert.equal(typeof line.status, "string");
+      assert.ok(!Number.isNaN(Date.parse(line.timestamp)));
+      assert.equal(typeof line.elapsedMs, "number");
+    }
+  } finally {
+    Object.assign(console, orig);
+    m.setProviderFetchForTests(null);
+    m.setPersianFetchForTests?.(null);
+    m.setYoutubeSearchForTests?.(null);
+    m.setRedisForTests(null);
+    m.setDbForTests(null);
+  }
+});
+
+await test("Music diagnostics: provider outcomes aggregate attempts and never leak secrets", async () => {
+  const lines = [];
+  const orig = { info: console.info, warn: console.warn, error: console.error };
+  const capture = () => (...args) => {
+    if (typeof args[0] === "string" && args[0].startsWith("{")) {
+      try {
+        const parsed = JSON.parse(args[0]);
+        if (parsed && typeof parsed.event === "string") lines.push(parsed);
+      } catch { /* ignore */ }
+    }
+  };
+  console.info = capture();
+  console.warn = capture();
+  console.error = capture();
+  try {
+    m.setProviderFetchForTests(async () => {
+      throw Object.assign(new TypeError("fetch failed"), {
+        cause: { code: "ECONNRESET", message: "raw upstream body with secret-token=abc123 https://internal.example/audio.mp3" },
+      });
+    });
+    const result = await m.fetchSaveTubeMp3("https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+    assert.equal(result, null);
+    const providerLine = lines.find((line) => line.event === "music_provider" && line.provider === "savetube");
+    assert.ok(providerLine, "provider outcome event must be emitted");
+    assert.equal(providerLine.status, "failure");
+    assert.ok(Array.isArray(providerLine.attempts) && providerLine.attempts.length > 0);
+    for (const attempt of providerLine.attempts) {
+      assert.ok(!JSON.stringify(attempt).includes("secret-token"), "raw error text must not leak");
+      assert.ok(!JSON.stringify(attempt).includes("internal.example"), "internal URL must not leak");
+    }
+    assert.ok(!JSON.stringify(providerLine).includes("secret-token"));
+    assert.ok(!JSON.stringify(providerLine).includes("dQw4w9WgXcQ"), "youtube id must not be logged raw");
+  } finally {
+    Object.assign(console, orig);
+    m.setProviderFetchForTests(null);
+  }
+});
+
+await test("Music diagnostics: logging failures stay fail-open", async () => {
+  const original = console.info;
+  console.info = () => { throw new Error("sink exploded"); };
+  try {
+    const result = await m.resolveMusicFromText("   ");
+    assert.equal(result.kind, "not-found");
+  } finally {
+    console.info = original;
+  }
+});
 
 
 } finally {

@@ -1,6 +1,17 @@
 import { createDecipheriv, createHmac } from "node:crypto";
 import { getRedis } from "../rateLimit";
 import {
+  emitMusicEvent,
+  emitMusicFailure,
+  emitProviderOutcome,
+  errorFieldsOf,
+  hashMusicIdentifier,
+  musicErrorAttempt,
+  musicHttpAttempt,
+  safeFetchErrorFields,
+  withinMusicScope,
+} from "./musicDiagnostics";
+import {
   classifyFetchError,
   diagnosticElapsedMs,
   extractSafeProviderErrorCode,
@@ -248,7 +259,14 @@ export function decryptSaveTubePayload(encodedBase64: string, secretHex?: string
     const decrypted = Buffer.concat([decipher.update(content), decipher.final()]).toString("utf8");
     const parsed = JSON.parse(decrypted) as SaveTubeDecryptedInfo;
     return parsed && typeof parsed === "object" ? parsed : null;
-  } catch {
+  } catch (error) {
+    emitMusicFailure({
+      event: "music_provider",
+      stage: "provider_resolution",
+      error,
+      failureReason: "savetube_info_decrypt_failed",
+      details: { provider: "savetube", resolver: "decryptSaveTubeInfo" },
+    });
     return null;
   }
 }
@@ -301,8 +319,24 @@ function saveTubeFetch(base: FetchLike): FetchLike {
 }
 
 export async function fetchSaveTubeMp3(youtubeUrl: string): Promise<SourcedMp3 | null> {
+  return withinMusicScope(async () => {
+  const startedAt = Date.now();
+  const attempts: DiagnosticAttempt[] = [];
+  const finish = (result: SourcedMp3 | null) => {
+    emitProviderOutcome({
+      provider: "savetube",
+      startedAt,
+      attempts,
+      result,
+      details: { resolver: "fetchSaveTubeMp3" },
+    });
+    return result;
+  };
   const videoId = extractYoutubeVideoId(youtubeUrl);
-  if (!videoId) return null;
+  if (!videoId) {
+    attempts.push({ attempt: "validate", status: "empty", failureReason: "invalid_youtube_url" });
+    return finish(null);
+  }
 
   const doFetch = saveTubeFetch(getFetch());
   const canonicalUrl = `https://www.youtube.com/watch?v=${videoId}`;
@@ -327,10 +361,12 @@ export async function fetchSaveTubeMp3(youtubeUrl: string): Promise<SourcedMp3 |
         if (isSafeCdnHostname(cdnData?.cdn)) {
           cdnCandidates.push(cdnData.cdn.trim().toLowerCase());
         }
+      } else {
+        attempts.push(musicHttpAttempt("random_cdn", cdnRes, "http_error", { optional: true }));
       }
     } catch (error) {
       // saveTubeFetch logged a sanitized diagnostic; fallback CDNs remain available.
-      void error;
+      attempts.push(musicErrorAttempt("random_cdn", error, { optional: true }));
     }
   }
 
@@ -356,13 +392,39 @@ export async function fetchSaveTubeMp3(youtubeUrl: string): Promise<SourcedMp3 |
         body: JSON.stringify({ url: canonicalUrl }),
         signal: infoSignal,
       });
-      if (!infoRes.ok) continue;
+      if (!infoRes.ok) {
+        attempts.push(musicHttpAttempt("video_info", infoRes));
+        continue;
+      }
 
-      const infoJson = (await infoRes.json()) as { data?: string };
-      if (typeof infoJson?.data !== "string" || !infoJson.data) continue;
+      let infoJson: { data?: string } | null = null;
+      let infoParseFailed = false;
+      infoJson = (await infoRes.json().catch((error: unknown) => {
+        void error;
+        infoParseFailed = true;
+        return null;
+      })) as { data?: string } | null;
+      if (infoParseFailed) {
+        attempts.push({ attempt: "video_info", status: "failure", failureReason: "json_parse_error", httpStatus: infoRes.status });
+        continue;
+      }
+      if (typeof infoJson?.data !== "string" || !infoJson.data) {
+        attempts.push({
+          attempt: "video_info",
+          status: "empty",
+          failureReason: "missing_encrypted_info",
+          httpStatus: infoRes.status,
+          responseShape: inspectSafeJsonResponseShape(infoJson),
+        });
+        continue;
+      }
 
       const meta = decryptSaveTubePayload(infoJson.data);
-      if (!meta?.key) continue;
+      if (!meta?.key) {
+        attempts.push({ attempt: "decrypt_info", status: "failure", failureReason: "missing_download_key", httpStatus: infoRes.status });
+        continue;
+      }
+      attempts.push({ attempt: "video_info", status: "success", httpStatus: infoRes.status });
 
       for (const quality of ["320", "128"] as const) {
         const dlSignal = stepSignal(6_500);
@@ -377,13 +439,25 @@ export async function fetchSaveTubeMp3(youtubeUrl: string): Promise<SourcedMp3 |
           }),
           signal: dlSignal,
         });
-        if (!dlRes.ok) continue;
+        if (!dlRes.ok) {
+          attempts.push(musicHttpAttempt("download_url", dlRes));
+          continue;
+        }
 
-        const dlJson = (await dlRes.json()) as {
+        let dlParseFailed = false;
+        const dlJson = (await dlRes.json().catch((error: unknown) => {
+          attempts.push(musicErrorAttempt("download_json", error));
+          dlParseFailed = true;
+          return null;
+        })) as {
           data?: { downloadUrl?: string; url?: string };
           downloadUrl?: string;
           url?: string;
-        };
+        } | null;
+        if (dlParseFailed) {
+          attempts.push({ attempt: "download_url", status: "failure", failureReason: "json_parse_error", httpStatus: dlRes.status });
+          continue;
+        }
         const directUrl =
           dlJson?.data?.downloadUrl ||
           dlJson?.data?.url ||
@@ -391,7 +465,8 @@ export async function fetchSaveTubeMp3(youtubeUrl: string): Promise<SourcedMp3 |
           dlJson?.url;
 
         if (isSafeHttpUrl(directUrl)) {
-          return {
+          attempts.push({ attempt: "download_url", status: "success", httpStatus: dlRes.status });
+          return finish({
             mp3Url: directUrl,
             source: "savetube",
             qualityLabel: quality === "320" ? "320kbps" : "128kbps",
@@ -401,15 +476,23 @@ export async function fetchSaveTubeMp3(youtubeUrl: string): Promise<SourcedMp3 |
               Referer: "https://yt.savetube.me/",
               Origin: "https://yt.savetube.me",
             },
-          };
+          });
         }
+        attempts.push({
+          attempt: "download_url",
+          status: directUrl ? "failure" : "empty",
+          failureReason: directUrl ? "invalid_output_url" : "missing_download_url",
+          httpStatus: dlRes.status,
+        });
       }
     } catch (err) {
+      attempts.push(musicErrorAttempt("resolver", err));
       console.warn("savetube resolver failed", classifyFetchError(err));
     }
   }
 
-  return null;
+  return finish(null);
+  });
 }
 
 function classifySaveTubeInfoFailure(payload: unknown): {
@@ -607,7 +690,15 @@ async function resolveSoundCloudClientId(forceRefresh = false): Promise<string |
     _scClientId = null;
     _scClientIdExpiresAt = 0;
     if (redis) {
-      await redis.del(SC_CLIENT_ID_REDIS_KEY).catch(() => {});
+      await redis.del(SC_CLIENT_ID_REDIS_KEY).catch((error: unknown) => {
+        emitMusicFailure({
+          event: "music_provider",
+          stage: "provider_resolution",
+          error,
+          failureReason: "soundcloud_client_id_cache_delete_failed",
+          details: { provider: "soundcloud", operation: "client_id_redis_delete" },
+        });
+      });
     }
   } else {
     if (_scClientId && Date.now() < _scClientIdExpiresAt) {
@@ -621,8 +712,15 @@ async function resolveSoundCloudClientId(forceRefresh = false): Promise<string |
           _scClientIdExpiresAt = Date.now() + SC_CLIENT_ID_TTL_MS;
           return cached;
         }
-      } catch {
+      } catch (error) {
         // Continue to scrape if Redis read fails
+        emitMusicFailure({
+          event: "music_provider",
+          stage: "provider_resolution",
+          error,
+          failureReason: "soundcloud_client_id_cache_read_failed",
+          details: { provider: "soundcloud", operation: "client_id_redis_read" },
+        });
       }
     }
   }
@@ -634,7 +732,15 @@ async function resolveSoundCloudClientId(forceRefresh = false): Promise<string |
     if (redis) {
       await redis
         .set(SC_CLIENT_ID_REDIS_KEY, cid, { ex: SC_CLIENT_ID_REDIS_TTL_SEC })
-        .catch(() => {});
+        .catch((error: unknown) => {
+          emitMusicFailure({
+            event: "music_provider",
+            stage: "provider_resolution",
+            error,
+            failureReason: "soundcloud_client_id_cache_write_failed",
+            details: { provider: "soundcloud", operation: "client_id_redis_write" },
+          });
+        });
     }
     return cid;
   };
@@ -650,8 +756,15 @@ async function resolveSoundCloudClientId(forceRefresh = false): Promise<string |
       const cid = matchSoundCloudClientId(await mobRes.text());
       if (cid) return await cacheAndReturn(cid);
     }
-  } catch {
+  } catch (error) {
     // Fallback to lightweight widget player page
+    emitMusicFailure({
+      event: "music_provider",
+      stage: "provider_resolution",
+      error,
+      failureReason: "soundcloud_client_id_embed_fetch_failed",
+      details: { provider: "soundcloud", operation: "client_id_mobile_scrape" },
+    });
   }
 
   // 2) Lightweight widget player page & its script assets
@@ -680,8 +793,15 @@ async function resolveSoundCloudClientId(forceRefresh = false): Promise<string |
         if (cid) return await cacheAndReturn(cid);
       }
     }
-  } catch {
+  } catch (error) {
     // Fallback to desktop JS bundle scrape
+    emitMusicFailure({
+      event: "music_provider",
+      stage: "provider_resolution",
+      error,
+      failureReason: "soundcloud_client_id_widget_fetch_failed",
+      details: { provider: "soundcloud", operation: "client_id_widget_scrape" },
+    });
   }
 
   // 3) Desktop SoundCloud main bundle fallback
@@ -707,8 +827,14 @@ async function resolveSoundCloudClientId(forceRefresh = false): Promise<string |
         if (cid) return await cacheAndReturn(cid);
       }
     }
-  } catch {
-    // ignore
+  } catch (error) {
+    emitMusicFailure({
+      event: "music_provider",
+      stage: "provider_resolution",
+      error,
+      failureReason: "soundcloud_client_id_bundle_fetch_failed",
+      details: { provider: "soundcloud", operation: "client_id_bundle_scrape" },
+    });
   }
 
   return null;
@@ -871,11 +997,26 @@ async function resolveSoundCloudStreamFromItem(
   item: SoundCloudTrackItem,
   clientId: string
 ): Promise<SourcedMp3 | null> {
+  const startedAt = Date.now();
+  const attempts: DiagnosticAttempt[] = [];
+  const finish = (result: SourcedMp3 | null) => {
+    emitProviderOutcome({
+      provider: "soundcloud-stream",
+      startedAt,
+      attempts,
+      result,
+      details: { resolver: "resolveSoundCloudStreamFromItem" },
+    });
+    return result;
+  };
   const doFetch = getFetch();
   const transcodings = (item.media?.transcodings ?? []).filter(
     (t) => !t.snipped && typeof t.url === "string" && isSafeHttpUrl(t.url)
   );
-  if (transcodings.length === 0) return null;
+  if (transcodings.length === 0) {
+    attempts.push({ attempt: "validate", status: "empty", failureReason: "no_transcodings" });
+    return finish(null);
+  }
 
   const ranked = [...transcodings].sort((a, b) => {
     const rank = (t: SoundCloudTranscoding) => {
@@ -893,10 +1034,13 @@ async function resolveSoundCloudStreamFromItem(
     return rank(b) - rank(a);
   });
 
+  let transcodingIndex = 0;
   for (const t of ranked) {
     const proto = t.format?.protocol ?? "";
     const mime = t.format?.mime_type ?? "";
+    const attemptName = `transcoding_${++transcodingIndex}`;
     if (proto !== "progressive" && proto !== "hls") {
+      attempts.push({ attempt: attemptName, status: "empty", failureReason: "unsupported_protocol", optional: true });
       continue;
     }
 
@@ -906,7 +1050,10 @@ async function resolveSoundCloudStreamFromItem(
       if (item.track_authorization) {
         endpoint.searchParams.set("track_authorization", item.track_authorization);
       }
-      if (!isSafeHttpUrl(endpoint.toString())) continue;
+      if (!isSafeHttpUrl(endpoint.toString())) {
+        attempts.push({ attempt: attemptName, status: "failure", failureReason: "invalid_stream_endpoint", optional: true });
+        continue;
+      }
 
       const streamRes = await doFetch(endpoint.toString(), {
         headers: {
@@ -917,10 +1064,27 @@ async function resolveSoundCloudStreamFromItem(
         },
         signal: AbortSignal.timeout(5_500),
       });
-      if (!streamRes.ok) continue;
+      if (!streamRes.ok) {
+        attempts.push(musicHttpAttempt(attemptName, streamRes, "http_error", { optional: true }));
+        continue;
+      }
 
-      const streamJson = (await streamRes.json()) as { url?: string };
-      if (!isSafeHttpUrl(streamJson?.url)) continue;
+      let streamParseFailed = false;
+      const streamJson = (await streamRes.json().catch(() => {
+        streamParseFailed = true;
+        return null;
+      })) as { url?: string } | null;
+      if (streamParseFailed || !isSafeHttpUrl(streamJson?.url)) {
+        attempts.push({
+          attempt: attemptName,
+          status: streamParseFailed ? "failure" : "empty",
+          failureReason: streamParseFailed ? "json_parse_error" : "missing_stream_url",
+          httpStatus: streamRes.status,
+          optional: true,
+        });
+        continue;
+      }
+      attempts.push({ attempt: attemptName, status: "success", httpStatus: streamRes.status });
 
       const isHls = proto === "hls" || /\.m3u8(?:$|\?)/i.test(streamJson.url);
       const parsedMeta = parseArtistAndTitle(
@@ -936,7 +1100,7 @@ async function resolveSoundCloudStreamFromItem(
           ? "m4a"
           : "mp3";
 
-      return {
+      return finish({
         mp3Url: streamJson.url,
         source: "soundcloud",
         qualityLabel: t.quality === "hq" ? "256kbps" : "MP3",
@@ -948,21 +1112,39 @@ async function resolveSoundCloudStreamFromItem(
         coverUrl: isSafeHttpUrl(rawArtwork) ? rawArtwork : undefined,
         coverThumbUrl: toSmallCoverUrl(rawArtwork),
         releaseDate,
-      };
-    } catch {
+      });
+    } catch (error) {
+      attempts.push(musicErrorAttempt(attemptName, error, { optional: true }));
       continue;
     }
   }
 
-  return null;
+  return finish(null);
 }
 
 export async function searchSoundCloudMp3(
   track: Pick<IdentifiedTrack, "artist" | "title" | "durationSec">,
   rawQuery?: string
 ): Promise<SourcedMp3 | null> {
+  return withinMusicScope(async () => {
+  const startedAt = Date.now();
+  const attempts: DiagnosticAttempt[] = [];
+  const finish = (result: SourcedMp3 | null, failureReason?: string) => {
+    emitProviderOutcome({
+      provider: "soundcloud",
+      startedAt,
+      attempts,
+      result,
+      failureReason: failureReason ?? null,
+      details: { resolver: "searchSoundCloudMp3" },
+    });
+    return result;
+  };
   let clientId = await resolveSoundCloudClientId(false);
-  if (!clientId) return null;
+  if (!clientId) {
+    attempts.push({ attempt: "client_id", status: "empty", failureReason: "soundcloud_client_id_unavailable" });
+    return finish(null, "soundcloud_client_id_unavailable");
+  }
 
   const doFetch = getFetch();
   const queries: string[] = [];
@@ -999,6 +1181,7 @@ export async function searchSoundCloudMp3(
       });
 
       if ((res.status === 401 || res.status === 403) && !process.env.SOUNDCLOUD_CLIENT_ID) {
+        attempts.push({ attempt: "search_auth", status: "failure", failureReason: "soundcloud_client_id_rejected", httpStatus: res.status, optional: true });
         const refreshed = await resolveSoundCloudClientId(true);
         if (refreshed && refreshed !== clientId) {
           clientId = refreshed;
@@ -1014,10 +1197,24 @@ export async function searchSoundCloudMp3(
         }
       }
 
-      if (!res.ok) continue;
-      const json = (await res.json()) as { collection?: SoundCloudTrackItem[] };
+      if (!res.ok) {
+        attempts.push(musicHttpAttempt("search", res));
+        continue;
+      }
+      let searchParseFailed = false;
+      const json = (await res.json().catch(() => {
+        searchParseFailed = true;
+        return null;
+      })) as { collection?: SoundCloudTrackItem[] } | null;
+      if (searchParseFailed || !json) {
+        attempts.push({ attempt: "search", status: "failure", failureReason: "json_parse_error", httpStatus: res.status });
+        continue;
+      }
       const items = Array.isArray(json?.collection) ? json.collection : [];
-      if (items.length === 0) continue;
+      if (items.length === 0) {
+        attempts.push({ attempt: "search", status: "empty", failureReason: "no_results", httpStatus: res.status });
+        continue;
+      }
 
       const scored = items
         .map((item) => ({
@@ -1035,14 +1232,17 @@ export async function searchSoundCloudMp3(
 
       for (const candidate of scored.slice(0, 3)) {
         const resolved = await resolveSoundCloudStreamFromItem(candidate.item, clientId);
-        if (resolved) return resolved;
+        if (resolved) return finish(resolved);
       }
+      attempts.push({ attempt: "search", status: "empty", failureReason: "no_stream_resolved", httpStatus: res.status });
     } catch (err) {
+      attempts.push(musicErrorAttempt("search", err));
       console.warn("soundcloud search error:", err instanceof Error ? err.message : "unknown");
     }
   }
 
-  return null;
+  return finish(null);
+  });
 }
 
 // ============================================================================
@@ -1306,11 +1506,68 @@ async function generateJioSaavnAuthUrl(encryptedMediaUrl: string): Promise<strin
       },
       signal: AbortSignal.timeout(5_000),
     });
-    if (!res.ok) return null;
-    const json = (await res.json()) as { auth_url?: string; status?: string };
+    if (!res.ok) {
+      emitMusicEvent({
+        event: "music_provider",
+        stage: "provider_resolution",
+        status: "failure",
+        failureReason: "jiosaavn_auth_http_error",
+        details: {
+          provider: "jiosaavn",
+          operation: "generate_auth_token",
+          attempt: "auth_token",
+          httpStatus: res.status,
+          contentType: responseContentType(res),
+        },
+      });
+      return null;
+    }
+    let parseFailed = false;
+    const json = (await res.json().catch(() => {
+      parseFailed = true;
+      return null;
+    })) as { auth_url?: string; status?: string } | null;
+    if (parseFailed || !json) {
+      emitMusicEvent({
+        event: "music_provider",
+        stage: "provider_resolution",
+        status: "failure",
+        failureReason: "jiosaavn_auth_invalid_response",
+        details: {
+          provider: "jiosaavn",
+          operation: "generate_auth_token",
+          attempt: "auth_token_json",
+          httpStatus: res.status,
+        },
+      });
+      return null;
+    }
     const raw = typeof json?.auth_url === "string" ? json.auth_url.trim().replace(/^http:\/\//i, "https://") : "";
-    return isSafeHttpUrl(raw) ? raw : null;
-  } catch {
+    if (!isSafeHttpUrl(raw)) {
+      emitMusicEvent({
+        event: "music_provider",
+        stage: "provider_resolution",
+        status: "empty",
+        failureReason: "jiosaavn_auth_url_missing",
+        details: {
+          provider: "jiosaavn",
+          operation: "generate_auth_token",
+          attempt: "auth_token_payload",
+          httpStatus: res.status,
+          responseShape: inspectSafeJsonResponseShape(json),
+        },
+      });
+      return null;
+    }
+    return raw;
+  } catch (error) {
+    emitMusicFailure({
+      event: "music_provider",
+      stage: "provider_resolution",
+      error,
+      failureReason: "jiosaavn_auth_request_failed",
+      details: { provider: "jiosaavn", operation: "generate_auth_token", attempt: "auth_token" },
+    });
     return null;
   }
 }
@@ -1326,20 +1583,73 @@ async function searchJioSaavnPublicMirrors(
     `https://jiosaavn-api-privatecvc2.vercel.app/search/songs?query=${encodeURIComponent(query)}`,
   ];
 
+  let mirrorIndex = 0;
   for (const endpoint of endpoints) {
+    const attemptName = `mirror_${++mirrorIndex}`;
     try {
       const res = await doFetch(endpoint, {
         headers: { "User-Agent": BROWSER_UA, Accept: "application/json" },
         signal: AbortSignal.timeout(5_500),
       });
-      if (!res.ok) continue;
+      if (!res.ok) {
+        emitMusicEvent({
+          event: "music_provider",
+          stage: "provider_resolution",
+          status: "failure",
+          failureReason: "jiosaavn_mirror_http_error",
+          details: {
+            provider: "jiosaavn",
+            operation: "public_mirror_search",
+            attempt: attemptName,
+            httpStatus: res.status,
+            contentType: responseContentType(res),
+          },
+          level: "warn",
+        });
+        continue;
+      }
 
-      const json = (await res.json()) as {
+      let parseFailed = false;
+      const json = (await res.json().catch(() => {
+        parseFailed = true;
+        return null;
+      })) as {
         data?: { results?: PublicSaavnSongItem[] };
         results?: PublicSaavnSongItem[];
-      };
+      } | null;
+      if (parseFailed || !json) {
+        emitMusicEvent({
+          event: "music_provider",
+          stage: "provider_resolution",
+          status: "failure",
+          failureReason: "jiosaavn_mirror_invalid_response",
+          details: {
+            provider: "jiosaavn",
+            operation: "public_mirror_search",
+            attempt: attemptName,
+            httpStatus: res.status,
+          },
+          level: "warn",
+        });
+        continue;
+      }
       const items = json?.data?.results ?? json?.results ?? [];
-      if (!Array.isArray(items) || items.length === 0) continue;
+      if (!Array.isArray(items) || items.length === 0) {
+        emitMusicEvent({
+          event: "music_provider",
+          stage: "provider_resolution",
+          status: "empty",
+          failureReason: "jiosaavn_mirror_no_results",
+          details: {
+            provider: "jiosaavn",
+            operation: "public_mirror_search",
+            attempt: attemptName,
+            httpStatus: res.status,
+            responseShape: inspectSafeJsonResponseShape(json),
+          },
+        });
+        continue;
+      }
 
       const ranked = items
         .map((song) => {
@@ -1398,7 +1708,14 @@ async function searchJioSaavnPublicMirrors(
           };
         }
       }
-    } catch {
+    } catch (error) {
+      emitMusicFailure({
+        event: "music_provider",
+        stage: "provider_resolution",
+        error,
+        failureReason: "jiosaavn_mirror_request_failed",
+        details: { provider: "jiosaavn", operation: "public_mirror_search", attempt: attemptName },
+      });
       continue;
     }
   }
@@ -1410,6 +1727,20 @@ export async function searchJioSaavnMp3(
   track: Pick<IdentifiedTrack, "artist" | "title" | "durationSec" | "isPersian">,
   rawQuery?: string
 ): Promise<SourcedMp3 | null> {
+  return withinMusicScope(async () => {
+  const startedAt = Date.now();
+  const attempts: DiagnosticAttempt[] = [];
+  const finish = (result: SourcedMp3 | null, failureReason?: string) => {
+    emitProviderOutcome({
+      provider: "jiosaavn",
+      startedAt,
+      attempts,
+      result,
+      failureReason: failureReason ?? null,
+      details: { resolver: "searchJioSaavnMp3" },
+    });
+    return result;
+  };
   let query = cleanTrackQuery(track.artist, track.title);
   if ((!query || isPersianText(query)) && rawQuery && !/^https?:\/\//i.test(rawQuery.trim())) {
     const cleanedRaw = cleanTrackQuery("", rawQuery);
@@ -1417,7 +1748,10 @@ export async function searchJioSaavnMp3(
       query = cleanedRaw;
     }
   }
-  if (!query || isPersianText(query)) return null;
+  if (!query || isPersianText(query)) {
+    attempts.push({ attempt: "validate", status: "empty", failureReason: "query_not_supported" });
+    return finish(null, "query_not_supported");
+  }
 
   const doFetch = getFetch();
   const apiUrl = new URL("https://www.jiosaavn.com/api.php");
@@ -1436,7 +1770,15 @@ export async function searchJioSaavnMp3(
     });
 
     if (res.ok) {
-      const data = (await res.json()) as { results?: JioSaavnSongItem[] };
+      let parseFailed = false;
+      const data = (await res.json().catch(() => {
+        parseFailed = true;
+        return null;
+      })) as { results?: JioSaavnSongItem[] } | null;
+      if (parseFailed || !data) {
+        attempts.push({ attempt: "search", status: "failure", failureReason: "json_parse_error", httpStatus: res.status });
+        return finish(null, "jiosaavn_invalid_response");
+      }
       const results = Array.isArray(data?.results) ? data.results : [];
 
       const ranked = results
@@ -1483,7 +1825,10 @@ export async function searchJioSaavnMp3(
           }
         }
 
-        if (!directUrl) continue;
+        if (!directUrl) {
+          attempts.push({ attempt: "auth_token", status: "empty", failureReason: "jiosaavn_stream_url_unavailable" });
+          continue;
+        }
 
         const rawCover = candidate.song.image
           ?.replace(/\d+x\d+/, "500x500")
@@ -1494,7 +1839,8 @@ export async function searchJioSaavnMp3(
           normalizeReleaseDate(candidate.song.more_info?.release_date) ??
           normalizeReleaseDate(candidate.song.more_info?.release_year);
 
-        return {
+        attempts.push({ attempt: "search", status: "success", httpStatus: res.status });
+        return finish({
           mp3Url: directUrl,
           source: "jiosaavn",
           qualityLabel: has320 ? "320kbps" : "160kbps",
@@ -1503,15 +1849,26 @@ export async function searchJioSaavnMp3(
           coverUrl: isSafeHttpUrl(rawCover) ? rawCover : undefined,
           coverThumbUrl: toSmallCoverUrl(rawCover),
           releaseDate: saavnReleaseDate,
-        };
+        });
       }
+      attempts.push({ attempt: "ranking", status: "empty", failureReason: "no_ranked_candidate", httpStatus: res.status });
+    } else {
+      attempts.push(musicHttpAttempt("search", res));
     }
   } catch (err) {
+    attempts.push(musicErrorAttempt("search", err));
     console.warn("jiosaavn search error:", err instanceof Error ? err.message : "unknown");
   }
 
   // Method 2 (Public mirrors backup): saavn.dev + jiosaavn-api-privatecvc2.vercel.app
-  return await searchJioSaavnPublicMirrors(query, track, rawQuery);
+  const mirrorHit = await searchJioSaavnPublicMirrors(query, track, rawQuery);
+  if (mirrorHit) {
+    attempts.push({ attempt: "public_mirror", status: "success" });
+    return finish(mirrorHit);
+  }
+  attempts.push({ attempt: "public_mirror", status: "empty", failureReason: "mirrors_empty" });
+  return finish(null);
+  });
 }
 
 /** Wrapper convenient for direct calls & unit tests */
@@ -1662,51 +2019,107 @@ export async function fetchOceanSaverVideoUrl(
 }
 
 export async function fetchOceanSaverMp3(canonicalYtUrl: string): Promise<SourcedMp3 | null> {
-  const doFetch = getFetch();
-  try {
-    const initUrl = `https://p.oceansaver.in/ajax/download.php?format=mp3&url=${encodeURIComponent(canonicalYtUrl)}&api=dfcb6d76f2f6a9894gjkege8a4ab232222`;
-    const initRes = await doFetch(initUrl, {
-      headers: {
-        "User-Agent": BROWSER_UA,
-        Referer: "https://ddownr.com/",
-        Accept: "application/json",
-      },
-      signal: AbortSignal.timeout(5_500),
-    });
-    if (!initRes.ok) return null;
-
-    const initJson = (await initRes.json()) as { success?: boolean | number; id?: string };
-    if (!initJson?.id || initJson.success === false || initJson.success === 0) return null;
-
-    const progressUrl = `https://p.oceansaver.in/ajax/progress.php?id=${encodeURIComponent(initJson.id)}`;
-    for (let i = 0; i < 10; i++) {
-      if (i > 0) await sleep(_oceanSaverPollDelayMs);
-      const progRes = await doFetch(progressUrl, {
-        headers: { "User-Agent": BROWSER_UA, Accept: "application/json" },
-        signal: AbortSignal.timeout(4_500),
+  return withinMusicScope(async () => {
+    const startedAt = Date.now();
+    const attempts: DiagnosticAttempt[] = [];
+    const finish = (result: SourcedMp3 | null) => {
+      emitProviderOutcome({
+        provider: "oceansaver",
+        startedAt,
+        attempts,
+        result,
+        details: { resolver: "fetchOceanSaverMp3" },
       });
-      if (!progRes.ok) break;
-      const prog = (await progRes.json()) as {
-        success?: number;
-        download_url?: string;
-        text?: string;
-      };
-      if (prog?.success === 1 && isSafeHttpUrl(prog.download_url)) {
-        return {
-          mp3Url: prog.download_url,
-          source: "youtube-converter",
-          qualityLabel: "MP3",
-          fileExtension: "mp3",
-        };
+      return result;
+    };
+    const doFetch = getFetch();
+    try {
+      const initUrl = `https://p.oceansaver.in/ajax/download.php?format=mp3&url=${encodeURIComponent(canonicalYtUrl)}&api=dfcb6d76f2f6a9894gjkege8a4ab232222`;
+      const initRes = await doFetch(initUrl, {
+        headers: {
+          "User-Agent": BROWSER_UA,
+          Referer: "https://ddownr.com/",
+          Accept: "application/json",
+        },
+        signal: AbortSignal.timeout(5_500),
+      });
+      if (!initRes.ok) {
+        attempts.push(musicHttpAttempt("initialize", initRes));
+        return finish(null);
       }
-      if (typeof prog?.text === "string" && /\b(?:error|fail|unavailable)\b/i.test(prog.text)) {
-        break;
+
+      let initParseFailed = false;
+      const initJson = (await initRes.json().catch(() => {
+        initParseFailed = true;
+        return null;
+      })) as { success?: boolean | number; id?: string } | null;
+      if (initParseFailed) {
+        attempts.push({ attempt: "initialize", status: "failure", failureReason: "json_parse_error", httpStatus: initRes.status });
+        return finish(null);
       }
+      if (!initJson?.id || initJson.success === false || initJson.success === 0) {
+        attempts.push({
+          attempt: "initialize",
+          status: initJson?.success === false || initJson?.success === 0 ? "failure" : "empty",
+          failureReason: initJson?.success === false || initJson?.success === 0
+            ? "provider_rejected_request"
+            : "missing_job_id",
+          httpStatus: initRes.status,
+        });
+        return finish(null);
+      }
+      attempts.push({ attempt: "initialize", status: "success", httpStatus: initRes.status });
+
+      const progressUrl = `https://p.oceansaver.in/ajax/progress.php?id=${encodeURIComponent(initJson.id)}`;
+      for (let i = 0; i < 10; i++) {
+        if (i > 0) await sleep(_oceanSaverPollDelayMs);
+        const attempt = `progress_${i + 1}`;
+        const progRes = await doFetch(progressUrl, {
+          headers: { "User-Agent": BROWSER_UA, Accept: "application/json" },
+          signal: AbortSignal.timeout(4_500),
+        });
+        if (!progRes.ok) {
+          attempts.push(musicHttpAttempt(attempt, progRes));
+          break;
+        }
+        let progParseFailed = false;
+        const prog = (await progRes.json().catch(() => {
+          progParseFailed = true;
+          return null;
+        })) as {
+          success?: number;
+          download_url?: string;
+          text?: string;
+        } | null;
+        if (progParseFailed) {
+          attempts.push({ attempt, status: "failure", failureReason: "json_parse_error", httpStatus: progRes.status });
+          break;
+        }
+        if (prog?.success === 1 && isSafeHttpUrl(prog.download_url)) {
+          attempts.push({ attempt, status: "success", httpStatus: progRes.status });
+          return finish({
+            mp3Url: prog.download_url,
+            source: "youtube-converter",
+            qualityLabel: "MP3",
+            fileExtension: "mp3",
+          });
+        }
+        if (typeof prog?.text === "string" && /\b(?:error|fail|unavailable)\b/i.test(prog.text)) {
+          attempts.push({ attempt, status: "failure", failureReason: "provider_reported_error", httpStatus: progRes.status });
+          break;
+        }
+        attempts.push({
+          attempt,
+          status: prog?.success === 1 ? "failure" : "empty",
+          failureReason: prog?.success === 1 ? "invalid_output_url" : "conversion_pending",
+          httpStatus: progRes.status,
+        });
+      }
+    } catch (error) {
+      attempts.push(musicErrorAttempt("resolver", error));
     }
-  } catch {
-    // ignore
-  }
-  return null;
+    return finish(null);
+  });
 }
 
 export async function fetchCnvMp3(
@@ -1747,6 +2160,18 @@ export async function fetchCnvMp3(
     return null;
   };
 
+  const startedAt = Date.now();
+  const attempts: DiagnosticAttempt[] = [];
+  const finish = (result: SourcedMp3 | null) => {
+    emitProviderOutcome({
+      provider: "cnvmp3",
+      startedAt,
+      attempts,
+      result,
+      details: { resolver: "fetchCnvMp3" },
+    });
+    return result;
+  };
   try {
     const checkRes = await doFetch("https://cnvmp3.com/check_database.php", {
       method: "POST",
@@ -1758,14 +2183,23 @@ export async function fetchCnvMp3(
       const checkJson = (await checkRes.json().catch(() => null)) as Record<string, unknown> | null;
       const hit = extractCnvUrl(checkJson);
       if (hit) {
-        return {
+        attempts.push({ attempt: "check_database", status: "success", httpStatus: checkRes.status });
+        return finish({
           mp3Url: hit,
           source: "cnvmp3",
           qualityLabel: "320kbps",
           fileExtension: "mp3",
           requestHeaders: { Referer: "https://cnvmp3.com/", Origin: "https://cnvmp3.com" },
-        };
+        });
       }
+      attempts.push({
+        attempt: "check_database",
+        status: "empty",
+        failureReason: checkJson ? "missing_download_url" : "json_parse_error",
+        httpStatus: checkRes.status,
+      });
+    } else {
+      attempts.push(musicHttpAttempt("check_database", checkRes));
     }
 
     const dlRes = await doFetch("https://cnvmp3.com/download_video_ucep.php", {
@@ -1784,20 +2218,29 @@ export async function fetchCnvMp3(
       const dlJson = (await dlRes.json().catch(() => null)) as Record<string, unknown> | null;
       const hit = extractCnvUrl(dlJson);
       if (hit) {
-        return {
+        attempts.push({ attempt: "download", status: "success", httpStatus: dlRes.status });
+        return finish({
           mp3Url: hit,
           source: "cnvmp3",
           qualityLabel: "320kbps",
           fileExtension: "mp3",
           requestHeaders: { Referer: "https://cnvmp3.com/", Origin: "https://cnvmp3.com" },
-        };
+        });
       }
+      attempts.push({
+        attempt: "download",
+        status: "empty",
+        failureReason: dlJson ? "missing_download_url" : "json_parse_error",
+        httpStatus: dlRes.status,
+      });
+    } else {
+      attempts.push(musicHttpAttempt("download", dlRes));
     }
-  } catch {
-    // ignore
+  } catch (error) {
+    attempts.push(musicErrorAttempt("resolver", error));
   }
 
-  return null;
+  return finish(null);
 }
 
 const DEFAULT_PIPED_INSTANCES = [
@@ -1816,8 +2259,21 @@ type PipedAudioStream = {
 };
 
 export async function fetchPipedAudio(videoIdOrUrl: string): Promise<SourcedMp3 | null> {
+  return withinMusicScope(async () => {
+  const startedAt = Date.now();
+  const attempts: DiagnosticAttempt[] = [];
+  const finish = (result: SourcedMp3 | null) => {
+    emitProviderOutcome({
+      provider: "piped",
+      startedAt,
+      attempts,
+      result,
+      details: { resolver: "fetchPipedAudio" },
+    });
+    return result;
+  };
   const videoId = extractYoutubeVideoId(videoIdOrUrl) ?? videoIdOrUrl;
-  if (!videoId) return null;
+  if (!videoId) return finish(null);
   const doFetch = getFetch();
 
   const customInstances = process.env.PIPED_API_URLS?.split(",")
@@ -1827,23 +2283,39 @@ export async function fetchPipedAudio(videoIdOrUrl: string): Promise<SourcedMp3 
     ? [...new Set([...customInstances, ...DEFAULT_PIPED_INSTANCES])]
     : DEFAULT_PIPED_INSTANCES;
 
+  let instanceIndex = 0;
   for (const base of instances) {
+    const attemptName = `instance_${++instanceIndex}`;
     try {
       const res = await doFetch(`${base}/streams/${encodeURIComponent(videoId)}`, {
         headers: { Accept: "application/json", "User-Agent": BROWSER_UA },
         signal: AbortSignal.timeout(5_000),
       });
-      if (!res.ok) continue;
+      if (!res.ok) {
+        attempts.push(musicHttpAttempt(attemptName, res));
+        continue;
+      }
 
-      const data = (await res.json()) as {
+      let parseFailed = false;
+      const data = (await res.json().catch(() => {
+        parseFailed = true;
+        return null;
+      })) as {
         audioStreams?: PipedAudioStream[];
         duration?: number;
         thumbnailUrl?: string;
-      };
+      } | null;
+      if (parseFailed || !data) {
+        attempts.push({ attempt: attemptName, status: "failure", failureReason: "json_parse_error", httpStatus: res.status });
+        continue;
+      }
       const streams = (data?.audioStreams ?? []).filter(
         (s) => !s.videoOnly && typeof s.url === "string" && isSafeHttpUrl(s.url)
       );
-      if (streams.length === 0) continue;
+      if (streams.length === 0) {
+        attempts.push({ attempt: attemptName, status: "empty", failureReason: "no_audio_streams", httpStatus: res.status });
+        continue;
+      }
 
       const ranked = [...streams].sort((a, b) => {
         const score = (s: PipedAudioStream) => {
@@ -1860,7 +2332,10 @@ export async function fetchPipedAudio(videoIdOrUrl: string): Promise<SourcedMp3 
       });
 
       const best = ranked[0];
-      if (!best?.url) continue;
+      if (!best?.url) {
+        attempts.push({ attempt: attemptName, status: "empty", failureReason: "no_audio_streams", httpStatus: res.status });
+        continue;
+      }
 
       const mime = (best.mimeType ?? "").toLowerCase();
       const fmt = (best.format ?? "").toLowerCase();
@@ -1877,7 +2352,8 @@ export async function fetchPipedAudio(videoIdOrUrl: string): Promise<SourcedMp3 
 
       const kbps = best.bitrate ? `${Math.round(best.bitrate / 1000)}kbps` : undefined;
 
-      return {
+      attempts.push({ attempt: attemptName, status: "success", httpStatus: res.status });
+      return finish({
         mp3Url: best.url,
         source: "piped",
         qualityLabel: kbps || best.quality || fileExt.toUpperCase(),
@@ -1885,29 +2361,56 @@ export async function fetchPipedAudio(videoIdOrUrl: string): Promise<SourcedMp3 
         preferStreamUpload: true,
         durationSec: typeof data.duration === "number" && data.duration > 0 ? data.duration : undefined,
         coverUrl: isSafeHttpUrl(data.thumbnailUrl) ? data.thumbnailUrl : undefined,
-      };
-    } catch {
+      });
+    } catch (error) {
+      attempts.push(musicErrorAttempt(attemptName, error));
       continue;
     }
   }
 
-  return null;
+  return finish(null);
+  });
 }
 
 async function fetchJsonConverterMp3(canonicalYtUrl: string): Promise<SourcedMp3 | null> {
+  const startedAt = Date.now();
+  const attempts: DiagnosticAttempt[] = [];
+  const finish = (result: SourcedMp3 | null) => {
+    emitProviderOutcome({
+      provider: "jsonconverter",
+      startedAt,
+      attempts,
+      result,
+      details: { resolver: "fetchJsonConverterMp3" },
+    });
+    return result;
+  };
   const doFetch = getFetch();
   const endpoints = [
     `https://prexzyapis.com/download/ytmp3?url=${encodeURIComponent(canonicalYtUrl)}`,
   ];
 
+  let endpointIndex = 0;
   for (const endpoint of endpoints) {
+    const attemptName = `endpoint_${++endpointIndex}`;
     try {
       const res = await doFetch(endpoint, {
         headers: { Accept: "application/json", "User-Agent": BROWSER_UA },
         signal: AbortSignal.timeout(5_500),
       });
-      if (!res.ok) continue;
-      const json = (await res.json()) as Record<string, unknown>;
+      if (!res.ok) {
+        attempts.push(musicHttpAttempt(attemptName, res));
+        continue;
+      }
+      let parseFailed = false;
+      const json = (await res.json().catch(() => {
+        parseFailed = true;
+        return null;
+      })) as Record<string, unknown> | null;
+      if (parseFailed || !json) {
+        attempts.push({ attempt: attemptName, status: "failure", failureReason: "json_parse_error", httpStatus: res.status });
+        continue;
+      }
       const dataObj = (json?.data ?? json?.result ?? {}) as Record<string, unknown>;
       const candidates = [
         json?.downloadUrl,
@@ -1919,18 +2422,27 @@ async function fetchJsonConverterMp3(canonicalYtUrl: string): Promise<SourcedMp3
       ];
       const hit = candidates.find((u): u is string => isSafeHttpUrl(u as string));
       if (hit) {
-        return {
+        attempts.push({ attempt: attemptName, status: "success", httpStatus: res.status });
+        return finish({
           mp3Url: hit,
           source: "youtube-converter",
           qualityLabel: "MP3",
           fileExtension: "mp3",
-        };
+        });
       }
-    } catch {
+      attempts.push({
+        attempt: attemptName,
+        status: "empty",
+        failureReason: "missing_download_url",
+        httpStatus: res.status,
+        responseShape: inspectSafeJsonResponseShape(json),
+      });
+    } catch (error) {
+      attempts.push(musicErrorAttempt(attemptName, error));
       continue;
     }
   }
-  return null;
+  return finish(null);
 }
 
 /** Direct progressive MP4 YouTube rendition (video + audio in one stream), when available. */
@@ -2096,6 +2608,18 @@ export async function fetchYoutubeProgressiveVideoUrl(
 }
 
 async function fetchYoutubeInnerTubeM4a(videoId: string): Promise<SourcedMp3 | null> {
+  const startedAt = Date.now();
+  const attempts: DiagnosticAttempt[] = [];
+  const finish = (result: SourcedMp3 | null) => {
+    emitProviderOutcome({
+      provider: "youtube-innertube",
+      startedAt,
+      attempts,
+      result,
+      details: { resolver: "fetchYoutubeInnerTubeM4a" },
+    });
+    return result;
+  };
   const doFetch = getFetch();
   const clients = [
     {
@@ -2115,7 +2639,9 @@ async function fetchYoutubeInnerTubeM4a(videoId: string): Promise<SourcedMp3 | n
     },
   ];
 
+  let clientIndex = 0;
   for (const client of clients) {
+    const attemptName = `client_${++clientIndex}`;
     try {
       const res = await doFetch("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", {
         method: "POST",
@@ -2142,9 +2668,16 @@ async function fetchYoutubeInnerTubeM4a(videoId: string): Promise<SourcedMp3 | n
         }),
         signal: AbortSignal.timeout(5_500),
       });
-      if (!res.ok) continue;
+      if (!res.ok) {
+        attempts.push(musicHttpAttempt(attemptName, res));
+        continue;
+      }
 
-      const data = (await res.json()) as {
+      let parseFailed = false;
+      const data = (await res.json().catch(() => {
+        parseFailed = true;
+        return null;
+      })) as {
         streamingData?: {
           adaptiveFormats?: {
             itag?: number;
@@ -2153,7 +2686,11 @@ async function fetchYoutubeInnerTubeM4a(videoId: string): Promise<SourcedMp3 | n
             bitrate?: number;
           }[];
         };
-      };
+      } | null;
+      if (parseFailed || !data) {
+        attempts.push({ attempt: attemptName, status: "failure", failureReason: "json_parse_error", httpStatus: res.status });
+        continue;
+      }
       const formats = data?.streamingData?.adaptiveFormats ?? [];
       const m4a =
         formats.find((f) => f.itag === 140 && isSafeHttpUrl(f.url)) ||
@@ -2162,7 +2699,8 @@ async function fetchYoutubeInnerTubeM4a(videoId: string): Promise<SourcedMp3 | n
           .sort((a, b) => (b.bitrate ?? 0) - (a.bitrate ?? 0))[0];
 
       if (m4a?.url && isSafeHttpUrl(m4a.url)) {
-        return {
+        attempts.push({ attempt: attemptName, status: "success", httpStatus: res.status });
+        return finish({
           mp3Url: m4a.url,
           source: "youtube-direct",
           qualityLabel: "128kbps",
@@ -2173,38 +2711,91 @@ async function fetchYoutubeInnerTubeM4a(videoId: string): Promise<SourcedMp3 | n
             Origin: "https://www.youtube.com",
             Referer: "https://www.youtube.com/",
           },
-        };
+        });
       }
-    } catch {
+      attempts.push({
+        attempt: attemptName,
+        status: "empty",
+        failureReason: formats.length ? "no_audio_stream" : "no_streaming_data",
+        httpStatus: res.status,
+      });
+    } catch (error) {
+      attempts.push(musicErrorAttempt(attemptName, error));
       continue;
     }
   }
-  return null;
+  return finish(null);
 }
 
 export async function fetchSecondaryYoutubeMp3(
   youtubeUrl: string,
   title?: string
 ): Promise<SourcedMp3[]> {
-  const videoId = extractYoutubeVideoId(youtubeUrl);
-  if (!videoId) return [];
-  const canonicalYtUrl = `https://www.youtube.com/watch?v=${videoId}`;
-
-  const settled = await Promise.allSettled([
-    fetchCnvMp3(canonicalYtUrl, title),
-    fetchOceanSaverMp3(canonicalYtUrl),
-    fetchPipedAudio(videoId),
-    fetchJsonConverterMp3(canonicalYtUrl),
-    fetchYoutubeInnerTubeM4a(videoId),
-  ]);
-
-  const hits: SourcedMp3[] = [];
-  for (const r of settled) {
-    if (r.status === "fulfilled" && r.value) {
-      hits.push(r.value);
+  return withinMusicScope(async () => {
+    const startedAt = Date.now();
+    const attempts: DiagnosticAttempt[] = [];
+    const videoId = extractYoutubeVideoId(youtubeUrl);
+    if (!videoId) {
+      attempts.push({ attempt: "validate", status: "empty", failureReason: "invalid_youtube_url" });
+      emitProviderOutcome({
+        provider: "youtube-secondary",
+        stage: "provider_resolution",
+        startedAt,
+        attempts,
+        result: null,
+        aggregate: true,
+        details: { resolver: "fetchSecondaryYoutubeMp3", candidateCount: 0 },
+      });
+      return [];
     }
-  }
-  return hits;
+    const canonicalYtUrl = `https://www.youtube.com/watch?v=${videoId}`;
+
+    const providers: Array<{ name: string; task: Promise<SourcedMp3 | null> }> = [
+      { name: "cnvmp3", task: fetchCnvMp3(canonicalYtUrl, title) },
+      { name: "oceansaver", task: fetchOceanSaverMp3(canonicalYtUrl) },
+      { name: "piped", task: fetchPipedAudio(videoId) },
+      { name: "jsonconverter", task: fetchJsonConverterMp3(canonicalYtUrl) },
+      { name: "youtube-innertube", task: fetchYoutubeInnerTubeM4a(videoId) },
+    ];
+    const settled = await Promise.allSettled(providers.map((entry) => entry.task));
+
+    const hits: SourcedMp3[] = [];
+    settled.forEach((r, index) => {
+      const provider = providers[index].name;
+      if (r.status === "fulfilled" && r.value) {
+        hits.push(r.value);
+      } else if (r.status === "rejected") {
+        // Never drop a secondary-provider rejection silently.
+        attempts.push(musicErrorAttempt(provider, r.reason));
+      } else {
+        attempts.push({ attempt: provider, status: "empty", failureReason: "no_result", optional: true });
+      }
+    });
+    emitProviderOutcome({
+      provider: "youtube-secondary",
+      stage: "provider_resolution",
+      startedAt,
+      attempts,
+      // The aggregate event describes the waterfall, not a single MP3 source.
+      result: hits.length
+        ? { source: "youtube-secondary", fileExtension: hits[0].fileExtension }
+        : null,
+      aggregate: true,
+      failureReason: hits.length ? null : "secondary_providers_empty",
+      details: {
+        resolver: "fetchSecondaryYoutubeMp3",
+        candidateCount: hits.length,
+        fallbackSource: hits[0]?.source ?? null,
+        succeededProviders: settled
+          .map((r, index) => (r.status === "fulfilled" && r.value ? providers[index].name : null))
+          .filter(Boolean),
+        failedProviders: settled
+          .map((r, index) => (r.status === "rejected" ? providers[index].name : null))
+          .filter(Boolean),
+      },
+    });
+    return hits;
+  });
 }
 
 // ============================================================================
@@ -2238,7 +2829,14 @@ export async function fetchYoutubeOembed(videoId: string): Promise<{
       artist: parsed.artist,
       thumbnailUrl: isSafeHttpUrl(json.thumbnail_url) ? json.thumbnail_url : undefined,
     };
-  } catch {
+  } catch (error) {
+    emitMusicFailure({
+      event: "music_metadata",
+      stage: "metadata_lookup",
+      error,
+      failureReason: "youtube_oembed_failed",
+      details: { provider: "youtube-oembed", operation: "oembed" },
+    });
     return null;
   }
 }
@@ -2278,8 +2876,15 @@ export async function fetchYoutubePageMeta(videoId: string): Promise<{
         };
       }
     }
-  } catch {
+  } catch (error) {
     // Fall through to page meta tags
+    emitMusicFailure({
+      event: "music_metadata",
+      stage: "metadata_lookup",
+      error,
+      failureReason: "youtube_noembed_failed",
+      details: { provider: "noembed", operation: "oembed_fallback" },
+    });
   }
 
   // 2) تگ‌های Open Graph صفحهٔ ویدیو
@@ -2301,7 +2906,14 @@ export async function fetchYoutubePageMeta(videoId: string): Promise<{
       artist: parsed.artist,
       thumbnailUrl: isSafeHttpUrl(ogImage ?? undefined) ? ogImage! : undefined,
     };
-  } catch {
+  } catch (error) {
+    emitMusicFailure({
+      event: "music_metadata",
+      stage: "metadata_lookup",
+      error,
+      failureReason: "youtube_page_meta_failed",
+      details: { provider: "youtube-page", operation: "page_meta" },
+    });
     return null;
   }
 }
@@ -2652,8 +3264,15 @@ export async function resolveSoundCloudLinkTrack(
           targetUrl = `${parsed.origin}${parsed.pathname}`;
         }
       }
-    } catch {
+    } catch (error) {
       // keep original
+      emitMusicFailure({
+        event: "music_provider",
+        stage: "provider_resolution",
+        error,
+        failureReason: "soundcloud_shortlink_resolve_failed",
+        details: { provider: "soundcloud", operation: "resolve_shortlink", optional: true },
+      });
     }
   }
 
@@ -2719,8 +3338,15 @@ export async function resolveSoundCloudLinkTrack(
           return { track, mp3: mp3 ?? undefined, canonicalUrl: item.permalink_url || targetUrl };
         }
       }
-    } catch {
+    } catch (error) {
       // Fallback to oEmbed
+      emitMusicFailure({
+        event: "music_provider",
+        stage: "provider_resolution",
+        error,
+        failureReason: "soundcloud_resolve_api_failed",
+        details: { provider: "soundcloud", operation: "resolve_api" },
+      });
     }
   }
 
@@ -2753,8 +3379,15 @@ export async function resolveSoundCloudLinkTrack(
         };
       }
     }
-  } catch {
+  } catch (error) {
     // Fallback to URL path slug
+    emitMusicFailure({
+      event: "music_provider",
+      stage: "provider_resolution",
+      error,
+      failureReason: "soundcloud_oembed_failed",
+      details: { provider: "soundcloud", operation: "oembed" },
+    });
   }
 
   // 3) Last resort: parse slug from https://soundcloud.com/<artist>/<track>
@@ -2777,8 +3410,14 @@ export async function resolveSoundCloudLinkTrack(
         };
       }
     }
-  } catch {
-    // ignore
+  } catch (error) {
+    emitMusicFailure({
+      event: "music_provider",
+      stage: "provider_resolution",
+      error,
+      failureReason: "soundcloud_slug_parse_failed",
+      details: { provider: "soundcloud", operation: "slug_fallback" },
+    });
   }
 
   return null;
@@ -2862,6 +3501,12 @@ async function enrichFromItunes(query: string, target: EnrichTarget): Promise<Mu
     };
   } catch (err) {
     console.warn("itunes enrich error:", err instanceof Error ? err.message : "unknown");
+    emitMusicFailure({
+      event: "music_metadata",
+      stage: "metadata_enrichment",
+      error: err,
+      details: { provider: "itunes", operation: "enrich" },
+    });
     return null;
   }
 }
@@ -2937,6 +3582,12 @@ async function enrichFromDeezer(query: string, target: EnrichTarget): Promise<Mu
     };
   } catch (err) {
     console.warn("deezer enrich error:", err instanceof Error ? err.message : "unknown");
+    emitMusicFailure({
+      event: "music_metadata",
+      stage: "metadata_enrichment",
+      error: err,
+      details: { provider: "deezer", operation: "enrich" },
+    });
     return null;
   }
 }
@@ -3035,12 +3686,43 @@ export async function resolveTrackFromLyricsLrclib(
       },
       signal: AbortSignal.timeout(PROVIDER_TIMEOUT_MS),
     });
-    if (!res.ok) return null;
+    if (!res.ok) {
+      emitMusicEvent({
+        event: "music_provider",
+        stage: "provider_resolution",
+        status: "failure",
+        failureReason: "lrclib_http_error",
+        details: {
+          provider: "lrclib",
+          operation: "lyrics_track_lookup",
+          attempt: "lrclib_http",
+          httpStatus: res.status,
+          contentType: responseContentType(res),
+        },
+      });
+      return null;
+    }
     json = await res.json().catch(() => null);
-  } catch {
+  } catch (error) {
+    emitMusicFailure({
+      event: "music_provider",
+      stage: "provider_resolution",
+      error,
+      failureReason: "lrclib_request_failed",
+      details: { provider: "lrclib", operation: "lyrics_track_lookup", attempt: "lrclib_request" },
+    });
     return null;
   }
-  if (!json) return null;
+  if (!json) {
+    emitMusicEvent({
+      event: "music_provider",
+      stage: "provider_resolution",
+      status: "invalid",
+      failureReason: "lrclib_invalid_response",
+      details: { provider: "lrclib", operation: "lyrics_track_lookup", attempt: "lrclib_json" },
+    });
+    return null;
+  }
 
   const items: LrclibItem[] = Array.isArray(json)
     ? (json as LrclibItem[])
@@ -3123,28 +3805,58 @@ async function getSpotifyAccessToken(doFetch: FetchLike): Promise<string | null>
 async function requestSpotifyAccessToken(doFetch: FetchLike): Promise<string | null> {
   _spotifyTokenFailureStatus = undefined;
   _spotifyTokenFailureReason = "token-missing";
+  const startedAt = Date.now();
+  const fail = (eventReason: string, extra: Record<string, unknown> = {}) => {
+    emitMusicEvent({
+      event: "spotify.access_token",
+      stage: "spotify_token",
+      status: "failure",
+      failureReason: eventReason,
+      startedAt,
+      details: { httpStatus: _spotifyTokenFailureStatus ?? null, ...extra },
+    });
+    return null;
+  };
   try {
     const res = await doFetch("https://open.spotify.com/get_access_token", {
       headers: { "User-Agent": BROWSER_UA, Accept: "application/json" },
       signal: AbortSignal.timeout(5_000),
     });
-    if (!res.ok) { _spotifyTokenFailureStatus = res.status; _spotifyTokenFailureReason = "token-http-error"; return null; }
+    if (!res.ok) {
+      _spotifyTokenFailureStatus = res.status;
+      _spotifyTokenFailureReason = "token-http-error";
+      return fail("token-http-error", { attempt: "token_http", contentType: responseContentType(res) });
+    }
     _spotifyTokenFailureStatus = undefined;
-    const json = (await res.json().catch(() => null)) as {
+    let parseFailed = false;
+    const json = (await res.json().catch(() => {
+      parseFailed = true;
+      return null;
+    })) as {
       accessToken?: string;
       accessTokenExpirationTimestampMs?: number;
     } | null;
-    if (!json?.accessToken) return null;
+    if (parseFailed) return fail("token-json-parse", { attempt: "token_json", httpStatus: res.status });
+    if (!json?.accessToken) return fail("token-missing-field", { attempt: "token_response", httpStatus: res.status });
     _spotifyToken = json.accessToken;
     _spotifyTokenExpiresAt =
       typeof json.accessTokenExpirationTimestampMs === "number" &&
       json.accessTokenExpirationTimestampMs > 0
         ? json.accessTokenExpirationTimestampMs
         : Date.now() + 30 * 60 * 1000;
+    emitMusicEvent({
+      event: "spotify.access_token",
+      stage: "spotify_token",
+      status: "success",
+      startedAt,
+      details: { httpStatus: res.status },
+    });
     return _spotifyToken;
   } catch (err) {
-    _spotifyTokenFailureReason = err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError") ? "timeout" : "network";
-    return null;
+    const safe = safeFetchErrorFields(err);
+    const timeout = safe.errorType === "timeout" || safe.errorType === "aborted";
+    _spotifyTokenFailureReason = timeout ? "timeout" : "network";
+    return fail(timeout ? "token-timeout" : "token-network-error", { ...safe });
   }
 }
 
@@ -3194,28 +3906,116 @@ export async function searchSpotifyTracks(
   query: string,
   limit = 6
 ): Promise<SpotifyTrackRef[]> {
-  const q = normalizeMusicText(query).trim();
-  if (q.length < 2) return [];
-  const doFetch = getFetch();
-  const token = await getSpotifyAccessToken(doFetch);
-  if (!token) return [];
-  try {
-    const url = `https://api.spotify.com/v1/search?q=${encodeURIComponent(q)}&type=track&limit=${Math.min(Math.max(limit, 1), 20)}`;
-    const res = await doFetch(url, {
-      headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
-      signal: AbortSignal.timeout(6_000),
-    });
-    if (!res.ok) return [];
-    const json = (await res.json().catch(() => null)) as {
-      tracks?: { items?: SpotifyApiTrackItem[] };
-    } | null;
-    const items = Array.isArray(json?.tracks?.items) ? json.tracks.items : [];
-    return items
-      .map((it) => mapSpotifyTrackItem(it))
-      .filter((v): v is SpotifyTrackRef => Boolean(v));
-  } catch {
-    return [];
-  }
+  return withinMusicScope(async () => {
+    const startedAt = Date.now();
+    const q = normalizeMusicText(query).trim();
+    if (q.length < 2) {
+      emitMusicEvent({
+        event: "spotify.search",
+        stage: "spotify_search",
+        status: "skipped",
+        failureReason: "query_too_short",
+        startedAt,
+      });
+      return [];
+    }
+    const doFetch = getFetch();
+    const token = await getSpotifyAccessToken(doFetch);
+    if (!token) {
+      emitMusicEvent({
+        event: "spotify.search",
+        stage: "spotify_search",
+        status: "failure",
+        failureReason: "spotify_token_unavailable",
+        startedAt,
+        details: { tokenFailureReason: _spotifyTokenFailureReason, httpStatus: _spotifyTokenFailureStatus ?? null },
+      });
+      return [];
+    }
+    try {
+      const url = `https://api.spotify.com/v1/search?q=${encodeURIComponent(q)}&type=track&limit=${Math.min(Math.max(limit, 1), 20)}`;
+      const res = await doFetch(url, {
+        headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
+        signal: AbortSignal.timeout(6_000),
+      });
+      if (!res.ok) {
+        emitMusicEvent({
+          event: "spotify.search",
+          stage: "spotify_search",
+          status: "failure",
+          failureReason: "spotify_api_http_error",
+          startedAt,
+          details: { attempt: "search_http", httpStatus: res.status, contentType: responseContentType(res) },
+        });
+        return [];
+      }
+      let parseFailed = false;
+      const json = (await res.json().catch(() => {
+        parseFailed = true;
+        return null;
+      })) as {
+        tracks?: { items?: SpotifyApiTrackItem[] };
+      } | null;
+      if (parseFailed || !json || typeof json !== "object") {
+        emitMusicEvent({
+          event: "spotify.search",
+          stage: "spotify_search",
+          status: "failure",
+          failureReason: "spotify_api_invalid_response",
+          startedAt,
+          details: { attempt: "search_json", httpStatus: res.status },
+        });
+        return [];
+      }
+      if (!Array.isArray(json.tracks?.items)) {
+        emitMusicEvent({
+          event: "spotify.search",
+          stage: "spotify_search",
+          status: "empty",
+          failureReason: "spotify_api_incomplete_data",
+          startedAt,
+          details: {
+            attempt: "search_payload",
+            httpStatus: res.status,
+            responseShape: inspectSafeJsonResponseShape(json),
+          },
+        });
+        return [];
+      }
+      const items = json.tracks.items;
+      const mapped = items
+        .map((it) => mapSpotifyTrackItem(it))
+        .filter((v): v is SpotifyTrackRef => Boolean(v));
+      const dropped = items.length - mapped.length;
+      emitMusicEvent({
+        event: "spotify.search",
+        stage: "spotify_search",
+        status: mapped.length > 0 ? "success" : "empty",
+        failureReason: mapped.length > 0 ? null : dropped > 0 ? "spotify_api_incomplete_items" : "no_results",
+        startedAt,
+        details: {
+          httpStatus: res.status,
+          itemCount: items.length,
+          resultCount: mapped.length,
+          droppedItemCount: dropped,
+        },
+      });
+      return mapped;
+    } catch (err) {
+      const safe = safeFetchErrorFields(err);
+      emitMusicEvent({
+        event: "spotify.search",
+        stage: "spotify_search",
+        status: "failure",
+        failureReason: safe.errorType === "timeout" || safe.errorType === "aborted"
+          ? "spotify_api_timeout"
+          : "spotify_api_network_error",
+        startedAt,
+        details: { attempt: "search_request", ...safe },
+      });
+      return [];
+    }
+  });
 }
 
 /**
@@ -3340,9 +4140,35 @@ export async function fetchSpotifyTrackLyrics(track: {
         },
         signal: AbortSignal.timeout(PROVIDER_TIMEOUT_MS),
       });
-      if (!response.ok) continue;
+      if (!response.ok) {
+        emitMusicEvent({
+          event: "music_provider",
+          stage: "provider_resolution",
+          status: "failure",
+          failureReason: "lrclib_lyrics_http_error",
+          details: {
+            provider: "lrclib",
+            operation: "track_lyrics",
+            attempt: `lrclib_endpoint_${urls.indexOf(url) + 1}`,
+            httpStatus: response.status,
+            contentType: responseContentType(response),
+          },
+        });
+        continue;
+      }
       raw = await response.json().catch(() => null);
-    } catch {
+    } catch (error) {
+      emitMusicFailure({
+        event: "music_provider",
+        stage: "provider_resolution",
+        error,
+        failureReason: "lrclib_lyrics_request_failed",
+        details: {
+          provider: "lrclib",
+          operation: "track_lyrics",
+          attempt: `lrclib_endpoint_${urls.indexOf(url) + 1}`,
+        },
+      });
       continue;
     }
 
@@ -3611,91 +4437,208 @@ async function fetchSpotifyCanvasInternal(trackId: string): Promise<SpotifyCanva
 export async function fetchSpotifyArtistInfoForTrack(
   trackId: string
 ): Promise<SpotifyArtistInfo | null> {
-  const startedAt = Date.now();
-  const log = (stage: string, result: string, extra: Record<string, unknown> = {}) =>
-    console.info("spotify.artist.lookup", {
-      trackId,
-      stage,
-      result,
-      durationMs: Date.now() - startedAt,
-      ...extra,
-    });
+  return withinMusicScope(async () => {
+    const startedAt = Date.now();
+    const trackHash = hashMusicIdentifier(trackId);
+    const emit = (input: {
+      stage: string;
+      status: "success" | "failure" | "empty" | "invalid" | "partial_failure" | "skipped";
+      failureReason?: string | null;
+      details?: Record<string, unknown>;
+    }) =>
+      emitMusicEvent({
+        event: "spotify.artist.lookup",
+        stage: input.stage,
+        status: input.status,
+        failureReason: input.failureReason ?? null,
+        startedAt,
+        details: { trackHash, ...input.details },
+      });
 
-  if (!/^[A-Za-z0-9]{22}$/.test(trackId)) {
-    log("validate-track-id", "invalid");
-    return null;
-  }
-
-  try {
-    const doFetch = getFetch();
-    const token = await getSpotifyAccessToken(doFetch);
-    if (!token) {
-      log("access-token", "unavailable");
-      return null;
-    }
-    const headers = { Authorization: `Bearer ${token}`, Accept: "application/json" };
-
-    const trackResponse = await doFetch(`https://api.spotify.com/v1/tracks/${trackId}`, {
-      headers,
-      signal: AbortSignal.timeout(5_000),
-    });
-    if (!trackResponse.ok) {
-      log("track-request", "http-error", { status: trackResponse.status });
-      return null;
-    }
-    const trackData = (await trackResponse.json().catch(() => null)) as {
-      artists?: { id?: string; name?: string }[];
-    } | null;
-    const primary = trackData?.artists?.find(
-      (artist) => /^[A-Za-z0-9]{22}$/.test(artist.id ?? "") && artist.name?.trim()
-    );
-    if (!primary?.id || !primary.name) {
-      log("track-response", "primary-artist-missing");
+    if (!/^[A-Za-z0-9]{22}$/.test(trackId)) {
+      emit({ stage: "validate", status: "invalid", failureReason: "invalid_track_id" });
       return null;
     }
 
-    const fallbackUrl = `https://open.spotify.com/artist/${primary.id}`;
-    const profileResponse = await doFetch(`https://api.spotify.com/v1/artists/${primary.id}`, {
-      headers,
-      signal: AbortSignal.timeout(5_000),
-    }).catch(() => null);
-    const profile = profileResponse?.ok
-      ? ((await profileResponse.json().catch(() => null)) as {
-          name?: string;
-          followers?: { total?: number };
-          genres?: string[];
-          popularity?: number;
-          external_urls?: { spotify?: string };
-        } | null)
-      : null;
+    let stageName = "access_token";
+    try {
+      const doFetch = getFetch();
+      const token = await getSpotifyAccessToken(doFetch);
+      if (!token) {
+        emit({
+          stage: "access_token",
+          status: "failure",
+          failureReason: "spotify_token_unavailable",
+          details: {
+            tokenFailureReason: _spotifyTokenFailureReason,
+            httpStatus: _spotifyTokenFailureStatus ?? null,
+          },
+        });
+        return null;
+      }
+      const headers = { Authorization: `Bearer ${token}`, Accept: "application/json" };
 
-    const artist = {
-      name: profile?.name?.trim() || primary.name.trim(),
-      spotifyUrl: isSafeHttpUrl(profile?.external_urls?.spotify)
-        ? profile.external_urls.spotify
-        : fallbackUrl,
-      followers:
-        typeof profile?.followers?.total === "number" ? profile.followers.total : undefined,
-      genres: Array.isArray(profile?.genres)
-        ? profile.genres.filter((genre): genre is string => typeof genre === "string").slice(0, 5)
-        : [],
-      popularity:
-        typeof profile?.popularity === "number" ? profile.popularity : undefined,
-    };
-    log("complete", "success", {
-      artistId: primary.id,
-      profileStatus: profileResponse?.status ?? "network-error",
-      hasFollowers: typeof artist.followers === "number",
-      genreCount: artist.genres.length,
-      hasPopularity: typeof artist.popularity === "number",
-    });
-    return artist;
-  } catch (error) {
-    log("request", "exception", {
-      error: error instanceof Error ? error.name : "unknown",
-    });
-    return null;
-  }
+      stageName = "track_fetch";
+      const trackResponse = await doFetch(`https://api.spotify.com/v1/tracks/${trackId}`, {
+        headers,
+        signal: AbortSignal.timeout(5_000),
+      });
+      if (!trackResponse.ok) {
+        emit({
+          stage: "track_fetch",
+          status: "failure",
+          failureReason: "spotify_api_http_error",
+          details: {
+            attempt: "track_http",
+            httpStatus: trackResponse.status,
+            contentType: responseContentType(trackResponse),
+          },
+        });
+        return null;
+      }
+      let trackParseFailed = false;
+      const trackData = (await trackResponse.json().catch(() => {
+        trackParseFailed = true;
+        return null;
+      })) as {
+        artists?: { id?: string; name?: string }[];
+      } | null;
+      if (trackParseFailed || !trackData || typeof trackData !== "object") {
+        emit({
+          stage: "track_fetch",
+          status: "invalid",
+          failureReason: "spotify_api_invalid_response",
+          details: { attempt: "track_json", httpStatus: trackResponse.status },
+        });
+        return null;
+      }
+      const primary = trackData?.artists?.find(
+        (artist) => /^[A-Za-z0-9]{22}$/.test(artist.id ?? "") && artist.name?.trim()
+      );
+      if (!primary?.id || !primary.name) {
+        emit({
+          stage: "track_fetch",
+          status: "empty",
+          failureReason: "spotify_api_incomplete_data",
+          details: {
+            attempt: "track_payload",
+            httpStatus: trackResponse.status,
+            responseShape: inspectSafeJsonResponseShape(trackData),
+          },
+        });
+        return null;
+      }
+      emit({
+        stage: "track_fetch",
+        status: "success",
+        details: { httpStatus: trackResponse.status, artistHash: hashMusicIdentifier(primary.id) },
+      });
+
+      const fallbackUrl = `https://open.spotify.com/artist/${primary.id}`;
+      stageName = "artist_profile";
+      let profileFailedReason: string | null = null;
+      const profileResponse = await doFetch(`https://api.spotify.com/v1/artists/${primary.id}`, {
+        headers,
+        signal: AbortSignal.timeout(5_000),
+      }).catch((error: unknown) => {
+        const safe = safeFetchErrorFields(error);
+        profileFailedReason = safe.errorType === "timeout" || safe.errorType === "aborted"
+          ? "spotify_api_timeout"
+          : "spotify_api_network_error";
+        emit({
+          stage: "artist_profile",
+          status: "failure",
+          failureReason: profileFailedReason,
+          details: { attempt: "profile_request", ...safe, artistHash: hashMusicIdentifier(primary.id) },
+        });
+        return null;
+      });
+      if (profileResponse && !profileResponse.ok) {
+        profileFailedReason = "spotify_api_http_error";
+        emit({
+          stage: "artist_profile",
+          status: "failure",
+          failureReason: profileFailedReason,
+          details: {
+            attempt: "profile_http",
+            httpStatus: profileResponse.status,
+            contentType: responseContentType(profileResponse),
+            artistHash: hashMusicIdentifier(primary.id),
+          },
+        });
+      }
+      let profileParseFailed = false;
+      const profile = profileResponse?.ok
+        ? ((await profileResponse.json().catch(() => {
+            profileParseFailed = true;
+            return null;
+          })) as {
+            name?: string;
+            followers?: { total?: number };
+            genres?: string[];
+            popularity?: number;
+            external_urls?: { spotify?: string };
+          } | null)
+        : null;
+      if (profileResponse?.ok && (profileParseFailed || !profile)) {
+        profileFailedReason = "spotify_api_invalid_response";
+        emit({
+          stage: "artist_profile",
+          status: "invalid",
+          failureReason: profileFailedReason,
+          details: {
+            attempt: "profile_json",
+            httpStatus: profileResponse.status,
+            artistHash: hashMusicIdentifier(primary.id),
+          },
+        });
+      } else if (profileResponse?.ok && profile) {
+        emit({
+          stage: "artist_profile",
+          status: "success",
+          details: { httpStatus: profileResponse.status, artistHash: hashMusicIdentifier(primary.id) },
+        });
+      }
+
+      const artist = {
+        name: profile?.name?.trim() || primary.name.trim(),
+        spotifyUrl: isSafeHttpUrl(profile?.external_urls?.spotify)
+          ? profile.external_urls.spotify
+          : fallbackUrl,
+        followers:
+          typeof profile?.followers?.total === "number" ? profile.followers.total : undefined,
+        genres: Array.isArray(profile?.genres)
+          ? profile.genres.filter((genre): genre is string => typeof genre === "string").slice(0, 5)
+          : [],
+        popularity:
+          typeof profile?.popularity === "number" ? profile.popularity : undefined,
+      };
+      emit({
+        stage: "complete",
+        status: profileFailedReason ? "partial_failure" : "success",
+        failureReason: profileFailedReason,
+        details: {
+          artistHash: hashMusicIdentifier(primary.id),
+          profileStatus: profileResponse?.status ?? "network_error",
+          hasFollowers: typeof artist.followers === "number",
+          genreCount: artist.genres.length,
+          hasPopularity: typeof artist.popularity === "number",
+        },
+      });
+      return artist;
+    } catch (error) {
+      const safe = errorFieldsOf(error, "spotify_artist_lookup_failed");
+      emit({
+        stage: stageName,
+        status: "failure",
+        failureReason: safe.errorType === "timeout" || safe.errorType === "aborted"
+          ? "spotify_api_timeout"
+          : "spotify_artist_lookup_failed",
+        details: { attempt: "lookup", ...safe },
+      });
+      return null;
+    }
+  });
 }
 
 export function extractSpotifyArtistId(urlOrId: string): string | null {
@@ -3710,71 +4653,341 @@ export async function fetchSpotifyArtistTracks(
   artistIdOrUrl: string,
   maxTracks = 10
 ): Promise<{ artist: string; tracks: SpotifyTrackRef[] } | null> {
-  const artistId = extractSpotifyArtistId(artistIdOrUrl);
-  if (!artistId) return null;
-  const doFetch = getFetch();
-  const token = await getSpotifyAccessToken(doFetch);
-  if (!token) return null;
-  const headers = { Authorization: `Bearer ${token}`, Accept: "application/json" };
-  const seen = new Map<string, SpotifyTrackRef>();
-  const addItems = (items: unknown, fallbackCoverUrl?: string) => {
-    if (!Array.isArray(items)) return;
-    for (const raw of items as SpotifyApiTrackItem[]) {
-      const ref = mapSpotifyTrackItem(raw, fallbackCoverUrl);
-      if (ref && !seen.has(ref.spotifyId)) seen.set(ref.spotifyId, ref);
-    }
-  };
+  return withinMusicScope(async () => {
+    const startedAt = Date.now();
+    const artistHash = hashMusicIdentifier(artistIdOrUrl);
+    const emit = (input: {
+      stage: string;
+      status: "success" | "failure" | "empty" | "invalid" | "partial_failure" | "skipped";
+      failureReason?: string | null;
+      details?: Record<string, unknown>;
+    }) =>
+      emitMusicEvent({
+        event: "spotify.artist.tracks",
+        stage: input.stage,
+        status: input.status,
+        failureReason: input.failureReason ?? null,
+        startedAt,
+        details: { artistHash, ...input.details },
+      });
 
-  let artistName = "Unknown Artist";
-  try {
-    const artistRes = await doFetch(`https://api.spotify.com/v1/artists/${artistId}`, {
-      headers,
-      signal: AbortSignal.timeout(5_000),
-    });
-    if (artistRes.ok) {
-      const aj = (await artistRes.json().catch(() => null)) as { name?: string } | null;
-      const nm = cleanMediaTitle(typeof aj?.name === "string" ? aj.name : "");
-      if (nm) artistName = nm;
+    const artistId = extractSpotifyArtistId(artistIdOrUrl);
+    if (!artistId) {
+      emit({ stage: "validate", status: "invalid", failureReason: "invalid_artist_id" });
+      return null;
     }
-
-    const topRes = await doFetch(
-      `https://api.spotify.com/v1/artists/${artistId}/top-tracks?market=US`,
-      { headers, signal: AbortSignal.timeout(6_000) }
-    );
-    if (topRes.ok) {
-      const tj = (await topRes.json().catch(() => null)) as { tracks?: unknown } | null;
-      addItems(tj?.tracks);
+    const doFetch = getFetch();
+    const token = await getSpotifyAccessToken(doFetch);
+    if (!token) {
+      emit({
+        stage: "access_token",
+        status: "failure",
+        failureReason: "spotify_token_unavailable",
+        details: {
+          tokenFailureReason: _spotifyTokenFailureReason,
+          httpStatus: _spotifyTokenFailureStatus ?? null,
+        },
+      });
+      return null;
     }
+    const headers = { Authorization: `Bearer ${token}`, Accept: "application/json" };
+    const seen = new Map<string, SpotifyTrackRef>();
+    const addItems = (items: unknown, fallbackCoverUrl?: string) => {
+      if (!Array.isArray(items)) return;
+      for (const raw of items as SpotifyApiTrackItem[]) {
+        const ref = mapSpotifyTrackItem(raw, fallbackCoverUrl);
+        if (ref && !seen.has(ref.spotifyId)) seen.set(ref.spotifyId, ref);
+      }
+    };
 
-    if (seen.size < maxTracks) {
-      const albRes = await doFetch(
-        `https://api.spotify.com/v1/artists/${artistId}/albums?include_groups=album,single&limit=10&market=US`,
+    let artistName = "Unknown Artist";
+    let stageName = "artist_profile";
+    let albumCount = 0;
+    let albumTrackFailures = 0;
+    let lastFailureReason: string | null = null;
+    const noteFailure = (reason: string) => {
+      lastFailureReason = reason;
+    };
+    try {
+      const artistRes = await doFetch(`https://api.spotify.com/v1/artists/${artistId}`, {
+        headers,
+        signal: AbortSignal.timeout(5_000),
+      });
+      if (artistRes.ok) {
+        let parseFailed = false;
+        const aj = (await artistRes.json().catch(() => {
+          parseFailed = true;
+          return null;
+        })) as { name?: string } | null;
+        const nm = cleanMediaTitle(typeof aj?.name === "string" ? aj.name : "");
+        if (parseFailed) {
+          noteFailure("spotify_api_invalid_response");
+          emit({
+            stage: "artist_profile",
+            status: "invalid",
+            failureReason: "spotify_api_invalid_response",
+            details: { attempt: "artist_json", httpStatus: artistRes.status },
+          });
+        } else if (nm) {
+          artistName = nm;
+          emit({ stage: "artist_profile", status: "success", details: { httpStatus: artistRes.status } });
+        } else {
+          noteFailure("spotify_api_incomplete_data");
+          emit({
+            stage: "artist_profile",
+            status: "empty",
+            failureReason: "spotify_api_incomplete_data",
+            details: {
+              attempt: "artist_payload",
+              httpStatus: artistRes.status,
+              responseShape: inspectSafeJsonResponseShape(aj),
+            },
+          });
+        }
+      } else {
+        noteFailure("spotify_api_http_error");
+        emit({
+          stage: "artist_profile",
+          status: "failure",
+          failureReason: "spotify_api_http_error",
+          details: {
+            attempt: "artist_http",
+            httpStatus: artistRes.status,
+            contentType: responseContentType(artistRes),
+          },
+        });
+      }
+
+      stageName = "top_tracks";
+      const topRes = await doFetch(
+        `https://api.spotify.com/v1/artists/${artistId}/top-tracks?market=US`,
         { headers, signal: AbortSignal.timeout(6_000) }
       );
-      if (albRes.ok) {
-        const aj = (await albRes.json().catch(() => null)) as {
-          items?: { id?: string; images?: { url?: string }[] }[];
-        } | null;
-        for (const album of aj?.items ?? []) {
-          if (seen.size >= maxTracks) break;
-          if (!album?.id) continue;
-          const trRes = await doFetch(
-            `https://api.spotify.com/v1/albums/${album.id}/tracks?limit=50`,
-            { headers, signal: AbortSignal.timeout(6_000) }
-          );
-          if (!trRes.ok) continue;
-          const tj = (await trRes.json().catch(() => null)) as { items?: unknown } | null;
-          addItems(tj?.items, album.images?.[0]?.url);
+      if (topRes.ok) {
+        let parseFailed = false;
+        const tj = (await topRes.json().catch(() => {
+          parseFailed = true;
+          return null;
+        })) as { tracks?: unknown } | null;
+        if (parseFailed || !tj || typeof tj !== "object") {
+          noteFailure("spotify_api_invalid_response");
+          emit({
+            stage: "top_tracks",
+            status: "invalid",
+            failureReason: "spotify_api_invalid_response",
+            details: { attempt: "top_tracks_json", httpStatus: topRes.status },
+          });
+        } else if (!Array.isArray(tj.tracks)) {
+          noteFailure("spotify_api_incomplete_data");
+          emit({
+            stage: "top_tracks",
+            status: "empty",
+            failureReason: "spotify_api_incomplete_data",
+            details: {
+              attempt: "top_tracks_payload",
+              httpStatus: topRes.status,
+              responseShape: inspectSafeJsonResponseShape(tj),
+            },
+          });
+        } else {
+          addItems(tj.tracks);
+          emit({
+            stage: "top_tracks",
+            status: seen.size > 0 ? "success" : "empty",
+            failureReason: seen.size > 0 ? null : "no_results",
+            details: { httpStatus: topRes.status, trackCount: seen.size, itemCount: tj.tracks.length },
+          });
+        }
+      } else {
+        noteFailure("spotify_api_http_error");
+        emit({
+          stage: "top_tracks",
+          status: "failure",
+          failureReason: "spotify_api_http_error",
+          details: {
+            attempt: "top_tracks_http",
+            httpStatus: topRes.status,
+            contentType: responseContentType(topRes),
+          },
+        });
+      }
+
+      if (seen.size < maxTracks) {
+        stageName = "albums";
+        const albRes = await doFetch(
+          `https://api.spotify.com/v1/artists/${artistId}/albums?include_groups=album,single&limit=10&market=US`,
+          { headers, signal: AbortSignal.timeout(6_000) }
+        );
+        if (albRes.ok) {
+          let parseFailed = false;
+          const aj = (await albRes.json().catch(() => {
+            parseFailed = true;
+            return null;
+          })) as {
+            items?: { id?: string; images?: { url?: string }[] }[];
+          } | null;
+          if (parseFailed || !aj || typeof aj !== "object") {
+            noteFailure("spotify_api_invalid_response");
+            emit({
+              stage: "albums",
+              status: "invalid",
+              failureReason: "spotify_api_invalid_response",
+              details: { attempt: "albums_json", httpStatus: albRes.status },
+            });
+          } else if (!Array.isArray(aj.items)) {
+            noteFailure("spotify_api_incomplete_data");
+            emit({
+              stage: "albums",
+              status: "empty",
+              failureReason: "spotify_api_incomplete_data",
+              details: {
+                attempt: "albums_payload",
+                httpStatus: albRes.status,
+                responseShape: inspectSafeJsonResponseShape(aj),
+              },
+            });
+          } else {
+            emit({
+              stage: "albums",
+              status: aj.items.length > 0 ? "success" : "empty",
+              failureReason: aj.items.length > 0 ? null : "no_results",
+              details: { httpStatus: albRes.status, albumCount: aj.items.length },
+            });
+            for (const album of aj.items) {
+              if (seen.size >= maxTracks) break;
+              if (!album?.id) continue;
+              albumCount += 1;
+              stageName = "album_tracks";
+              const albumHash = hashMusicIdentifier(album.id);
+              const trRes = await doFetch(
+                `https://api.spotify.com/v1/albums/${album.id}/tracks?limit=50`,
+                { headers, signal: AbortSignal.timeout(6_000) }
+              );
+              if (!trRes.ok) {
+                albumTrackFailures += 1;
+                noteFailure("spotify_api_http_error");
+                emit({
+                  stage: "album_tracks",
+                  status: "failure",
+                  failureReason: "spotify_api_http_error",
+                  details: {
+                    attempt: "album_tracks_http",
+                    albumHash,
+                    httpStatus: trRes.status,
+                    contentType: responseContentType(trRes),
+                  },
+                });
+                continue;
+              }
+              let parseFailed = false;
+              const tj = (await trRes.json().catch(() => {
+                parseFailed = true;
+                return null;
+              })) as { items?: unknown } | null;
+              if (parseFailed || !tj || typeof tj !== "object") {
+                albumTrackFailures += 1;
+                noteFailure("spotify_api_invalid_response");
+                emit({
+                  stage: "album_tracks",
+                  status: "invalid",
+                  failureReason: "spotify_api_invalid_response",
+                  details: { attempt: "album_tracks_json", albumHash, httpStatus: trRes.status },
+                });
+                continue;
+              }
+              if (!Array.isArray(tj.items)) {
+                albumTrackFailures += 1;
+                noteFailure("spotify_api_incomplete_data");
+                emit({
+                  stage: "album_tracks",
+                  status: "empty",
+                  failureReason: "spotify_api_incomplete_data",
+                  details: {
+                    attempt: "album_tracks_payload",
+                    albumHash,
+                    httpStatus: trRes.status,
+                    responseShape: inspectSafeJsonResponseShape(tj),
+                  },
+                });
+                continue;
+              }
+              addItems(tj.items, album.images?.[0]?.url);
+            }
+          }
+        } else {
+          noteFailure("spotify_api_http_error");
+          emit({
+            stage: "albums",
+            status: "failure",
+            failureReason: "spotify_api_http_error",
+            details: {
+              attempt: "albums_http",
+              httpStatus: albRes.status,
+              contentType: responseContentType(albRes),
+            },
+          });
         }
       }
+    } catch (error) {
+      const safe = errorFieldsOf(error, "spotify_artist_tracks_failed");
+      const failureReason = safe.errorType === "timeout" || safe.errorType === "aborted"
+        ? "spotify_api_timeout"
+        : "spotify_api_network_error";
+      emit({
+        stage: stageName,
+        status: seen.size > 0 ? "partial_failure" : "failure",
+        failureReason,
+        details: {
+          attempt: `${stageName}_request`,
+          ...safe,
+          trackCount: seen.size,
+          albumCount,
+          albumTrackFailures,
+        },
+      });
+      if (seen.size) {
+        emit({
+          stage: "complete",
+          status: "partial_failure",
+          failureReason,
+          details: {
+            artistHash: hashMusicIdentifier(artistId),
+            trackCount: Math.min(seen.size, maxTracks),
+            albumCount,
+            albumTrackFailures,
+          },
+        });
+        return { artist: artistName, tracks: [...seen.values()].slice(0, maxTracks) };
+      }
+      return null;
     }
-  } catch {
-    return seen.size
-      ? { artist: artistName, tracks: [...seen.values()].slice(0, maxTracks) }
-      : null;
-  }
-  if (!seen.size) return null;
-  return { artist: artistName, tracks: [...seen.values()].slice(0, maxTracks) };
+    if (!seen.size) {
+      emit({
+        stage: "complete",
+        status: "empty",
+        failureReason: lastFailureReason ?? "no_results",
+        details: {
+          artistHash: hashMusicIdentifier(artistId),
+          trackCount: 0,
+          albumCount,
+          albumTrackFailures,
+        },
+      });
+      return null;
+    }
+    emit({
+      stage: "complete",
+      status: lastFailureReason ? "partial_failure" : "success",
+      failureReason: lastFailureReason,
+      details: {
+        artistHash: hashMusicIdentifier(artistId),
+        trackCount: Math.min(seen.size, maxTracks),
+        albumCount,
+        albumTrackFailures,
+      },
+    });
+    return { artist: artistName, tracks: [...seen.values()].slice(0, maxTracks) };
+  });
 }
 
 // ============================================================================
@@ -3797,22 +5010,53 @@ export async function resolveMultiProviderAudio(
   track: IdentifiedTrack,
   options?: { rawQuery?: string; instrumental?: boolean }
 ): Promise<{ primary: SourcedMp3; fallbacks: SourcedMp3[] } | null> {
+  return withinMusicScope(async () => {
+  const startedAt = Date.now();
+  const attempts: DiagnosticAttempt[] = [];
+  const emitWaterfall = (
+    result: SourcedMp3 | null,
+    failureReason: string | null,
+    extra: Record<string, unknown> = {}
+  ) => {
+    emitProviderOutcome({
+      provider: "multi-provider-waterfall",
+      startedAt,
+      attempts,
+      result: result
+        ? { source: result.source, qualityLabel: result.qualityLabel, fileExtension: result.fileExtension }
+        : null,
+      failureReason,
+      aggregate: true,
+      details: {
+        resolver: "resolveMultiProviderAudio",
+        primaryWindowMs: 8_000,
+        candidateCount: candidates.length,
+        succeededProviders: [...providerNamesSucceeded],
+        failedProviders: [...providerNamesFailed],
+        ...extra,
+      },
+    });
+  };
+  const providerNamesSucceeded = new Set<string>();
+  const providerNamesFailed = new Set<string>();
   const rawQuery = options?.rawQuery;
 
-  const primaryTasks: Promise<SourcedMp3 | null>[] = [];
+  const primaryTasks: Array<{ name: string; task: Promise<SourcedMp3 | null> }> = [];
   if (track.youtubeUrl) {
     const vid = extractYoutubeVideoId(track.youtubeUrl);
-    primaryTasks.push(fetchSaveTubeMp3(track.youtubeUrl));
-    primaryTasks.push(fetchCnvMp3(track.youtubeUrl, track.title));
-    if (vid) primaryTasks.push(fetchPipedAudio(vid));
+    primaryTasks.push({ name: "savetube", task: fetchSaveTubeMp3(track.youtubeUrl) });
+    primaryTasks.push({ name: "cnvmp3", task: fetchCnvMp3(track.youtubeUrl, track.title) });
+    if (vid) primaryTasks.push({ name: "piped", task: fetchPipedAudio(vid) });
   }
-  primaryTasks.push(searchSoundCloudMp3(track, rawQuery));
-  primaryTasks.push(searchJioSaavnMp3(track, rawQuery));
+  primaryTasks.push({ name: "soundcloud", task: searchSoundCloudMp3(track, rawQuery) });
+  primaryTasks.push({ name: "jiosaavn", task: searchJioSaavnMp3(track, rawQuery) });
+  const providerOfCandidate = new Map<SourcedMp3, string>();
 
   // مسابقهٔ سرعت: هیت ساندکلاد مستقیم (رتبهٔ ۱۰۰) بلافاصله برمی‌گردد؛ وگرنه حداکثر
   // ۸ ثانیه برای جمع‌شدن کاندیداهای سریع صبر می‌کنیم تا fallbackها کامل باشند.
   // قبلاً allSettled یعنی انتظار برای کندترین سرویس (SaveTube تا ~۴۰ ثانیه) — علت اصلی کندی تحویل بود.
   const candidates: SourcedMp3[] = [];
+  let windowTimedOut = false;
   await new Promise<void>((resolve) => {
     let remaining = primaryTasks.length;
     let done = false;
@@ -3829,17 +5073,37 @@ export async function resolveMultiProviderAudio(
       return;
     }
     timer = setTimeout(() => {
-      if (candidates.length > 0) finish();
+      if (candidates.length > 0) {
+        windowTimedOut = true;
+        finish();
+      }
     }, 8_000);
-    for (const task of primaryTasks) {
+    for (const { name, task } of primaryTasks) {
       task
         .then((v) => {
           if (v) {
             candidates.push(v);
+            providerOfCandidate.set(v, name);
+            providerNamesSucceeded.add(name);
             if (multiProviderRank(v) >= 100) finish();
+          } else {
+            providerNamesFailed.add(name);
           }
         })
-        .catch(() => {})
+        .catch((error: unknown) => {
+          providerNamesFailed.add(name);
+          const safe = classifyFetchError(error);
+          attempts.push({
+            attempt: `primary_${name}`,
+            status: "failure",
+            failureReason: safe.failureReason,
+            errorName: safe.errorName,
+            errorCode: safe.errorCode,
+            syscall: safe.syscall,
+            httpStatus: safe.httpStatus,
+            optional: true,
+          });
+        })
         .finally(() => {
           remaining -= 1;
           if (remaining <= 0) finish();
@@ -3851,24 +5115,52 @@ export async function resolveMultiProviderAudio(
 
   if (candidates.length === 0 && track.youtubeUrl) {
     const videoId = extractYoutubeVideoId(track.youtubeUrl);
-    const secondary = await Promise.allSettled([
-      fetchOceanSaverMp3(track.youtubeUrl),
-      fetchJsonConverterMp3(track.youtubeUrl),
-      videoId ? fetchYoutubeInnerTubeM4a(videoId) : Promise.resolve(null),
-    ]);
-    for (const r of secondary) {
+    const secondaryProviders: Array<{ name: string; task: Promise<SourcedMp3 | null> }> = [
+      { name: "oceansaver", task: fetchOceanSaverMp3(track.youtubeUrl) },
+      { name: "jsonconverter", task: fetchJsonConverterMp3(track.youtubeUrl) },
+      { name: "youtube-innertube", task: videoId ? fetchYoutubeInnerTubeM4a(videoId) : Promise.resolve(null) },
+    ];
+    const secondary = await Promise.allSettled(secondaryProviders.map((entry) => entry.task));
+    secondary.forEach((r, index) => {
+      const name = secondaryProviders[index].name;
       if (r.status === "fulfilled" && r.value) {
         candidates.push(r.value);
+        providerOfCandidate.set(r.value, name);
+        providerNamesSucceeded.add(name);
+      } else if (r.status === "rejected") {
+        providerNamesFailed.add(name);
+        const safe = classifyFetchError(r.reason);
+        attempts.push({
+          attempt: `secondary_${name}`,
+          status: "failure",
+          failureReason: safe.failureReason,
+          errorName: safe.errorName,
+          errorCode: safe.errorCode,
+          syscall: safe.syscall,
+          httpStatus: safe.httpStatus,
+          optional: true,
+        });
+      } else {
+        providerNamesFailed.add(name);
       }
-    }
+    });
   }
 
-  if (candidates.length === 0) return null;
+  if (candidates.length === 0) {
+    emitWaterfall(null, "all_providers_empty", { windowTimedOut });
+    return null;
+  }
 
+  emitWaterfall(candidates[0], null, {
+    windowTimedOut,
+    selectedProvider: providerOfCandidate.get(candidates[0]) ?? null,
+    fallbackCount: candidates.length - 1,
+  });
   return {
     primary: candidates[0],
     fallbacks: candidates.slice(1),
   };
+  });
 }
 
 /** صدای مستقیم از کاتالوگ‌ها (ساندکلاد اول، بعد جیوساون) بدون نیاز به یوتیوب */
@@ -3876,16 +5168,58 @@ export async function resolveDirectCatalogAudio(
   track: IdentifiedTrack,
   rawQuery?: string
 ): Promise<{ primary: SourcedMp3; fallbacks: SourcedMp3[] } | null> {
-  const settled = await Promise.allSettled([
-    searchSoundCloudMp3(track, rawQuery),
-    searchJioSaavnMp3(track, rawQuery),
-  ]);
-  const hits = settled
-    .filter((r): r is PromiseFulfilledResult<SourcedMp3 | null> => r.status === "fulfilled")
-    .map((r) => r.value)
-    .filter((v): v is SourcedMp3 => Boolean(v));
-  if (!hits.length) return null;
-  return { primary: hits[0], fallbacks: hits.slice(1) };
+  return withinMusicScope(async () => {
+    const startedAt = Date.now();
+    const attempts: DiagnosticAttempt[] = [];
+    const names = ["soundcloud", "jiosaavn"];
+    const settled = await Promise.allSettled([
+      searchSoundCloudMp3(track, rawQuery),
+      searchJioSaavnMp3(track, rawQuery),
+    ]);
+    settled.forEach((r, index) => {
+      if (r.status === "rejected") {
+        const safe = classifyFetchError(r.reason);
+        attempts.push({
+          attempt: `catalog_${names[index]}`,
+          status: "failure",
+          failureReason: safe.failureReason,
+          errorName: safe.errorName,
+          errorCode: safe.errorCode,
+          syscall: safe.syscall,
+          httpStatus: safe.httpStatus,
+          optional: true,
+        });
+      } else if (!r.value) {
+        attempts.push({
+          attempt: `catalog_${names[index]}`,
+          status: "empty",
+          failureReason: "no_result",
+          optional: true,
+        });
+      }
+    });
+    const hits = settled
+      .filter((r): r is PromiseFulfilledResult<SourcedMp3 | null> => r.status === "fulfilled")
+      .map((r) => r.value)
+      .filter((v): v is SourcedMp3 => Boolean(v));
+    emitProviderOutcome({
+      provider: "direct-catalog",
+      startedAt,
+      attempts,
+      result: hits[0] ?? null,
+      failureReason: hits.length ? null : "catalog_providers_empty",
+      aggregate: true,
+      details: {
+        resolver: "resolveDirectCatalogAudio",
+        candidateCount: hits.length,
+        rejectedProviders: settled
+          .map((r, index) => (r.status === "rejected" ? names[index] : null))
+          .filter(Boolean),
+      },
+    });
+    if (!hits.length) return null;
+    return { primary: hits[0], fallbacks: hits.slice(1) };
+  });
 }
 
 /**
