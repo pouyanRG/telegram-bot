@@ -49,6 +49,7 @@ import {
   type DiagnosticAttempt,
 } from "./spotifyMusicVideoDiagnostics";
 import { searchYoutubeTrack } from "./youtube";
+import { isStrictMatchEnabled } from "./qualityProbe";
 
 export type MusicResolution =
   | { kind: "cache-hit"; entry: CachedMusicEntry; rawQuery?: string }
@@ -73,17 +74,23 @@ export type MusicResolution =
     };
 
 /** Apply the same artist/title gate to cache and fallback candidates. */
-function matchesRequestedTrack(
+export function matchesRequestedTrack(
   candidate: { artist?: string | null; title?: string | null; durationSec?: number | null },
   expected: { artist: string; title: string; durationSec?: number }
 ): boolean {
   if (!candidate.artist || !candidate.title || candidate.artist === "Unknown Artist") return false;
-  if (
-    expected.durationSec &&
-    typeof candidate.durationSec === "number" &&
-    !isDurationWithinTolerance(candidate.durationSec, expected.durationSec, 30, 0.20)
-  ) {
-    return false;
+  if (expected.durationSec && typeof candidate.durationSec === "number") {
+    // گام ۴ (MUSIC_MATCH_STRICT + on): ۱۵ثانیه/۱۰٪ به‌جای ۳۰ثانیه/۲۰٪ — اختلاف
+    //‌های long-tail (ریمیکس/رادیو ادیت/نسخهٔ کامل) رد می‌شوند. هشدار FP: نسخه‌های
+    // فارسی با اینترو/آوتروی ±۳۰–۶۰ثانیه‌ای ممکن است false-reject شوند.
+    const strict = isStrictMatchEnabled();
+    const withinTolerance = isDurationWithinTolerance(
+      candidate.durationSec,
+      expected.durationSec,
+      strict ? 15 : 30,
+      strict ? 0.10 : 0.20
+    );
+    if (!withinTolerance) return false;
   }
   return !!pickBestSpotifyTrack(
     [{

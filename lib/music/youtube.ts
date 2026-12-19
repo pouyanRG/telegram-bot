@@ -16,6 +16,7 @@ import {
   type YoutubeSearchTrace,
 } from "./spotifyMusicVideoDiagnostics";
 import { emitMusicEvent, emitMusicFailure } from "./musicDiagnostics";
+import { isStrictMatchEnabled } from "./qualityProbe";
 import {
   buildTrackCacheKey,
   classifyUserInput,
@@ -69,7 +70,7 @@ export function setYoutubeSearchForTests(fn: YoutubeSearchFn | null) {
   _searchOverride = fn;
 }
 
-function scoreCandidate(
+export function scoreCandidate(
   video: YoutubeVideoLike,
   queryNorm: string,
   expected?: {
@@ -87,6 +88,8 @@ function scoreCandidate(
   rejectionReason: string | null;
 } {
   const none = { score: 0, matchedTokens: 0, titleMatchedTokens: 0, expectedTitleMatched: 0, rejectionReason: null as string | null };
+  // گام ۴: آیا تطبیق سخت‌گیرانه فعال است (MUSIC_MATCH_STRICT + MUSIC_QUALITY_PROBE=on)؟
+  const strictMatch = isStrictMatchEnabled();
   if (!video.id || !video.title) return { ...none, score: -10_000, rejectionReason: "missing_id_or_title" };
   if (video.live) return { ...none, score: -10_000, rejectionReason: "live_upload" };
 
@@ -122,7 +125,9 @@ function scoreCandidate(
     }
     if (diff <= 5) score += 45;
     else if (diff <= 15) score += 25;
-    else if (diff > 30) score -= 25;
+    // گام ۴ (strict): انحراف بیش از ۳۰ثانیه → −۶۰ (قبلاً −۲۵)؛ ۱۵<t≤۳۰ → −۳۰ (قبلاً صفر).
+    else if (diff > 30) score -= strictMatch ? 60 : 25;
+    else if (strictMatch) score -= 30;
   } else if (durationMs > 0 && durationMs < MIN_SONG_DURATION_MS) {
     score -= 40;
   }
@@ -162,6 +167,11 @@ function scoreCandidate(
   ];
   for (const term of penalizeIfNotRequested) {
     if (titleLower.includes(term) && !queryLower.includes(term)) {
+      if (strictMatch) {
+        // گام ۴ (strict): گیت سخت variant — نسخهٔ خواسته‌نشده (ریمیکس/کاور/زنده…)
+        // اصلاً وارد رقابت نمی‌شود؛ کاربر باید خودش variant را در پرسش بیاورد.
+        return { ...none, score: -5_000, rejectionReason: "variant_not_requested" };
+      }
       score -= 25;
     }
   }

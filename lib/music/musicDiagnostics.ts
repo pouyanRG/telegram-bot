@@ -44,6 +44,7 @@ export type MusicEventName =
   | "music_telegram_upload"
   | "music_delivery"
   | "music_metadata"
+  | "music_quality_probe"
   | "music_request_summary"
   | "spotify.search"
   | "spotify.access_token"

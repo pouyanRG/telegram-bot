@@ -71,6 +71,8 @@ export interface SourcedMp3 {
   preferStreamUpload?: boolean;
   /** امتیاز تطابق پست فارسی (برای انتخاب بهترین هیت بین سایت‌ها؛ در کش ذخیره نمی‌شود) */
   matchScore?: number;
+  /** کیفیت اندازه‌گیری‌شده توسط qualityProbe — مثل matchScore در کش موسیقی ذخیره نمی‌شود */
+  measuredQuality?: { codec: string | null; bitRateKbps: number; estimated: boolean };
 }
 
 export interface CachedMusicEntry {

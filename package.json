@@ -11,6 +11,7 @@
     "webhook:set:proxy": "cross-env HTTP_PROXY=http://127.0.0.1:10808 HTTPS_PROXY=http://127.0.0.1:10808 NO_PROXY= node --use-env-proxy --env-file=.env.local scripts/set-webhook.mjs",
     "test:bot": "node scripts/test-bot-integration.mjs",
     "test:music": "node scripts/test-music-engine.mjs",
+    "test:quality": "node scripts/test-quality-probe.mjs",
     "test:music-video-diagnostics": "node scripts/test-spotify-music-video-diagnostics.mjs",
     "test:youtube-relay": "node scripts/test-youtube-bot-relay.mjs",
     "smoke:youtube-direct": "node scripts/smoke-youtube-direct.mjs",

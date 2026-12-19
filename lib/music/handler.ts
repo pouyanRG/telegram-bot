@@ -59,6 +59,7 @@ import {
   type SourcedMp3,
 } from "./types";
 import { searchYoutubeTrack } from "./youtube";
+import { isCaptionQualityEnabled } from "./qualityProbe";
 import { runSpotifyMusicVideo } from "./spotifyMusicVideo";
 import { telegramErrorFields, textReplySignal } from "./telegramReply";
 
@@ -212,6 +213,7 @@ async function releaseBulkLock(userId: number) {
  * کپشن پیام اول (تصویر کاور) — کاملاً بولد و مطابق قالب:
  *   Artist : …
  *   Track : …
+ *   Quality : MP3 320kbps   ← فقط با MUSIC_CAPTION_QUALITY=on و اندازه‌گیری موفق
  *
  *   Release date: YYYY-MM-DD
  */
@@ -219,11 +221,20 @@ export function buildMusicCaptionHtml(meta: {
   artist: string;
   title: string;
   releaseDate?: string | null;
+  measuredQuality?: { codec: string | null; bitRateKbps: number; estimated: boolean };
 }): string {
   const artist = escapeHtml(meta.artist && meta.artist !== "Unknown Artist" ? meta.artist : "Unknown Artist");
   const title = escapeHtml(meta.title && meta.title !== "Unknown Track" ? meta.title : "Unknown Track");
   const release = escapeHtml(formatReleaseDateLabel(meta.releaseDate));
-  return `<b>Artist : ${artist}\nTrack : ${title}\n\nRelease date: ${release}</b>`;
+  const lines = [`Artist : ${artist}`, `Track : ${title}`];
+  // گام ۵: خط Quality فقط وقتی پرچم on و اندازه‌گیری واقعی موجود باشد؛ «≈» یعنی تخمین.
+  const quality = meta.measuredQuality;
+  if (isCaptionQualityEnabled() && quality && Number.isFinite(quality.bitRateKbps)) {
+    const codecLabel = escapeHtml((quality.codec ?? "").toUpperCase());
+    if (codecLabel) lines.push(`Quality : ${codecLabel} ${quality.estimated ? "≈" : ""}${Math.round(quality.bitRateKbps)}kbps`);
+  }
+  lines.push("", `Release date: ${release}`);
+  return `<b>${lines.join("\n")}</b>`;
 }
 
 function safeAudioFilename(artist: string, title: string, ext: MusicAudioExtension = "mp3") {
@@ -1084,6 +1095,8 @@ type MusicReplyMeta = {
   durationSec?: number;
   coverUrl?: string | null;
   coverThumbUrl?: string | null;
+  /** کیفیت اندازه‌گیری‌شده (گام ۵) — فقط برای خط Quality کپشن؛ در کش ذخیره نمی‌شود */
+  measuredQuality?: { codec: string | null; bitRateKbps: number; estimated: boolean };
 };
 
 type CoverAssets = {
@@ -1935,6 +1948,7 @@ async function deliverMusicResolution(
     durationSec: track.durationSec,
     coverUrl: track.coverUrl ?? mp3.coverUrl ?? null,
     coverThumbUrl: track.coverThumbUrl ?? mp3.coverThumbUrl ?? null,
+    measuredQuality: mp3.measuredQuality,
   };
 
   // کاور و تامبنیل یک‌بار ساخته و بین همهٔ نامزدها به اشتراک گذاشته می‌شوند

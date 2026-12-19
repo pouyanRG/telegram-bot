@@ -48,6 +48,7 @@ await writeFile(
     `export * from ${JSON.stringify(join(root, "lib/music/cache"))};`,
     `export * from ${JSON.stringify(join(root, "lib/music/pipeline"))};`,
     `export * from ${JSON.stringify(join(root, "lib/music/musicDiagnostics"))};`,
+    `export * from ${JSON.stringify(join(root, "lib/music/qualityProbe"))};`,
     `export { detectAudioContainerExt, hasValidAudioSignature, isBogusUpstreamPayload, fetchCoverBuffer, transcodeWebmToM4a, tagNonMp3Audio, tagNonMp3AudioOrKeepOriginal, AudioTagToolUnavailableError, sendMusicAudioMessage, setHandlerFfmpegForTests, buildMusicCaptionHtml, detectId3v2TagSize, stripId3v2Tag, buildId3v2Tag, applyId3v2ToMp3Buffer, inspectId3v23Output, prepareAudioThumbnail, scaleCoverToJpeg, createId3RewrittenMp3Stream } from ${JSON.stringify(join(root, "lib/music/handler"))};`,
     `export { setFfmpegBinariesForTests } from ${JSON.stringify(join(root, "lib/ffmpeg"))};`,
     `export { setDbForTests } from ${JSON.stringify(join(root, "lib/db"))};`,
@@ -4229,6 +4230,326 @@ await test("Shazam media never invokes ordinary YouTube video-to-audio providers
     assert.equal(requestedUrls.some((url) => /savetube|cnvmp3|pipedapi|youtube\.com\/youtubei/i.test(url)), false);
     assert.equal(requestedUrls.some((url) => /saavn/i.test(url)), false);
   } finally { m.setProviderFetchForTests(null); }
+});
+
+// ---------- Phase 2, step 2: shadow quality probing (بدون تغییر انتخاب) ----------
+await test("Phase 2 shadow: probe کیفیت top-N رویداد می‌دهد ولی انتخاب را عوض نمی‌کند؛ off = بدون probe", async () => {
+  const require = createRequire(import.meta.url);
+  const ffmpeg = require("@ffmpeg-installer/ffmpeg").path;
+  assert.ok(existsSync(ffmpeg), "real FFmpeg is required for this test");
+  const probeFixture = join(dir, "shadow-probe.mp3");
+  execFileSync(ffmpeg, ["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
+    "-c:a", "libmp3lame", "-b:a", "128k", probeFixture], { stdio: "pipe" });
+  const probeBytes = await readFile(probeFixture);
+
+  const providerMock = async (url) => {
+    const u = String(url);
+    if (/savetube|cnvmp3|pipedapi|youtube\.com\/youtubei|saavn/.test(u)) return new Response("not found", { status: 404 });
+    if (u === "https://m.soundcloud.com") return new Response('{"clientId":"scClient1234567890abcdef"}');
+    if (u.startsWith("https://api-v2.soundcloud.com/search/tracks")) return Response.json({ collection: [{
+      id: 2, title: "Daft Punk - Instant Crush", duration: 337000, full_duration: 337000,
+      policy: "ALLOW", streamable: true, user: { username: "Daft Punk" },
+      media: { transcodings: [{ url: "https://api-v2.soundcloud.com/media/prog1", format: { protocol: "progressive", mime_type: "audio/mpeg" } }] },
+    }] });
+    if (u.startsWith("https://api-v2.soundcloud.com/media/prog1")) return Response.json({ url: "https://cf-media.sndcdn.com/song.mp3" });
+    return new Response("not found", { status: 404 });
+  };
+  const probeFetches = [];
+  const probeFetch = async (url) => {
+    probeFetches.push(String(url));
+    return new Response(probeBytes, { status: 200, headers: { "content-type": "audio/mpeg", "content-length": String(probeBytes.length) } });
+  };
+  const track = { artist: "Daft Punk", title: "Instant Crush", durationSec: 337, youtubeUrl: "https://www.youtube.com/watch?v=dQw4w9WgXcQ" };
+
+  const runOnce = async (mode) => {
+    const lines = [];
+    const orig = { info: console.info, warn: console.warn, error: console.error };
+    const cap = (...args) => {
+      if (typeof args[0] === "string" && args[0].startsWith("{")) {
+        try { const parsed = JSON.parse(args[0]); if (parsed && typeof parsed.event === "string") lines.push(parsed); } catch { /* ignore */ }
+      }
+    };
+    console.info = cap; console.warn = cap; console.error = cap;
+    const savedMode = process.env.MUSIC_QUALITY_PROBE;
+    if (mode === undefined) delete process.env.MUSIC_QUALITY_PROBE; else process.env.MUSIC_QUALITY_PROBE = mode;
+    m.clearQualityProbeCacheForTests();
+    probeFetches.length = 0;
+    try {
+      m.setProviderFetchForTests(providerMock);
+      m.setQualityProbeFetchForTests(probeFetch);
+      const result = await m.resolveMultiProviderAudio(track);
+      return { result, probeEvents: lines.filter((l) => l.event === "music_quality_probe"), probeFetches: probeFetches.slice() };
+    } finally {
+      m.setProviderFetchForTests(null);
+      m.setQualityProbeFetchForTests(null);
+      if (savedMode === undefined) delete process.env.MUSIC_QUALITY_PROBE; else process.env.MUSIC_QUALITY_PROBE = savedMode;
+    }
+  };
+
+  const off = await runOnce(undefined); // پیش‌فرض = off
+  assert.equal(off.result?.primary.source, "soundcloud");
+  assert.equal(off.probeFetches.length, 0, "flag off must not issue any probe request");
+  assert.equal(off.probeEvents.length, 0, "flag off must not emit probe events");
+  assert.equal(off.result?.primary.measuredQuality, undefined, "flag off must not attach measured quality");
+
+  const shadow = await runOnce("shadow");
+  assert.equal(shadow.result?.primary.source, "soundcloud");
+  assert.equal(shadow.result?.primary.mp3Url, off.result?.primary.mp3Url, "shadow must not change the selection");
+  assert.equal(shadow.result?.primary.measuredQuality?.bitRateKbps, 128, "shadow must attach the measured quality for captions");
+  assert.ok(shadow.probeFetches.includes("https://cf-media.sndcdn.com/song.mp3"), "shadow must probe the selected candidate");
+  const ev = shadow.probeEvents.find((l) => l.status === "success");
+  assert.ok(ev, "shadow must emit a successful music_quality_probe event");
+  assert.equal(ev.bitRateKbps, 128, "measured bitrate must be real (128k fixture)");
+  assert.equal(ev.source, "soundcloud");
+  assert.ok(!JSON.stringify(ev).includes("cf-media.sndcdn.com"), "probe event must not leak the URL");
+});
+
+// ---------- Phase 2, step 3: selection by real quality + early-win redesign ----------
+{
+  const require = createRequire(import.meta.url);
+  const ffmpeg = require("@ffmpeg-installer/ffmpeg").path;
+  assert.ok(existsSync(ffmpeg), "real FFmpeg is required for phase-2 step-3 tests");
+  const phase3Fixture = (bitrate, name) => {
+    const path = join(dir, name);
+    execFileSync(ffmpeg, ["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
+      "-c:a", "libmp3lame", "-b:a", bitrate, path], { stdio: "pipe" });
+    return path;
+  };
+  const bytes128 = await readFile(phase3Fixture("128k", "phase3-128.mp3"));
+  const bytes320 = await readFile(phase3Fixture("320k", "phase3-320.mp3"));
+
+  // اجرا با پرچم/رفتار دلخواه؛ SoundCloud (رتبه ۱۰۰، واقعی ۱۲۸) در برابر JioSaavn (رتبه ۹۵، واقعی ۳۲۰)
+  const runSelection = async ({ mode, scBytes = bytes128, jsBytes = bytes320, jsQuality = "320", jsDelayMs = 0, jsEmpty = false, probeFails = false }) => {
+    const lines = [];
+    const orig = { info: console.info, warn: console.warn, error: console.error };
+    const cap = (...args) => {
+      if (typeof args[0] === "string" && args[0].startsWith("{")) {
+        try { const parsed = JSON.parse(args[0]); if (parsed && typeof parsed.event === "string") lines.push(parsed); } catch { /* ignore */ }
+      }
+    };
+    console.info = cap; console.warn = cap; console.error = cap;
+    const savedMode = process.env.MUSIC_QUALITY_PROBE;
+    if (mode === undefined) delete process.env.MUSIC_QUALITY_PROBE; else process.env.MUSIC_QUALITY_PROBE = mode;
+    m.clearQualityProbeCacheForTests();
+    try {
+      m.setProviderFetchForTests(async (url) => {
+        const u = String(url);
+        if (u.startsWith("https://www.jiosaavn.com/api.php")) return new Response("no", { status: 404 });
+        if (u.startsWith("https://saavn.dev/") || u.startsWith("https://jiosaavn-api-privatecvc2.vercel.app/")) {
+          if (jsDelayMs > 0 && u.startsWith("https://saavn.dev/")) await new Promise((r) => setTimeout(r, jsDelayMs));
+          if (jsEmpty) return new Response("no", { status: 404 });
+          return Response.json({ data: { results: [{
+            name: "Instant Crush", primaryArtists: "Daft Punk", duration: 337,
+            downloadUrl: [{ url: "https://cdn.jiosaavn.test/song_320.mp3", quality: jsQuality }],
+            image: [],
+          }] } });
+        }
+        if (u === "https://m.soundcloud.com") return new Response('{"clientId":"scClient1234567890abcdef"}');
+        if (u.startsWith("https://api-v2.soundcloud.com/search/tracks")) return Response.json({ collection: [{
+          id: 2, title: "Daft Punk - Instant Crush", duration: 337000, full_duration: 337000,
+          policy: "ALLOW", streamable: true, user: { username: "Daft Punk" },
+          media: { transcodings: [{ url: "https://api-v2.soundcloud.com/media/prog1", format: { protocol: "progressive", mime_type: "audio/mpeg" } }] },
+        }] });
+        if (u.startsWith("https://api-v2.soundcloud.com/media/prog1")) return Response.json({ url: "https://cf-media.sndcdn.com/song.mp3" });
+        return new Response("not found", { status: 404 });
+      });
+      m.setQualityProbeFetchForTests(async (url) => {
+        if (probeFails) throw new TypeError("probe network down");
+        const bytes = String(url).includes("jiosaavn") ? jsBytes : scBytes;
+        return new Response(bytes, { status: 200, headers: { "content-type": "audio/mpeg", "content-length": String(bytes.length) } });
+      });
+      const started = Date.now();
+      const result = await m.resolveMultiProviderAudio({ artist: "Daft Punk", title: "Instant Crush", durationSec: 337 });
+      return { result, elapsed: Date.now() - started, probeEvents: lines.filter((l) => l.event === "music_quality_probe") };
+    } finally {
+      m.setProviderFetchForTests(null);
+      m.setQualityProbeFetchForTests(null);
+      if (savedMode === undefined) delete process.env.MUSIC_QUALITY_PROBE; else process.env.MUSIC_QUALITY_PROBE = savedMode;
+    }
+  };
+
+  await test("Phase 2 on: SC واقعی ۱۲۸ در برابر JioSaavn واقعی ۳۲۰ — on عوض می‌کند، off/shadow نه", async () => {
+    const off = await runSelection({ mode: undefined });
+    assert.equal(off.result?.primary.source, "soundcloud", "off must keep the legacy pick (claim A behavior)");
+    const shadow = await runSelection({ mode: "shadow" });
+    assert.equal(shadow.result?.primary.source, "soundcloud", "shadow must keep the legacy pick");
+    const on = await runSelection({ mode: "on" });
+    assert.equal(on.result?.primary.source, "jiosaavn", "on must pick the genuinely better 320kbps candidate");
+    const measured = on.probeEvents.filter((e) => e.status === "success").map((e) => e.bitRateKbps);
+    assert.ok(measured.includes(128) && measured.includes(320), `both candidates must be measured, got [${measured}]`);
+  });
+
+  await test("Phase 2 on: برد زودهنگام فقط با اندازه ≥۲۵۶ — ۳۲۰ واقعی منتظر کند نمی‌ماند؛ off/shadow هم فوری‌اند", async () => {
+    const off = await runSelection({ mode: undefined, jsDelayMs: 1500 });
+    assert.equal(off.result?.primary.source, "soundcloud");
+    assert.ok(off.elapsed < 1400, `off keeps the instant rank>=100 finish, took ${off.elapsed}ms`);
+    const shadow = await runSelection({ mode: "shadow", jsDelayMs: 1500 });
+    assert.equal(shadow.result?.primary.source, "soundcloud");
+    assert.ok(shadow.elapsed < 1400, `shadow must be byte-for-byte as fast as before, took ${shadow.elapsed}ms`);
+    const on = await runSelection({ mode: "on", scBytes: bytes320, jsDelayMs: 1500 });
+    assert.equal(on.result?.primary.source, "soundcloud");
+    assert.ok(on.elapsed < 1400, `early win (320>=256) must not wait for the slow provider, took ${on.elapsed}ms`);
+  });
+
+  await test("Phase 2 on: کاندیدای زیر آستانه (۱۲۸<۲۵۶) برد زودهنگام ندارد و پنجره باز می‌ماند", async () => {
+    const on = await runSelection({ mode: "on", jsDelayMs: 1500, jsEmpty: true });
+    assert.equal(on.result?.primary.source, "soundcloud");
+    assert.ok(on.elapsed >= 1400, `sub-threshold must keep waiting for the window, took ${on.elapsed}ms`);
+  });
+
+  await test("Phase 2 on: شکست کامل probe → رفتار legacy بدون تغییر انتخاب (fail-open)", async () => {
+    const on = await runSelection({ mode: "on", probeFails: true });
+    assert.equal(on.result?.primary.source, "soundcloud", "failed probes must fall back to legacy ranking");
+    assert.equal(on.probeEvents.filter((e) => e.status === "success").length, 0, "no success events when probes fail");
+    assert.ok(on.probeEvents.length > 0, "failure events must still be logged for shadow observability");
+    assert.equal(on.result?.primary.measuredQuality, undefined, "failed probes must not attach measured quality");
+  });
+
+  await test("Phase 2 on: تساوی امتیاز واقعی → rank قدیمی تصمیم می‌گیرد (SC 100 > JioSaavn)", async () => {
+    // هر دو واقعی ۱۲۸ و بدون claim متمایز (quality=M4A) → امتیاز برابر → tie-break قدیمی
+    const on = await runSelection({ mode: "on", jsBytes: bytes128, jsQuality: "128" });
+    assert.equal(on.result?.primary.source, "soundcloud", "score tie must be broken by the legacy rank");
+    const measured = on.probeEvents.filter((e) => e.status === "success").map((e) => e.bitRateKbps);
+    assert.deepEqual([...new Set(measured)].sort((a, b) => a - b), [128], `both candidates must measure 128, got [${measured}]`);
+  });
+}
+
+// ---------- Phase 2, step 4: stricter matching (MUSIC_MATCH_STRICT) ----------
+{
+  const withEnv = async (env, fn) => {
+    const saved = {};
+    for (const [key, value] of Object.entries(env)) {
+      saved[key] = process.env[key];
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+    try {
+      return await fn();
+    } finally {
+      for (const [key, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[key]; else process.env[key] = value;
+      }
+    }
+  };
+
+  await test("Phase 2 strict: گیت مدت ۱۵s/۱۰٪ — 0/12/14 قبول، 16/25/35 رد (فقط on+strict)", async () => {
+    const expected = { artist: "Daft Punk", title: "Instant Crush", durationSec: 337 };
+    const candAt = (diff) => ({ artist: "Daft Punk", title: "Instant Crush", durationSec: 337 + diff });
+    const cases = [[0, true], [12, true], [14, true], [16, false], [25, false], [35, false]];
+
+    await withEnv({ MUSIC_QUALITY_PROBE: "on", MUSIC_MATCH_STRICT: "1" }, async () => {
+      for (const [diff, shouldPass] of cases) {
+        assert.equal(m.matchesRequestedTrack(candAt(diff), expected), shouldPass, `strict diff=+${diff}s`);
+      }
+      // برای آهنگ کوتاه سقف ۱۰٪ زیر ۱۵ثانیه می‌نشیند (۱۲s > ۱۰٪×۱۰۰s)
+      assert.equal(
+        m.matchesRequestedTrack(
+          { artist: "Daft Punk", title: "Instant Crush", durationSec: 112 },
+          { artist: "Daft Punk", title: "Instant Crush", durationSec: 100 }
+        ),
+        false,
+        "10% ratio must bind for short songs"
+      );
+    });
+
+    // on بدون strict → رفتار قدیمی ۳۰ثانیه/۲۰٪ (16 و 25 قبول، 35 رد)
+    await withEnv({ MUSIC_QUALITY_PROBE: "on" }, async () => {
+      for (const [diff] of cases) {
+        assert.equal(m.matchesRequestedTrack(candAt(diff), expected), diff <= 30, `legacy(on) diff=+${diff}s`);
+      }
+    });
+
+    // strict=1 بدون on → اعمال نمی‌شود (rollback واحد: MUSIC_QUALITY_PROBE=off)
+    await withEnv({ MUSIC_MATCH_STRICT: "1" }, async () => {
+      assert.equal(m.matchesRequestedTrack(candAt(25), expected), true, "strict must require MUSIC_QUALITY_PROBE=on");
+    });
+  });
+
+  await test("Phase 2 strict: گیت variant در scoreCandidate و جریمه‌های −۶۰/−۳۰", async () => {
+    const mkVideo = (title, durationMs) => ({
+      id: "vid1", title, url: "https://www.youtube.com/watch?v=vid1",
+      duration: durationMs, live: false, shorts: false, views: 1000,
+    });
+    const expected = { titleTokens: ["instant", "crush"], artistTokens: ["daft", "punk"], expectedDurationSec: 337 };
+    const query = "daft punk instant crush";
+
+    await withEnv({ MUSIC_QUALITY_PROBE: "on", MUSIC_MATCH_STRICT: "1" }, async () => {
+      const rejected = m.scoreCandidate(mkVideo("Daft Punk - Instant Crush (Remix)", 337_000), query, expected);
+      assert.equal(rejected.rejectionReason, "variant_not_requested", "unrequested remix must be gated in strict");
+      assert.ok(rejected.score <= -5000);
+      const requested = m.scoreCandidate(mkVideo("Daft Punk - Instant Crush (Remix)", 337_000), `${query} remix`, expected);
+      assert.notEqual(requested.rejectionReason, "variant_not_requested", "a requested remix must not be gated");
+    });
+
+    await withEnv({ MUSIC_QUALITY_PROBE: "on" }, async () => {
+      const penalized = m.scoreCandidate(mkVideo("Daft Punk - Instant Crush (Remix)", 337_000), query, expected);
+      assert.equal(penalized.rejectionReason, null, "without strict a remix is only penalized, not rejected");
+      assert.ok(penalized.score > -5000);
+
+      // جریمه‌های مدت: قدیمی −25/۰ در برابر strict −60/−30 (تفاضل دقیق −35 و −30)
+      const base40 = m.scoreCandidate(mkVideo("Daft Punk - Instant Crush", 377_000), query, expected).score;
+      const base20 = m.scoreCandidate(mkVideo("Daft Punk - Instant Crush", 357_000), query, expected).score;
+      await withEnv({ MUSIC_MATCH_STRICT: "1" }, async () => {
+        const strict40 = m.scoreCandidate(mkVideo("Daft Punk - Instant Crush", 377_000), query, expected).score;
+        const strict20 = m.scoreCandidate(mkVideo("Daft Punk - Instant Crush", 357_000), query, expected).score;
+        assert.equal(strict40, base40 - 35, "diff>30: -60 instead of -25");
+        assert.equal(strict20, base20 - 30, "15<diff<=30: -30 instead of 0");
+      });
+    });
+  });
+}
+
+// ---------- Phase 2, step 5: caption quality line (MUSIC_CAPTION_QUALITY) ----------
+await test("Phase 2 caption: خط Quality فقط با on+پرچم — خاموش = کپشن بایت‌به‌بایت قبلی", async () => {
+  const withEnv = async (env, fn) => {
+    const saved = {};
+    for (const [key, value] of Object.entries(env)) {
+      saved[key] = process.env[key];
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+    try {
+      return await fn();
+    } finally {
+      for (const [key, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[key]; else process.env[key] = value;
+      }
+    }
+  };
+  const meta = { artist: "Daft Punk", title: "Instant Crush", releaseDate: "2011-06-14" };
+  const quality = { codec: "mp3", bitRateKbps: 320, estimated: false };
+  const baseline = m.buildMusicCaptionHtml(meta);
+  assert.ok(!baseline.includes("Quality"), "default caption must not contain a Quality line");
+
+  // پرچم‌های خاموش: حتی با measuredQuality هم کپشن بایت‌به‌بایت قبلی
+  await withEnv({}, async () => {
+    assert.equal(m.buildMusicCaptionHtml({ ...meta, measuredQuality: quality }), baseline, "caption flag off = byte-identical");
+  });
+  await withEnv({ MUSIC_QUALITY_PROBE: "on" }, async () => {
+    assert.equal(m.buildMusicCaptionHtml({ ...meta, measuredQuality: quality }), baseline, "caption flag unset = byte-identical");
+  });
+  // پرچم on بدون MUSIC_QUALITY_PROBE=on اعمال نمی‌شود (rollback واحد)
+  await withEnv({ MUSIC_CAPTION_QUALITY: "1" }, async () => {
+    assert.equal(m.buildMusicCaptionHtml({ ...meta, measuredQuality: quality }), baseline, "caption requires probe=on");
+  });
+  await withEnv({ MUSIC_QUALITY_PROBE: "shadow", MUSIC_CAPTION_QUALITY: "1" }, async () => {
+    assert.equal(m.buildMusicCaptionHtml({ ...meta, measuredQuality: quality }), baseline, "caption requires probe=on (shadow not enough)");
+  });
+  // بدون اندازه‌گیری → بدون خط، حتی با پرچم روشن
+  await withEnv({ MUSIC_QUALITY_PROBE: "on", MUSIC_CAPTION_QUALITY: "1" }, async () => {
+    assert.equal(m.buildMusicCaptionHtml(meta), baseline, "no measurement = no line");
+    const withLine = m.buildMusicCaptionHtml({ ...meta, measuredQuality: quality });
+    assert.ok(withLine.includes("Quality : MP3 320kbps"), `exact format required, got: ${withLine}`);
+    assert.ok(withLine.indexOf("Track : Instant Crush") < withLine.indexOf("Quality :"), "Quality line goes after Track");
+    assert.ok(withLine.endsWith("</b>"), "caption stays bold");
+    // «≈» برای تخمین
+    const estimated = m.buildMusicCaptionHtml({
+      ...meta,
+      measuredQuality: { codec: "aac", bitRateKbps: 89, estimated: true },
+    });
+    assert.ok(estimated.includes("Quality : AAC ≈89kbps"), `estimate marker required, got: ${estimated}`);
+    // بدون codec → برچسب از extension/null اگر null باشد خط حذف می‌شود
+    const noCodec = m.buildMusicCaptionHtml({ ...meta, measuredQuality: { codec: null, bitRateKbps: 128, estimated: false } });
+    assert.ok(!noCodec.includes("Quality"), "null codec must not render a broken label");
+  });
 });
 
 // ---------- Music diagnostics structured logging ----------
