@@ -6,12 +6,13 @@
  * رسیدن به کاربر گرفته شود.
  */
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { build } from "esbuild";
 
 const root = process.cwd();
 const dir = mkdtempSync(join(root, ".admin-render-"));
+process.on("exit", () => rmSync(dir, { recursive: true, force: true }));
 const entry = join(dir, "e.ts");
 
 writeFileSync(
@@ -22,6 +23,7 @@ writeFileSync(
     `export { setDbForTests } from ${JSON.stringify(join(root, "lib/db"))};`,
     `export { setRedisForTests } from ${JSON.stringify(join(root, "lib/rateLimit"))};`,
     `export { clearAdminRuntimeCache } from ${JSON.stringify(join(root, "lib/adminControls"))};`,
+    `export { clearAdminPanelStatsCacheForTests } from ${JSON.stringify(join(root, "lib/adminPanelStatsCache"))};`,
   ].join("\n") + "\n",
   "utf8"
 );
@@ -56,7 +58,14 @@ const bundled = await build({
 const out = join(dir, "b.mjs");
 writeFileSync(out, bundled.outputFiles[0].text, "utf8");
 const mod = await import(`file://${out}`);
-const { registerAdminPanel, BTN, setDbForTests, setRedisForTests, clearAdminRuntimeCache } = mod;
+const {
+  registerAdminPanel,
+  BTN,
+  setDbForTests,
+  setRedisForTests,
+  clearAdminRuntimeCache,
+  clearAdminPanelStatsCacheForTests,
+} = mod;
 
 // ---------- دیتابیس جعلی ----------
 const OWNER = 8358596161;
@@ -170,6 +179,7 @@ function makeSelect() {
 }
 
 const auditActions = [];
+let adminSummaryExecutions = 0;
 const dbMock = {
   select: (fields) => {
     const { q, markCount } = makeSelect();
@@ -216,13 +226,22 @@ const dbMock = {
       },
     };
   },
-  execute: async () => [],
-  transaction: async (fn) => fn(dbMock),
+  execute: async () => [{
+    total_users: store.users.size,
+    active_users: store.users.size,
+    pending_feedback: [...store.feedback.values()].filter((row) => row.status === "pending").length,
+    open_errors: [...store.operational_errors.values()].filter((row) => row.resolvedAt === null).length,
+  }],
+  transaction: async (fn) => {
+    adminSummaryExecutions++;
+    return fn(dbMock);
+  },
 };
 
 setDbForTests(dbMock);
 setRedisForTests(null);
 clearAdminRuntimeCache?.();
+clearAdminPanelStatsCacheForTests?.();
 
 let passed = 0;
 let failed = 0;
@@ -304,7 +323,9 @@ await test("دکمهٔ تنظیمات برای مالک پیام می‌فرست
   const handler = handlers.hears.get(BTN.settings);
   assert.ok(handler, "هندلر BTN.settings ثبت نشده");
   const { ctx, replies } = makeCtx(OWNER);
+  const summaryExecutionsBefore = adminSummaryExecutions;
   await handler(ctx);
+  assert.equal(adminSummaryExecutions - summaryExecutionsBefore, 1, "آمار خلاصه باید با یک aggregate query خوانده شود");
   assert.equal(replies.length, 1, "باید دقیقاً یک پیام بفرستد");
   assert.ok(
     !replies[0].text.includes("ادمین نیست"),
@@ -336,25 +357,14 @@ await test("اگر یکی از کوئری‌ها خطا بدهد، پنل باز
   // دیتابیس را طوری خراب می‌کنیم که شمارش کاربران خطا بدهد
   const broken = {
     ...dbMock,
-    select: (fields) => {
-      const q = dbMock.select(fields);
-      const isCount = fields && typeof fields === "object" && "value" in fields;
-      if (!isCount) return q;
-      // only the users count fails
-      const origThen = q.then?.bind(q);
-      void origThen;
-      return new Proxy(q, {
-        get(target, prop) {
-          if (prop === "then") {
-            return (_res, rej) => rej(new Error("simulated db failure"));
-          }
-          return Reflect.get(target, prop);
-        },
-      });
+    execute: async () => {
+      throw new Error("simulated summary query failure");
     },
+    transaction: async (fn) => fn(broken),
   };
   setDbForTests(broken);
   clearAdminRuntimeCache?.();
+  clearAdminPanelStatsCacheForTests?.();
 
   const handler = handlers.hears.get(BTN.settings);
   const { ctx, replies } = makeCtx(OWNER);
@@ -362,6 +372,7 @@ await test("اگر یکی از کوئری‌ها خطا بدهد، پنل باز
 
   setDbForTests(dbMock);
   clearAdminRuntimeCache?.();
+  clearAdminPanelStatsCacheForTests?.();
 
   assert.ok(replies.length >= 1, "با وجود خطای کوئری هم باید پیام بدهد");
   assert.ok(
@@ -391,8 +402,14 @@ await test("کوئری گیرکرده (هرگز settle نمی‌شود) پنل �
         },
       }
     );
-  setDbForTests({ ...dbMock, select: () => hang() });
+  const hanging = {
+    ...dbMock,
+    execute: () => hang(),
+    transaction: (fn) => fn(hanging),
+  };
+  setDbForTests(hanging);
   clearAdminRuntimeCache?.();
+  clearAdminPanelStatsCacheForTests?.();
 
   const handler = handlers.hears.get(BTN.settings);
   const { ctx, replies } = makeCtx(OWNER);
@@ -402,6 +419,7 @@ await test("کوئری گیرکرده (هرگز settle نمی‌شود) پنل �
 
   setDbForTests(dbMock);
   clearAdminRuntimeCache?.();
+  clearAdminPanelStatsCacheForTests?.();
   delete process.env.PANEL_QUERY_TIMEOUT_MS;
 
   assert.ok(elapsed < 3000, `پنل بیش از حد منتظر ماند: ${elapsed}ms`);
