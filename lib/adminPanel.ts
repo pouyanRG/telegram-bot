@@ -1,4 +1,3 @@
-import { traceEvent } from "./updateTrace";
 import { and, count, desc, eq, gt, ilike, inArray, isNotNull, isNull, lt, or, sql } from "drizzle-orm";
 import { Bot, GrammyError, InlineKeyboard, InputFile, type Context } from "grammy";
 import { getDb } from "./db";
@@ -71,9 +70,33 @@ import { BTN, cancelMenu, mainMenu } from "./menu";
 import { clearMode, getMode } from "./mode";
 import { buildAdminExport, collectHealthChecks } from "./adminObservability";
 import { logOperationalError } from "./operationalErrors";
+import { getAdminPanelStats, type AdminPanelStats } from "./adminPanelStatsCache";
 
 const HTML = { parse_mode: "HTML" as const };
+const ADMIN_PANEL_DIAGNOSTICS = process.env.ADMIN_PANEL_DIAGNOSTICS === "1";
 const PAGE_SIZE = 8;
+
+async function timeAdminPanelStage<T>(stage: string, work: () => Promise<T>): Promise<T> {
+  const startedAt = Date.now();
+  let outcome: "ok" | "error" = "ok";
+  try {
+    return await work();
+  } catch (error) {
+    outcome = "error";
+    throw error;
+  } finally {
+    if (ADMIN_PANEL_DIAGNOSTICS) {
+      console.info(
+        JSON.stringify({
+          event: "admin_panel_stage",
+          stage,
+          outcome,
+          duration_ms: Date.now() - startedAt,
+        })
+      );
+    }
+  }
+}
 const FEEDBACK_PAGE_SIZE = 6;
 const BACK = new InlineKeyboard().text("🔙 بازگشت به پنل", "menu:settings");
 
@@ -139,7 +162,6 @@ async function render(ctx: Context, text: string, keyboard: InlineKeyboard) {
       // کاربر هرگز بی‌جواب نماند، و خطا را برای بررسی ثبت کن.
       const detail = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
       console.error("adminPanel render(reply) failed:", detail);
-      await traceEvent("settings:reply-FAILED", detail);
       await ctx
         .reply("⚙️ <b>پنل مدیریت ربات</b>", {
           ...HTML,
@@ -166,11 +188,15 @@ async function render(ctx: Context, text: string, keyboard: InlineKeyboard) {
   }
 }
 
-async function permitted(ctx: Context, permission: AdminPermission) {
+async function permitted(ctx: Context, permission: AdminPermission, callbackAlreadyAnswered = false) {
   if (await hasAdminPermission(fromId(ctx), permission)) return true;
-  await ctx
-    .answerCallbackQuery({ text: "⛔️ دسترسی این بخش برای شما فعال نیست.", show_alert: true })
-    .catch(() => {});
+  if (callbackAlreadyAnswered) {
+    await ctx.reply("⛔️ دسترسی این بخش برای شما فعال نیست.").catch(() => {});
+  } else {
+    await ctx
+      .answerCallbackQuery({ text: "⛔️ دسترسی این بخش برای شما فعال نیست.", show_alert: true })
+      .catch(() => {});
+  }
   return false;
 }
 
@@ -310,6 +336,11 @@ function settingsKeyboard(
  */
 const PANEL_QUERY_TIMEOUT_MS = Number(process.env.PANEL_QUERY_TIMEOUT_MS) || 900;
 
+function panelDbStatementTimeoutMs() {
+  const raw = Number(process.env.ADMIN_PANEL_DB_STATEMENT_TIMEOUT_MS);
+  return Number.isInteger(raw) && raw >= 100 && raw <= 5_000 ? raw : 600;
+}
+
 function withDeadline<T>(label: string, work: () => Promise<T>): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     const timer = setTimeout(() => {
@@ -335,7 +366,6 @@ async function safePanelQuery<T>(label: string, fallback: T, work: () => Promise
     return await withDeadline(label, work);
   } catch (err) {
     const detail = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
-    await traceEvent("settings:query-failed", `${label} :: ${detail}`);
     console.error(`adminPanel ${label} failed:`, detail);
     return fallback;
   }
@@ -347,17 +377,65 @@ async function safePanelQuery<T>(label: string, fallback: T, work: () => Promise
  */
 const SETTINGS_DEADLINE_MS = Number(process.env.SETTINGS_DEADLINE_MS) || 1500;
 
+async function loadAdminPanelSummary(
+  permissions: { canStats: boolean; canFb: boolean; canErr: boolean }
+): Promise<AdminPanelStats> {
+  const columns = [
+    permissions.canStats
+      ? "count(*) AS total_users"
+      : "NULL::bigint AS total_users",
+    permissions.canStats
+      ? "count(*) FILTER (WHERE last_seen_at > now() - interval '24 hours') AS active_users"
+      : "NULL::bigint AS active_users",
+    permissions.canFb
+      ? "(SELECT count(*) FROM feedback WHERE status = 'pending') AS pending_feedback"
+      : "NULL::bigint AS pending_feedback",
+    permissions.canErr
+      ? "(SELECT count(*) FROM operational_errors WHERE resolved_at IS NULL) AS open_errors"
+      : "NULL::bigint AS open_errors",
+  ];
+  const fromUsers = permissions.canStats ? " FROM users" : "";
+  const statement = `SELECT ${columns.join(", ")}${fromUsers}`;
+  const timeoutMs = panelDbStatementTimeoutMs();
+
+  return getDb().transaction(
+    async (tx) => {
+      // Numeric input is validated and bounded above; raw SQL is required because
+      // PostgreSQL SET utility statements do not accept bind parameters.
+      await tx.execute(sql.raw(`SET LOCAL statement_timeout = '${timeoutMs}ms'`));
+      const [row] = await tx.execute<{
+        total_users: string | number | null;
+        active_users: string | number | null;
+        pending_feedback: string | number | null;
+        open_errors: string | number | null;
+      }>(sql.raw(statement));
+      if (!row) throw new Error("Admin summary query returned no row");
+      const numberOrNull = (value: string | number | null) =>
+        value === null ? null : Number(value);
+      return {
+        totalUsers: numberOrNull(row.total_users),
+        activeUsers: numberOrNull(row.active_users),
+        pendingFeedback: numberOrNull(row.pending_feedback),
+        openErrors: numberOrNull(row.open_errors),
+      };
+    },
+    { accessMode: "read only" }
+  );
+}
+
 async function showSettings(ctx: Context) {
   let answered = false;
-  const markAnswered = () => {
-    answered = true;
-  };
-
+  let timedOut = false;
+  let resolveGuard!: () => void;
   const guard = new Promise<void>((resolve) => {
-    setTimeout(() => {
-      if (answered) return;
-      answered = true;
-      void ctx
+    resolveGuard = resolve;
+  });
+  const timeout = setTimeout(() => {
+    if (answered) return;
+    timedOut = true;
+    answered = true;
+    void timeAdminPanelStage("settings.fallback_reply", async () => {
+      await ctx
         .reply(
           "⚙️ <b>پنل مدیریت ربات</b>\n<i>دیتابیس کند است؛ خلاصهٔ کامل این بار نیامد. چند لحظه بعد دوباره بزن.</i>",
           {
@@ -371,36 +449,56 @@ async function showSettings(ctx: Context) {
           }
         )
         .catch(() => {});
-      resolve();
-    }, SETTINGS_DEADLINE_MS);
-  });
+    });
+    resolveGuard();
+  }, SETTINGS_DEADLINE_MS);
 
-  const body = showSettingsBody(ctx, markAnswered);
-  await Promise.race([body, guard]);
+  const body = timeAdminPanelStage("settings.body", () =>
+    showSettingsBody(ctx, () => {
+      answered = true;
+    }, () => timedOut)
+  );
+  try {
+    await Promise.race([body, guard]);
+    // Do not hold the per-admin entry lock for an unresponsive driver after the
+    // fallback has been sent. The body checks timedOut after every awaited stage
+    // and is observed here to avoid an unhandled rejection.
+    if (timedOut) {
+      void body.catch((error: unknown) => {
+        console.error("adminPanel settings body failed after fallback:", error);
+      });
+    }
+  } finally {
+    clearTimeout(timeout);
+  }
 }
 
-async function showSettingsBody(ctx: Context, markAnswered: () => void) {
+async function showSettingsBody(
+  ctx: Context,
+  markAnswered: () => void,
+  isTimedOut: () => boolean
+) {
   const id = fromId(ctx);
-  await clearTransientAdminStates(id);
+  await timeAdminPanelStage("settings.cleanup", () => clearTransientAdminStates(id));
+  if (isTimedOut()) return;
 
-  // اگر پروفایل نرسید، پیش‌فرضِ «غیرادمین» را نمایش نده — پیام گیج‌کننده
-  // «شما ادمین نیستید» به مالک داده می‌شود. به‌جایش خطای موقت.
+  // Do not misclassify a slow profile query as a non-admin response.
   let profile: AdminProfile;
   try {
-    profile = await withDeadline("profile", () => getAdminProfile(id));
+    profile = await timeAdminPanelStage("settings.profile", () =>
+      withDeadline("profile", () => getAdminProfile(id))
+    );
   } catch (err) {
+    if (isTimedOut()) return;
     const detail = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
-    await traceEvent("settings:profile-FAILED", `id=${id} :: ${detail}`);
+    console.error("adminPanel profile failed:", detail);
     markAnswered();
     await ctx
       .reply("⏳ پنل الان آماده نشد (کندی موقت دیتابیس). یک بار دیگر «⚙️ تنظیمات» را بزن.")
       .catch(() => {});
     return;
   }
-  await traceEvent(
-    "settings:profile",
-    `id=${id} isAdmin=${profile.isAdmin} perms=${profile.permissions.size}`
-  );
+  if (isTimedOut()) return;
 
   if (!profile.isAdmin) {
     markAnswered();
@@ -408,59 +506,39 @@ async function showSettingsBody(ctx: Context, markAnswered: () => void) {
     return;
   }
 
-  const db = getDb();
   const canStats = profile.permissions.has("dashboard") || profile.permissions.has("users_view");
   const canFb = profile.permissions.has("feedback_manage") || profile.permissions.has("dashboard");
   const canErr = profile.permissions.has("errors_view") || profile.permissions.has("dashboard");
 
-  // مرحلهٔ ۱ — فقط چیزی که برای ساختن پنل لازم است.
-  // چرا جدا شد: کندی آمار نباید پنل را معطل کند.
-  const [maintenance, features] = await Promise.all([
-    safePanelQuery("maintenance", false, () => getMaintenanceMode()),
-    safePanelQuery("features", [] as Awaited<ReturnType<typeof getAllFeatureStates>>, () =>
-      getAllFeatureStates()
-    ),
-  ]);
+  const [maintenance, features] = await timeAdminPanelStage("settings.status", () =>
+    Promise.all([
+      safePanelQuery("maintenance", false, () => getMaintenanceMode()),
+      safePanelQuery("features", [] as Awaited<ReturnType<typeof getAllFeatureStates>>, () =>
+        getAllFeatureStates()
+      ),
+    ])
+  );
+  if (isTimedOut()) return;
 
-  // مرحلهٔ ۲ — آمار داشبورد؛ هر کدام مستقل و با fallback
-  const [totalUsers, activeUsers, pendingFb, openErrs] = await Promise.all([
-    canStats
-      ? safePanelQuery("totalUsers", null as number | null, () =>
-          db
-            .select({ value: count() })
-            .from(users)
-            .then((r) => r[0]?.value ?? 0)
+  let stats: AdminPanelStats | null = null;
+  if (canStats || canFb || canErr) {
+    const permissionKey = `${Number(canStats)}${Number(canFb)}${Number(canErr)}`;
+    stats = await timeAdminPanelStage("settings.stats", () =>
+      safePanelQuery("stats", null as AdminPanelStats | null, () =>
+        getAdminPanelStats(permissionKey, () =>
+          timeAdminPanelStage("settings.stats.refresh", () =>
+            loadAdminPanelSummary({ canStats, canFb, canErr })
+          )
         )
-      : Promise.resolve(null),
-    canStats
-      ? safePanelQuery("activeUsers", null as number | null, () =>
-          db
-            .select({ value: count() })
-            .from(users)
-            .where(gt(users.lastSeenAt, sql`now() - interval '24 hours'`))
-            .then((r) => r[0]?.value ?? 0)
-        )
-      : Promise.resolve(null),
-    canFb
-      ? safePanelQuery("pendingFeedback", 0, () =>
-          db
-            .select({ value: count() })
-            .from(feedback)
-            .where(eq(feedback.status, "pending"))
-            .then((r) => r[0]?.value ?? 0)
-        )
-      : Promise.resolve(0),
-    canErr
-      ? safePanelQuery("openErrors", 0, () =>
-          db
-            .select({ value: count() })
-            .from(operationalErrors)
-            .where(isNull(operationalErrors.resolvedAt))
-            .then((r) => r[0]?.value ?? 0)
-        )
-      : Promise.resolve(0),
-  ]);
+      )
+    );
+  }
+  if (isTimedOut()) return;
 
+  const totalUsers = stats?.totalUsers ?? null;
+  const activeUsers = stats?.activeUsers ?? null;
+  const pendingFb = stats?.pendingFeedback ?? 0;
+  const openErrs = stats?.openErrors ?? 0;
   const pausedFeatures = features.filter((f) => !f.enabled);
   const lines = [
     "⚙️ <b>پنل مدیریت ربات</b>",
@@ -493,17 +571,17 @@ async function showSettingsBody(ctx: Context, markAnswered: () => void) {
     })
   );
 
+  if (isTimedOut()) return;
   const text = lines.join("\n");
-  await traceEvent("settings:render", `id=${id} kb=${keyboard ? "yes" : "no"} len=${text.length}`);
 
   try {
     markAnswered();
-    await render(ctx, text, keyboard ?? new InlineKeyboard().text("🏠 منوی اصلی", "menu:home"));
-    await traceEvent("settings:rendered", `id=${id}`);
+    await timeAdminPanelStage("settings.render", () =>
+      render(ctx, text, keyboard ?? new InlineKeyboard().text("🏠 منوی اصلی", "menu:home"))
+    );
   } catch (err) {
     const detail = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
-    await traceEvent("settings:render-FAILED", `id=${id} :: ${detail}`);
-    // آخرین تلاش: پیام ساده بدون HTML و بدون کیبورد
+    console.error("adminPanel settings render failed:", detail);
     await ctx
       .reply("⚙️ پنل مدیریت ربات\n(نمایش کامل پنل ممکن نشد؛ خطا ثبت شد.)", {
         reply_markup: new InlineKeyboard().text("🔄 تلاش دوباره", "menu:settings"),
@@ -1419,18 +1497,7 @@ const NOT_ADMIN_HINT = (uid: number) => adminAccessDiagnosis(uid);
  * و کاربر فقط «به دکمه‌های پایین مراجعه کن» می‌گرفت.
  */
 export async function openAdminPanel(ctx: Context): Promise<void> {
-  const uid = fromId(ctx);
-  await traceEvent("open:start", `uid=${uid}`);
-  try {
-    await clearTransientAdminStates(uid);
-    await traceEvent("open:cleared", `uid=${uid}`);
-    await showSettings(ctx);
-    await traceEvent("open:done", `uid=${uid}`);
-  } catch (err) {
-    const detail = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
-    await traceEvent("open:FAILED", `uid=${uid} :: ${detail}`);
-    throw err;
-  }
+  await showSettings(ctx);
 }
 
 export function registerAdminPanel(bot: Bot) {
@@ -1439,7 +1506,6 @@ export function registerAdminPanel(bot: Bot) {
     const uid = fromId(ctx);
     // هر خطای این مسیر قبلاً بی‌صدا بالا می‌رفت و کاربر سکوت مطلق می‌دید.
     try {
-      await traceEvent("settings:entry", `uid=${uid}`);
       if (!(await isAdminUser(uid))) {
         await ctx.reply(NOT_ADMIN_HINT(uid));
         return;
@@ -1448,7 +1514,6 @@ export function registerAdminPanel(bot: Bot) {
       await showSettings(ctx);
     } catch (err) {
       const detail = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
-      await traceEvent("settings:FAILED", `uid=${uid} :: ${detail}`);
       console.error("adminPanel settings entry failed:", detail);
       await logOperationalError("adminPanel.settings", err);
       await ctx
@@ -1790,21 +1855,17 @@ export function registerAdminPanel(bot: Bot) {
   });
 
   bot.callbackQuery("menu:settings", async (ctx) => {
+    // adminPanelEntryGuard acknowledges this callback before DB-backed middleware.
     if (!(await isAdminUser(ctx.from.id))) {
-      // متن کامل در alert جا می‌شود؛ دلیل دقیق رد شدن را نشان می‌دهیم
-      await ctx.answerCallbackQuery({
-        text: NOT_ADMIN_SHORT,
-        show_alert: true,
-      });
+      await ctx.reply(NOT_ADMIN_SHORT);
       return;
     }
-    await ctx.answerCallbackQuery();
     await showSettings(ctx);
   });
 
   bot.callbackQuery("admin:dashboard", async (ctx) => {
-    if (!(await permitted(ctx, "dashboard"))) return;
-    await ctx.answerCallbackQuery();
+    // adminPanelEntryGuard acknowledges and locks this callback before DB work.
+    if (!(await permitted(ctx, "dashboard", true))) return;
     await showDashboard(ctx);
   });
 

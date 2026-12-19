@@ -50,7 +50,7 @@ import {
   type CryptoCoin,
   type PriceAlert,
 } from "./crypto";
-import { dedupeUpdates, featureGuard, userGuard, throttle } from "./middleware";
+import { adminPanelEntryGuard, dedupeUpdates, featureGuard, userGuard, throttle } from "./middleware";
 import { isFeatureEnabled, sendButtonIntro } from "./adminControls";
 import { logOperationalError } from "./operationalErrors";
 import { BTN, cancelMenu, cryptoMenu, mainMenu } from "./menu";
@@ -668,6 +668,9 @@ export function getBot() {
   if (!token) throw new Error("BOT_TOKEN must be set");
 
   const bot = new Bot(token, { client: { timeoutSeconds: botApiTimeoutSeconds() } });
+
+  // پنل را قبل از middlewareهای DB قفل/ack می‌کنیم تا update هم‌پوشان فشار نسازد.
+  bot.use(adminPanelEntryGuard);
 
   // اول ضد تکرار، بعد بررسی کاربر
   bot.use(dedupeUpdates);

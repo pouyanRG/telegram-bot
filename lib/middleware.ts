@@ -17,6 +17,7 @@ import { BTN } from "./menu";
 import { getMode } from "./mode";
 import { bans, processedUpdates, users } from "./schema";
 import { checkRate, getRedis, shouldWarn } from "./rateLimit";
+import { acquireAdminPanelLock, releaseAdminPanelLock } from "./adminPanelRuntime";
 
 const CRYPTO_MENU_TEXTS = new Set<string>([
   BTN.prices,
@@ -32,6 +33,35 @@ const CRYPTO_MENU_TEXTS = new Set<string>([
   BTN.cryptoUsdt,
   BTN.cryptoCalculator,
 ]);
+
+/** Locks panel-entry updates before any database-backed middleware runs. */
+export async function adminPanelEntryGuard(ctx: Context, next: NextFunction) {
+  const callbackData = ctx.callbackQuery?.data;
+  const isPanelCallback = callbackData === "menu:settings" || callbackData === "admin:dashboard";
+  const isSettingsMessage = !!ctx.message && "text" in ctx.message && ctx.message.text === BTN.settings;
+  if (!isPanelCallback && !isSettingsMessage) return next();
+
+  const adminId = ctx.from?.id;
+  if (!adminId) return next();
+
+  const lock = acquireAdminPanelLock(adminId);
+  if (!lock) {
+    if (isPanelCallback) {
+      await ctx.answerCallbackQuery({ text: "⏳ پنل در حال آماده‌شدن است؛ کمی صبر کن." }).catch(() => {});
+    } else {
+      await ctx.reply("⏳ پنل در حال آماده‌شدن است؛ کمی صبر کن.").catch(() => {});
+    }
+    return;
+  }
+
+  try {
+    // Acknowledge callback taps before dedupe/user middleware can touch the DB.
+    if (isPanelCallback) await ctx.answerCallbackQuery().catch(() => {});
+    await next();
+  } finally {
+    releaseAdminPanelLock(lock);
+  }
+}
 
 // ---------- پاک‌سازی دوره‌ای ----------
 
