@@ -4231,6 +4231,88 @@ await test("Shazam media never invokes ordinary YouTube video-to-audio providers
   } finally { m.setProviderFetchForTests(null); }
 });
 
+await test("Direct catalog and waterfall share duplicate provider lookups", async () => {
+  let soundCloudSearchCalls = 0;
+  let soundCloudStreamCalls = 0;
+  let jioSearchCalls = 0;
+  m.setProviderFetchForTests(async (url) => {
+    if (url === "https://m.soundcloud.com") {
+      return new Response('<script>client_id="dedupeSoundCloudClient123"</script>', { status: 200 });
+    }
+    if (url.startsWith("https://api-v2.soundcloud.com/search/tracks")) {
+      soundCloudSearchCalls++;
+      return Response.json({ collection: [{
+        id: 303,
+        title: "Daft Punk - Instant Crush",
+        duration: 337_000,
+        full_duration: 337_000,
+        policy: "ALLOW",
+        streamable: true,
+        user: { username: "Daft Punk" },
+        media: { transcodings: [{
+          url: "https://api-v2.soundcloud.com/media/dedupe-sc",
+          quality: "hq",
+          format: { protocol: "progressive", mime_type: "audio/mpeg" },
+        }] },
+      }] });
+    }
+    if (url.startsWith("https://api-v2.soundcloud.com/media/dedupe-sc")) {
+      soundCloudStreamCalls++;
+      return Response.json({ url: "https://cf.sndcdn.com/dedupe-instant-crush.mp3" });
+    }
+    if (url.includes("search.getResults")) {
+      jioSearchCalls++;
+      return Response.json({ results: [] });
+    }
+    return new Response("not found", { status: 404 });
+  });
+  const track = {
+    artist: "Daft Punk",
+    title: "Instant Crush",
+    durationSec: 337,
+    isPersian: false,
+    identifiedBy: "query",
+  };
+  try {
+    const [direct, waterfall] = await Promise.all([
+      m.resolveDirectCatalogAudio(track, "Daft Punk Instant Crush"),
+      m.resolveMultiProviderAudio(track, { rawQuery: "Daft Punk Instant Crush" }),
+    ]);
+    assert.equal(direct?.primary.source, "soundcloud");
+    assert.equal(waterfall?.primary.source, "soundcloud");
+    assert.equal(soundCloudSearchCalls, 1, "the direct catalog and waterfall share one SoundCloud search");
+    assert.equal(soundCloudStreamCalls, 1, "the shared SoundCloud candidate resolves one stream");
+    assert.equal(jioSearchCalls, 1, "the direct catalog and waterfall share one JioSaavn search");
+
+    // The real pipeline reaches the waterfall after a direct-catalog miss.
+    // A terminal empty result is safe to reuse briefly, while network failures
+    // remain retryable in the provider memo.
+    soundCloudSearchCalls = 0;
+    soundCloudStreamCalls = 0;
+    jioSearchCalls = 0;
+    m.setProviderFetchForTests(async (url) => {
+      if (url === "https://m.soundcloud.com") {
+        return new Response('<script>client_id="dedupeEmptySoundCloudClient123"</script>', { status: 200 });
+      }
+      if (url.startsWith("https://api-v2.soundcloud.com/search/tracks")) {
+        soundCloudSearchCalls++;
+        return Response.json({ collection: [] });
+      }
+      if (url.includes("search.getResults")) {
+        jioSearchCalls++;
+        return Response.json({ results: [] });
+      }
+      return new Response("not found", { status: 404 });
+    });
+    const directMiss = await m.resolveDirectCatalogAudio(track, "Daft Punk Instant Crush");
+    const waterfallMiss = await m.resolveMultiProviderAudio(track, { rawQuery: "Daft Punk Instant Crush" });
+    assert.equal(directMiss, null);
+    assert.equal(waterfallMiss, null);
+    assert.equal(soundCloudSearchCalls, 2, "the empty SoundCloud lookup may use its two bounded queries, but is not repeated by the waterfall");
+    assert.equal(jioSearchCalls, 1, "an empty JioSaavn catalog result is not requested twice");
+  } finally { m.setProviderFetchForTests(null); }
+});
+
 // ---------- Music diagnostics structured logging ----------
 await test("Music diagnostics: request scope emits correlated JSON lines for resolution", async () => {
   const lines = [];

@@ -59,10 +59,47 @@ const MOBILE_SAFARI_UA =
 type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
 let _providerFetchOverride: FetchLike | null = null;
 let _oceanSaverPollDelayMs = 1_500;
+const PROVIDER_RESULT_CACHE_TTL_MS = 2_000;
+type ProviderMemoEntry = { result: SourcedMp3 | null; expiresAt: number };
+const providerInFlight = new Map<string, Promise<SourcedMp3 | null>>();
+const providerRecentResults = new Map<string, ProviderMemoEntry>();
+let providerMemoGeneration = 0;
+
+function providerResolutionKey(
+  provider: "soundcloud" | "jiosaavn",
+  track: Pick<IdentifiedTrack, "artist" | "title" | "durationSec"> & { identifiedBy?: IdentifiedTrack["identifiedBy"] },
+  rawQuery?: string
+): string {
+  const parts = [
+    normalizeMusicText(track.artist).toLowerCase(),
+    normalizeMusicText(track.title).toLowerCase(),
+    String(track.durationSec ?? ""),
+    normalizeMusicText(track.identifiedBy ?? "").toLowerCase(),
+    normalizeMusicText(rawQuery ?? "").toLowerCase(),
+  ];
+  return `${provider}:${JSON.stringify(parts)}`;
+}
+
+function readProviderRecentResult(key: string): SourcedMp3 | null | undefined {
+  const entry = providerRecentResults.get(key);
+  if (!entry) return undefined;
+  if (Date.now() >= entry.expiresAt) {
+    providerRecentResults.delete(key);
+    return undefined;
+  }
+  return entry.result;
+}
+
+function clearProviderResolutionMemo() {
+  providerMemoGeneration += 1;
+  providerInFlight.clear();
+  providerRecentResults.clear();
+}
 
 /** فقط برای تست‌های خودکار */
 export function setProviderFetchForTests(fn: FetchLike | null) {
   _providerFetchOverride = fn;
+  clearProviderResolutionMemo();
   _scClientId = null;
   _scClientIdExpiresAt = 0;
   // A new fetch mock starts a new scenario: never inherit a negative token cache
@@ -94,15 +131,67 @@ function isTransientDnsBusy(error: unknown): boolean {
   return value.cause ? isTransientDnsBusy(value.cause) : false;
 }
 
-async function fetchWithTransientRetry(fetcher: FetchLike, url: string, init?: RequestInit): Promise<Response> {
-  const delays = [0, 200, 500];
+type TransientRetryOptions = {
+  maxAttempts?: number;
+  timeoutMs?: number;
+  onRetry?: (retryIndex: number, error: unknown) => void;
+};
+
+function transientErrorCode(error: unknown): string {
+  if (!error || typeof error !== "object") return "";
+  const value = error as { code?: unknown; name?: unknown; cause?: unknown };
+  const code = String(value.code ?? "").toUpperCase();
+  if (code) return code;
+  const name = String(value.name ?? "");
+  if (name === "TimeoutError") return "ETIMEDOUT";
+  return value.cause ? transientErrorCode(value.cause) : "";
+}
+
+function isTransientRetryable(error: unknown): boolean {
+  return isTransientDnsBusy(error) || ["ETIMEDOUT", "ECONNRESET"].includes(transientErrorCode(error));
+}
+
+async function fetchWithTransientRetry(
+  fetcher: FetchLike,
+  url: string,
+  init: RequestInit = {},
+  options: TransientRetryOptions = {}
+): Promise<Response> {
+  const maxAttempts = Math.max(1, Math.min(options.maxAttempts ?? 3, 3));
+  const baseDelays = [0, 200, 500];
   let lastError: unknown;
-  for (const delay of delays) {
-    if (delay) await sleep(delay);
-    try { return await fetcher(url, init); }
-    catch (error) {
+  const parentSignal = init.signal;
+
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    if (parentSignal?.aborted) throw new DOMException("aborted", "AbortError");
+    if (attempt > 0) {
+      const jitterMs = Math.floor(Math.random() * 100);
+      await sleep((baseDelays[Math.min(attempt, baseDelays.length - 1)] ?? 500) + jitterMs);
+    }
+
+    let controller: AbortController | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let abortParent: (() => void) | undefined;
+    const requestInit: RequestInit = { ...init };
+    if (options.timeoutMs !== undefined) {
+      controller = new AbortController();
+      abortParent = () => controller?.abort(parentSignal?.reason);
+      if (parentSignal) parentSignal.addEventListener("abort", abortParent, { once: true });
+      timer = setTimeout(() => controller?.abort(new DOMException("request timed out", "TimeoutError")), options.timeoutMs);
+      requestInit.signal = controller.signal;
+    }
+
+    try {
+      return await fetcher(url, requestInit);
+    } catch (error) {
       lastError = error;
-      if (!isTransientDnsBusy(error) || delay === delays[delays.length - 1]) throw error;
+      const timedOut = controller?.signal.aborted && !parentSignal?.aborted;
+      const retryable = timedOut || isTransientRetryable(error);
+      if (!retryable || attempt + 1 >= maxAttempts) throw error;
+      options.onRetry?.(attempt + 1, error);
+    } finally {
+      if (timer) clearTimeout(timer);
+      if (parentSignal && abortParent) parentSignal.removeEventListener("abort", abortParent);
     }
   }
   throw lastError;
@@ -1159,10 +1248,12 @@ async function resolveSoundCloudStreamFromItem(
   return finish(null);
 }
 
-export async function searchSoundCloudMp3(
+type ProviderSearchOutcome = { result: SourcedMp3 | null; cacheableNegative: boolean };
+
+async function searchSoundCloudMp3Uncached(
   track: Pick<IdentifiedTrack, "artist" | "title" | "durationSec"> & { identifiedBy?: IdentifiedTrack["identifiedBy"] },
   rawQuery?: string
-): Promise<SourcedMp3 | null> {
+): Promise<ProviderSearchOutcome> {
   return withinMusicScope(async () => {
   const startedAt = Date.now();
   const attempts: DiagnosticAttempt[] = [];
@@ -1177,10 +1268,17 @@ export async function searchSoundCloudMp3(
     });
     return result;
   };
+  const complete = (result: SourcedMp3 | null, failureReason?: string): ProviderSearchOutcome => {
+    const finished = finish(result, failureReason);
+    return {
+      result: finished,
+      cacheableNegative: finished !== null || !attempts.some((attempt) => attempt.status === "failure"),
+    };
+  };
   let clientId = await resolveSoundCloudClientId(false);
   if (!clientId) {
     attempts.push({ attempt: "client_id", status: "empty", failureReason: "soundcloud_client_id_unavailable" });
-    return finish(null, "soundcloud_client_id_unavailable");
+    return complete(null, "soundcloud_client_id_unavailable");
   }
 
   const doFetch = getFetch();
@@ -1275,7 +1373,7 @@ export async function searchSoundCloudMp3(
 
       for (const candidate of scored.slice(0, 3)) {
         const resolved = await resolveSoundCloudStreamFromItem(candidate.item, clientId);
-        if (resolved) return finish(resolved);
+        if (resolved) return complete(resolved);
       }
       attempts.push({ attempt: "search", status: "empty", failureReason: "no_stream_resolved", httpStatus: res.status });
     } catch (err) {
@@ -1284,8 +1382,36 @@ export async function searchSoundCloudMp3(
     }
   }
 
-  return finish(null);
+  return complete(null);
   });
+}
+
+export async function searchSoundCloudMp3(
+  track: Pick<IdentifiedTrack, "artist" | "title" | "durationSec"> & { identifiedBy?: IdentifiedTrack["identifiedBy"] },
+  rawQuery?: string
+): Promise<SourcedMp3 | null> {
+  const key = providerResolutionKey("soundcloud", track, rawQuery);
+  const recent = readProviderRecentResult(key);
+  if (recent !== undefined) return recent;
+  const pending = providerInFlight.get(key);
+  if (pending) return pending;
+  const generation = providerMemoGeneration;
+  const work = (async () => {
+    const outcome = await searchSoundCloudMp3Uncached(track, rawQuery);
+    if (generation === providerMemoGeneration && (outcome.result !== null || outcome.cacheableNegative)) {
+      providerRecentResults.set(key, {
+        result: outcome.result,
+        expiresAt: Date.now() + PROVIDER_RESULT_CACHE_TTL_MS,
+      });
+    }
+    return outcome.result;
+  })();
+  providerInFlight.set(key, work);
+  try {
+    return await work;
+  } finally {
+    if (providerInFlight.get(key) === work) providerInFlight.delete(key);
+  }
 }
 
 // ============================================================================
@@ -1628,12 +1754,15 @@ async function generateJioSaavnAuthUrl(encryptedMediaUrl: string): Promise<strin
   }
 }
 
+type PublicMirrorOutcome = { result: SourcedMp3 | null; hadNetworkFailure: boolean };
+
 async function searchJioSaavnPublicMirrors(
   query: string,
   track: Pick<IdentifiedTrack, "artist" | "title" | "durationSec"> & { identifiedBy?: IdentifiedTrack["identifiedBy"] },
   rawQuery?: string
-): Promise<SourcedMp3 | null> {
+): Promise<PublicMirrorOutcome> {
   const doFetch = getFetch();
+  let hadNetworkFailure = false;
   const endpoints = [
     `https://saavn.dev/api/search/songs?query=${encodeURIComponent(query)}`,
     `https://jiosaavn-api-privatecvc2.vercel.app/search/songs?query=${encodeURIComponent(query)}`,
@@ -1645,7 +1774,20 @@ async function searchJioSaavnPublicMirrors(
     try {
       const res = await fetchWithTransientRetry(doFetch, endpoint, {
         headers: { "User-Agent": BROWSER_UA, Accept: "application/json" },
-        signal: AbortSignal.timeout(5_500),
+      }, {
+        timeoutMs: 5_500,
+        onRetry: (retryIndex) => emitMusicEvent({
+          event: "music_provider",
+          stage: "provider_resolution",
+          status: "empty",
+          failureReason: null,
+          details: {
+            provider: "jiosaavn",
+            operation: "public_mirror_retry",
+            attempt: `${attemptName}_retry_${retryIndex}`,
+            retryable: true,
+          },
+        }),
       });
       if (!res.ok) {
         emitMusicEvent({
@@ -1754,18 +1896,22 @@ async function searchJioSaavnPublicMirrors(
           const safeCover = imgUrl?.replace(/^http:\/\//i, "https://");
 
           return {
-            mp3Url: rawUrl,
-            source: "jiosaavn",
-            qualityLabel: qNum >= 320 ? "320kbps" : qNum >= 160 ? "160kbps" : "M4A",
-            fileExtension: /\.mp3(?:$|\?)/i.test(rawUrl) ? "mp3" : "m4a",
-            durationSec: candidate.durSec > 0 ? candidate.durSec : undefined,
-            coverUrl: isSafeHttpUrl(safeCover) ? safeCover : undefined,
-            coverThumbUrl: toSmallCoverUrl(safeCover),
-            releaseDate: normalizeReleaseDate(candidate.song.releaseDate),
+            result: {
+              mp3Url: rawUrl,
+              source: "jiosaavn",
+              qualityLabel: qNum >= 320 ? "320kbps" : qNum >= 160 ? "160kbps" : "M4A",
+              fileExtension: /\.mp3(?:$|\?)/i.test(rawUrl) ? "mp3" : "m4a",
+              durationSec: candidate.durSec > 0 ? candidate.durSec : undefined,
+              coverUrl: isSafeHttpUrl(safeCover) ? safeCover : undefined,
+              coverThumbUrl: toSmallCoverUrl(safeCover),
+              releaseDate: normalizeReleaseDate(candidate.song.releaseDate),
+            },
+            hadNetworkFailure,
           };
         }
       }
     } catch (error) {
+      hadNetworkFailure = true;
       emitMusicFailure({
         event: "music_provider",
         stage: "provider_resolution",
@@ -1777,13 +1923,13 @@ async function searchJioSaavnPublicMirrors(
     }
   }
 
-  return null;
+  return { result: null, hadNetworkFailure };
 }
 
-export async function searchJioSaavnMp3(
+async function searchJioSaavnMp3Uncached(
   track: Pick<IdentifiedTrack, "artist" | "title" | "durationSec" | "isPersian"> & { identifiedBy?: IdentifiedTrack["identifiedBy"] },
   rawQuery?: string
-): Promise<SourcedMp3 | null> {
+): Promise<ProviderSearchOutcome> {
   return withinMusicScope(async () => {
   const startedAt = Date.now();
   const attempts: DiagnosticAttempt[] = [];
@@ -1798,6 +1944,14 @@ export async function searchJioSaavnMp3(
     });
     return result;
   };
+  let sawNetworkFailure = false;
+  const complete = (result: SourcedMp3 | null, failureReason?: string): ProviderSearchOutcome => {
+    const finished = finish(result, failureReason);
+    return {
+      result: finished,
+      cacheableNegative: finished !== null || (!sawNetworkFailure && !attempts.some((attempt) => attempt.status === "failure")),
+    };
+  };
   const searchArtist = track.identifiedBy === "shazam"
     ? track.artist.replace(/\s+(?:music|official|topic|vevo)$/iu, "").trim()
     : track.artist;
@@ -1810,7 +1964,7 @@ export async function searchJioSaavnMp3(
   }
   if (!query || isPersianText(query)) {
     attempts.push({ attempt: "validate", status: "empty", failureReason: "query_not_supported" });
-    return finish(null, "query_not_supported");
+    return complete(null, "query_not_supported");
   }
 
   const doFetch = getFetch();
@@ -1826,8 +1980,7 @@ export async function searchJioSaavnMp3(
   try {
     const res = await fetchWithTransientRetry(doFetch, apiUrl.toString(), {
       headers: { "User-Agent": BROWSER_UA, Accept: "application/json" },
-      signal: AbortSignal.timeout(5_500),
-    });
+    }, { timeoutMs: 5_500 });
 
     if (res.ok) {
       let parseFailed = false;
@@ -1837,7 +1990,7 @@ export async function searchJioSaavnMp3(
       })) as { results?: JioSaavnSongItem[] } | null;
       if (parseFailed || !data) {
         attempts.push({ attempt: "search", status: "failure", failureReason: "json_parse_error", httpStatus: res.status });
-        return finish(null, "jiosaavn_invalid_response");
+        return complete(null, "jiosaavn_invalid_response");
       }
       const results = Array.isArray(data?.results) ? data.results : [];
 
@@ -1887,7 +2040,7 @@ export async function searchJioSaavnMp3(
         }
 
         if (!directUrl) {
-          attempts.push({ attempt: "auth_token", status: "empty", failureReason: "jiosaavn_stream_url_unavailable" });
+          attempts.push({ attempt: "auth_token", status: "failure", failureReason: "jiosaavn_stream_url_unavailable" });
           continue;
         }
 
@@ -1901,7 +2054,7 @@ export async function searchJioSaavnMp3(
           normalizeReleaseDate(candidate.song.more_info?.release_year);
 
         attempts.push({ attempt: "search", status: "success", httpStatus: res.status });
-        return finish({
+        return complete({
           mp3Url: directUrl,
           source: "jiosaavn",
           qualityLabel: has320 ? "320kbps" : "160kbps",
@@ -1917,6 +2070,7 @@ export async function searchJioSaavnMp3(
       attempts.push(musicHttpAttempt("search", res));
     }
   } catch (err) {
+    sawNetworkFailure = true;
     attempts.push(musicErrorAttempt("search", err));
     console.warn("jiosaavn search error:", err instanceof Error ? err.message : "unknown");
   }
@@ -1926,19 +2080,58 @@ export async function searchJioSaavnMp3(
   const mirrorQueries = [...new Set([query, simpleQuery].filter(Boolean))];
   let mirrorHit: SourcedMp3 | null = null;
   for (let index = 0; index < mirrorQueries.length && !mirrorHit; index++) {
+    const mirrorOutcome = await searchJioSaavnPublicMirrors(mirrorQueries[index], track, rawQuery);
+    sawNetworkFailure = sawNetworkFailure || mirrorOutcome.hadNetworkFailure;
+    mirrorHit = mirrorOutcome.result;
     if (index > 0) emitMusicEvent({
-      event: "music_provider", stage: "provider_resolution", status: "success",
-      details: { provider: "jiosaavn", operation: "simplified_fallback_query", fallbackSearched: true, fallbackIndex: index },
+      event: "music_provider",
+      stage: "provider_resolution",
+      status: mirrorHit ? "success" : "empty",
+      failureReason: mirrorHit ? null : "no_result",
+      details: {
+        provider: "jiosaavn",
+        operation: "simplified_fallback_query",
+        fallbackSearched: true,
+        fallbackIndex: index,
+        resultReturned: Boolean(mirrorHit),
+      },
     });
-    mirrorHit = await searchJioSaavnPublicMirrors(mirrorQueries[index], track, rawQuery);
   }
   if (mirrorHit) {
     attempts.push({ attempt: "public_mirror", status: "success" });
-    return finish(mirrorHit);
+    return complete(mirrorHit);
   }
   attempts.push({ attempt: "public_mirror", status: "empty", failureReason: "mirrors_empty" });
-  return finish(null);
+  return complete(null);
   });
+}
+
+export async function searchJioSaavnMp3(
+  track: Pick<IdentifiedTrack, "artist" | "title" | "durationSec" | "isPersian"> & { identifiedBy?: IdentifiedTrack["identifiedBy"] },
+  rawQuery?: string
+): Promise<SourcedMp3 | null> {
+  const key = providerResolutionKey("jiosaavn", track, rawQuery);
+  const recent = readProviderRecentResult(key);
+  if (recent !== undefined) return recent;
+  const pending = providerInFlight.get(key);
+  if (pending) return pending;
+  const generation = providerMemoGeneration;
+  const work = (async () => {
+    const outcome = await searchJioSaavnMp3Uncached(track, rawQuery);
+    if (generation === providerMemoGeneration && (outcome.result !== null || outcome.cacheableNegative)) {
+      providerRecentResults.set(key, {
+        result: outcome.result,
+        expiresAt: Date.now() + PROVIDER_RESULT_CACHE_TTL_MS,
+      });
+    }
+    return outcome.result;
+  })();
+  providerInFlight.set(key, work);
+  try {
+    return await work;
+  } finally {
+    if (providerInFlight.get(key) === work) providerInFlight.delete(key);
+  }
 }
 
 /** Wrapper convenient for direct calls & unit tests */
@@ -4159,6 +4352,40 @@ export async function searchSpotifyTracks(
  * انتخاب بهترین نتیجهٔ اسپاتیفای با تطابق سخت‌گیرانهٔ عنوان (و خواننده اگر معلوم است).
  * هدف: آهنگِ هم‌خواننده ولی اشتباه هرگز به‌جای ترک درخواستی انتخاب نشود.
  */
+const RELAXED_TITLE_VARIANTS = new Set([
+  "reimagined", "remaster", "remastered", "live", "remix", "remixed", "acoustic",
+  "slowed", "speed", "sped", "up", "nightcore", "reverb", "radio", "edit",
+  "extended", "mix", "instrumental", "karaoke", "cover", "demo", "version", "unplugged",
+]);
+const RELAXED_TITLE_DESCRIPTORS = new Set([
+  "persian", "rock", "pop", "acoustic", "studio", "radio", "extended", "official",
+]);
+
+/**
+ * Identity tokens used only by the opt-in YouTube second pass. The strict
+ * catalog matcher above remains the first and unchanged decision path.
+ */
+export function relaxedSpotifyIdentityTokens(value: string, title = false): string[] {
+  let text = String(value ?? "");
+  if (title) {
+    // A featured artist is a credit, not part of the recording title.
+    text = text.replace(/\b(?:feat(?:uring)?|ft)\.?\s+.*$/iu, " ");
+  }
+  const tokens = extractTokens(normalizeTrackIdentity(text));
+  if (!title) return tokens;
+
+  const suffixIndex = tokens.findIndex((token) => RELAXED_TITLE_VARIANTS.has(token));
+  if (suffixIndex < 0) return tokens;
+  let start = suffixIndex;
+  // Spotify occasionally appends a short genre/edition phrase before
+  // "reimagined" (for example, "Persian Rock Reimagined"). Remove only
+  // known descriptors, never arbitrary words from a real title.
+  if (tokens[suffixIndex] === "reimagined") {
+    while (start > 0 && suffixIndex - start < 2 && RELAXED_TITLE_DESCRIPTORS.has(tokens[start - 1])) start--;
+  }
+  return tokens.slice(0, start);
+}
+
 export function pickBestSpotifyTrack(
   candidates: SpotifyTrackRef[],
   expected: {
@@ -4227,6 +4454,67 @@ export function pickBestSpotifyTrack(
       else if (durationDiff > 30) score -= 25;
     }
 
+    score += Math.min(ref.popularity ?? 0, 100) / 1000;
+    if (!best || score > best.score) best = { ref, score };
+  }
+  return best?.ref ?? null;
+}
+
+/**
+ * Conservative second-pass identity matcher for a rejected YouTube/catalog
+ * candidate. It only accepts a candidate whose complete title is contained in
+ * the normalized requested title, whose artist is evidenced by the candidate,
+ * and whose independently known duration is within the normal tolerance.
+ */
+export function pickBestSpotifyTrackRelaxed(
+  candidates: SpotifyTrackRef[],
+  expected: {
+    artist?: string;
+    title?: string;
+    expectedDurationSec?: number;
+  }
+): SpotifyTrackRef | null {
+  if (!candidates.length || !expected.title?.trim()) return null;
+  const expectedTitleTokens = relaxedSpotifyIdentityTokens(expected.title, true);
+  const expectedArtistTokens = relaxedSpotifyIdentityTokens(expected.artist ?? "");
+  if (!expectedTitleTokens.length) return null;
+  const expectedTitleSet = new Set(expectedTitleTokens);
+  let best: { ref: SpotifyTrackRef; score: number } | null = null;
+
+  for (const ref of candidates) {
+    const candidateTitleTokens = relaxedSpotifyIdentityTokens(ref.title, true);
+    const candidateArtistTokens = relaxedSpotifyIdentityTokens(ref.artist ?? "");
+    if (!candidateTitleTokens.length || !candidateArtistTokens.length) continue;
+    const titleMatched = candidateTitleTokens.filter((token) => expectedTitleSet.has(token));
+    const titleCoverage = titleMatched.length / expectedTitleTokens.length;
+    const candidateTitleCoverage = titleMatched.length / candidateTitleTokens.length;
+    // A shorter title may be a catalog suffix/credit normalization, but it
+    // must not be merely a one-word fragment of a multi-word request.
+    if (titleMatched.length !== candidateTitleTokens.length) continue;
+    if (expectedTitleTokens.length > 1 && titleCoverage < 0.75) continue;
+    if (expectedTitleTokens.length > 1 && candidateTitleTokens.length === 1 && titleCoverage < 1) continue;
+
+    const candidateArtistSet = new Set(candidateArtistTokens);
+    const artistMatched = expectedArtistTokens.filter((token) => candidateArtistSet.has(token));
+    const artistEvidence = candidateArtistTokens.length > 0 &&
+      artistMatched.length > 0 &&
+      artistMatched.length / candidateArtistTokens.length >= 0.5;
+    if (!artistEvidence) continue;
+
+    if (expected.expectedDurationSec && expected.expectedDurationSec > 0 &&
+        !isDurationWithinTolerance(ref.durationSec, expected.expectedDurationSec, 45, 0.25)) {
+      continue;
+    }
+
+    const artistCoverage = expectedArtistTokens.length
+      ? artistMatched.length / expectedArtistTokens.length
+      : 0;
+    let score = titleCoverage * 100 + candidateTitleCoverage * 20 + artistCoverage * 30;
+    if (expected.expectedDurationSec && expected.expectedDurationSec > 0) {
+      const durationDiff = Math.abs((ref.durationSec ?? 0) - expected.expectedDurationSec);
+      if (durationDiff <= 5) score += 45;
+      else if (durationDiff <= 15) score += 25;
+    }
     score += Math.min(ref.popularity ?? 0, 100) / 1000;
     if (!best || score > best.score) best = { ref, score };
   }

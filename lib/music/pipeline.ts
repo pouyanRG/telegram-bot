@@ -350,12 +350,14 @@ export async function sourceMp3ForTrack(
   }
 
   // گام ۴ (آخرین مرجع): سایت‌های ایرانی با MP3 مستقیم 320kbps
+  let persianQueryCount = 0;
   if (preferPersian && !instrumental && track.identifiedBy !== "shazam") {
     const persianQueries = buildPersianSearchQueries({
       artist: track.artist,
       title: track.title,
       rawQuery,
     });
+    persianQueryCount = persianQueries.length;
 
     if (persianQueries.length > 0) {
       const persianHit = await searchPersianMp3(persianQueries).catch((error: unknown) => {
@@ -402,7 +404,7 @@ export async function sourceMp3ForTrack(
 
   emitStage("empty", "mp3_not_sourced", {
     selectedStage: null,
-    persianQueries: 0,
+    persianQueries: persianQueryCount,
   });
   return null;
   });

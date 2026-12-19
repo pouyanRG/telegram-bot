@@ -1,5 +1,9 @@
 import { YouTube, type Video } from "youtube-sr";
-import { pickBestSpotifyTrack } from "./providers";
+import {
+  pickBestSpotifyTrack,
+  pickBestSpotifyTrackRelaxed,
+  relaxedSpotifyIdentityTokens,
+} from "./providers";
 import {
   assessMusicVideoCandidate,
   isAudioOnlyMusicVideoUpload,
@@ -34,6 +38,18 @@ import {
 const YT_SEARCH_TIMEOUT_MS = 9_000;
 /** حداقل امتیاز برای پذیرش کاندیدای یوتیوب به‌عنوان ترک قطعی (W-01) */
 const YT_MIN_ACCEPT_SCORE = 20;
+const RELAXED_YOUTUBE_IDENTITY_ENV = "MUSIC_RELAXED_YOUTUBE_IDENTITY";
+let _relaxedYoutubeIdentityForTests: boolean | null = null;
+
+/** فقط برای golden-set؛ production از متغیر محیطی استفاده می‌کند. */
+export function setRelaxedYoutubeIdentityForTests(enabled: boolean | null) {
+  _relaxedYoutubeIdentityForTests = enabled;
+}
+
+function relaxedYoutubeIdentityEnabled(): boolean {
+  return _relaxedYoutubeIdentityForTests ?? process.env[RELAXED_YOUTUBE_IDENTITY_ENV] === "1";
+}
+
 /**
  * تشخیص کلمات کلیدیِ «آهنگ» در کوئری با الگوی یونیکد-ایمن (بدون تکیه بر \b که برای فارسی کار نمی‌کند).
  */
@@ -754,6 +770,7 @@ export async function searchYoutubeTrack(
   }> = [];
 
   for (const video of videos) {
+    let relaxedIdentityMatch = false;
     if (options?.preferMusicVideo && options.expectedTitle) {
       const rejectionReason = validateMusicVideoCandidate({
         id: video.id,
@@ -804,8 +821,24 @@ export async function searchYoutubeTrack(
         const artistMatched = artistTokens.some((token) => candidateArtistTokens.has(token));
         identityMatch = titleOverlap >= 0.6 && (artistTokens.length === 0 || artistMatched);
       } else {
-        const candidate = { spotifyId: "youtube", spotifyUrl: "", title: candidateTitle, artist: candidateArtist };
+        const candidate = {
+          spotifyId: "youtube",
+          spotifyUrl: "",
+          title: candidateTitle,
+          artist: candidateArtist,
+          durationSec: typeof video.duration === "number" && video.duration > 0
+            ? Math.round(video.duration / 1000)
+            : undefined,
+        };
         identityMatch = Boolean(pickBestSpotifyTrack([candidate], { title: options.expectedTitle, artist: options.expectedArtist }));
+        if (!identityMatch && relaxedYoutubeIdentityEnabled()) {
+          identityMatch = Boolean(pickBestSpotifyTrackRelaxed([candidate], {
+            title: options.expectedTitle,
+            artist: options.expectedArtist,
+            expectedDurationSec: options.expectedDurationSec,
+          }));
+          relaxedIdentityMatch = identityMatch;
+        }
       }
       if (!identityMatch) {
         const missingIdentity = !candidateTitle || (!candidateArtist && !options.identifiedByShazam);
@@ -814,10 +847,13 @@ export async function searchYoutubeTrack(
       }
     }
     const scored = scoreCandidate(video, cleaned, expected);
-    const { score, matchedTokens, expectedTitleMatched } = scored;
+    const { score, matchedTokens } = scored;
+    const expectedTitleMatched = relaxedIdentityMatch
+      ? expectedTitleRequired
+      : scored.expectedTitleMatched;
     // با عنوان قطعی معلوم، کاندیدای بدون تطابق عنوان اصلاً وارد رقابت نمی‌شود
     // (حتی اگر با امتیازهای ظاهری مثل رسمی/تاپیک برنده شود)
-    const titleRejected = expectedTitleRequired > 0 && expectedTitleMatched < expectedTitleRequired;
+    const titleRejected = !relaxedIdentityMatch && expectedTitleRequired > 0 && expectedTitleMatched < expectedTitleRequired;
     evaluations.push({
       video,
       score,
@@ -884,6 +920,34 @@ export async function searchYoutubeTrack(
         ? { index, youtubeId: evaluation.video.id, disposition: "rejected", rejectionReason: individualFailure, score: evaluation.score }
         : { index, youtubeId: evaluation.video.id, disposition: "not_selected", rejectionReason: "lower_match_score", score: evaluation.score };
     });
+    if (
+      relaxedYoutubeIdentityEnabled() &&
+      options?.expectedTitle &&
+      options?.expectedArtist &&
+      !options._fallbackAttempt &&
+      !options.signal?.aborted
+    ) {
+      const relaxedTitle = relaxedSpotifyIdentityTokens(options.expectedTitle, true).join(" ");
+      const artist = normalizeMusicText(options.expectedArtist).trim();
+      const fallbackQueries = [...new Set([
+        `${artist} ${relaxedTitle}`.trim(),
+        `${relaxedTitle} ${artist} official audio`.trim(),
+        `${relaxedTitle} ${artist}`.trim(),
+      ].filter((query) => query && query !== cleaned))];
+      for (let index = 0; index < fallbackQueries.length; index++) {
+        if (options.signal?.aborted) break;
+        fallbackSearched = true;
+        emitMusicEvent({
+          event: "music_resolve", stage: "youtube_search", status: "success",
+          details: { operation: "searchYoutubeTrack_fallback", fallbackSearched: true, fallbackIndex: index + 1, query: normalizeTrackIdentity(fallbackQueries[index]) },
+        });
+        const fallback = await searchYoutubeTrack(fallbackQueries[index], {
+          ...options,
+          _fallbackAttempt: true,
+        });
+        if (fallback) return finish(fallback);
+      }
+    }
     if (options?.identifiedByShazam && !options._fallbackAttempt && !options.signal?.aborted) {
       const artist = shazamArtistSearchText(options.expectedArtist || "");
       const title = (options.expectedTitle || "").trim();

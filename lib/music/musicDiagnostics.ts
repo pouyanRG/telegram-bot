@@ -354,7 +354,16 @@ export class MusicRequestDiagnostics {
       if (!isSummary) this.currentStage = safeStage(input.stage);
 
       const failureReason = safeReason(input.failureReason ?? null);
-      if (failureReason && defaultLevel(input.status) !== "info") {
+      const isTerminalOutcome =
+        (input.event === "music_resolve" && input.stage === "resolve_result") ||
+        input.event === "music_delivery";
+      if (isTerminalOutcome) {
+        // A provider failure can be followed by a valid fallback, and an
+        // intermediate empty stage can be followed by the final resolution.
+        // Terminal outcome events therefore replace (or clear) the earlier
+        // observation instead of leaving a stale provider reason in summary.
+        this.lastFailureReason = failureReason;
+      } else if (failureReason && defaultLevel(input.status) !== "info") {
         this.lastFailureReason = failureReason;
       }
 
