@@ -11,6 +11,7 @@ import {
   safeFetchErrorFields,
   withinMusicScope,
 } from "./musicDiagnostics";
+import { attachMeasuredQuality, getQualityEarlyWinKbps, getQualityProbeMode, probeCandidateQuality, probeCandidatesTopN, qualityCompositeScore } from "./qualityProbe";
 import {
   classifyFetchError,
   diagnosticElapsedMs,
@@ -5321,7 +5322,7 @@ export async function fetchSpotifyArtistTracks(
 // ============================================================================
 
 /** رتبهٔ منابع صدا طبق ترتیب مرجع: ساندکلاد/کاتالوگ مستقیم ← کانورتورهای یوتیوب */
-function multiProviderRank(c: SourcedMp3): number {
+export function multiProviderRank(c: SourcedMp3): number {
   if (c.source === "soundcloud" && !c.preferStreamUpload) return 100;
   if (c.source === "jiosaavn" && c.qualityLabel === "320kbps") return 95;
   if (c.source === "jiosaavn") return 88;
@@ -5419,7 +5420,20 @@ export async function resolveMultiProviderAudio(
             candidates.push(v);
             providerOfCandidate.set(v, name);
             providerNamesSucceeded.add(name);
-            if (multiProviderRank(v) >= 100) finish();
+            if (multiProviderRank(v) >= 100) {
+              if (getQualityProbeMode() === "on") {
+                // گام ۳: در on برد زودهنگام فقط با اندازهٔ واقعی ≥ آستانه.
+                // شکست probe یا زیر آستانه → پنجره باز می‌ماند (کاندیدای سالمِ
+                // کم‌کیفیت دیگر بی‌چون‌وچرا برنده نمی‌شود).
+                void probeCandidateQuality(v)
+                  .then((measured) => {
+                    if (measured && measured.bitRateKbps >= getQualityEarlyWinKbps()) finish();
+                  })
+                  .catch(() => {});
+              } else {
+                finish(); // off/shadow: رفتار قبلی — رتبهٔ ≥۱۰۰ فوری برنده است.
+              }
+            }
           } else {
             providerNamesFailed.add(name);
           }
@@ -5483,6 +5497,17 @@ export async function resolveMultiProviderAudio(
   if (candidates.length === 0) {
     emitWaterfall(null, "all_providers_empty", { windowTimedOut });
     return null;
+  }
+
+  // فاز ۲، گام ۲/۳: probe بی‌طرف top-N — در shadow فقط رویداد claim-vs-measured؛
+  // در on بازتنظیم رتبه بر اساس کیفیت واقعی (تساوی و probe ناموفق → rank قدیمی).
+  const probeResults = await probeCandidatesTopN(candidates);
+  attachMeasuredQuality(probeResults); // برای خط Quality کپشن (گام ۵)؛ در کش ذخیره نمی‌شود.
+  if (getQualityProbeMode() === "on" && probeResults.size > 0) {
+    candidates.sort((a, b) => {
+      const byQuality = qualityCompositeScore(b, probeResults.get(b)) - qualityCompositeScore(a, probeResults.get(a));
+      return byQuality !== 0 ? byQuality : multiProviderRank(b) - multiProviderRank(a);
+    });
   }
 
   emitWaterfall(candidates[0], null, {
@@ -5553,6 +5578,16 @@ export async function resolveDirectCatalogAudio(
       },
     });
     if (!hits.length) return null;
+    // فاز ۲، گام ۲/۳: probe بی‌طرف و (در on) بازتنظیم رتبه — تساوی با ترتیب قدیمی.
+    const probeResults = await probeCandidatesTopN(hits);
+    attachMeasuredQuality(probeResults);
+    if (getQualityProbeMode() === "on" && probeResults.size > 0) {
+      const legacyOrder = new Map(hits.map((candidate, index) => [candidate, index]));
+      hits.sort((a, b) => {
+        const byQuality = qualityCompositeScore(b, probeResults.get(b)) - qualityCompositeScore(a, probeResults.get(a));
+        return byQuality !== 0 ? byQuality : (legacyOrder.get(a) ?? 0) - (legacyOrder.get(b) ?? 0);
+      });
+    }
     return { primary: hits[0], fallbacks: hits.slice(1) };
   });
 }
