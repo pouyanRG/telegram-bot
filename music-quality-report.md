@@ -199,4 +199,22 @@ node scripts/measure-real-quality.mjs --songs "Artist - Title;Artist2 - Title2"
 
 ---
 
-*End of report. Phase 2/3 line numbers refer to this same branch `arena/4ac0a8bb-telegram-bot` (base commit `2e362e164a5bb809153ab13ed2b08bfae150b7fc`).*
+## Phase 4 — «کیفیت مهم است، منبع نه» (گام ۶)
+
+**مشکل مشاهده‌شده در production (لاگ ۲۰۲۶-۱۲-۲۲، correlationId `7123313e`):** با وجود لینک/آیتم یوتیوب، استخر کاندیدا فقط `[youtube-music?, soundcloud]` بود — جیوساون (منبع ۳۲۰ واقعی) و کانورتورهای URL-helpers به‌دلیل `musicMediaStrict` حذف بودند → **تک‌کاندیدای ۹۶kbps (m4a/aac) تحویل شد** در حالی‌که برچسب provider «MP3» بود.
+
+**تغییرات — همه فقط در `MUSIC_QUALITY_PROBE=on` (off/shadow رفتار #94 را بایت‌به‌بایت حفظ می‌کند):**
+
+1. **باز شدن استخر کاندیدا:** +`jiosaavn` همیشه، +کانورتورهای مبتنی بر URL (`savetube`/`cnvmp3`/`piped`) برای لینک معمولی یوتیوب — شکار منابع ۳۲۰ فارغ از منبع.
+2. **هدف کیفیت جدید `MUSIC_QUALITY_TARGET_KBPS` (پیش‌فرض ۳۲۰؛ `0` = غیرفعال):** هر کاندیدای اندازه‌گیری‌شده ≥ هدف، **فارغ از rank منبع** فوری برندهٔ پنجره می‌شود (مثلاً جیوساون با rank ۹۵ در برابر ساندکلاد rank ۱۰۰).
+3. **probe همهٔ کاندیداها در on** (قبلاً top-3 — کاندیدای ۳۲۰ِ کم‌رتبه گم می‌شد).
+4. **مسیر کاتالوگ مستقیم** هم در on همیشه جیوساون را کاندیدا می‌کند.
+5. **نرم‌بودن (fail-open):** اگر هیچ‌جا به هدف نرسید → بهترین کاندیدای موجود تحویل می‌شود و خط `Quality : …` در کپشن همان واقعیت را نشان می‌دهد؛ هرگز «پیدا نشد» صرفاً به‌خاطر نبود ۳۲۰ نمی‌گوید.
+
+**تست‌ها (سبز):** `npm run test:music` → **۸۵** (۲ تست جدید گام ۶: برد-زود-هدف با rank ۹۵ و بازشدن استخر on در برابر off)؛ `npm run test:quality` → **۳۵**.
+
+**بازگردانی:** `MUSIC_QUALITY_TARGET_KBPS=0` (فقط هدف خاموش؛ استخر on می‌ماند) یا `MUSIC_QUALITY_PROBE=off` (بازگشت کامل به رفتار قبل از پروژه).
+
+---
+
+*End of report. Phase 2/3 line numbers refer to this same branch `arena/4ac0a8bb-telegram-bot` (base commit `2e362e164a5bb809153ab13ed2b08bfae150b7fc`); Phase 4 landed via a follow-up commit on the same branch.*

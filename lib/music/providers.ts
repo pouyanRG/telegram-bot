@@ -11,7 +11,7 @@ import {
   safeFetchErrorFields,
   withinMusicScope,
 } from "./musicDiagnostics";
-import { attachMeasuredQuality, getQualityEarlyWinKbps, getQualityProbeMode, probeCandidateQuality, probeCandidatesTopN, qualityCompositeScore } from "./qualityProbe";
+import { attachMeasuredQuality, getQualityEarlyWinKbps, getQualityProbeMode, getQualityTargetKbps, probeCandidateQuality, probeCandidatesTopN, qualityCompositeScore } from "./qualityProbe";
 import {
   classifyFetchError,
   diagnosticElapsedMs,
@@ -5371,20 +5371,24 @@ export async function resolveMultiProviderAudio(
 
   const primaryTasks: Array<{ name: string; task: Promise<SourcedMp3 | null> }> = [];
   const musicMediaStrict = track.identifiedBy === "shazam" || track.youtubeMusicTrack === true || Boolean(track.youtubeUrl);
+  // گام ۶ («کیفیت مهم است، منبع نه»): در mode=on استخر کاندیدا برای شکار هدف ۳۲۰ باز می‌شود —
+  // جیوساون (منبع ۳۲۰ واقعی) + کانورتورهای مبتنی بر URL. در off/shadow رفتار #94 دست‌نخورده:
+  // فقط youtube-music + ساندکلاد (بدون جیوساون/کانورتور).
+  const qualityFirst = getQualityProbeMode() === "on";
   if (track.youtubeUrl) {
     const vid = extractYoutubeVideoId(track.youtubeUrl);
     if (track.youtubeMusicTrack && vid) {
       // A YouTube Music item is sourced only from the audio-stream API. Never
       // pass an ordinary Shazam/YouTube result to a video-to-audio converter.
       primaryTasks.push({ name: "youtube-music", task: fetchPipedAudio(vid, { youtubeMusic: true }) });
-    } else if (!musicMediaStrict) {
+    } else if (!musicMediaStrict || qualityFirst) {
       primaryTasks.push({ name: "savetube", task: fetchSaveTubeMp3(track.youtubeUrl) });
       primaryTasks.push({ name: "cnvmp3", task: fetchCnvMp3(track.youtubeUrl, track.title) });
       if (vid) primaryTasks.push({ name: "piped", task: fetchPipedAudio(vid) });
     }
   }
   primaryTasks.push({ name: "soundcloud", task: searchSoundCloudMp3(track, rawQuery) });
-  if (!musicMediaStrict) primaryTasks.push({ name: "jiosaavn", task: searchJioSaavnMp3(track, rawQuery) });
+  if (!musicMediaStrict || qualityFirst) primaryTasks.push({ name: "jiosaavn", task: searchJioSaavnMp3(track, rawQuery) });
   const providerOfCandidate = new Map<SourcedMp3, string>();
 
   // مسابقهٔ سرعت: هیت ساندکلاد مستقیم (رتبهٔ ۱۰۰) بلافاصله برمی‌گردد؛ وگرنه حداکثر
@@ -5420,19 +5424,23 @@ export async function resolveMultiProviderAudio(
             candidates.push(v);
             providerOfCandidate.set(v, name);
             providerNamesSucceeded.add(name);
-            if (multiProviderRank(v) >= 100) {
-              if (getQualityProbeMode() === "on") {
-                // گام ۳: در on برد زودهنگام فقط با اندازهٔ واقعی ≥ آستانه.
-                // شکست probe یا زیر آستانه → پنجره باز می‌ماند (کاندیدای سالمِ
-                // کم‌کیفیت دیگر بی‌چون‌وچرا برنده نمی‌شود).
-                void probeCandidateQuality(v)
-                  .then((measured) => {
-                    if (measured && measured.bitRateKbps >= getQualityEarlyWinKbps()) finish();
-                  })
-                  .catch(() => {});
-              } else {
-                finish(); // off/shadow: رفتار قبلی — رتبهٔ ≥۱۰۰ فوری برنده است.
-              }
+            if (multiProviderRank(v) >= 100 && getQualityProbeMode() !== "on") {
+              finish(); // off/shadow: رفتار قبلی — رتبهٔ ≥۱۰۰ فوری برنده است.
+            } else if (getQualityProbeMode() === "on") {
+              // گام ۶: probe هر کاندیدا داخل پنجره؛ ≥ هدف (پیش‌فرض ۳۲۰) فارغ از rank
+              // فوری تمام می‌شود — کیفیت بر منبع. وگرنه قاعدهٔ قدیمی rank≥۱۰۰ با
+              // آستانهٔ برد زودهنگام. شکست probe → پنجره باز می‌ماند (fail-open).
+              void probeCandidateQuality(v)
+                .then((measured) => {
+                  if (!measured) return;
+                  const target = getQualityTargetKbps();
+                  if (target > 0 && measured.bitRateKbps >= target) {
+                    finish();
+                    return;
+                  }
+                  if (multiProviderRank(v) >= 100 && measured.bitRateKbps >= getQualityEarlyWinKbps()) finish();
+                })
+                .catch(() => {});
             }
           } else {
             providerNamesFailed.add(name);
@@ -5499,9 +5507,13 @@ export async function resolveMultiProviderAudio(
     return null;
   }
 
-  // فاز ۲، گام ۲/۳: probe بی‌طرف top-N — در shadow فقط رویداد claim-vs-measured؛
-  // در on بازتنظیم رتبه بر اساس کیفیت واقعی (تساوی و probe ناموفق → rank قدیمی).
-  const probeResults = await probeCandidatesTopN(candidates);
+  // فاز ۲، گام ۲/۳/۶: probe بی‌طرف — در shadow فقط رویداد claim-vs-measured؛
+  // در on همهٔ کاندیداها probe می‌شوند (تا کاندیدای ۳۲۰ِ کم‌رتبه از دست نرود) و
+  // بازتنظیم رتبه بر اساس کیفیت واقعی (تساوی و probe ناموفق → rank قدیمی).
+  const probeResults = await probeCandidatesTopN(
+    candidates,
+    getQualityProbeMode() === "on" ? Math.max(candidates.length, 3) : undefined
+  );
   attachMeasuredQuality(probeResults); // برای خط Quality کپشن (گام ۵)؛ در کش ذخیره نمی‌شود.
   if (getQualityProbeMode() === "on" && probeResults.size > 0) {
     candidates.sort((a, b) => {
@@ -5531,10 +5543,12 @@ export async function resolveDirectCatalogAudio(
     const startedAt = Date.now();
     const attempts: DiagnosticAttempt[] = [];
     const soundcloudAndYoutubeMusicOnly = track.identifiedBy === "shazam" || track.youtubeMusicTrack === true || Boolean(track.youtubeUrl);
-    const names = soundcloudAndYoutubeMusicOnly ? ["soundcloud"] : ["soundcloud", "jiosaavn"];
-    const catalogTasks = soundcloudAndYoutubeMusicOnly
-      ? [searchSoundCloudMp3(track, rawQuery)]
-      : [searchSoundCloudMp3(track, rawQuery), searchJioSaavnMp3(track, rawQuery)];
+    // گام ۶: در on همیشه جیوساون هم کاندیدا می‌شود (منبع ۳۲۰)؛ off رفتار قبلی.
+    const includeJiosaavn = !soundcloudAndYoutubeMusicOnly || getQualityProbeMode() === "on";
+    const names = includeJiosaavn ? ["soundcloud", "jiosaavn"] : ["soundcloud"];
+    const catalogTasks = includeJiosaavn
+      ? [searchSoundCloudMp3(track, rawQuery), searchJioSaavnMp3(track, rawQuery)]
+      : [searchSoundCloudMp3(track, rawQuery)];
     const settled = await Promise.allSettled(catalogTasks);
     settled.forEach((r, index) => {
       if (r.status === "rejected") {
@@ -5578,8 +5592,11 @@ export async function resolveDirectCatalogAudio(
       },
     });
     if (!hits.length) return null;
-    // فاز ۲، گام ۲/۳: probe بی‌طرف و (در on) بازتنظیم رتبه — تساوی با ترتیب قدیمی.
-    const probeResults = await probeCandidatesTopN(hits);
+    // فاز ۲، گام ۲/۳/۶: probe بی‌طرف و (در on) بازتنظیم رتبه — تساوی با ترتیب قدیمی.
+    const probeResults = await probeCandidatesTopN(
+      hits,
+      getQualityProbeMode() === "on" ? Math.max(hits.length, 3) : undefined
+    );
     attachMeasuredQuality(probeResults);
     if (getQualityProbeMode() === "on" && probeResults.size > 0) {
       const legacyOrder = new Map(hits.map((candidate, index) => [candidate, index]));
