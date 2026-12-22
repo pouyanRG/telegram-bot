@@ -254,7 +254,6 @@ export function isUserActivelyBanned(
 
 /** پاک‌سازی مسدودی‌های موقتی که زمانشان گذشته است */
 export async function expireStaleBans() {
-  const unbannedAt = new Date();
   const [result] = await getDb().execute<{
     expired_count: number | string;
     updated_bans_count: number | string;
@@ -268,7 +267,7 @@ export async function expireStaleBans() {
       RETURNING telegram_id
     ), updated_bans AS (
       UPDATE bans AS b
-      SET unbanned_at = ${unbannedAt}
+      SET unbanned_at = now()
       FROM expired AS e
       WHERE b.user_id = e.telegram_id
         AND b.unbanned_at IS NULL
