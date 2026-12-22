@@ -1051,8 +1051,8 @@ await test("/start منو را با ترتیب درخواستی می‌فرست�
   assert.equal(s.length, 1, q(await run(msg(USER_ID, "/start"))).join("\n"));
   const markup = kbOf(s[0]);
   assert.deepEqual(markup?.keyboard, [
-    ["⚡️دانلودر  Insta & TikTok"],
-    ["🎧 دانلودر Spotify"],
+    ["⚡️ دانلودر  Instagram & TikTok"],
+    ["🎧 دانلودر  Spotify & SoundCloud"],
     ["🪄 ویدئو مسیج بساز", "🎙 ویس ⟵ متن"],
     ["✨ Sticker | GIF"],
     ["💰 قیمت ارزها", "📰 خبرهای امروز"],
@@ -1066,8 +1066,8 @@ await test("/start منوی ادمین را با تنظیمات در انتها 
   const s = sent(await run(msg(OWNER_ID, "/start")));
   assert.equal(s.length, 1);
   assert.deepEqual(kbOf(s[0])?.keyboard, [
-    ["⚡️دانلودر  Insta & TikTok"],
-    ["🎧 دانلودر Spotify"],
+    ["⚡️ دانلودر  Instagram & TikTok"],
+    ["🎧 دانلودر  Spotify & SoundCloud"],
     ["🪄 ویدئو مسیج بساز", "🎙 ویس ⟵ متن"],
     ["✨ Sticker | GIF"],
     ["💰 قیمت ارزها", "📰 خبرهای امروز"],
@@ -1123,7 +1123,7 @@ await test("پنل: دکمهٔ «🔤 متن دکمه‌های کاربران» 
   const panelKb = JSON.stringify(kbOf(sent(await run(msg(OWNER_ID, "⚙️ تنظیمات")))[0]));
   assert.ok(panelKb.includes("🔤 متن دکمه‌های کاربران"), "دکمهٔ پنل نیست: " + panelKb);
   const mgr = textOf(sent(await run(cb(OWNER_ID, "admin:intro")))[0]);
-  for (const label of ["ویس ⟵ متن", "🎧 دانلودر Spotify", "خبرهای امروز", "قیمت ارزها", "🪄 ویدئو مسیج بساز", "✨ Sticker | GIF", "نظرت چیه؟", "راهنما"]) {
+  for (const label of ["ویس ⟵ متن", "🎧 دانلودر  Spotify & SoundCloud", "خبرهای امروز", "قیمت ارزها", "🪄 ویدئو مسیج بساز", "✨ Sticker | GIF", "نظرت چیه؟", "راهنما"]) {
     assert.ok(mgr.includes(label), "ردیف " + label + " نیست");
   }
   assert.ok(mgr.includes("همه روی متن خود ربات"), "وضعیت اولیه اشتباه است: " + mgr);
@@ -1138,7 +1138,7 @@ await test("ذخیرهٔ متن دکمه عیناً (بدون تغییر) و ف�
   assert.equal(textOf(s[0]), INTRO_VOICE);
   assert.equal(s[0].body.parse_mode, undefined, "متن سفارشی نباید با قالب بفرستد");
   assert.deepEqual(s[0].body.reply_markup?.keyboard, [["✖️ لغو"]], "متن سفارشی دکمهٔ حالت‌دار باید کیبورد لغو داشته باشد");
-  const other = sent(await run(msg(USER_ID + 71, "🎧 دانلودر Spotify")));
+  const other = sent(await run(msg(USER_ID + 71, "🎧 دانلودر  Spotify & SoundCloud")));
   assert.ok(other.length >= 1, "دکمهٔ دیگر باید پاسخ بدهد");
   assert.ok(!other.some((c) => textOf(c) === INTRO_VOICE), "متن این دکمه نباید به دکمهٔ دیگر برسد");
 });
@@ -1161,11 +1161,24 @@ await test("🔁 برگشت به متن خود ربات: فقط همان دکم�
 await test("جایگزینی متن دکمهٔ موزیک، راهنمای ورودی بخش را می‌پوشاند", async () => {
   await run(cb(OWNER_ID, "admin:intro:edit:music"));
   await run(msg(OWNER_ID, INTRO_MUSIC));
-  const s = sent(await run(msg(USER_ID + 74, "🎧 دانلودر Spotify")));
-  assert.equal(s.length, 1, q(await run(msg(USER_ID + 74, "🎧 دانلودر Spotify"))).join(" | "));
+  const s = sent(await run(msg(USER_ID + 74, "🎧 دانلودر  Spotify & SoundCloud")));
+  assert.equal(s.length, 1, q(await run(msg(USER_ID + 74, "🎧 دانلودر  Spotify & SoundCloud"))).join(" | "));
   assert.equal(textOf(s[0]), INTRO_MUSIC);
   await run(cb(OWNER_ID, "admin:intro:reset:music"));
   assert.equal(globalThis.__settings.get("admin:button_intro:music"), undefined);
+});
+
+await test("دکمه‌های کیبورد قدیمی همان بخش دکمهٔ جدید را باز می‌کنند", async () => {
+  for (const [offset, oldLabel, newLabel] of [
+    [76, "🎧 دانلودر Spotify", "🎧 دانلودر  Spotify & SoundCloud"],
+    [77, "⚡️دانلودر  Insta & TikTok", "⚡️ دانلودر  Instagram & TikTok"],
+  ]) {
+    const fromOld = sent(await run(msg(USER_ID + offset, oldLabel)));
+    const fromNew = sent(await run(msg(USER_ID + offset + 10, newLabel)));
+    assert.ok(fromNew.length >= 1, "دکمهٔ جدید پاسخی نداد: " + newLabel);
+    assert.deepEqual(fromOld.map(textOf), fromNew.map(textOf), "پاسخ دکمهٔ قدیمی فرق دارد: " + oldLabel);
+    assert.deepEqual(fromOld.map(kbOf), fromNew.map(kbOf));
+  }
 });
 
 await test("متن دکمهٔ راهنما پس از لغو به راهنمای پیش‌فرض برمی‌گردد", async () => {
@@ -1351,7 +1364,7 @@ await test("موتور موزیک: دو پیام متوالی (کاور با ک�
   }));
 
   const musicUser = USER_ID + 55;
-  const enterBatch = await run(msg(musicUser, "🎧 دانلودر Spotify"));
+  const enterBatch = await run(msg(musicUser, "🎧 دانلودر  Spotify & SoundCloud"));
   assert.match(textOf(sent(enterBatch)[0]), /موزیک رو پیدا کنم/);
 
   // ── ۱) جستجوی متنی: پیام اول کاور با کپشن بولد، پیام دوم صوت بدون کپشن ──
@@ -1558,7 +1571,7 @@ await test("تحویل تلگرام: حذف صوتی که اختلاف مدت آ
     { status: 200, headers: { "content-type": "application/json" } }
   ));
   setProviderFetchForTests(async () => new Response("not found", { status: 404 }));
-  await run(msg(mismatchUser, "🎧 دانلودر Spotify"));
+  await run(msg(mismatchUser, "🎧 دانلودر  Spotify & SoundCloud"));
 
   globalThis.__overrideTelegramAudioDurationOnce = 250;
   const batch = await run(msg(mismatchUser, "Example Artist Safe Song"));
@@ -1587,7 +1600,7 @@ await test("موتور موزیک: منبع خراب، استریم webm و کش
   setShazamFactoryForTests(null);
   setPersianFetchForTests(null);
   setProviderFetchForTests(null);
-  await run(msg(musicUser, "🎧 دانلودر Spotify"));
+  await run(msg(musicUser, "🎧 دانلودر  Spotify & SoundCloud"));
 
   // ۱) منبع SoundCloud (HLS): اسمبل سگمنت‌ها سمت سرور + تاریخ انتشار در کپشن
   setYoutubeSearchForTests(async () => [
@@ -1764,7 +1777,7 @@ await test("موتور موزیک: منبع خراب، استریم webm و کش
   assert.equal(previewMarkup.inline_keyboard[1][0].callback_data, `music:spotify:musicvideo:${spotifyTrackId}`);
 
   // پیش‌نمایش ادمین هر چهار دکمه را دارد
-  await run(msg(musicAdmin, "🎧 دانلودر Spotify"));
+  await run(msg(musicAdmin, "🎧 دانلودر  Spotify & SoundCloud"));
   const adminSpotifyBatch = await run(msg(musicAdmin, `https://open.spotify.com/track/${spotifyTrackId}?si=tracking999`));
   const adminSpotifyPreview = adminSpotifyBatch.find((c) => c.method === "sendPhoto");
   assert.ok(adminSpotifyPreview, "لینک Spotify برای ادمین هم باید کارت کاوردار بفرستد: " + q(adminSpotifyBatch).join(" | "));

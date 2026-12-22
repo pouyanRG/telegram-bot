@@ -50,7 +50,14 @@ import {
   type CryptoCoin,
   type PriceAlert,
 } from "./crypto";
-import { adminPanelEntryGuard, dedupeUpdates, featureGuard, userGuard, throttle } from "./middleware";
+import {
+  adminPanelEntryGuard,
+  dedupeUpdates,
+  featureGuard,
+  normalizeOldButtons,
+  userGuard,
+  throttle,
+} from "./middleware";
 import { isFeatureEnabled, sendButtonIntro } from "./adminControls";
 import { logOperationalError } from "./operationalErrors";
 import { BTN, cancelMenu, cryptoMenu, mainMenu } from "./menu";
@@ -87,7 +94,7 @@ const HELP_USER = [
   "🎙 <b></b>",
   "ویس بفرست، متنش رو با اصلاح نگارشی تحویل بگیر.",
   "",
-  "🎧 <b>دانلودر Spotify</b>",
+  "🎧 <b>دانلودر  Spotify &amp; SoundCloud</b>",
   "اسم آهنگ، بخشی از شعر، ویس یا لینک بفرست تا فایل MP3 اصلی رو بگیری. برای لینک Spotify، دکمه‌های دانلود، متن و موزیک ویدیو رو داری؛ اطلاعات خواننده فعلاً فقط برای مدیران فعال است.",
   "",
   "💰 <b>قیمت ارزها</b>",
@@ -668,6 +675,9 @@ export function getBot() {
   if (!token) throw new Error("BOT_TOKEN must be set");
 
   const bot = new Bot(token, { client: { timeoutSeconds: botApiTimeoutSeconds() } });
+
+  // باید پیش از همه باشد تا featureGuard و hearsها برچسب فعلی دکمه را ببینند.
+  bot.use(normalizeOldButtons);
 
   // پنل را قبل از middlewareهای DB قفل/ack می‌کنیم تا update هم‌پوشان فشار نسازد.
   bot.use(adminPanelEntryGuard);

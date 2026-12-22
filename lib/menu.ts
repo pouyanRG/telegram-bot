@@ -3,7 +3,7 @@ const DEFS = {
   feedback: { emoji: "📮", text: "نظرت چیه؟" },
   prices: { emoji: "💰", text: "قیمت ارزها" },
   voice: { emoji: "🎙", text: "ویس ⟵ متن" },
-  music: { emoji: "🎧", text: "دانلودر Spotify" },
+  music: { emoji: "🎧", text: "دانلودر  Spotify & SoundCloud" },
   news: { emoji: "📰", text: "خبرهای امروز" },
   mediaStickers: { emoji: "✨", text: "Sticker | GIF" },
   mediaVideoNote: { emoji: "🪄", text: "ویدئو مسیج بساز" },
@@ -21,7 +21,7 @@ export const BTN = {
   prices: label("prices"),
   voice: label("voice"),
   music: label("music"),
-  downloader: "⚡️دانلودر  Insta & TikTok",
+  downloader: "⚡️ دانلودر  Instagram & TikTok",
   news: label("news"),
   mediaStickers: label("mediaStickers"),
   mediaVideoNote: label("mediaVideoNote"),
@@ -40,6 +40,15 @@ export const BTN = {
   cryptoUsdt: "💵 قیمت تتر",
   cryptoCalculator: "🧮مقایسه دو ارز",
 } as const;
+
+/**
+ * برچسب قبلی دکمه‌ها ← برچسب فعلی. تلگرام کیبورد قبلی را تا وقتی ربات کیبورد تازه
+ * نفرستد در چت کاربر نگه می‌دارد، پس دکمهٔ قدیمی باید همان کار دکمهٔ جدید را بکند.
+ */
+export const OLD_BTN_LABELS = new Map<string, string>([
+  ["⚡️دانلودر  Insta & TikTok", BTN.downloader],
+  ["🎧 دانلودر Spotify", BTN.music],
+]);
 
 /**
  * دستورهای /start، /help و /comment در منوی دستورهای تلگرام قرار دارند.

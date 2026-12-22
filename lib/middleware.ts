@@ -13,7 +13,7 @@ import {
 import { reapAllStaleJobs } from "./jobs";
 import { missingMediaJobs } from "./mediaJobsOptional";
 import { reapStaleMediaJobs } from "./videoNotePipeline";
-import { BTN } from "./menu";
+import { BTN, OLD_BTN_LABELS } from "./menu";
 import { getMode } from "./mode";
 import { bans, processedUpdates, users } from "./schema";
 import { checkRate, getRedis, shouldWarn } from "./rateLimit";
@@ -33,6 +33,13 @@ const CRYPTO_MENU_TEXTS = new Set<string>([
   BTN.cryptoUsdt,
   BTN.cryptoCalculator,
 ]);
+
+/** متن دکمهٔ کیبورد قدیمی را پیش از همهٔ مسیریابی‌ها به برچسب فعلی برمی‌گرداند. */
+export async function normalizeOldButtons(ctx: Context, next: NextFunction) {
+  const current = ctx.message?.text ? OLD_BTN_LABELS.get(ctx.message.text) : undefined;
+  if (current) ctx.message!.text = current;
+  return next();
+}
 
 /** Locks panel-entry updates before any database-backed middleware runs. */
 export async function adminPanelEntryGuard(ctx: Context, next: NextFunction) {

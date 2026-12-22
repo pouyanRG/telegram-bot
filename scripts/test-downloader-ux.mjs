@@ -216,7 +216,7 @@ const fakeBot = {
 m.registerDownloader(fakeBot);
 
 await test("منو: نام جدید دکمهٔ دانلودر در منوی اصلی وجود دارد", () => {
-  assert.equal(m.BTN.downloader, "⚡️دانلودر  Insta & TikTok");
+  assert.equal(m.BTN.downloader, "⚡️ دانلودر  Instagram & TikTok");
   const menu = m.mainMenu(false);
   const flat = menu.keyboard.flat();
   assert.ok(flat.includes(m.BTN.downloader), "دکمهٔ دانلودر باید در منو باشد");
