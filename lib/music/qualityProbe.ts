@@ -747,6 +747,16 @@ export function getQualityEarlyWinKbps(): number {
 }
 
 /**
+ * هدف کیفیت (گام ۶ — «کیفیت مهم است، منبع نه»): کاندیدای اندازه‌گیری‌شده ≥ این مقدار،
+ * فارغ از rank منبع، فوری برندهٔ پنجره می‌شود و در بازتنظیم on بالاترین امتیاز را می‌گیرد.
+ * پیش‌فرض ۳۲۰ (MP3-class)؛ 0 = غیرفعال. مثل بقیهٔ پرچم‌ها فقط در mode=on اثر دارد
+ * (MUSIC_QUALITY_PROBE=off → rollback واحد، رفتار قبلی دست‌نخورده).
+ */
+export function getQualityTargetKbps(): number {
+  return envInt("MUSIC_QUALITY_TARGET_KBPS", 320, 0, 320);
+}
+
+/**
  * تطبیق سخت‌گیرانه (گام ۴): فقط با MUSIC_MATCH_STRICT=1 و به‌شرط MUSIC_QUALITY_PROBE=on.
  * خاموش‌کردن on (rollback واحد) این حالت را هم خاموش می‌کند؛ تأثیر: گیت مدت
  * ۱۵ثانیه/۱۰٪، گیت variant در جست‌وجوی یوتیوب، و جریمه‌های −۶۰/−۳۰.

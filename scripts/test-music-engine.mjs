@@ -4319,7 +4319,7 @@ await test("Phase 2 shadow: probe کیفیت top-N رویداد می‌دهد و
   const bytes320 = await readFile(phase3Fixture("320k", "phase3-320.mp3"));
 
   // اجرا با پرچم/رفتار دلخواه؛ SoundCloud (رتبه ۱۰۰، واقعی ۱۲۸) در برابر JioSaavn (رتبه ۹۵، واقعی ۳۲۰)
-  const runSelection = async ({ mode, scBytes = bytes128, jsBytes = bytes320, jsQuality = "320", jsDelayMs = 0, jsEmpty = false, probeFails = false }) => {
+  const runSelection = async ({ mode, scBytes = bytes128, jsBytes = bytes320, jsQuality = "320", jsDelayMs = 0, jsEmpty = false, probeFails = false, scDelayMs = 0, withYoutubeUrl = false, target }) => {
     const lines = [];
     const orig = { info: console.info, warn: console.warn, error: console.error };
     const cap = (...args) => {
@@ -4329,7 +4329,9 @@ await test("Phase 2 shadow: probe کیفیت top-N رویداد می‌دهد و
     };
     console.info = cap; console.warn = cap; console.error = cap;
     const savedMode = process.env.MUSIC_QUALITY_PROBE;
+    const savedTarget = process.env.MUSIC_QUALITY_TARGET_KBPS;
     if (mode === undefined) delete process.env.MUSIC_QUALITY_PROBE; else process.env.MUSIC_QUALITY_PROBE = mode;
+    if (target === undefined) delete process.env.MUSIC_QUALITY_TARGET_KBPS; else process.env.MUSIC_QUALITY_TARGET_KBPS = String(target);
     m.clearQualityProbeCacheForTests();
     try {
       m.setProviderFetchForTests(async (url) => {
@@ -4345,11 +4347,14 @@ await test("Phase 2 shadow: probe کیفیت top-N رویداد می‌دهد و
           }] } });
         }
         if (u === "https://m.soundcloud.com") return new Response('{"clientId":"scClient1234567890abcdef"}');
-        if (u.startsWith("https://api-v2.soundcloud.com/search/tracks")) return Response.json({ collection: [{
+        if (u.startsWith("https://api-v2.soundcloud.com/search/tracks")) {
+          if (scDelayMs > 0) await new Promise((r) => setTimeout(r, scDelayMs));
+          return Response.json({ collection: [{
           id: 2, title: "Daft Punk - Instant Crush", duration: 337000, full_duration: 337000,
           policy: "ALLOW", streamable: true, user: { username: "Daft Punk" },
           media: { transcodings: [{ url: "https://api-v2.soundcloud.com/media/prog1", format: { protocol: "progressive", mime_type: "audio/mpeg" } }] },
         }] });
+        }
         if (u.startsWith("https://api-v2.soundcloud.com/media/prog1")) return Response.json({ url: "https://cf-media.sndcdn.com/song.mp3" });
         return new Response("not found", { status: 404 });
       });
@@ -4359,12 +4364,19 @@ await test("Phase 2 shadow: probe کیفیت top-N رویداد می‌دهد و
         return new Response(bytes, { status: 200, headers: { "content-type": "audio/mpeg", "content-length": String(bytes.length) } });
       });
       const started = Date.now();
-      const result = await m.resolveMultiProviderAudio({ artist: "Daft Punk", title: "Instant Crush", durationSec: 337 });
-      return { result, elapsed: Date.now() - started, probeEvents: lines.filter((l) => l.event === "music_quality_probe") };
+      const track = {
+        artist: "Daft Punk",
+        title: "Instant Crush",
+        durationSec: 337,
+        ...(withYoutubeUrl ? { youtubeUrl: "https://www.youtube.com/watch?v=dQw4w9WgXcQ" } : {}),
+      };
+      const result = await m.resolveMultiProviderAudio(track);
+      return { result, elapsed: Date.now() - started, probeEvents: lines.filter((l) => l.event === "music_quality_probe"), events: lines };
     } finally {
       m.setProviderFetchForTests(null);
       m.setQualityProbeFetchForTests(null);
       if (savedMode === undefined) delete process.env.MUSIC_QUALITY_PROBE; else process.env.MUSIC_QUALITY_PROBE = savedMode;
+      if (savedTarget === undefined) delete process.env.MUSIC_QUALITY_TARGET_KBPS; else process.env.MUSIC_QUALITY_TARGET_KBPS = savedTarget;
     }
   };
 
@@ -4411,6 +4423,26 @@ await test("Phase 2 shadow: probe کیفیت top-N رویداد می‌دهد و
     assert.equal(on.result?.primary.source, "soundcloud", "score tie must be broken by the legacy rank");
     const measured = on.probeEvents.filter((e) => e.status === "success").map((e) => e.bitRateKbps);
     assert.deepEqual([...new Set(measured)].sort((a, b) => a - b), [128], `both candidates must measure 128, got [${measured}]`);
+  });
+
+  await test("گام ۶: هدف ۳۲۰ — کاندیدای ۳۲۰ِ کم‌رتبه (جیوساون rank ۹۵) فارغ از rank فوری برنده می‌شود", async () => {
+    const on = await runSelection({ mode: "on", scDelayMs: 1500 });
+    assert.equal(on.result?.primary.source, "jiosaavn", "a measured-320 candidate must win regardless of legacy rank");
+    assert.ok(on.elapsed < 1400, `target-finish must not wait for the slow soundcloud, took ${on.elapsed}ms`);
+    // با MUSIC_QUALITY_TARGET_KBPS=0 قاعدهٔ قدیمی برگردد: فقط rank≥۱۰۰ فوری است → پنجره تا sc باز می‌ماند
+    const noTarget = await runSelection({ mode: "on", scDelayMs: 1500, target: 0 });
+    assert.ok(noTarget.elapsed >= 1400, `target=0 must keep waiting for the window, took ${noTarget.elapsed}ms`);
+  });
+
+  await test("گام ۶: در on با لینک یوتیوب هم جیوساون به استخر می‌آید؛ off رفتار #94 دست‌نخورده", async () => {
+    const on = await runSelection({ mode: "on", withYoutubeUrl: true });
+    const onWaterfall = on.events.find((e) => e.event === "music_provider" && e.resolver === "resolveMultiProviderAudio");
+    assert.ok(onWaterfall?.succeededProviders?.includes("jiosaavn"), `on must race jiosaavn even with a youtube url, got [${onWaterfall?.succeededProviders}]`);
+    assert.equal(on.result?.primary.source, "jiosaavn", "quality-first on-mode picks the real 320 over soundcloud 128");
+    const off = await runSelection({ mode: undefined, withYoutubeUrl: true });
+    const offWaterfall = off.events.find((e) => e.event === "music_provider" && e.resolver === "resolveMultiProviderAudio");
+    assert.ok(!offWaterfall?.succeededProviders?.includes("jiosaavn"), "off must keep the #94 pool (no jiosaavn with a youtube url)");
+    assert.equal(off.result?.primary.source, "soundcloud", "off must keep the legacy soundcloud pick");
   });
 }
 
