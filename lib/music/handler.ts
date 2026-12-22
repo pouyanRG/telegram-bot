@@ -1085,7 +1085,7 @@ export async function tagNonMp3AudioOrKeepOriginal(
   return buf;
 }
 
-type MusicReplyMeta = {
+export type MusicReplyMeta = {
   title: string;
   artist: string;
   album?: string | null;
@@ -1188,6 +1188,41 @@ async function sendMusicCoverMessage(
     reply_markup: replyMarkup,
   });
   return { messageId: textMsg.message_id };
+}
+
+/**
+ * کاورِ کارت از قبل در پیام لینک اسپاتیفای هست (spotify_download با existingCoverMessage):
+ * کپشن همان پیام را با اطلاعات تازهٔ resolve به‌روز می‌کنیم تا خط Quality (گام ۵/۶) دیده شود —
+ * وگرنه کپشن فقط هنگام ساخت کارتِ تازه فرستاده می‌شود و کارتِ موجود هرگز ویرایش نمی‌شد.
+ * fail-open: هر خطای ویرایش (پیام قدیمی/حذف‌شده، دسترسی، message_is_not_modified)
+ * بی‌صدا نادیده گرفته می‌شود و کپشن قبلی سر جایش می‌ماند.
+ */
+export async function updateExistingCoverCaption(
+  ctx: Context,
+  messageId: number,
+  meta: MusicReplyMeta
+): Promise<void> {
+  if (!ctx.chat) return;
+  const caption = buildMusicCaptionHtml(meta);
+  try {
+    await ctx.api.editMessageCaption(ctx.chat.id, messageId, { caption, parse_mode: "HTML" });
+    emitMusicEvent({
+      event: "music_cover",
+      stage: "cover_caption_edit",
+      status: "success",
+      details: { operation: "edit_caption" },
+    });
+  } catch (error) {
+    if (error instanceof GrammyError && String(error.description ?? "").includes("message is not modified")) return;
+    const safe = safeFetchErrorFields(error);
+    emitMusicEvent({
+      event: "music_cover",
+      stage: "cover_caption_edit",
+      status: "failure",
+      failureReason: safe.failureReason,
+      details: { operation: "edit_caption", ...safe },
+    });
+  }
 }
 
 /** پیام دوم: فایل صوتی بدون هیچ کپشنی (title/performer/thumbnail روی خود فایل) */
@@ -1959,6 +1994,11 @@ async function deliverMusicResolution(
   const coverMessage =
     options.existingCoverMessage ??
     (await sendMusicCoverMessage(ctx, replyMeta, replyToId, sharedCover));
+  if (options.existingCoverMessage) {
+    // کارت از قبل هست و کپشن تازه هرگز فرستاده/ویرایش نمی‌شد → ویرایش با اطلاعات resolve
+    // (شامل خط Quality در صورت اندازه‌گیری). بدون کاورِ موجود، کپشن همین‌جا ساخته می‌شود.
+    await updateExistingCoverCaption(ctx, options.existingCoverMessage.messageId, replyMeta);
+  }
 
   let sent = null;
   let deliveredSource: SourcedMp3 = mp3;

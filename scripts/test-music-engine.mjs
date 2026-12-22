@@ -49,7 +49,7 @@ await writeFile(
     `export * from ${JSON.stringify(join(root, "lib/music/pipeline"))};`,
     `export * from ${JSON.stringify(join(root, "lib/music/musicDiagnostics"))};`,
     `export * from ${JSON.stringify(join(root, "lib/music/qualityProbe"))};`,
-    `export { detectAudioContainerExt, hasValidAudioSignature, isBogusUpstreamPayload, fetchCoverBuffer, transcodeWebmToM4a, tagNonMp3Audio, tagNonMp3AudioOrKeepOriginal, AudioTagToolUnavailableError, sendMusicAudioMessage, setHandlerFfmpegForTests, buildMusicCaptionHtml, detectId3v2TagSize, stripId3v2Tag, buildId3v2Tag, applyId3v2ToMp3Buffer, inspectId3v23Output, prepareAudioThumbnail, scaleCoverToJpeg, createId3RewrittenMp3Stream } from ${JSON.stringify(join(root, "lib/music/handler"))};`,
+    `export { detectAudioContainerExt, hasValidAudioSignature, isBogusUpstreamPayload, fetchCoverBuffer, transcodeWebmToM4a, tagNonMp3Audio, tagNonMp3AudioOrKeepOriginal, AudioTagToolUnavailableError, sendMusicAudioMessage, setHandlerFfmpegForTests, buildMusicCaptionHtml, updateExistingCoverCaption, detectId3v2TagSize, stripId3v2Tag, buildId3v2Tag, applyId3v2ToMp3Buffer, inspectId3v23Output, prepareAudioThumbnail, scaleCoverToJpeg, createId3RewrittenMp3Stream } from ${JSON.stringify(join(root, "lib/music/handler"))};`,
     `export { setFfmpegBinariesForTests } from ${JSON.stringify(join(root, "lib/ffmpeg"))};`,
     `export { setDbForTests } from ${JSON.stringify(join(root, "lib/db"))};`,
     `export { setRedisForTests } from ${JSON.stringify(join(root, "lib/rateLimit"))};`,
@@ -4581,6 +4581,55 @@ await test("Phase 2 caption: خط Quality فقط با on+پرچم — خاموش
     // بدون codec → برچسب از extension/null اگر null باشد خط حذف می‌شود
     const noCodec = m.buildMusicCaptionHtml({ ...meta, measuredQuality: { codec: null, bitRateKbps: 128, estimated: false } });
     assert.ok(!noCodec.includes("Quality"), "null codec must not render a broken label");
+  });
+
+  await test("گام ۶: کاور موجود → ویرایش کپشن با خط Quality (fail-open بدون پرتاب)", async () => {
+    const calls = [];
+    const okCtx = {
+      chat: { id: 42 },
+      api: {
+        editMessageCaption: async (chatId, messageId, other) => {
+          calls.push({ chatId, messageId, ...other });
+        },
+      },
+    };
+    const meta = {
+      artist: "X",
+      title: "Y",
+      measuredQuality: { codec: "aac", bitRateKbps: 160, estimated: false },
+    };
+    await withEnv({ MUSIC_QUALITY_PROBE: "on", MUSIC_CAPTION_QUALITY: "1" }, async () => {
+      await m.updateExistingCoverCaption(okCtx, 777, meta);
+    });
+    assert.equal(calls.length, 1, "edit must be attempted once");
+    assert.equal(calls[0].chatId, 42, "edit targets the callback chat");
+    assert.equal(calls[0].messageId, 777, "edit targets the existing cover message");
+    assert.equal(calls[0].parse_mode, "HTML", "caption must be HTML like fresh covers");
+    assert.ok(
+      calls[0].caption.includes("Quality : AAC 160kbps"),
+      `caption must carry the quality line, got: ${calls[0].caption}`
+    );
+    // fail-open: خطای edit نباید پرتاب شود (پیام قدیمی/شبکه/دسترسی)
+    const failingCtx = {
+      chat: { id: 42 },
+      api: {
+        editMessageCaption: async () => {
+          throw new Error("network down");
+        },
+      },
+    };
+    await m.updateExistingCoverCaption(failingCtx, 778, meta); // must not throw
+    // بدون اندازه‌گیری (کش/پرچم خاموش) → بدون خط Quality ولی ویرایش انجام می‌شود
+    calls.length = 0;
+    await withEnv({ MUSIC_QUALITY_PROBE: "on", MUSIC_CAPTION_QUALITY: "1" }, async () => {
+      await m.updateExistingCoverCaption(okCtx, 779, { artist: "X", title: "Y" });
+    });
+    assert.equal(calls.length, 1, "caption refresh happens even without measurement");
+    assert.ok(!calls[0].caption.includes("Quality"), "no measurement = no quality line");
+    // بدون chat → no-op بدون ویرایش
+    calls.length = 0;
+    await m.updateExistingCoverCaption({ api: okCtx.api }, 780, meta);
+    assert.equal(calls.length, 0, "no chat = skip edit");
   });
 });
 
