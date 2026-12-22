@@ -1,4 +1,4 @@
-import { and, count, desc, eq, gt, isNotNull, isNull, lte, sql } from "drizzle-orm";
+import { and, count, desc, eq, gt, isNotNull, isNull, sql } from "drizzle-orm";
 import type { Context } from "grammy";
 import { LIMITS, TOKENS } from "./config";
 import { getDb } from "./db";
@@ -254,22 +254,31 @@ export function isUserActivelyBanned(
 
 /** پاک‌سازی مسدودی‌های موقتی که زمانشان گذشته است */
 export async function expireStaleBans() {
-  const db = getDb();
-  const expired = await db
-    .update(users)
-    .set({ isBanned: false, banUntil: null })
-    .where(and(eq(users.isBanned, true), isNotNull(users.banUntil), lte(users.banUntil, sql`now()`)))
-    .returning({ id: users.telegramId });
+  const [result] = await getDb().execute<{
+    expired_count: number | string;
+    updated_bans_count: number | string;
+  }>(sql`
+    WITH expired AS (
+      UPDATE users
+      SET is_banned = false, ban_until = null
+      WHERE is_banned = true
+        AND ban_until IS NOT NULL
+        AND ban_until <= now()
+      RETURNING telegram_id
+    ), updated_bans AS (
+      UPDATE bans AS b
+      SET unbanned_at = now()
+      FROM expired AS e
+      WHERE b.user_id = e.telegram_id
+        AND b.unbanned_at IS NULL
+      RETURNING b.id
+    )
+    SELECT
+      (SELECT count(*) FROM expired)::int AS expired_count,
+      (SELECT count(*) FROM updated_bans)::int AS updated_bans_count
+  `);
 
-  if (expired.length > 0) {
-    for (const u of expired) {
-      await db
-        .update(bans)
-        .set({ unbannedAt: new Date() })
-        .where(and(eq(bans.userId, u.id), isNull(bans.unbannedAt)));
-    }
-  }
-  return expired.length;
+  return Number(result?.expired_count ?? 0);
 }
 
 export type BanResult =
