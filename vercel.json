@@ -1,4 +1,9 @@
 {
+  "git": {
+    "deploymentEnabled": {
+      "arena/8e5668b3-telegram-bot": false
+    }
+  },
   "crons": [
     {
       "path": "/api/cron/news",
