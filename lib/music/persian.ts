@@ -160,7 +160,7 @@ const targetFromQuery = (query: string): SongTarget =>
 
 /** عنوان پست هم آهنگ را می‌گوید هم خواننده را؛ سایت خودش ناشر است نه کانال شخصی. */
 const judgePost = (target: SongTarget, title: string, durationSec?: number) =>
-  judgeSong(target, { title, artists: [title], durationSec });
+  judgeSong(target, { title, artists: [title], durationSec, descriptiveTitle: true });
 
 export function parseMusicFaSearchHtml(
   html: string,

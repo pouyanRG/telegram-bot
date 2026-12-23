@@ -31,6 +31,7 @@ import {
   identitySearchQueries,
   isSameKnownSinger,
   judgeSong,
+  learnDurations,
   type SongTarget,
 } from "./songMatch";
 import {
@@ -923,7 +924,20 @@ export async function searchSoundCloudMp3(
   const searchSignal = () => signal
     ? AbortSignal.any([signal, AbortSignal.timeout(PROVIDER_TIMEOUT_MS)])
     : AbortSignal.timeout(PROVIDER_TIMEOUT_MS);
-  const pool = new Map<string, { item: SoundCloudTrackItem; match: SongVerdict; kbps: number }>();
+  const items = new Map<string, SoundCloudTrackItem>();
+  type JudgedItem = { item: SoundCloudTrackItem; match: SongVerdict; kbps: number };
+  let judged: JudgedItem[] = [];
+  /** بعد از هر جستجو همه دوباره داوری می‌شوند، چون مدت نسخهٔ رسمی شاید تازه معلوم شده باشد. */
+  const judgeAll = () => [...items.values()].flatMap((item): JudgedItem[] => {
+    if (!isPlayableSoundCloudItem(item)) return [];
+    const match = judgeSong(target, {
+      title: item.title ?? "",
+      artists: [item.user?.username],
+      claimedArtist: item.publisher_metadata?.artist,
+      durationSec: item.duration ? item.duration / 1000 : undefined,
+    });
+    return match ? [{ item, match, kbps: soundCloudKbps(playableTranscodings(item).sort(byStreamQuality)[0]) }] : [];
+  }).sort(compareSongs);
 
   for (const q of soundCloudQueries({ ...track, identifiedBy: track.identifiedBy ?? "catalog" }, target, rawQuery)) {
     if (signal?.aborted) break;
@@ -971,24 +985,26 @@ export async function searchSoundCloudMp3(
         attempts.push({ attempt: "search", status: "failure", failureReason: "json_parse_error", httpStatus: res.status });
         continue;
       }
-      const items = Array.isArray(json?.collection) ? json.collection : [];
-      if (items.length === 0) {
+      const found = Array.isArray(json?.collection) ? json.collection : [];
+      if (found.length === 0) {
         attempts.push({ attempt: "search", status: "empty", failureReason: "no_results", httpStatus: res.status });
         continue;
       }
 
-      for (const item of items) {
-        if (!isPlayableSoundCloudItem(item)) continue;
-        const match = judgeSong(target, {
+      for (const item of found) {
+        const key = String(item.id ?? item.permalink_url ?? items.size);
+        if (items.has(key)) continue;
+        items.set(key, item);
+        // آهنگ‌های شرکت‌های بزرگ فقط رمزگذاری‌شده پخش می‌شوند: دانلود نمی‌شوند، ولی مدت درست را می‌گویند
+        learnDurations(target, {
           title: item.title ?? "",
-          artists: [item.publisher_metadata?.artist, item.user?.username],
-          durationSec: item.duration ? item.duration / 1000 : undefined,
+          uploader: item.user?.username ?? undefined,
+          durationSec: Number(item.full_duration ?? item.duration ?? 0) / 1000,
+          locked: !isPlayableSoundCloudItem(item),
         });
-        if (!match) continue;
-        const key = String(item.id ?? item.permalink_url ?? pool.size);
-        if (!pool.has(key)) pool.set(key, { item, match, kbps: soundCloudKbps(playableTranscodings(item).sort(byStreamQuality)[0]) });
       }
-      const best = [...pool.values()].sort(compareSongs)[0];
+      judged = judgeAll();
+      const [best] = judged;
       if (best?.match.basis === target.requests[0]?.basis && best.match.confidence === 2 && best.kbps >= SOUNDCLOUD_TOP_KBPS) break;
       if (!best) attempts.push({ attempt: "search", status: "empty", failureReason: "no_matching_song", httpStatus: res.status });
     } catch (err) {
@@ -997,12 +1013,12 @@ export async function searchSoundCloudMp3(
     }
   }
 
-  for (const { item, match } of [...pool.values()].sort(compareSongs).slice(0, 4)) {
+  for (const { item, match } of judged.slice(0, 4)) {
     if (signal?.aborted) break;
     const resolved = await resolveSoundCloudStreamFromItem(item, clientId);
     if (resolved) return finish({ ...resolved, match });
   }
-  if (pool.size) attempts.push({ attempt: "stream", status: "empty", failureReason: "no_stream_resolved" });
+  if (judged.length) attempts.push({ attempt: "stream", status: "empty", failureReason: "no_stream_resolved" });
   return finish(null);
   });
 }

@@ -141,25 +141,31 @@ const ratio = (covered: boolean[]) => (covered.length ? covered.filter(Boolean).
 
 // ───────────────────────── نسخه‌های دیگرِ همان آهنگ ─────────────────────────
 
-export type SongVariant = "live" | "cover" | "instrument" | "acoustic" | "remix" | "speed" | "clip" | "album";
+export type SongVariant = "live" | "cover" | "instrument" | "vocals" | "acoustic" | "remix" | "speed" | "clip" | "album";
 
 const phrase = (source: string) => new RegExp(`(?<![\\p{L}\\p{N}])(?:${source})(?![\\p{L}\\p{N}])`, "u");
+/** «Original/Album/Radio Version» خود آهنگ است؛ هر «... Version» دیگری ضبط دیگری است. */
+const PLAIN_VERSION = "original|album|single|full|official|main|explicit|clean|radio|hq|hd|audio|studio|long|final|complete|fixed|mp3|lyrics?|video|quality";
 const VARIANTS: readonly (readonly [SongVariant, RegExp])[] = [
-  ["live", phrase("live|concert|unplugged|کنسرت|لایو|اجرا|اجرای|زنده|تمرین|rehearsal")],
-  ["cover", phrase("cover|covers|covered|coverd|tribute|parody|in the style of|originally performed|made famous|کاور|بازخوانی|بازسازی")],
+  ["live", phrase("live|liveaid|concert|consert|unplugged|کنسرت|لایو|اجرا|اجرای|زنده|تمرین|rehearsal")],
+  ["cover", phrase("cover|covers|covered|coverd|tribute|parody|in the style of|originally performed|made famous|fan ?made|sound ?alike|" +
+    "re ?recorded|arrange|arrangement|ai version|کاور|بازخوانی|بازسازی|هوش مصنوعی")],
   ["instrument", phrase(
     "instrumental|karaoke|backing track|minus one|violin|piano|guitar|fingerstyle|saxophone|sax|cello|flute|harp|kalimba|ukulele|" +
     "music box|string quartet|orchestral|drum|drums|santoor|santur|setar|ringtone|" +
     "بی ?کلام|کاراوکه|کارائوکه|کارایوکه|ویولن|ویالون|ویولون|پیانو|گیتار|سنتور|سه ?تار|تنبک|زنگ ?خور|زنگ موبایل"
   )],
+  ["vocals", phrase("vocals? only|only vocals?|isolated vocals?|no vocals?|without vocals?|a ?cap+el+a|stems?|multitrack|اکاپلا|وکال")],
   ["acoustic", phrase("acoustic|آکوستیک|اکوستیک")],
   ["remix", phrase(
     "remix|remixed|remixes|rmx|mash ?up|bootleg|rework|flip|megamix|mixtape|extended|vip mix|(?<!original )mix|dj|type beat|" +
-    "ریمیکس|رمیکس|ریمکس|میکس|مش ?اپ|دی ?جی"
+    "remake|retouch|refix|treat|hard ?style|hard ?te(?:k|kk|ch)|frenchcore|hood ?trap|phonk|dnb|drum (?:and|n) bass|" +
+    `(?<!(?:radio|original|single|album|official) )edit|(?<!(?:${PLAIN_VERSION}) )(?:version|ver)|` +
+    "ریمیکس|رمیکس|ریمکس|میکس|مش ?اپ|دی ?جی|ورژن(?! (?:اصلی|کامل|اورجینال))"
   )],
   ["speed", phrase("slowed|sped ?up|speed ?up|nightcore|daycore|reverb|8d|bass ?boost(?:ed)?|432 ?hz|chopped|pitched|اسلو|اسلوشده")],
   ["clip", phrase(
-    "demo|preview|snippet|teaser|trailer|reaction|tutorial|lesson|loop|1 hour|one hour|10 hours|interview|podcast|short version|" +
+    "demo|unreleased|scratch|outtake|best part|preview|snippet|teaser|trailer|reaction|tutorial|lesson|loop|1 hour|one hour|10 hours|interview|podcast|short version|" +
     "دمو|تیزر|پیش ?نمایش|اموزش|قصه|داستان|تحلیل|پادکست|مصاحبه|گفتگو"
   )],
   ["album", phrase("full album|playlist|medley|greatest hits|best of|فول ?البوم|دانلود البوم|گلچین|پلی ?لیست|مجموعه اهنگ|همه اهنگ|تمام اهنگ|بهترین اهنگ|مدلی")],
@@ -168,6 +174,35 @@ const VARIANTS: readonly (readonly [SongVariant, RegExp])[] = [
 export function songVariants(text: string): Set<SongVariant> {
   const folded = foldSongText(text).replace(/[^\p{L}\p{N}]+/gu, " ").trim();
   return new Set(VARIANTS.filter(([, pattern]) => pattern.test(folded)).map(([kind]) => kind));
+}
+
+/**
+ * «Blinding Lights x Flashing Lights» یا «Shape of You / The Greatest»: بخشی از عنوان نه نام
+ * این آهنگ را دارد نه خواننده را، پس چند آهنگ در هم‌اند. «Post Malone x Swae Lee - Sunflower» نه.
+ */
+function mixesOtherSongs(request: SongRequest, candidate: SongCandidateText): boolean {
+  const parts = candidate.title.split(/\s+(?:[x×✕+]|vs\.?|\/+)\s+/iu);
+  if (parts.length < 2) return false;
+  const uploader = (candidate.artists ?? []).flatMap((name) => songTokens(name ?? ""));
+  return parts.some((part) => {
+    const tokens = songTokens(part).filter((token) => !NOISE.has(token) && !OPTIONAL.has(token) && !/^\d+$/.test(token));
+    if (!tokens.length) return false;
+    const has = (wanted: string[]) => coverage(wanted, tokens, request.persian);
+    return !request.songs.some((song) => has(song).every(Boolean)) &&
+      !request.singers.some((singer) => has(singer).some(Boolean)) &&
+      !tokens.every((token) => uploader.includes(token));
+  });
+}
+
+const BRACKETS = /[([{][^)\]}]*[)\]}]/g;
+
+/** «Blinding Lights (Coopex & EBEN & Tim Moyo)»: نام چند نفرِ دیگر در پرانتز، بدون feat، یعنی کاور یا ریمیکس. */
+function creditsOtherPeople(request: SongRequest, title: string): boolean {
+  const own = [...request.singers, ...request.songs].flat();
+  return (title.match(BRACKETS) ?? []).some((group) =>
+    /\s[&×x+]\s/iu.test(group) && !/\b(?:feat|ft|featuring|with|prod|from|original|soundtrack)\b/i.test(group) &&
+    !coverage(own, songTokens(group), request.persian).some(Boolean)
+  );
 }
 
 /** نام کانال هم لو می‌دهد (Piano Covers، Nightcore…)، ولی «Live Nation» یا «DJ» نه. */
@@ -287,12 +322,22 @@ export function songRequestFromTrack(
 
 export interface SongCandidateText {
   title: string;
-  /** نام کانال و خوانندهٔ اعلام‌شده؛ پست‌های فارسی فقط عنوان دارند */
+  /** نام کانال؛ پست‌های فارسی فقط عنوان دارند */
   artists?: (string | null | undefined)[];
+  /** خواننده‌ای که آپلودکننده خودش نوشته؛ نام را کامل می‌کند ولی «حساب خود خواننده» را ثابت نمی‌کند */
+  claimedArtist?: string | null;
 }
 
 export type SongMatch =
-  | { ok: true; /** خواننده در نام کانال/ناشر هم آمده، نه فقط در عنوان */ officialSinger: boolean }
+  | {
+      ok: true;
+      /** خواننده در نام کانال/ناشر هم آمده، نه فقط در عنوان */
+      officialSinger: boolean;
+      /** خواننده در عنوان یا نام کانال هست، نه فقط در فیلدی که آپلودکننده پر کرده */
+      singerShown: boolean;
+      /** عنوان جز نام آهنگ و خواننده چیز دیگری ندارد */
+      plainTitle: boolean;
+    }
   | { ok: false; reason: "song_name_missing" | "singer_mismatch" | "unwanted_variant" };
 
 const GLUED_SUFFIX = /^(?:official|music|vevo|topic|band|tv|channel|records?|hq|songs?)+$/;
@@ -307,7 +352,8 @@ export function matchSong(request: SongRequest, candidate: SongCandidateText): S
     ...artists,
     ...artists.flatMap((name) => glued.filter((token) => token.length >= 4 && GLUED_SUFFIX.test(name.slice(token.length)) && name.startsWith(token))),
   ];
-  const everything = [...title, ...artistPool];
+  const claimed = candidate.claimedArtist ?? "";
+  const everything = [...title, ...artistPool, ...songTokens(claimed)];
   const covers = (wanted: string[], pool: string[]) => coverage(wanted, pool, request.persian);
 
   // ۱) نسخهٔ ناخواسته؛ قبل از هر امتیازی رد می‌شود
@@ -315,6 +361,7 @@ export function matchSong(request: SongRequest, candidate: SongCandidateText): S
   for (const name of artistNames) {
     for (const variant of songVariants(name)) if (UPLOADER_VARIANTS.has(variant)) found.add(variant);
   }
+  if (mixesOtherSongs(request, candidate) || creditsOtherPeople(request, candidate.title)) found.add("remix");
   for (const variant of found) {
     if (!request.variants.has(variant)) return { ok: false, reason: "unwanted_variant" };
   }
@@ -333,10 +380,26 @@ export function matchSong(request: SongRequest, candidate: SongCandidateText): S
 
   // ۳) خواننده در عنوان یا نام کانال
   const singerIn = (pool: string[], text: string) => hasSinger(request, pool, text);
-  if (request.singers.length && !singerIn(everything, `${artistNames.join(" ")} ${candidate.title}`)) {
+  if (request.singers.length && !singerIn(everything, `${artistNames.join(" ")} ${claimed} ${candidate.title}`)) {
     return { ok: false, reason: "singer_mismatch" };
   }
-  return { ok: true, officialSinger: request.singers.length > 0 && singerIn(artistPool, artistNames.join(" ")) };
+  const known = [...request.songs, ...request.singers].flat();
+  const plainTitle = title.every((token) =>
+    NOISE.has(token) || OPTIONAL.has(token) || /^\d+$/.test(token) ||
+    known.some((wanted) => sameToken(wanted, token, request.persian) || (wanted.length > token.length && token.length > 1 && wanted.includes(token))) ||
+    withJoinedPairs(known).some((wanted) => wanted === token)
+  );
+  // «Get Lucky (Daft Punk)» در کانال دیگران معمولاً کاور است و پرانتز صاحب اصلی را می‌گوید؛ «پل (گوگوش)» نه.
+  const shownTitle = request.persian ? candidate.title : candidate.title.replace(BRACKETS, " ");
+  const singerShown = !request.singers.length || singerIn([...songTokens(shownTitle), ...artistPool], `${artistNames.join(" ")} ${shownTitle}`);
+  return { ok: true, plainTitle, singerShown, officialSinger: request.singers.length > 0 && singerIn(artistPool, artistNames.join(" ")) };
+}
+
+/** حساب خود خواننده (coldplayofficial، ArcticMonkeys)؛ «Hello Adele» و «Live Queen» نه. */
+function isSingersOwnAccount(request: SongRequest, uploader: string): boolean {
+  const compact = (tokens: string[]) => tokens.join("").replace(/^the(?=.{3})/, "");
+  const account = compact(songTokens(uploader)).replace(/(?:official|music|vevo|topic|band|channel|tv)+$/, "");
+  return Boolean(account) && request.singers.some((singer) => compact(singer) === account);
 }
 
 function hasSinger(request: SongRequest, pool: string[], text: string): boolean {
@@ -399,6 +462,10 @@ export interface SongTarget {
   durationSec?: number;
   /** مدت اسپاتیفای/شزم مدتِ همان ضبط است؛ مدت ویدیوی یوتیوب فقط راهنماست */
   exactDuration: boolean;
+  /** مدتِ نسخهٔ رسمی که پیدا شد ولی قفل است (DRM یا پیش‌نمایش)؛ خودِ فایل دانلود نمی‌شود */
+  officialDurations: number[];
+  /** مدت آپلودهایی که خودشان گفته‌اند کنسرت‌اند؛ آپلودِ هم‌مدتِ بدون برچسب هم همان کنسرت است */
+  concertDurations: number[];
   /** نام خواننده از کاتالوگ آمده، نه از نام کانال یوتیوب */
   trustedArtist: boolean;
 }
@@ -414,11 +481,15 @@ export function buildSongTarget(track: TargetTrack, rawQuery?: string): SongTarg
     ? { ...text, singers: text.songs, songs: text.singers, singerName: text.songs[0].join(" ") }
     : null;
   const guessed = track.identifiedBy === "youtube" || track.identifiedBy === "query";
+  // یوتیوب گاهی ویدیوی کنسرت را می‌دهد؛ مدت آن نباید مرجعِ نسخهٔ استودیویی باشد
+  const otherVersion = guessed && [...songVariants(track.title)].some((variant) => !(text ?? identity)?.variants.has(variant));
   return {
     requests: [text, swapped, identity].filter((request): request is SongRequest => request !== null),
     identity,
-    durationSec: track.durationSec,
+    durationSec: otherVersion ? undefined : track.durationSec,
     exactDuration: !guessed,
+    officialDurations: [],
+    concertDurations: [],
     trustedArtist: !guessed || Boolean(track.youtubeMusicTrack),
   };
 }
@@ -427,26 +498,91 @@ const SAME_RECORDING_SEC = 3;
 /** همان سقفی که بعد از ارسال هم روی مدت فایل اعمال می‌شود */
 const DURATION_LIMIT = { sec: 30, ratio: 0.2 };
 const YOUTUBE_DURATION_LIMIT = { sec: 90, ratio: 0.35 };
+/**
+ * فاصله از مدت نسخهٔ رسمی: تا near طبیعی است (سکوت اول و آخر)؛ تا far فقط آخرین چاره است، آن هم با
+ * عنوانی که دقیقاً خواننده و آهنگ را می‌گوید؛ بیشتر از آن ضبط دیگر یا فایل بریده است.
+ */
+const officialNearSec = (official: number) => Math.max(8, official * 0.03);
+const officialFarSec = (official: number) => Math.max(12, official * 0.1);
+
+/**
+ * مدت‌ها را از فهرست جستجو یاد می‌گیرد:
+ * - نسخهٔ رسمیِ قفل، مرجع مدت است و آپلودهای هم‌نامی که مدتشان نمی‌خواند کاور یا تغییرداده‌اند.
+ *   تک‌آهنگ و آلبوم مدت‌های مختلف دارند، پس همه نگه داشته می‌شوند.
+ * - آپلودهایی که برچسب کنسرت دارند، کنسرت‌های بی‌برچسب را لو می‌دهند.
+ */
+export function learnDurations(
+  target: SongTarget,
+  listing: { title: string; uploader?: string; durationSec: number; locked: boolean }
+): void {
+  const { title, uploader = "", durationSec: length, locked } = listing;
+  if (length < 60) return;
+  const requests = [...target.requests, ...(target.identity ? [target.identity] : [])];
+  const labelledConcert = songVariants(title).has("live");
+  for (const request of requests) {
+    if (labelledConcert && !request.variants.has("live")) {
+      const asConcert = matchSong({ ...request, variants: new Set([...request.variants, "live"]) }, { title, artists: [uploader] });
+      if (!asConcert.ok) continue;
+      target.concertDurations.push(length);
+      return;
+    }
+    const match = matchSong(request, { title, artists: [uploader] });
+    // «Believer (feat. Lil Wayne)» ضبط دیگری است و «Billie Jean | 882s» میکس بلند؛ هیچ‌کدام مرجع نیست
+    const expected = target.durationSec;
+    const plausible = !expected || Math.abs(length - expected) / expected <= YOUTUBE_DURATION_LIMIT.ratio;
+    if (locked && plausible && match.ok && match.plainTitle && isSingersOwnAccount(request, uploader)) {
+      target.officialDurations.push(length);
+      return;
+    }
+  }
+}
+
+const sameAs = (references: number[], length: number) =>
+  references.some((reference) => Math.abs(length - reference) <= SAME_RECORDING_SEC);
+
+/** دستِ‌کم دو آپلودِ برچسب‌دار، تا یک برچسب اشتباه نسخهٔ استودیویی را کنار نزند. */
+const isConcertLength = (target: SongTarget, length: number) =>
+  target.concertDurations.filter((concert) => Math.abs(concert - length) <= 2).length >= 2;
 
 /** null یعنی این نتیجه آهنگِ خواسته‌شده نیست و بیت‌ریتش هرچه باشد کنار گذاشته می‌شود. */
-export function judgeSong(target: SongTarget, candidate: SongCandidateText & { durationSec?: number }): SongVerdict | null {
-  const expected = target.durationSec;
-  const gap = expected && candidate.durationSec ? Math.abs(candidate.durationSec - expected) : null;
+export function judgeSong(
+  target: SongTarget,
+  candidate: SongCandidateText & {
+    durationSec?: number;
+    /** پست سایت موزیک: عنوانش توضیح هم دارد («با کیفیت عالی و متن») و این نشانهٔ نسخهٔ دیگر نیست */
+    descriptiveTitle?: boolean;
+  }
+): SongVerdict | null {
+  const { officialDurations } = target;
+  const expected = target.durationSec && !target.exactDuration && isConcertLength(target, target.durationSec) ? undefined : target.durationSec;
+  const length = candidate.durationSec;
+  const gap = expected && length ? Math.abs(length - expected) : null;
   const within = (limit: { sec: number; ratio: number }) =>
     gap === null || (gap <= limit.sec && gap / expected! <= limit.ratio);
   if (!within(target.exactDuration ? DURATION_LIMIT : YOUTUBE_DURATION_LIMIT)) return null;
 
-  const sameRecording = gap !== null && gap <= SAME_RECORDING_SEC;
+  const sameRecording = Boolean(length) && sameAs(expected ? [...officialDurations, expected] : officialDurations, length!);
+  // ضبط‌های قدیمی ایرانی چند انتقال با مدت‌های مختلف دارند؛ آن‌جا مدت رسمی فقط اطمینان می‌دهد، رد نمی‌کند.
+  const persian = target.requests.some((request) => request.persian);
+  const checkOfficial = Boolean(length) && officialDurations.length > 0 && !persian && !sameRecording;
+  const nearOfficial = (limitSec: (official: number) => number) =>
+    !checkOfficial || officialDurations.some((official) => Math.abs(length! - official) <= limitSec(official));
+  if (!nearOfficial(officialFarSec)) return null;
+
   for (const request of target.requests) {
     const match = matchSong(request, candidate);
     if (!match.ok) continue;
-    let confidence: SongVerdict["confidence"] = match.officialSinger || sameRecording ? 2 : 1;
+    const plain = match.plainTitle || Boolean(candidate.descriptiveTitle);
+    if (!nearOfficial(officialNearSec) && !(plain && match.singerShown)) continue;
+    let confidence: SongVerdict["confidence"] =
+      plain && (sameRecording || (match.officialSinger && !officialDurations.length)) ? 2 : plain || sameRecording ? 1 : 0;
     // کاربر خواننده را ننوشته («Hello»)؛ همنامِ خوانندهٔ دیگر نباید جای آهنگ شناسایی‌شده بنشیند.
     if (!request.singers.length && target.identity && !matchesSinger(target.identity, candidate)) {
       if (target.trustedArtist && !sameRecording) continue;
       confidence = sameRecording ? 1 : 0;
     }
-    if (!within(DURATION_LIMIT)) confidence = 0;
+    if (!within(DURATION_LIMIT) || !nearOfficial(officialNearSec) || !match.singerShown) confidence = 0;
+    if (length && !sameAs(officialDurations, length) && isConcertLength(target, length)) confidence = 0;
     return {
       basis: request.basis,
       confidence,
@@ -475,7 +611,9 @@ export function compareSongs(a: RankedSong, b: RankedSong): number {
 /** نامی که به کاربر نشان داده می‌شود؛ نام کانالِ آپلودکننده جای خواننده را نمی‌گیرد. */
 export function displayIdentity(target: SongTarget, hit: Pick<SourcedMp3, "artist" | "title">): { artist: string; title: string } {
   const text = target.requests.find((request) => request.basis === "text");
-  if (hit.artist && hit.title && (!text || matchesSinger(text, { title: "", artists: [hit.artist] }))) {
+  // «شادمهر عقیلی | تقدیر» گاهی به عنوانِ «شادمهر عقیلی» خوانده می‌شود؛ عنوانِ بدون نام آهنگ نشان داده نمی‌شود
+  const namesSong = (title: string) => !text || text.songs.some((song) => coverage(song, songTokens(title), text.persian).every(Boolean));
+  if (hit.artist && hit.title && namesSong(hit.title) && (!text || matchesSinger(text, { title: "", artists: [hit.artist] }))) {
     return { artist: hit.artist, title: hit.title };
   }
   return text?.singers.length && text.display ? text.display

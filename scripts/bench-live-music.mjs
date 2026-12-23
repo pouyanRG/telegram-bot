@@ -92,7 +92,10 @@ async function child(root, outDir, blockPersian) {
     if (isSearch && response.ok) {
       const { collection = [] } = await response.clone().json().catch(() => ({}));
       for (const item of collection) {
-        const label = `${item.title} | ${item.user?.username} | ${Math.round((item.duration ?? 0) / 1000)}s | ${item.policy}`;
+        const label = `${item.title} | ${item.user?.username} | ${Math.round((item.duration ?? 0) / 1000)}s | ${item.policy}` +
+          `${item.publisher_metadata?.artist ? ` | by ${item.publisher_metadata.artist}` : ""}` +
+          ` | ${[...new Set((item.media?.transcodings ?? []).map((t) => t.snipped ? "snip" : t.format?.protocol))].join(",")}` +
+          `${item.full_duration && item.full_duration !== item.duration ? ` | full ${Math.round(item.full_duration / 1000)}s` : ""}`;
         for (const { url: mediaUrl } of item.media?.transcodings ?? []) seen.set(String(mediaUrl).split("?")[0], label);
         if (!item.media?.transcodings?.length) seen.set(`none:${item.id}`, label);
       }

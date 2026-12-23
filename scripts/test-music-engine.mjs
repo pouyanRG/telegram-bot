@@ -4375,6 +4375,110 @@ await test("opus → m4a: بیت‌ریت خروجی از ورودی بالات�
   assert.ok(kbps(output) <= kbps(input) * 1.08, `${kbps(input)} → ${kbps(output)}`);
 });
 
+// ── نسخه‌های اشتباهی که اجرای واقعیِ 39f21f4 تحویل داد؛ عنوان‌ها و مدت‌ها واقعی‌اند ──
+
+/** نسخهٔ رسمیِ قفل: فقط استریم رمزگذاری‌شده دارد، پس دانلود نمی‌شود ولی مدت درست را می‌گوید */
+const lockedItem = (title, uploader, durationSec) => {
+  const item = scItem(title, uploader, durationSec);
+  for (const stream of item.media.transcodings) stream.format.protocol = "ctr-encrypted-hls";
+  return item;
+};
+const withClaim = (item, artist) => ({ ...item, publisher_metadata: { artist } });
+const pickFrom = (query, artist, title, listing, extra = {}) =>
+  withSongs({ search: () => listing }, () =>
+    m.searchSoundCloudMp3({ artist, title, identifiedBy: "youtube", ...extra }, query));
+
+await test("میکس چند آهنگ، ریمیک، «فقط وکال»، جَز و Treat نسخهٔ خواسته‌شده نیستند", async () => {
+  const wrong = [
+    ["The Weeknd Blinding Lights", "The Weeknd", "Blinding Lights", scItem("BLINDING LIGHTS x FLASHING LIGHTS", "Alexander Likens", 175)],
+    ["The Weeknd Blinding Lights", "The Weeknd", "Blinding Lights", scItem("The Weeknd - Blinding Lights (Coopex & EBEN & Tim Moyo)", "Amy Porterfield", 197)],
+    ["Ed Sheeran Shape of You", "Ed Sheeran", "Shape of You", scItem("Ed Sheeran & Sia - Shape of You / The Greatest / Cheap Thrills", "Antwan Atef", 236)],
+    ["Billie Eilish bad guy", "Billie Eilish", "bad guy", withClaim(scItem("bad guy (KTTK Treat)", "KTTK", 244), "Billie Eilish")],
+    ["هایده سوغاتی", "هایده", "سوغاتی", scItem("هایده - سوغاتی jazz version", "Noton Studio", 214)],
+    ["ابی پوست شیر", "ابی", "پوست شیر", withClaim(scItem("Pooste Shir- Vocals only", "Mikey", 184), "Ebi")],
+    ["هیچکس اختلاف", "هیچکس", "اختلاف", scItem("Hichkas - Ekhtelaf [Remake Iman Raeisi]", "Iman Raeisi", 228)],
+  ];
+  for (const [query, artist, title, item] of wrong) {
+    assert.equal(await pickFrom(query, artist, title, [item]), null, item.title);
+  }
+  // همان جستجوها وقتی نسخهٔ درست هم در فهرست هست
+  assert.equal((await pickFrom("Billie Eilish bad guy", "Billie Eilish", "bad guy", [wrong[3][3], scItem("Bad Guy - Billie Eilish", "Persia Holder", 193)]))?.durationSec, 193);
+  assert.equal((await pickFrom("هیچکس اختلاف", "هیچکس", "اختلاف", [wrong[6][3], scItem("Hichkas - Ekhtelaf HQ No one knows about persian cats-اختلاف سروش هیچکس", "marvelo", 178)]))?.durationSec, 178);
+  assert.equal((await pickFrom("ابی پوست شیر", "ابی", "پوست شیر", [wrong[5][3], scItem("ابی پوست شیر", "mitra a", 200)]))?.durationSec, 200);
+});
+
+await test("نام‌هایی که نسخهٔ دیگر نیستند رد نمی‌شوند: دو خواننده، Original/Radio و feat", async () => {
+  const judge = (query, title, uploader = "Some Channel") => m.judgeSong(textTarget(query), { title, artists: [uploader] });
+  assert.ok(judge("Post Malone - Sunflower", "Post Malone x Swae Lee - Sunflower"));
+  assert.ok(judge("Post Malone - Sunflower", "Sunflower (Post Malone & Swae Lee) - Post Malone"));
+  assert.ok(judge("Daft Punk - Get Lucky", "Get Lucky [Original Version] - Daft Punk"));
+  assert.ok(judge("Daft Punk - Get Lucky", "Daft Punk - Get Lucky (Radio Edit)"));
+  assert.ok(judge("Dua Lipa - Levitating", "Dua Lipa - Levitating (feat. DaBaby)"));
+  assert.ok(judge("The Weeknd - Blinding Lights remix", "The Weeknd - Blinding Lights (Major Lazer Remix)"), "کاربر خودش ریمیکس خواسته");
+});
+
+await test("خوانندهٔ نوشته‌شده توسط آپلودکننده، رسمی بودن را ثابت نمی‌کند", async () => {
+  // آهنگ ۶: عنوان خواننده را نمی‌گوید و نسخهٔ رسمی ۳۲۰ ثانیه است
+  assert.equal(await pickFrom("Eminem Lose Yourself", "Eminem", "Lose Yourself", [
+    lockedItem("Lose Yourself", "Eminem", 320), withClaim(scItem("Lose Yourself clean 50s Soul", "Sean Duffy", 293), "Eminem"),
+  ]), null);
+  // آهنگ ۱۴: بیت‌ریت بالاتر جای آپلودی را نمی‌گیرد که خواننده را می‌گوید و مدتش می‌خواند
+  const church = await pickFrom("Hozier Take Me to Church", "Hozier", "Take Me To Church", [
+    lockedItem("Take Me to Church", "Hozier", 241),
+    withClaim(scItem("Take Me To Church", "craig crossan", 225, [160]), "Hozier"),
+    scItem("Hozier - Take Me To Church", "xmusicx", 241, [96]),
+  ]);
+  assert.equal(church?.durationSec, 241);
+  // «آهنگ (خواننده)» در کانال دیگران؛ با هر بیت‌ریتی بعد از آپلود ساده می‌آید
+  const jean = await pickFrom("Michael Jackson Billie Jean", "Michael Jackson", "Billie Jean", [
+    scItem("Billie Jean (Michael Jackson)", "Old School Rockers", 291, [160]), scItem("Michael Jackson - Billie Jean", "Mena Swift", 299, [96]),
+  ]);
+  assert.equal(jean?.durationSec, 299);
+});
+
+await test("مدت نسخهٔ رسمیِ قفل مرجع است: نزدیک جلوتر می‌آید، کمی دورتر آخرین چاره است، خیلی دور رد می‌شود", async () => {
+  const official = lockedItem("Viva La Vida", "coldplayofficial", 242);
+  const pick = (...items) => pickFrom("Coldplay Viva La Vida", "Coldplay", "Viva La Vida", [official, ...items]);
+  const near = scItem("Coldplay - Viva La Vida", "someone", 241, [96]);
+  const far = scItem("Coldplay - Viva La Vida", "coldplay songs", 220, [160]);
+  assert.equal((await pick(far, near))?.durationSec, 241, "درستی قبل از بیت‌ریت");
+  const last = await pick(far);
+  assert.equal(last?.durationSec, 220, "تنها گزینه‌ای که خواننده و آهنگ را دقیق می‌گوید می‌ماند");
+  assert.equal(last?.match.confidence, 0);
+  assert.equal(await pick(scItem("Coldplay - Viva La Vida", "someone", 170)), null);
+  // نسخهٔ feat رسمی مرجع نسخهٔ اصلی نیست
+  assert.ok(await pickFrom("Imagine Dragons Believer", "Imagine Dragons", "Believer", [
+    lockedItem("Believer (feat. Lil Wayne)", "Imagine Dragons", 260), scItem("Imagine Dragons - Believer", "Evolution", 199),
+  ]));
+});
+
+await test("آهنگ ۱۶: کنسرتِ بدون برچسب از روی مدتِ کنسرت‌های برچسب‌دار شناخته می‌شود", async () => {
+  const concerts = [
+    scItem("Mohsen Yeganeh - Behet Ghol Midam (Live) محسن یگانه - بهت قول میدم", "Shakar Faylasoof", 286),
+    scItem("بهت قول میدم-کنسرت محسن یگانه-LIVE", "miinaa_hatef", 286),
+    scItem("Mohsen Yeganeh - Behet Ghol Midam (محسن یگانه - بهت قول میدم)", "Bastoni A1", 285, [160]),
+  ];
+  const studio = scItem("بهت قول میدم، محسن یگانه", "Songs of Loving", 217, [96]);
+  const identity = ["محسن یگانه", "Behet Ghol Midam concert کنسرت محسن یگانه بهت قول میدم"];
+  const pick = (query) => pickFrom(query, ...identity, [...concerts, studio], { durationSec: 286 });
+  assert.equal((await pick("محسن یگانه بهت قول میدم"))?.durationSec, 217);
+  const alone = await pickFrom("محسن یگانه بهت قول میدم", ...identity, [studio], { durationSec: 286 });
+  assert.equal(alone?.match.confidence, 1, "مدت ویدیوی کنسرت مرجع نسخهٔ استودیویی نیست");
+  assert.ok((await pick("محسن یگانه بهت قول میدم کنسرت"))?.durationSec >= 285, "کاربر خودش کنسرت خواسته");
+});
+
+await test("آهنگ ۱۷: کپشن نام آهنگ را نشان می‌دهد، نه دو بار نام خواننده را", async () => {
+  await withSongs({
+    youtube: [ytVideo("شادمهر عقیلی - سرنوشت", "Shadmehr Aghili", 241)],
+    search: () => [withClaim(scItem("شادمهر عقیلی | تقدیر", "NavaMusic", 281), "Shadmehr Aghili")],
+  }, async () => {
+    const result = await m.resolveMusicFromText("شادمهر عقیلی تقدیر", { bypassCache: true });
+    assert.equal(result.kind, "sourced");
+    assert.match(result.track.title, /تقدیر/);
+    assert.match(result.track.artist, /شادمهر/);
+  });
+});
+
 
 } finally {
   rmSync(dir, { recursive: true, force: true });
