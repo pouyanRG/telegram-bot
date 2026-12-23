@@ -28,6 +28,7 @@ export const BTN = {
   settings: label("settings"),
   menu: label("menu"),
   cancel: "✖️ لغو",
+  musicQuality: "🎚 کیفیت موزیک",
   cryptoMarket: "📈 وضعیت بازار",
   cryptoFearGreed: "😨 ترس یا طمع؟",
   cryptoMarketCap: "💰 حجم بازار",
@@ -75,6 +76,15 @@ export function mainMenu(isAdmin = false) {
 export function cancelMenu(placeholder = "برای خروج، «✖️ لغو» رو بزن") {
   return {
     keyboard: [[BTN.cancel]],
+    resize_keyboard: true,
+    input_field_placeholder: placeholder,
+  };
+}
+
+/** منوی بخش موزیک — انتخاب «فقط ۳۲۰ واقعی» یا «بهترین نسخهٔ موجود» + لغو */
+export function musicMenu(placeholder = "اسم آهنگ، شعر، ویس یا لینک بفرست 🎵") {
+  return {
+    keyboard: [[BTN.musicQuality], [BTN.cancel]],
     resize_keyboard: true,
     input_field_placeholder: placeholder,
   };

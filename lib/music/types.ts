@@ -5,16 +5,10 @@ export const MAX_MUSIC_INPUT_BYTES = 20 * 1024 * 1024;
 export const MAX_TELEGRAM_AUDIO_URL_BYTES = 50 * 1024 * 1024;
 
 export type MusicAudioSource =
-  | "persian"
-  | "cobalt"
-  | "savetube"
+  /** MP3 320 که از مستر lossless تأییدشدهٔ خودمان انکود شده — تنها منبع مجاز حالت ۳۲۰ */
+  | "master"
   | "soundcloud"
-  | "jiosaavn"
-  | "piped"
-  | "cnvmp3"
-  | "youtube-converter"
-  | "youtube-direct"
-  | "youtube-music";
+  | "persian";
 
 export type MusicAudioExtension = "mp3" | "m4a" | "mp4" | "ogg" | "webm";
 
@@ -36,6 +30,8 @@ export interface IdentifiedTrack {
   isPersian: boolean;
   /** Spotify catalog ID, when identity was resolved against the catalog. */
   spotifyId?: string;
+  /** شناسهٔ بین‌المللی ضبط؛ دقیق‌ترین کلید برای پیدا کردن مستر */
+  isrc?: string;
   youtubeId?: string;
   youtubeUrl?: string;
   /** Raw YouTube upload title of the selected ID (not the parsed song title). */
@@ -49,7 +45,7 @@ export interface IdentifiedTrack {
   /** نسخهٔ کوچک کاور (معمولاً 300x300 JPEG) برای پارامتر thumbnail فایل صوتی */
   coverThumbUrl?: string;
   coverFileId?: string;
-  /** تاریخ انتشار به فرمت YYYY-MM-DD (یا فقط سال) — از iTunes/Deezer/Spotify/SoundCloud/JioSaavn/Shazam */
+  /** تاریخ انتشار به فرمت YYYY-MM-DD (یا فقط سال) — از iTunes/Deezer/Spotify/SoundCloud/Shazam */
   releaseDate?: string;
   identifiedBy: "shazam" | "youtube" | "query" | "spotify" | "catalog" | "lrclib" | "filename_hint";
   confidence?: "high" | "medium" | "low";
@@ -71,8 +67,30 @@ export interface SourcedMp3 {
   preferStreamUpload?: boolean;
   /** امتیاز تطابق پست فارسی (برای انتخاب بهترین هیت بین سایت‌ها؛ در کش ذخیره نمی‌شود) */
   matchScore?: number;
-  /** کیفیت اندازه‌گیری‌شده توسط qualityProbe — مثل matchScore در کش موسیقی ذخیره نمی‌شود */
-  measuredQuality?: { codec: string | null; bitRateKbps: number; estimated: boolean };
+  /** فقط برای source = "master": مشخصات مستری که این فایل از آن انکود شده */
+  master?: MasterDeliveryRef;
+}
+
+/** ارجاع یک فایل تحویلی به مستر lossless تأییدشده‌اش */
+export interface MasterDeliveryRef {
+  deliveryId: number;
+  /** کدک مستر برای کپشن، مثل FLAC */
+  codec: string;
+  /** منبع‌های Creative Commons ذکر منبع را الزامی می‌کنند */
+  attribution?: string;
+}
+
+/** کیفیتِ اندازه‌گیری‌شده از خودِ فایل نهایی (نه از برچسب منبع) */
+export interface DeliveredQuality {
+  codec: string;
+  kbps: number;
+  constantBitrate: boolean;
+  /**
+   * lossless: از مستر تأییدشده انکود شده | reencoded: طیف نشان می‌دهد احتمالاً از
+   * نسخهٔ کم‌کیفیت‌تر بازکدگذاری شده | unverified: منشأ قابل اثبات نیست
+   */
+  origin: "lossless" | "reencoded" | "unverified";
+  masterCodec?: string;
 }
 
 export interface CachedMusicEntry {
@@ -94,6 +112,10 @@ export interface CachedMusicEntry {
   cacheVersion?: number | null;
   /** Confidence rank for preserving a stronger cache result on conflict. */
   qualityScore?: number | null;
+  /** کیفیت همان فایلی که telegramFileId به آن اشاره می‌کند */
+  quality?: DeliveredQuality | null;
+  /** فقط برای ورودی‌هایی که از مستر تأییدشده آمده‌اند (در music_cache ذخیره نمی‌شوند) */
+  master?: MasterDeliveryRef;
 }
 
 /**
@@ -180,9 +202,6 @@ export function toLargeCoverUrl(url?: string | null): string | undefined {
   if (/sndcdn\.com|soundcloud\.com/i.test(out)) {
     return out.replace(/-(large|crop\d+x\d+|t\d+x\d+)\b/i, "-t1000x1000");
   }
-  if (/saavncdn\.com/i.test(out)) {
-    return out.replace(/\d+x\d+/, "500x500");
-  }
   return out;
 }
 
@@ -206,10 +225,6 @@ export function toSmallCoverUrl(url?: string | null): string | undefined {
   if (/sndcdn\.com|soundcloud\.com/i.test(out)) {
     return out.replace(/-(large|t\d+x\d+)\b/i, "-t300x300");
   }
-  // JioSaavn: 500x500 -> 300x300
-  if (/saavncdn\.com/i.test(out)) {
-    return out.replace(/\d+x\d+/, "300x300");
-  }
   // Spotify: i.scdn.co/image/<hash> — نسخهٔ کوچک در دسترس نیست
   return undefined;
 }
@@ -225,6 +240,12 @@ export function normalizeMusicText(input: string): string {
     .trim();
 }
 
+/** ISRC معتبر (بدون خط تیره، حروف بزرگ) یا undefined */
+export function normalizeIsrc(value: unknown): string | undefined {
+  const compact = typeof value === "string" ? value.replace(/[\s-]/g, "").toUpperCase() : "";
+  return /^[A-Z]{2}[A-Z0-9]{3}\d{7}$/.test(compact) ? compact : undefined;
+}
+
 /** Normalization for identity comparison across Shazam and provider metadata. */
 export function normalizeTrackIdentity(input: string): string {
   const digits = input
@@ -237,6 +258,14 @@ export function normalizeTrackIdentity(input: string): string {
     .toLowerCase()
     .replace(/[^\p{L}\p{N}]+/gu, " ")
     .replace(/\s+/g, " ").trim();
+}
+
+/**
+ * تطبیق سخت‌گیرانهٔ هویت (MUSIC_MATCH_STRICT=1): گیت مدت ۱۵ثانیه/۱۰٪ و گیت variant در
+ * جست‌وجوی یوتیوب. دربارهٔ «همان آهنگ بودن» است و ربطی به حالت کیفیت ۳۲۰ ندارد.
+ */
+export function isStrictMatchEnabled(): boolean {
+  return /^(?:1|true|on)$/i.test((process.env.MUSIC_MATCH_STRICT ?? "").trim());
 }
 
 /** Compare independently measured durations using caller-selected safety caps. */

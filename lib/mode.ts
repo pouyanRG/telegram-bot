@@ -53,3 +53,29 @@ export async function getMode(userId: number) {
   const [row] = await getDb().select().from(cache).where(eq(cache.key, modeKey(userId)));
   return (row?.data as { mode?: string } | undefined)?.mode;
 }
+
+/**
+ * strict: فقط فایلی که از مستر lossless تأییدشده انکود شده، وگرنه «موجود نیست».
+ * best: بهترین نسخهٔ موجود، با کیفیت واقعی‌اش در کپشن.
+ */
+export type MusicQualityMode = "strict" | "best";
+
+const musicQualityKey = (userId: number) => `music_quality:${userId}`;
+
+export function defaultMusicQualityMode(): MusicQualityMode {
+  return process.env.MUSIC_DEFAULT_QUALITY_MODE?.trim().toLowerCase() === "strict" ? "strict" : "best";
+}
+
+export async function getMusicQualityMode(userId: number): Promise<MusicQualityMode> {
+  const [row] = await getDb().select().from(cache).where(eq(cache.key, musicQualityKey(userId)));
+  const stored = (row?.data as { quality?: unknown } | undefined)?.quality;
+  return stored === "strict" || stored === "best" ? stored : defaultMusicQualityMode();
+}
+
+export async function setMusicQualityMode(userId: number, quality: MusicQualityMode) {
+  const data = { quality };
+  await getDb()
+    .insert(cache)
+    .values({ key: musicQualityKey(userId), data })
+    .onConflictDoUpdate({ target: cache.key, set: { data, updatedAt: new Date() } });
+}

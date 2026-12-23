@@ -11,6 +11,7 @@ import {
   isLikelyPersianTrack,
   isPersianText,
   isSafeHttpUrl,
+  normalizeIsrc,
   normalizeMusicText,
   normalizeReleaseDate,
   toLargeCoverUrl,
@@ -159,6 +160,7 @@ export function mapShazamResult(root: ShazamRoot | null | undefined): Identified
     coverUrl,
     coverThumbUrl,
     releaseDate: extractShazamReleaseDate(root),
+    isrc: normalizeIsrc((track as typeof track & { isrc?: string }).isrc),
     identifiedBy: "shazam",
     confidence: "high",
   };

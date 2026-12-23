@@ -8,6 +8,7 @@ const nextConfig: NextConfig = {
     "ffprobe-static",
     "ffmpeg-static",
     "node-shazam",
+    "rusty-chromaprint-wasm",
     "shazamio-core",
     "undici",
     "youtube-sr",
@@ -18,6 +19,12 @@ const nextConfig: NextConfig = {
       "./node_modules/@distube/ytdl-core/dist/**/*",
       "./node_modules/bgutils-js/**/*",
       "./node_modules/jsdom/**/*",
+    ],
+    "/api/cron/music-masters": [
+      // lib/music/fingerprint.ts loads the glue and the binary by path at runtime.
+      "./node_modules/rusty-chromaprint-wasm/package.json",
+      "./node_modules/rusty-chromaprint-wasm/dist/rusty_chromaprint_wasm_bg.js",
+      "./node_modules/rusty-chromaprint-wasm/dist/rusty_chromaprint_wasm_bg.wasm",
     ],
     "/api/**": [
       "./node_modules/ffmpeg-static/ffmpeg",

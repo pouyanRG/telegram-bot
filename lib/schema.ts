@@ -7,6 +7,7 @@ import {
   jsonb,
   pgTable,
   primaryKey,
+  real,
   serial,
   text,
   timestamp,
@@ -258,4 +259,80 @@ export const newsDeliveryQueue = pgTable("news_delivery_queue", {
   pk: primaryKey({ columns: [t.userId, t.storyId] }),
   pending: index("news_delivery_pending_idx").on(t.status, t.availableAt, t.createdAt),
   lease: index("news_delivery_lease_idx").on(t.leaseUntil).where(sql`${t.status} = 'sending'`),
+}));
+
+/** هویت یک ضبط مشخص؛ مسترها و فایل‌های تحویلی به آن وصل‌اند. */
+export const musicTracks = pgTable("music_tracks", {
+  id: serial("id").primaryKey(),
+  isrc: text("isrc"),
+  spotifyId: text("spotify_id"),
+  acoustid: text("acoustid"),
+  title: text("title").notNull(),
+  artist: text("artist").notNull(),
+  /** عنوان نرمال‌شده؛ فقط برای پیدا کردن نامزدها — تصمیم نهایی با matchesRecording است */
+  titleKey: text("title_key").notNull(),
+  durationSec: integer("duration_sec").notNull(),
+  createdAt: ts("created_at").defaultNow().notNull(),
+}, (t) => ({
+  byIsrc: uniqueIndex("music_tracks_isrc_idx").on(t.isrc).where(sql`${t.isrc} IS NOT NULL`),
+  bySpotify: uniqueIndex("music_tracks_spotify_idx").on(t.spotifyId).where(sql`${t.spotifyId} IS NOT NULL`),
+  byTitleKey: index("music_tracks_title_key_idx").on(t.titleKey),
+}));
+
+/** فایل lossless که هر سه لایهٔ تأیید را گذرانده؛ ردیف بدون تأیید وجود ندارد. */
+export const musicMasters = pgTable("music_masters", {
+  id: serial("id").primaryKey(),
+  trackId: integer("track_id").notNull().references(() => musicTracks.id, { onDelete: "cascade" }),
+  source: text("source").notNull(),
+  sourceRef: text("source_ref"),
+  codec: text("codec").notNull(),
+  sampleRate: integer("sample_rate").notNull(),
+  bitDepth: integer("bit_depth").notNull(),
+  measuredKbps: integer("measured_kbps").notNull(),
+  spectralVerdict: text("spectral_verdict").notNull(),
+  spectralCutoffHz: integer("spectral_cutoff_hz"),
+  spectralDropDb: real("spectral_drop_db").notNull(),
+  identityCheck: text("identity_check").notNull(),
+  objectKey: text("object_key").notNull(),
+  licenseUrl: text("license_url"),
+  attribution: text("attribution"),
+  verifiedAt: ts("verified_at").defaultNow().notNull(),
+}, (t) => ({
+  byObjectKey: uniqueIndex("music_masters_object_key_idx").on(t.objectKey),
+  byTrack: index("music_masters_track_idx").on(t.trackId),
+}));
+
+export const musicDeliveries = pgTable("music_deliveries", {
+  id: serial("id").primaryKey(),
+  trackId: integer("track_id").notNull().references(() => musicTracks.id, { onDelete: "cascade" }),
+  masterId: integer("master_id").notNull().references(() => musicMasters.id, { onDelete: "cascade" }),
+  format: text("format").notNull(),
+  measuredKbps: integer("measured_kbps").notNull(),
+  objectKey: text("object_key").notNull(),
+  /** بعد از اولین ارسال پر می‌شود */
+  telegramFileId: text("telegram_file_id"),
+  createdAt: ts("created_at").defaultNow().notNull(),
+}, (t) => ({
+  byMaster: uniqueIndex("music_deliveries_master_format_idx").on(t.masterId, t.format),
+  byTrack: index("music_deliveries_track_idx").on(t.trackId),
+}));
+
+/** آهنگ‌هایی که کاربران خواسته‌اند ولی هنوز مستر ندارند. */
+export const musicUpgradeQueue = pgTable("music_upgrade_queue", {
+  identityKey: text("identity_key").primaryKey(),
+  title: text("title").notNull(),
+  artist: text("artist").notNull(),
+  isrc: text("isrc"),
+  spotifyId: text("spotify_id"),
+  durationSec: integer("duration_sec"),
+  status: text("status").notNull().default("pending"),
+  attempts: integer("attempts").notNull().default(0),
+  requestCount: integer("request_count").notNull().default(1),
+  nextAttemptAt: ts("next_attempt_at").defaultNow().notNull(),
+  leaseUntil: ts("lease_until"),
+  lastError: text("last_error"),
+  createdAt: ts("created_at").defaultNow().notNull(),
+  updatedAt: ts("updated_at").defaultNow().notNull(),
+}, (t) => ({
+  pending: index("music_upgrade_queue_pending_idx").on(t.status, t.nextAttemptAt),
 }));

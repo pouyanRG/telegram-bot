@@ -1,0 +1,364 @@
+/**
+ * تست تضمین ۳۲۰: ffmpeg واقعی، Postgres واقعی (PGlite با همان migration)، هندلر واقعی ربات.
+ * فقط شبکه جعلی است: انبار S3 در حافظه، Jamendo و Bot API.
+ * اجرا: npm run test:quality
+ */
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createRequire } from "node:module";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { PGlite } from "@electric-sql/pglite";
+import { drizzle } from "drizzle-orm/pglite";
+import { getTableConfig } from "drizzle-orm/pg-core";
+import { build } from "esbuild";
+import { Bot } from "grammy";
+
+const root = process.cwd();
+const dir = await mkdtemp(join(root, ".arena-music-masters-"));
+const ffmpeg = createRequire(import.meta.url)("@ffmpeg-installer/ffmpeg").path;
+
+for (const key of Object.keys(process.env)) {
+  if (/^(?:MASTER_STORE_|JAMENDO_|ACOUSTID_|MUSIC_|KV_|UPSTASH_|SPOTIFY_)/.test(key)) delete process.env[key];
+}
+process.env.OWNER_ID = "1";
+
+let failures = 0;
+async function test(name, fn) {
+  try {
+    await fn();
+    console.log("  ✅ " + name);
+  } catch (error) {
+    failures++;
+    console.error("  ❌ " + name + "\n     " + (error?.stack ?? error));
+  }
+}
+
+const path = (name) => join(dir, name);
+const encode = (input, name, ...args) => {
+  execFileSync(ffmpeg, ["-v", "error", "-y", "-i", input, ...args, path(name)]);
+  return path(name);
+};
+const pinkNoise = (name, seconds, seed) => {
+  execFileSync(ffmpeg, ["-v", "error", "-y", "-f", "lavfi", "-i",
+    `anoisesrc=color=pink:duration=${seconds}:sample_rate=44100:amplitude=0.4:seed=${seed}`,
+    "-ac", "2", "-sample_fmt", "s16", path(name)]);
+  return path(name);
+};
+
+try {
+  await writeFile(path("entry.ts"), [
+    "music/deliveredQuality", "music/fingerprint", "music/losslessMaster", "music/masterLibrary",
+    "music/masterIngest", "music/masterSources", "music/masterStorage", "music/handler", "mode",
+  ].map((file) => `export * from ${JSON.stringify(join(root, "lib", file))};`).concat(
+    `export { setDbForTests } from ${JSON.stringify(join(root, "lib/db"))};`,
+    `export { housekeeping } from ${JSON.stringify(join(root, "lib/middleware"))};`,
+    `export { setYoutubeSearchForTests } from ${JSON.stringify(join(root, "lib/music/youtube"))};`,
+    `export { setProviderFetchForTests } from ${JSON.stringify(join(root, "lib/music/providers"))};`,
+    `export { setPersianFetchForTests } from ${JSON.stringify(join(root, "lib/music/persian"))};`,
+    `export { GET as masterCron } from ${JSON.stringify(join(root, "app/api/cron/music-masters/route"))};`,
+    `export * as schema from ${JSON.stringify(join(root, "lib/schema"))};`
+  ).join("\n"));
+  await build({
+    entryPoints: [path("entry.ts")], outfile: path("entry.mjs"), bundle: true, packages: "external",
+    platform: "node", format: "esm", logLevel: "error", tsconfig: join(root, "tsconfig.json"),
+  });
+  const m = await import(pathToFileURL(path("entry.mjs")).href);
+
+  // ---------- دیتابیس: جدول‌های قدیمی از اسکما، جدول‌های مستر از همان migration ----------
+  const pg = new PGlite();
+  for (const table of [m.schema.cache, m.schema.musicCache, m.schema.admins, m.schema.operationalErrors]) {
+    const { name, columns } = getTableConfig(table);
+    await pg.exec(`CREATE TABLE ${name} (${columns.map((column) => [
+      `"${column.name}"`, column.getSQLType(), column.primary && "PRIMARY KEY",
+      column.hasDefault && column.getSQLType().startsWith("timestamp") && "DEFAULT now()",
+      typeof column.default === "number" && `DEFAULT ${column.default}`,
+    ].filter(Boolean).join(" ")).join(", ")})`);
+  }
+  const migration = await readFile("drizzle/0004_music_masters.sql", "utf8");
+  await pg.exec(migration);
+  await pg.exec(migration);
+  m.setDbForTests(drizzle(pg));
+  const rows = async (query) => (await pg.query(query)).rows;
+
+  // ---------- شبکهٔ جعلی ----------
+  const store = new Map();
+  let storeGets = 0;
+  let jamendo = () => Response.json({ headers: { status: "success" }, results: [] });
+  let jamendoQuery = null;
+  let jamendoFile = null;
+  globalThis.fetch = async (input, init) => {
+    const request = input instanceof Request ? input : new Request(input, init?.body ? { ...init, duplex: "half" } : init);
+    const url = new URL(request.url);
+    if (url.hostname === "store.example") {
+      if (request.method === "PUT") {
+        assert.match(request.headers.get("authorization") ?? "", /^AWS4-HMAC-SHA256 /);
+        store.set(url.pathname, Buffer.from(await request.arrayBuffer()));
+        return new Response("");
+      }
+      assert.ok(url.searchParams.get("X-Amz-Signature"), "دانلود از انبار فقط با لینک امضاشده");
+      storeGets++;
+      const body = store.get(url.pathname);
+      return body ? new Response(body, { headers: { "content-type": "audio/mpeg" } }) : new Response("missing", { status: 404 });
+    }
+    if (url.hostname === "api.jamendo.com") {
+      jamendoQuery = url.searchParams;
+      return jamendo();
+    }
+    if (url.hostname === "dl.jamendo.example") return new Response(jamendoFile);
+    return new Response("not found", { status: 404 });
+  };
+  const configureStore = () => Object.assign(process.env, {
+    MASTER_STORE_ENDPOINT: "https://store.example", MASTER_STORE_BUCKET: "music",
+    MASTER_STORE_ACCESS_KEY_ID: "key", MASTER_STORE_SECRET_ACCESS_KEY: "secret",
+  });
+
+  // ---------- فایل‌های نمونه ----------
+  const original = pinkNoise("original.flac", 40, 7);
+  const fromMp3 = (kbps) => encode(encode(original, `lossy-${kbps}.mp3`, "-b:a", `${kbps}k`), `fake-${kbps}.flac`, "-sample_fmt", "s16");
+  const identity = { artist: "Test Artist", title: "Clean Song", durationSec: 40 };
+  const rejects = (file, reason, options = {}) => assert.rejects(
+    m.verifyMaster(file, { expected: identity, ...options }),
+    (error) => error instanceof m.MasterRejectedError && error.reason === reason
+      || assert.fail(`expected ${reason}, got: ${error?.stack ?? error}`)
+  );
+
+  console.log("\nدروازهٔ مستر");
+  await test("مستر واقعی قبول می‌شود؛ FLAC ساخته‌شده از MP3 128/192/320 و AAC رد می‌شود", async () => {
+    const verified = await m.verifyMaster(original, { expected: identity });
+    assert.equal(verified.codec, "FLAC");
+    assert.equal(verified.spectral.verdict, "clean");
+    assert.equal(verified.identityCheck, "catalog", "بدون کلید AcoustID ادعای تأیید صوتی نمی‌شود");
+    for (const kbps of [128, 192, 320]) await rejects(fromMp3(kbps), "spectral_lossy", { acceptInconclusive: true });
+    await rejects(encode(encode(original, "aac.m4a", "-c:a", "aac", "-b:a", "128k"), "fake-aac.flac", "-sample_fmt", "s16"), "spectral_lossy");
+  });
+  await test("فایل lossy، کوتاه، با مدت اشتباه، نرخ پایین یا بریده رد می‌شود", async () => {
+    await rejects(path("lossy-320.mp3"), "not_lossless");
+    await rejects(pinkNoise("short.flac", 10, 1), "duration_out_of_range");
+    await rejects(original, "duration_mismatch", { expected: { ...identity, durationSec: 60 } });
+    await rejects(encode(original, "low.flac", "-ar", "32000"), "sample_rate_too_low");
+    const bytes = await readFile(original);
+    await writeFile(path("cut.flac"), bytes.subarray(0, Math.floor(bytes.length / 2)));
+    // هر جا گیر بیفتد مهم نیست؛ مهم این است که انکود ناقص هرگز به‌عنوان «موفق» برنگردد.
+    await assert.rejects(async () => {
+      const verified = await m.verifyMaster(path("cut.flac"), { expected: identity });
+      await m.encodeMaster320(path("cut.flac"), path("cut.mp3"), verified);
+    }, m.MasterRejectedError);
+  });
+  await test("AcoustID: آهنگ دیگر رد، همان آهنگ تأیید، خطای سرویس = هنوز مستر نیست", async () => {
+    process.env.ACOUSTID_APP_KEY = "app";
+    const answer = (title) => async () => Response.json({ status: "ok", results: [
+      { id: "aid", score: 0.97, recordings: [{ title, artists: [{ name: "Test Artist" }], isrcs: [] }] },
+    ] });
+    try {
+      m.setAcoustIdFetchForTests(answer("Clean Song"));
+      assert.equal((await m.verifyMaster(original, { expected: identity })).identityCheck, "acoustid");
+      m.setAcoustIdFetchForTests(answer("Completely Different"));
+      await rejects(original, "fingerprint_mismatch");
+      m.setAcoustIdFetchForTests(async () => Response.json({ status: "error", error: { code: 21 } }, { status: 400 }));
+      await assert.rejects(m.verifyMaster(original, { expected: identity }), /AcoustID lookup failed/);
+    } finally {
+      delete process.env.ACOUSTID_APP_KEY;
+      m.setAcoustIdFetchForTests(null);
+    }
+  });
+  await test("سنجش فایل نهایی: فقط CBR 320 از مستر تأییدشده «۳۲۰ واقعی» است", async () => {
+    const measure = async (file, ext, masterCodec) => m.measureFinalAudio(await readFile(file), ext, { masterCodec });
+    const real = await measure(encode(original, "real.mp3", "-b:a", "320k"), "mp3", "FLAC");
+    assert.ok(m.isVerified320(real));
+    assert.equal(m.formatDeliveredQuality(real), "MP3 320kbps (از FLAC)");
+    const noMaster = await measure(path("real.mp3"), "mp3");
+    assert.equal(m.isVerified320(noMaster), false, "بدون مستر، ۳۲۰ بودن بیت‌ریت چیزی را ثابت نمی‌کند");
+    assert.equal(m.formatDeliveredQuality(noMaster), "MP3 320kbps (منشأ تأییدنشده)");
+    const reencoded = await measure(encode(path("lossy-128.mp3"), "upscaled.mp3", "-b:a", "320k"), "mp3");
+    assert.equal(reencoded.origin, "reencoded");
+    assert.equal(m.isVerified320(await measure(encode(original, "vbr.mp3", "-q:a", "0"), "mp3", "FLAC")), false);
+    assert.equal(m.isVerified320(await measure(encode(original, "256.mp3", "-b:a", "256k"), "mp3", "FLAC")), false);
+  });
+
+  console.log("\nانبار و کاتالوگ");
+  const track = { ...identity, cacheKey: "track:x" };
+  await test("بدون تنظیم انبار: نه مستری هست، نه صفی پر می‌شود", async () => {
+    assert.equal(await m.findMasterDelivery(track), null);
+    await m.enqueueMasterUpgrade(track);
+    assert.equal((await rows("SELECT * FROM music_upgrade_queue")).length, 0);
+  });
+  configureStore();
+  await test("ورود مستر: دو فایل در انبار، ردیف‌های مرتبط؛ ورود دوباره ردیف تکراری نمی‌سازد", async () => {
+    const input = { path: original, identity: { ...identity, isrc: "USABC2400001" }, origin: { source: "own" } };
+    const first = await m.ingestMaster(input);
+    assert.equal(first.deliveredKbps, 320);
+    const second = await m.ingestMaster(input);
+    assert.deepEqual([second.trackId, second.masterId], [first.trackId, first.masterId]);
+    assert.deepEqual([...store.keys()].map((key) => key.replace(/[0-9a-f]{64}/, "HASH")).sort(),
+      ["/music/deliveries/HASH-320.mp3", "/music/masters/HASH.flac"]);
+    const [row] = await rows(`SELECT t.isrc, m.codec, m.sample_rate, m.bit_depth, m.spectral_verdict, d.measured_kbps
+      FROM music_deliveries d JOIN music_masters m ON m.id = d.master_id JOIN music_tracks t ON t.id = d.track_id`);
+    assert.deepEqual(row, { isrc: "USABC2400001", codec: "FLAC", sample_rate: 44100, bit_depth: 16, spectral_verdict: "clean", measured_kbps: 320 });
+  });
+  await test("جست‌وجو: همان ضبط پیدا می‌شود؛ نسخهٔ Live، خوانندهٔ دیگر و مدت متفاوت نه", async () => {
+    assert.ok(await m.findMasterDelivery(track));
+    assert.ok(await m.findMasterDelivery({ ...track, title: "Other Spelling", isrc: "USABC2400001" }), "ISRC یکسان = همان ضبط");
+    assert.equal(await m.findMasterDelivery({ ...track, title: "Clean Song (Live)" }), null);
+    assert.equal(await m.findMasterDelivery({ ...track, artist: "Someone Else" }), null);
+    assert.equal(await m.findMasterDelivery({ ...track, durationSec: 55 }), null);
+  });
+
+  console.log("\nصف ارتقا و Jamendo");
+  const jamendoTrack = { id: "77", name: "Open Song", artist_name: "Free Band", duration: 40,
+    audiodownload: "https://dl.jamendo.example/77.flac", audiodownload_allowed: true,
+    license_ccurl: "http://creativecommons.org/licenses/by-sa/3.0/" };
+  const wanted = { artist: "Free Band", title: "Open Song", durationSec: 40, cacheKey: "track:y" };
+  await test("بدون منبع، کرون کاری برنمی‌دارد و تلاش‌ها نمی‌سوزد؛ بدون CRON_SECRET درست 401", async () => {
+    process.env.CRON_SECRET = "cron";
+    await m.enqueueMasterUpgrade(wanted);
+    await m.enqueueMasterUpgrade(wanted);
+    const call = (secret) => m.masterCron(new Request("https://bot.example/api/cron/music-masters", { headers: { authorization: `Bearer ${secret}` } }));
+    assert.equal((await call("wrong")).status, 401);
+    assert.deepEqual(await (await call("cron")).json(), { ok: true, disabled: true });
+    assert.deepEqual(await rows("SELECT request_count, attempts, status FROM music_upgrade_queue"), [{ request_count: 2, attempts: 0, status: "pending" }]);
+  });
+  await test("Jamendo: فقط flac، فقط با اجازهٔ دانلود، فقط همان نسخه", async () => {
+    process.env.JAMENDO_CLIENT_ID = "client";
+    const [source] = m.configuredMasterSources();
+    jamendo = () => Response.json({ headers: { status: "success" }, results: [
+      { ...jamendoTrack, id: "1", audiodownload_allowed: false },
+      { ...jamendoTrack, id: "2", name: "Open Song (Live)" },
+      { ...jamendoTrack, id: "3", artist_name: "Other Band" },
+      jamendoTrack,
+    ] });
+    const found = await source.find(wanted);
+    assert.deepEqual(found.map((item) => item.sourceRef), ["77"]);
+    assert.equal(found[0].attribution, "Jamendo · CC BY-SA 3.0");
+    assert.equal(jamendoQuery.get("audiodlformat"), "flac");
+    jamendo = () => Response.json({ headers: { status: "failed", error_message: "bad client" } });
+    await assert.rejects(source.find(wanted), /bad client/);
+  });
+  const cron = async () => (await m.masterCron(new Request("https://bot.example/", { headers: { authorization: "Bearer cron" } }))).json();
+  await test("FLAC تقلبیِ منبع رسمی هم مستر نمی‌شود و فردا دوباره امتحان می‌شود", async () => {
+    jamendo = () => Response.json({ headers: { status: "success" }, results: [jamendoTrack] });
+    jamendoFile = await readFile(path("fake-128.flac"));
+    const { outcomes } = await cron();
+    assert.equal(outcomes.length, 1);
+    assert.match(outcomes[0].error, /spectral_lossy/);
+    assert.equal(await m.findMasterDelivery(wanted), null);
+    const [job] = await rows("SELECT status, attempts, round(extract(epoch FROM next_attempt_at - now()) / 3600)::int AS hours FROM music_upgrade_queue");
+    assert.deepEqual(job, { status: "pending", attempts: 1, hours: 24 });
+  });
+  await test("FLAC واقعی از منبع رسمی: مستر با ذکر مجوز ثبت و کار بسته می‌شود", async () => {
+    await pg.exec("UPDATE music_upgrade_queue SET next_attempt_at = now()");
+    jamendoFile = await readFile(pinkNoise("open.flac", 40, 21));
+    const { outcomes } = await cron();
+    assert.equal(outcomes[0].status, "done");
+    assert.equal((await m.findMasterDelivery(wanted)).mp3.master.attribution, "Jamendo · CC BY-SA 3.0");
+    assert.equal((await rows("SELECT status FROM music_upgrade_queue"))[0].status, "done");
+    assert.deepEqual((await cron()).outcomes, []);
+  });
+
+  console.log("\nربات (هندلر واقعی)");
+  const sentCalls = [];
+  const bot = new Bot("1:TEST", { botInfo: { id: 1, is_bot: true, first_name: "t", username: "t_bot", can_join_groups: true, can_read_all_group_messages: false, supports_inline_queries: false, can_connect_to_business: false, has_main_web_app: false } });
+  bot.api.config.use(async (_prev, method, payload) => {
+    const call = { method, ...payload };
+    if (method === "sendAudio" && typeof payload.audio !== "string") call.bytes = Buffer.from(await payload.audio.toRaw());
+    sentCalls.push(call);
+    const message = { message_id: 100 + sentCalls.length, date: 0, chat: { id: 5, type: "private" } };
+    if (method === "sendAudio") message.audio = { file_id: call.bytes ? `file-${sentCalls.length}` : payload.audio, file_unique_id: "u", duration: 40 };
+    return { ok: true, result: message };
+  });
+  m.registerMusic(bot);
+  bot.on("message:text", m.handleMusicText);
+  let updateId = 0;
+  const say = async (text) => {
+    sentCalls.length = 0;
+    const from = { id: 5, is_bot: false, first_name: "u" };
+    await bot.handleUpdate({ update_id: ++updateId, message: { message_id: updateId, date: 0, chat: { id: 5, type: "private" }, from, text } });
+    return [...sentCalls];
+  };
+  const press = async (data) => {
+    const from = { id: 5, is_bot: false, first_name: "u" };
+    await bot.handleUpdate({ update_id: ++updateId, callback_query: { id: "1", from, chat_instance: "1", data, message: { message_id: 1, date: 0, chat: { id: 5, type: "private" } } } });
+  };
+  const youtubeHit = (artist, title) => m.setYoutubeSearchForTests(async () => [{
+    id: `yt-${title.replace(/\W/g, "")}`, title: `${artist} - ${title}`, url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ", duration: 40_000,
+    live: false, shorts: false, views: 1000, channel: { name: artist, verified: true }, music: [{ title, artist }],
+  }]);
+  const lossyLookups = [];
+  m.setProviderFetchForTests(async (url) => { lossyLookups.push(new URL(url).hostname); return new Response("not found", { status: 404 }); });
+  m.setPersianFetchForTests(async (url) => { lossyLookups.push(new URL(url).hostname); return new Response("", { status: 404 }); });
+  const audioOf = (calls) => calls.filter((call) => call.method === "sendAudio");
+  const textOf = (calls) => calls.map((call) => call.caption ?? call.text ?? "").join("\n");
+
+  await test("پیش‌فرض کد «بهترین نسخه» است؛ strict فقط با انتخاب کاربر یا env", async () => {
+    assert.equal(await m.getMusicQualityMode(5), "best");
+    process.env.MUSIC_DEFAULT_QUALITY_MODE = "strict";
+    assert.equal(await m.getMusicQualityMode(5), "strict");
+    delete process.env.MUSIC_DEFAULT_QUALITY_MODE;
+    await press("music:quality:strict");
+    assert.equal(await m.getMusicQualityMode(5), "strict");
+  });
+  await test("۳۲۰ واقعی: فایل آپلودشده CBR 320 است و کپشن از سنجش همان فایل می‌آید", async () => {
+    youtubeHit("Test Artist", "Clean Song");
+    const calls = await say("Test Artist Clean Song");
+    const [audio] = audioOf(calls);
+    assert.ok(audio?.bytes, textOf(calls));
+    const scan = m.scanMp3Frames(audio.bytes);
+    assert.equal(scan.constantBitrate, true);
+    assert.equal(scan.kbps, 320);
+    assert.match(textOf(calls), /Quality : MP3 320kbps \(از FLAC\)/);
+  });
+  await test("بار دوم: همان file_id تلگرام، بدون دانلود دوباره، با همان خط کیفیت", async () => {
+    const before = storeGets;
+    const calls = await say("Test Artist Clean Song");
+    assert.equal(typeof audioOf(calls)[0]?.audio, "string");
+    assert.equal(storeGets, before);
+    assert.match(textOf(calls), /Quality : MP3 320kbps \(از FLAC\)/);
+  });
+  await test("بدون مستر: «۳۲۰ موجود نیست» + ورود به صف؛ کش lossy قدیمی هم نشت نمی‌کند", async () => {
+    youtubeHit("Test Artist", "Missing Song");
+    await pg.query(`INSERT INTO music_cache (cache_key, title, artist, source, telegram_file_id, duration_sec)
+      VALUES ('track:yt:yt-MissingSong', 'Missing Song', 'Test Artist', 'soundcloud', 'lossy-file', 40)`);
+    lossyLookups.length = 0;
+    const calls = await say("Test Artist Missing Song");
+    assert.equal(audioOf(calls).length, 0);
+    assert.match(textOf(calls), /۳۲۰ موجود نیست/);
+    assert.equal(lossyLookups.some((host) => /soundcloud|music-fa/.test(host)), false, lossyLookups.join(", "));
+    assert.equal((await rows("SELECT status FROM music_upgrade_queue WHERE title = 'Missing Song'"))[0]?.status, "pending");
+  });
+  await test("فایل خراب‌شده در انبار (۱۲۸ به‌جای ۳۲۰) به کاربر نمی‌رسد و «موجود نیست» هم گفته نمی‌شود", async () => {
+    await pg.exec("UPDATE music_deliveries SET telegram_file_id = NULL");
+    const saved = new Map(store);
+    const fake = await readFile(path("lossy-128.mp3"));
+    for (const key of store.keys()) if (key.includes("/deliveries/")) store.set(key, fake);
+    youtubeHit("Test Artist", "Clean Song");
+    const calls = await say("Test Artist Clean Song");
+    assert.equal(audioOf(calls).length, 0);
+    assert.match(textOf(calls), /الان ارسالش نشد/);
+    for (const [key, value] of saved) store.set(key, value);
+  });
+  await test("انتخاب کیفیت ذخیره می‌ماند و مستر در حالت «بهترین نسخه» هم اولویت دارد", async () => {
+    assert.equal(await m.getMusicQualityMode(5), "strict");
+    await press("music:quality:best");
+    assert.equal(await m.getMusicQualityMode(5), "best");
+    assert.match(textOf(await say("Test Artist Clean Song")), /از FLAC/);
+    await press("music:quality:strict");
+    assert.equal(await m.getMusicQualityMode(5), "strict");
+  });
+  await test("پاک‌سازی دوره‌ای دیتابیس انتخاب کیفیت کاربر را پاک نمی‌کند، هرقدر هم قدیمی باشد", async () => {
+    await pg.exec(`UPDATE cache SET updated_at = now() - interval '400 days' WHERE key = 'music_quality:5';
+      INSERT INTO cache (key, data, updated_at) VALUES
+        ('music_q:old', '{}', now() - interval '400 days'), ('profile_step:9', '{}', now())`);
+    // بقیهٔ جدول‌های پاک‌سازی در این دیتابیس نیستند؛ خطای آن‌ها در خود تابع گرفته و فقط لاگ می‌شود.
+    const { error } = console;
+    console.error = () => {};
+    try { await m.housekeeping(); } finally { console.error = error; }
+    assert.deepEqual(await rows("SELECT key FROM cache WHERE key IN ('music_q:old', 'profile_step:9')"), [], "پاک‌سازی واقعاً اجرا شده");
+    assert.equal(await m.getMusicQualityMode(5), "strict");
+  });
+} finally {
+  await rm(dir, { recursive: true, force: true });
+}
+
+console.log(failures ? `\n${failures} تست ناموفق ❌` : "\nتضمین ۳۲۰: همهٔ تست‌ها سبز ✅");
+process.exit(failures ? 1 : 0);

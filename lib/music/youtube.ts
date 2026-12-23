@@ -16,7 +16,6 @@ import {
   type YoutubeSearchTrace,
 } from "./spotifyMusicVideoDiagnostics";
 import { emitMusicEvent, emitMusicFailure } from "./musicDiagnostics";
-import { isStrictMatchEnabled } from "./qualityProbe";
 import {
   buildTrackCacheKey,
   classifyUserInput,
@@ -26,6 +25,7 @@ import {
   isPersianText,
   isSafeHttpUrl,
   isDurationWithinTolerance,
+  isStrictMatchEnabled,
   normalizeMusicText,
   normalizeTrackIdentity,
   parseArtistAndTitle,
@@ -88,7 +88,7 @@ export function scoreCandidate(
   rejectionReason: string | null;
 } {
   const none = { score: 0, matchedTokens: 0, titleMatchedTokens: 0, expectedTitleMatched: 0, rejectionReason: null as string | null };
-  // گام ۴: آیا تطبیق سخت‌گیرانه فعال است (MUSIC_MATCH_STRICT + MUSIC_QUALITY_PROBE=on)؟
+  // گام ۴: آیا تطبیق سخت‌گیرانه فعال است (MUSIC_MATCH_STRICT)؟
   const strictMatch = isStrictMatchEnabled();
   if (!video.id || !video.title) return { ...none, score: -10_000, rejectionReason: "missing_id_or_title" };
   if (video.live) return { ...none, score: -10_000, rejectionReason: "live_upload" };
