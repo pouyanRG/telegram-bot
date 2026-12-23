@@ -65,10 +65,25 @@ export interface SourcedMp3 {
   requestHeaders?: Record<string, string>;
   fileExtension?: MusicAudioExtension;
   preferStreamUpload?: boolean;
-  /** امتیاز تطابق پست فارسی (برای انتخاب بهترین هیت بین سایت‌ها؛ در کش ذخیره نمی‌شود) */
-  matchScore?: number;
+  /**
+   * بیت‌ریت برای انتخاب بین نسخه‌های درست: از هدر خود فایل یا مشخصات استریم.
+   * در کپشن نمی‌آید؛ کپشن فقط از سنجش فایل نهایی ساخته می‌شود.
+   */
+  kbps?: number;
+  /** چرا این فایل همان آهنگِ خواسته‌شده حساب شده */
+  match?: SongVerdict;
   /** فقط برای source = "master": مشخصات مستری که این فایل از آن انکود شده */
   master?: MasterDeliveryRef;
+}
+
+export interface SongVerdict {
+  /** با متن خود کاربر جور است، یا فقط با عنوان/متادیتای شناسایی‌شده */
+  basis: "text" | "identity";
+  /** ۲: خوانندهٔ رسمی یا همان مدت ضبط | ۱: نام و خواننده درست | ۰: مدت یا خواننده نامطمئن */
+  confidence: 0 | 1 | 2;
+  officialSinger: boolean;
+  durationGapSec: number | null;
+  sameAsIdentity: boolean;
 }
 
 /** ارجاع یک فایل تحویلی به مستر lossless تأییدشده‌اش */
@@ -231,7 +246,7 @@ export function toSmallCoverUrl(url?: string | null): string | undefined {
 
 export function normalizeMusicText(input: string): string {
   return input
-    .replace(/ي/g, "ی")
+    .replace(/[يى]/g, "ی")
     .replace(/ك/g, "ک")
     .replace(/ة/g, "ه")
     .replace(/[\u064B-\u065F\u0670]/g, "")
@@ -408,6 +423,11 @@ const PERSIAN_ARTIST_LATIN_MAP: ReadonlyArray<readonly [string, string]> = [
   ["salars aghili", "سالار عقیلی"],
   ["salar aghili", "سالار عقیلی"],
 ];
+
+/** همهٔ نام‌های شناخته‌شدهٔ خواننده، لاتین و فارسی */
+export function persianArtistNames(): string[] {
+  return PERSIAN_ARTIST_LATIN_MAP.flat();
+}
 
 function cleanLatinLookup(value: string): string {
   return normalizeMusicText(value)

@@ -26,11 +26,20 @@ import {
   type VideoProviderTrace,
 } from "./spotifyMusicVideoDiagnostics";
 import {
+  buildSongTarget,
+  compareSongs,
+  identitySearchQueries,
+  isSameKnownSinger,
+  judgeSong,
+  type SongTarget,
+} from "./songMatch";
+import {
   buildTrackCacheKey,
   classifyUserInput,
   cleanMediaTitle,
   cleanTrackQuery,
   extractYoutubeVideoId,
+  isGenericMusicArtist,
   isLikelyPersianTrack,
   isPersianText,
   isSafeHttpUrl,
@@ -45,6 +54,7 @@ import {
   type IdentifiedTrack,
   type MusicAudioExtension,
   type ParsedMusicLink,
+  type SongVerdict,
   type SourcedMp3,
 } from "./types";
 
@@ -721,120 +731,38 @@ function pickSoundCloudReleaseDate(item: SoundCloudTrackItem): string | undefine
   );
 }
 
-/**
- * آیا نام خوانندهٔ هدف با متن کاندیدا از طریق نگاشت لاتین↔فارسی هم‌ارز است؟
- * (مثلاً هدف «شایع» و کاندیدای لاتینِ «Shayea») — برای الزام تطابق خواننده بدون جریمهٔ ناعادلانه.
- */
-function isAliasEquivalentArtist(targetArtistClean: string, candidateTextLower: string): boolean {
-  if (!targetArtistClean) return false;
-  const targetNorm = normalizeMusicText(targetArtistClean).toLowerCase();
-  // خوانندهٔ هدف لاتین است و معادل فارسی‌اش در کاندیدا آمده
-  const targetFa = resolvePersianArtistAlias(targetArtistClean);
-  if (targetFa && candidateTextLower.includes(normalizeMusicText(targetFa).toLowerCase())) {
-    return true;
-  }
-  // کاندیدا لاتین است و معادل فارسیِ خوانندهٔ داخل آن با هدف برابر است
-  const candidateFa = resolvePersianArtistAlias(candidateTextLower);
-  if (candidateFa && normalizeMusicText(candidateFa).toLowerCase() === targetNorm) {
-    return true;
-  }
-  return false;
-}
-
-function scoreSoundCloudCandidate(
-  item: SoundCloudTrackItem,
-  targetArtist: string,
-  targetTitle: string,
-  rawQuery?: string,
-  expectedDurationSec?: number
-): number {
-  if (!item.title || item.policy === "BLOCK" || item.policy === "SNIP" || item.streamable === false) {
-    return -10_000;
-  }
+/** فایل کامل و قابل پخش است؟ پیش‌نمایش ۳۰ثانیه‌ای Go+ و ویدیوی چندساعته نه. */
+function isPlayableSoundCloudItem(item: SoundCloudTrackItem): boolean {
+  if (!item.title || item.policy === "BLOCK" || item.policy === "SNIP" || item.streamable === false) return false;
   const durMs = Number(item.duration ?? 0);
   const fullDurMs = Number(item.full_duration ?? durMs);
-  if (durMs > 0 && (durMs < 15_000 || durMs > 20 * 60 * 1000)) return -10_000;
-  // Reject 30-second Go+ snipped previews
-  if (fullDurMs > 0 && durMs > 0 && fullDurMs > durMs + 5_000) return -10_000;
-
-  const transcodings = (item.media?.transcodings ?? []).filter((t) => !t.snipped && t.url);
-  if (transcodings.length === 0) return -10_000;
-
-  const candidateText = normalizeMusicText(
-    `${item.publisher_metadata?.artist ?? ""} ${item.user?.username ?? ""} ${item.title}`
-  ).toLowerCase();
-  const cleanTitleStr = cleanTrackQuery("", targetTitle);
-  const cleanArtistStr =
-    targetArtist && targetArtist !== "Unknown Artist" ? cleanTrackQuery(targetArtist, "") : "";
-  const queryContext = normalizeMusicText(`${cleanArtistStr} ${cleanTitleStr} ${rawQuery ?? ""}`).toLowerCase();
-
-  const titleTokens = extractTokens(cleanTitleStr || targetTitle);
-  const artistTokens = cleanArtistStr ? extractTokens(cleanArtistStr) : [];
-
-  let matchedTitle = 0;
-  for (const tok of titleTokens) {
-    if (candidateText.includes(tok)) matchedTitle++;
-  }
-  let matchedArtist = 0;
-  for (const tok of artistTokens) {
-    if (candidateText.includes(tok)) matchedArtist++;
-  }
-
-  let matchedRaw = 0;
-  const rawTokens =
-    rawQuery && classifyUserInput(rawQuery).kind !== "lyrics"
-      ? extractTokens(cleanTrackQuery("", rawQuery) || rawQuery)
-      : [];
-  for (const tok of rawTokens) {
-    if (candidateText.includes(tok)) matchedRaw++;
-  }
-
-  // A matching artist/raw query must never substitute for the requested title.
-  const titleWords = extractTokens(item.title);
-  const exactTitleMatches = titleTokens.filter((t) => titleWords.includes(t)).length;
-  if (titleTokens.length && exactTitleMatches / titleTokens.length < 0.8) return -5_000;
-
-  // الزام تطابق خواننده (W-03): اگر خوانندهٔ هدف معلوم است، کاندیدای بدون هیچ تطابق
-  // خواننده‌ای (و بدون هم‌ارزی لاتین/فارسی) رد می‌شود تا همنامِ خوانندهٔ دیگر نیاید.
-  if (
-    artistTokens.length > 0 &&
-    matchedArtist === 0 &&
-    !isAliasEquivalentArtist(cleanArtistStr, candidateText)
-  ) {
-    return -5_000;
-  }
-
-  let score = matchedTitle * 30 + matchedArtist * 20 + matchedRaw * 15;
-  if (titleTokens.length > 0 && matchedTitle === titleTokens.length) score += 35;
-  if (artistTokens.length > 0 && matchedArtist === artistTokens.length) score += 20;
-
-  const hasProgressiveMp3 = transcodings.some(
-    (t) => t.format?.protocol === "progressive" && (t.format?.mime_type ?? "").includes("audio/mpeg")
-  );
-  if (hasProgressiveMp3) score += 25;
-
-  // An independently known recording duration is a hard match signal; a
-  // different/full-length upload must not win on text alone.
-  if (expectedDurationSec && expectedDurationSec > 0) {
-    const candidateDurationSec = durMs > 0 ? durMs / 1000 : undefined;
-    if (!isDurationWithinTolerance(candidateDurationSec, expectedDurationSec, 45, 0.25)) {
-      return -5_000;
-    }
-    const diffSec = Math.abs(candidateDurationSec! - expectedDurationSec);
-    if (diffSec <= 5) score += 45;
-    else if (diffSec <= 15) score += 25;
-    else if (diffSec > 30) score -= 25;
-  }
-
-  const penalties = ["slowed", "nightcore", "8d", "karaoke", "cover", "remix", "live"];
-  for (const p of penalties) {
-    if (candidateText.includes(p) && !queryContext.includes(p)) {
-      score -= 10;
-    }
-  }
-
-  return score;
+  if (durMs > 0 && (durMs < 15_000 || durMs > 20 * 60 * 1000)) return false;
+  if (fullDurMs > 0 && durMs > 0 && fullDurMs > durMs + 5_000) return false;
+  return playableTranscodings(item).length > 0;
 }
+
+const playableTranscodings = (item: SoundCloudTrackItem) =>
+  (item.media?.transcodings ?? []).filter(
+    (t) => !t.snipped && typeof t.url === "string" && isSafeHttpUrl(t.url) &&
+      (t.format?.protocol === "progressive" || t.format?.protocol === "hls")
+  );
+
+/** بیت‌ریت اعلام‌شدهٔ استریم؛ فقط برای انتخاب. کپشن از سنجش فایل نهایی می‌آید. */
+function soundCloudKbps(t: SoundCloudTranscoding): number {
+  const preset = t.preset ?? "";
+  const named = /(?:^|_)(\d{2,3})k/.exec(preset);
+  if (named) return Number(named[1]);
+  const mime = t.format?.mime_type ?? "";
+  if (preset.startsWith("abr") || mime.includes("mpegurl")) return 0;
+  if (/ogg|opus/.test(mime)) return 64;
+  if (t.quality === "hq") return 256;
+  return mime.includes("mpeg") ? 128 : 96;
+}
+
+/** بیشترین بیت‌ریت اول؛ در تساوی، فایل یک‌تکه بهتر از HLS است. */
+const byStreamQuality = (a: SoundCloudTranscoding, b: SoundCloudTranscoding) =>
+  soundCloudKbps(b) - soundCloudKbps(a) ||
+  Number(b.format?.protocol === "progressive") - Number(a.format?.protocol === "progressive");
 
 async function resolveSoundCloudStreamFromItem(
   item: SoundCloudTrackItem,
@@ -853,39 +781,17 @@ async function resolveSoundCloudStreamFromItem(
     return result;
   };
   const doFetch = getFetch();
-  const transcodings = (item.media?.transcodings ?? []).filter(
-    (t) => !t.snipped && typeof t.url === "string" && isSafeHttpUrl(t.url)
-  );
-  if (transcodings.length === 0) {
+  const ranked = playableTranscodings(item).sort(byStreamQuality);
+  if (ranked.length === 0) {
     attempts.push({ attempt: "validate", status: "empty", failureReason: "no_transcodings" });
     return finish(null);
   }
-
-  const ranked = [...transcodings].sort((a, b) => {
-    const rank = (t: SoundCloudTranscoding) => {
-      const proto = t.format?.protocol ?? "";
-      const mime = t.format?.mime_type ?? "";
-      let s = 0;
-      if (proto === "progressive" && mime.includes("audio/mpeg")) s += 100;
-      else if (proto === "progressive") s += 80;
-      else if (proto === "hls" && mime.includes("audio/mpeg")) s += 60;
-      else if (proto === "hls") s += 40;
-      else return -100;
-      if (t.quality === "hq") s += 15;
-      return s;
-    };
-    return rank(b) - rank(a);
-  });
 
   let transcodingIndex = 0;
   for (const t of ranked) {
     const proto = t.format?.protocol ?? "";
     const mime = t.format?.mime_type ?? "";
     const attemptName = `transcoding_${++transcodingIndex}`;
-    if (proto !== "progressive" && proto !== "hls") {
-      attempts.push({ attempt: attemptName, status: "empty", failureReason: "unsupported_protocol", optional: true });
-      continue;
-    }
 
     try {
       const endpoint = new URL(t.url!);
@@ -947,6 +853,7 @@ async function resolveSoundCloudStreamFromItem(
         mp3Url: streamJson.url,
         source: "soundcloud",
         qualityLabel: t.quality === "hq" ? "256kbps" : "MP3",
+        kbps: soundCloudKbps(t) || undefined,
         fileExtension: fileExt,
         preferStreamUpload: isHls,
         title: parsedMeta.title,
@@ -965,9 +872,31 @@ async function resolveSoundCloudStreamFromItem(
   return finish(null);
 }
 
+/** اول متن خود کاربر، بعد هویت شناسایی‌شده. */
+function soundCloudQueries(track: Pick<IdentifiedTrack, "artist" | "title" | "identifiedBy">, target: SongTarget, rawQuery?: string): string[] {
+  const queries = target.requests[0]?.basis === "text" && rawQuery
+    ? [(cleanTrackQuery("", rawQuery) || normalizeMusicText(rawQuery)).replace(/\s+[-–—]\s+/g, " ")]
+    : [];
+  const artist = track.identifiedBy === "shazam"
+    ? track.artist.replace(/\s+(?:music|official|topic|vevo)$/iu, "").trim()
+    : track.artist;
+  queries.push(...identitySearchQueries({ artist, title: track.title }));
+  queries.push(simplifiedMusicSearchQuery(isGenericMusicArtist(artist) ? "" : artist, track.title));
+  const seen = new Set<string>();
+  return queries.filter((query) => {
+    const key = normalizeMusicText(query).toLowerCase();
+    return key && !seen.has(key) && Boolean(seen.add(key));
+  }).slice(0, 3);
+}
+
+/** بالاترین بیت‌ریتی که در آزمایش‌ها از ساندکلاد گرفته‌ایم؛ با رسیدن به آن جستجوی بعدی لازم نیست. */
+const SOUNDCLOUD_TOP_KBPS = 160;
+
 export async function searchSoundCloudMp3(
-  track: Pick<IdentifiedTrack, "artist" | "title" | "durationSec"> & { identifiedBy?: IdentifiedTrack["identifiedBy"] },
-  rawQuery?: string
+  track: Pick<IdentifiedTrack, "artist" | "title" | "durationSec"> &
+    Partial<Pick<IdentifiedTrack, "identifiedBy" | "youtubeMusicTrack">>,
+  rawQuery?: string,
+  signal?: AbortSignal
 ): Promise<SourcedMp3 | null> {
   return withinMusicScope(async () => {
   const startedAt = Date.now();
@@ -990,34 +919,17 @@ export async function searchSoundCloudMp3(
   }
 
   const doFetch = getFetch();
-  const queries: string[] = [];
-  const searchArtist = "identifiedBy" in track && track.identifiedBy === "shazam"
-    ? track.artist.replace(/\s+(?:music|official|topic|vevo)$/iu, "").trim()
-    : track.artist;
-  const primary = cleanTrackQuery(searchArtist, track.title);
-  if (primary) queries.push(primary);
+  const target = buildSongTarget(track, rawQuery);
+  const searchSignal = () => signal
+    ? AbortSignal.any([signal, AbortSignal.timeout(PROVIDER_TIMEOUT_MS)])
+    : AbortSignal.timeout(PROVIDER_TIMEOUT_MS);
+  const pool = new Map<string, { item: SoundCloudTrackItem; match: SongVerdict; kbps: number }>();
 
-  const simplifiedQuery = simplifiedMusicSearchQuery(searchArtist, track.title);
-  if (simplifiedQuery && !queries.includes(simplifiedQuery)) queries.push(simplifiedQuery);
-
-  const persianAlias = resolvePersianArtistAlias(searchArtist);
-  if (persianAlias && track.title) {
-    const pq = cleanTrackQuery(persianAlias, track.title);
-    if (pq && !queries.includes(pq)) queries.push(pq);
-  }
-  if (
-    rawQuery &&
-    classifyUserInput(rawQuery).kind !== "lyrics" &&
-    !/^https?:\/\//i.test(rawQuery.trim())
-  ) {
-    const rq = cleanTrackQuery("", rawQuery) || normalizeMusicText(rawQuery);
-    if (rq && !queries.includes(rq)) queries.push(rq);
-  }
-
-  for (const q of queries.slice(0, 2)) {
+  for (const q of soundCloudQueries({ ...track, identifiedBy: track.identifiedBy ?? "catalog" }, target, rawQuery)) {
+    if (signal?.aborted) break;
     try {
       const buildSearchUrl = (cid: string) =>
-        `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(q)}&limit=10&client_id=${encodeURIComponent(cid)}`;
+        `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(q)}&limit=20&client_id=${encodeURIComponent(cid)}`;
 
       let res = await doFetch(buildSearchUrl(clientId), {
         headers: {
@@ -1026,7 +938,7 @@ export async function searchSoundCloudMp3(
           "User-Agent": BROWSER_UA,
           Accept: "application/json",
         },
-        signal: AbortSignal.timeout(PROVIDER_TIMEOUT_MS),
+        signal: searchSignal(),
       });
 
       if ((res.status === 401 || res.status === 403) && !process.env.SOUNDCLOUD_CLIENT_ID) {
@@ -1041,7 +953,7 @@ export async function searchSoundCloudMp3(
               "User-Agent": BROWSER_UA,
               Accept: "application/json",
             },
-            signal: AbortSignal.timeout(PROVIDER_TIMEOUT_MS),
+            signal: searchSignal(),
           });
         }
       }
@@ -1065,31 +977,32 @@ export async function searchSoundCloudMp3(
         continue;
       }
 
-      const scored = items
-        .map((item) => ({
-          item,
-          score: scoreSoundCloudCandidate(
-            item,
-            track.artist,
-            track.title,
-            rawQuery,
-            track.durationSec
-          ),
-        }))
-        .filter((x) => x.score > -1_000)
-        .sort((a, b) => b.score - a.score);
-
-      for (const candidate of scored.slice(0, 3)) {
-        const resolved = await resolveSoundCloudStreamFromItem(candidate.item, clientId);
-        if (resolved) return finish(resolved);
+      for (const item of items) {
+        if (!isPlayableSoundCloudItem(item)) continue;
+        const match = judgeSong(target, {
+          title: item.title ?? "",
+          artists: [item.publisher_metadata?.artist, item.user?.username],
+          durationSec: item.duration ? item.duration / 1000 : undefined,
+        });
+        if (!match) continue;
+        const key = String(item.id ?? item.permalink_url ?? pool.size);
+        if (!pool.has(key)) pool.set(key, { item, match, kbps: soundCloudKbps(playableTranscodings(item).sort(byStreamQuality)[0]) });
       }
-      attempts.push({ attempt: "search", status: "empty", failureReason: "no_stream_resolved", httpStatus: res.status });
+      const best = [...pool.values()].sort(compareSongs)[0];
+      if (best?.match.basis === target.requests[0]?.basis && best.match.confidence === 2 && best.kbps >= SOUNDCLOUD_TOP_KBPS) break;
+      if (!best) attempts.push({ attempt: "search", status: "empty", failureReason: "no_matching_song", httpStatus: res.status });
     } catch (err) {
       attempts.push(musicErrorAttempt("search", err));
       console.warn("soundcloud search error:", err instanceof Error ? err.message : "unknown");
     }
   }
 
+  for (const { item, match } of [...pool.values()].sort(compareSongs).slice(0, 4)) {
+    if (signal?.aborted) break;
+    const resolved = await resolveSoundCloudStreamFromItem(item, clientId);
+    if (resolved) return finish({ ...resolved, match });
+  }
+  if (pool.size) attempts.push({ attempt: "stream", status: "empty", failureReason: "no_stream_resolved" });
   return finish(null);
   });
 }
@@ -2717,7 +2630,7 @@ export function pickBestSpotifyTrack(
       if (
         artistTokens.length &&
         artistRatio < 0.5 &&
-        isAliasEquivalentArtist(expectedArtist, artistHay)
+        isSameKnownSinger(expectedArtist, artistHay)
       ) {
         artistRatio = 1;
       }
@@ -3836,48 +3749,4 @@ export async function fetchSpotifyArtistTracks(
     });
     return { artist: artistName, tracks: [...seen.values()].slice(0, maxTracks) };
   });
-}
-
-// ============================================================================
-// ۶) Fallback غیرِ ۳۲۰: ساندکلاد (فقط حالت «بهترین نسخهٔ موجود»)
-// ============================================================================
-
-/**
- * Fallback برای حالتی که youtube-sr موقتاً در دسترس نباشد (مثلاً محدودیت نرخ یوتیوب روی سرور)،
- * تا همچنان آهنگ از طریق SoundCloud شناسایی و ارسال شود.
- */
-export async function searchDirectCatalogFallback(
-  rawQuery: string
-): Promise<{ track: IdentifiedTrack; mp3: SourcedMp3 } | null> {
-  const clean = cleanTrackQuery("", rawQuery) || normalizeMusicText(rawQuery);
-  if (!clean) return null;
-
-  const parsed = parseArtistAndTitle(normalizeMusicText(rawQuery));
-  const probeTrack: IdentifiedTrack = {
-    title: parsed.title,
-    artist: parsed.artist,
-    cacheKey: buildTrackCacheKey(parsed.artist, parsed.title),
-    isPersian: isPersianText(rawQuery),
-    identifiedBy: "query",
-  };
-
-  const best = await searchSoundCloudMp3(probeTrack, clean);
-  if (!best) return null;
-
-  const finalArtist = best.artist || parsed.artist;
-  const finalTitle = best.title || parsed.title;
-
-  return {
-    track: {
-      title: finalTitle,
-      artist: finalArtist,
-      cacheKey: buildTrackCacheKey(finalArtist, finalTitle),
-      isPersian: isPersianText(`${finalArtist} ${finalTitle} ${rawQuery}`),
-      durationSec: best.durationSec,
-      coverUrl: best.coverUrl,
-      identifiedBy: "catalog",
-      confidence: "high",
-    },
-    mp3: best,
-  };
 }

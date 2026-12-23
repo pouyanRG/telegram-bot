@@ -3,7 +3,7 @@ import {
   lookupMusicCache,
   invalidateMusicCache,
 } from "./cache";
-import { buildPersianSearchQueries, searchPersianMp3 } from "./persian";
+import { buildPersianSearchQueries, findPersianSongs } from "./persian";
 import {
   enrichTrackMetadata,
   fetchYoutubeOembed,
@@ -12,13 +12,13 @@ import {
   resolveSoundCloudLinkTrack,
   resolveSpotifyLinkMeta,
   resolveTrackFromLyricsLrclib,
-  searchDirectCatalogFallback,
   searchSoundCloudMp3,
   searchSpotifyTracks,
   type MusicMetaEnrichment,
   type SpotifyTrackRef,
 } from "./providers";
 import { identifyFromFilenameHint, identifyWithShazam } from "./shazam";
+import { buildSongTarget, compareSongs, displayIdentity, identityContradictsText } from "./songMatch";
 import {
   buildTrackCacheKey,
   classifyUserInput,
@@ -57,6 +57,8 @@ export type MusicResolution =
       kind: "sourced";
       track: IdentifiedTrack;
       mp3: SourcedMp3;
+      /** بقیهٔ نسخه‌های درستِ همین جستجو، اگر دانلود اولی شکست خورد */
+      alternatives?: SourcedMp3[];
       rawQuery?: string;
       /** شناسایی از LRCLIB آمده؛ ثبت alias برای کوئری شعری مجاز است (W-07) */
       allowLyricAlias?: boolean;
@@ -137,8 +139,12 @@ async function lookupCachedTrackByYoutubeId(
   return cached && cachedEntryMatchesLockedTrack(cached, track) ? cached : null;
 }
 
-/** سقف زمانی کل فرآیند resolve (I-01)؛ با AbortController + race اعمال می‌شود */
+/** سقف زمانی کل درخواست (I-01)؛ با AbortController + race اعمال می‌شود */
 export const MUSIC_RESOLVE_DEADLINE_MS = 28_000;
+/** سهم جستجو از همان ۲۸ ثانیه؛ بقیه برای دانلود و آپلود فایل می‌ماند. */
+export const MUSIC_SEARCH_BUDGET_MS = 20_000;
+/** وقتی ساندکلاد نسخهٔ درست دارد، سایت‌های فارسی فقط تا این لحظه فرصت آوردن کیفیت بالاتر دارند. */
+const PERSIAN_UPGRADE_WAIT_MS = 7_000;
 const MAX_REASONABLE_MUSIC_DURATION_SEC = 15 * 60;
 
 function withDeadline<T>(
@@ -223,27 +229,72 @@ function startMetadataEnrichment(
   });
 }
 
+/** متادیتای گرفته‌شده فقط روی همان آهنگی می‌نشیند که برایش گرفته شده؛ آهنگ دیگر، جستجوی تازه می‌خواهد. */
+async function enrichSourcedTrack(
+  track: IdentifiedTrack,
+  identified: IdentifiedTrack | null,
+  pending: Promise<MusicMetaEnrichment | null> | null,
+  rawQuery: string
+): Promise<IdentifiedTrack> {
+  const enrichment = pending && track.cacheKey === identified?.cacheKey ? pending : startMetadataEnrichment(track, rawQuery);
+  return applyMetadataEnrichment(track, await settleEnrichmentBriefly(enrichment));
+}
+
 export interface SourceTrackOptions {
+  /** متن خود کاربر؛ برای لینک و فایل صوتی خالی است تا فقط با عنوان/متادیتا جستجو شود */
   rawQuery?: string;
   preferPersian?: boolean;
   instrumental?: boolean;
   /** حالت ۳۲۰: فقط مستر تأییدشده؛ هیچ منبع lossy حتی جست‌وجو هم نمی‌شود */
   masterOnly?: boolean;
+  signal?: AbortSignal;
   /** منابعی که همین درخواست امتحانشان کرده و فایلشان تحویل‌پذیر نبوده */
   exclude?: ReadonlySet<SourcedMp3["source"]>;
 }
 
+type SourcedTrack = { mp3: SourcedMp3; alternatives: SourcedMp3[]; track: IdentifiedTrack };
+
 /**
- * انتخاب منبع با ترتیب ثابت و بدون مسابقهٔ سرعت یا امتیاز برچسب:
- * مستر تأییدشده ← (فقط در حالت «بهترین نسخهٔ موجود») ساندکلاد ← سایت‌های فارسی.
+ * هویت نهاییِ فایل انتخاب‌شده. اگر فایل همان آهنگِ شناسایی‌شده باشد هویت قفل می‌ماند؛ اگر
+ * فقط با متن کاربر جور باشد، شناسهٔ یوتیوب/اسپاتیفای آهنگ دیگری نباید روی آن بنشیند.
+ */
+function trackForHit(track: IdentifiedTrack, mp3: SourcedMp3, rawQuery?: string): IdentifiedTrack {
+  if (track.identifiedBy !== "query" && mp3.match?.sameAsIdentity !== false) {
+    const youtubeDuration = track.identifiedBy === "youtube";
+    return {
+      ...track,
+      durationSec: youtubeDuration ? mp3.durationSec : track.durationSec,
+      coverUrl: track.coverUrl ?? mp3.coverUrl,
+      coverThumbUrl: track.coverThumbUrl ?? mp3.coverThumbUrl,
+      releaseDate: track.releaseDate ?? mp3.releaseDate,
+    };
+  }
+  const { artist, title } = displayIdentity(buildSongTarget(track, rawQuery), mp3);
+  return {
+    title,
+    artist,
+    cacheKey: buildTrackCacheKey(artist, title),
+    isPersian: isPersianText(`${artist} ${title} ${rawQuery ?? ""}`) || isLikelyPersianTrack(artist, title, rawQuery),
+    durationSec: mp3.durationSec,
+    coverUrl: mp3.coverUrl,
+    coverThumbUrl: mp3.coverThumbUrl,
+    releaseDate: mp3.releaseDate,
+    identifiedBy: "catalog",
+    confidence: "high",
+  };
+}
+
+/**
+ * انتخاب منبع: مستر تأییدشده، وگرنه (حالت «بهترین نسخهٔ موجود») ساندکلاد و سایت‌های فارسی
+ * هم‌زمان. اول فقط نسخه‌های درست می‌مانند، بعد بین آن‌ها بیت‌ریت بالاتر برنده است.
  */
 export async function sourceMp3ForTrack(
   track: IdentifiedTrack,
   options: SourceTrackOptions
-): Promise<{ mp3: SourcedMp3; track: IdentifiedTrack } | null> {
+): Promise<SourcedTrack | null> {
   return withinMusicScope(async () => {
     const startedAt = Date.now();
-    const { rawQuery, instrumental = false, masterOnly = false, exclude } = options;
+    const { rawQuery, instrumental = false, masterOnly = false, exclude, signal } = options;
     const preferPersian =
       options.preferPersian ??
       (track.isPersian || isLikelyPersianTrack(track.artist, track.title, rawQuery));
@@ -261,21 +312,11 @@ export async function sourceMp3ForTrack(
           instrumental,
           source: mp3?.source ?? null,
           fileExtension: mp3?.fileExtension ?? null,
+          kbps: mp3?.kbps ?? null,
+          matchBasis: mp3?.match?.basis ?? null,
+          matchConfidence: mp3?.match?.confidence ?? null,
         },
       });
-    const sourced = (mp3: SourcedMp3, overrides: Partial<IdentifiedTrack> = {}) => {
-      emitStage("success", mp3);
-      return {
-        mp3,
-        track: {
-          ...track,
-          coverUrl: track.coverUrl ?? mp3.coverUrl,
-          coverThumbUrl: track.coverThumbUrl ?? mp3.coverThumbUrl,
-          releaseDate: track.releaseDate ?? mp3.releaseDate,
-          ...overrides,
-        },
-      };
-    };
     const reportFailure = (stage: string, operation: string) => (error: unknown) => {
       const safe = classifyFetchError(error);
       emitMusicEvent({
@@ -291,31 +332,42 @@ export async function sourceMp3ForTrack(
 
     if (!exclude?.has("master")) {
       const master = await findMasterDelivery(track);
-      if (master) return sourced(master.mp3);
+      if (master) {
+        emitStage("success", master.mp3);
+        return { mp3: master.mp3, alternatives: [], track };
+      }
     }
     if (masterOnly) {
       emitStage("empty", null);
       return null;
     }
 
-    if (!exclude?.has("soundcloud")) {
-      const hit = await searchSoundCloudMp3(track, rawQuery)
-        .catch(reportFailure("catalog_lookup", "searchSoundCloudMp3"));
-      if (hit) return sourced(hit);
-    }
+    const soundCloud = exclude?.has("soundcloud")
+      ? Promise.resolve(null)
+      : searchSoundCloudMp3(track, rawQuery, signal).catch(reportFailure("catalog_lookup", "searchSoundCloudMp3"));
 
+    let persian: Promise<SourcedMp3[]> = Promise.resolve([]);
+    let upgradeTimer: ReturnType<typeof setTimeout> | undefined;
     if (preferPersian && !instrumental && track.identifiedBy !== "shazam" && !exclude?.has("persian")) {
-      const queries = buildPersianSearchQueries({ artist: track.artist, title: track.title, rawQuery });
-      const hit = queries.length > 0
-        ? await searchPersianMp3(queries).catch(reportFailure("persian_search", "searchPersianMp3"))
-        : null;
-      if (hit && matchesRequestedTrack(hit, expectedIdentityOf(track))) {
-        return sourced(hit, { isPersian: true });
-      }
+      const enough = new AbortController();
+      persian = findPersianSongs(
+        buildSongTarget(track, rawQuery),
+        buildPersianSearchQueries({ artist: track.artist, title: track.title, rawQuery }),
+        signal ? AbortSignal.any([signal, enough.signal]) : enough.signal
+      ).catch((error: unknown) => reportFailure("persian_search", "findPersianSongs")(error) ?? []);
+      void soundCloud.then((hit) => {
+        if (!hit?.match?.confidence) return;
+        upgradeTimer = setTimeout(() => enough.abort(), Math.max(0, startedAt + PERSIAN_UPGRADE_WAIT_MS - Date.now()));
+      });
     }
 
-    emitStage("empty", null);
-    return null;
+    const [soundCloudHit, persianHits] = await Promise.all([soundCloud, persian]);
+    clearTimeout(upgradeTimer);
+    const [mp3, ...alternatives] = [soundCloudHit, ...persianHits]
+      .filter((hit): hit is SourcedMp3 => hit !== null)
+      .sort(compareSongs);
+    emitStage(mp3 ? "success" : "empty", mp3 ?? null);
+    return mp3 ? { mp3, alternatives, track: trackForHit(track, mp3, rawQuery) } : null;
   });
 }
 
@@ -445,7 +497,7 @@ async function resolveMusicFromLink(
     const cleanHint = cleanTrackQuery(track.artist, track.title);
     const enrichPromise = startMetadataEnrichment(track, cleanHint || undefined);
     const sourced = await sourceMp3ForTrack(track, {
-      rawQuery: cleanHint || undefined,
+      signal,
       preferPersian: track.isPersian,
       instrumental: isLikelyInstrumental(`${track.artist} ${track.title}`),
       masterOnly,
@@ -463,6 +515,7 @@ async function resolveMusicFromLink(
       kind: "sourced",
       track: applyMetadataEnrichment(sourced.track, await settleEnrichmentBriefly(enrichPromise)),
       mp3: sourced.mp3,
+      alternatives: sourced.alternatives,
       rawQuery: link.url,
     };
   }
@@ -546,7 +599,7 @@ async function resolveMusicFromLink(
         : startMetadataEnrichment(enrichedTrack, searchHint || undefined);
 
     const sourced = await sourceMp3ForTrack(enrichedTrack, {
-      rawQuery: searchHint || undefined,
+      signal,
       preferPersian: enrichedTrack.isPersian,
       instrumental: isLikelyInstrumental(`${enrichedTrack.artist} ${enrichedTrack.title}`),
       masterOnly,
@@ -564,6 +617,7 @@ async function resolveMusicFromLink(
       kind: "sourced",
       track: applyMetadataEnrichment(sourced.track, await settleEnrichmentBriefly(enrichPromise)),
       mp3: sourced.mp3,
+      alternatives: sourced.alternatives,
       rawQuery: link.url,
     };
   }
@@ -607,7 +661,7 @@ async function resolveMusicFromLink(
   }
 
   const sourced = await sourceMp3ForTrack(scResolved.track, {
-    rawQuery: searchHint || undefined,
+    signal,
     preferPersian: scResolved.track.isPersian,
     instrumental: isLikelyInstrumental(`${scResolved.track.artist} ${scResolved.track.title}`),
     masterOnly,
@@ -625,6 +679,7 @@ async function resolveMusicFromLink(
     kind: "sourced",
     track: applyMetadataEnrichment(sourced.track, await settleEnrichmentBriefly(scEnrichPromise)),
     mp3: sourced.mp3,
+    alternatives: sourced.alternatives,
     rawQuery: cacheAlias,
   };
 }
@@ -771,16 +826,17 @@ async function resolveMusicFromTextInternal(
       }
       const enrichPromise = startMetadataEnrichment(lrTrack, query);
       const sourced = await sourceMp3ForTrack(lrTrack, {
-        rawQuery: query,
         preferPersian: persianQuery || lrTrack.isPersian,
         instrumental: false,
         masterOnly,
+        signal,
       });
       if (sourced) {
         return {
           kind: "sourced",
           track: applyMetadataEnrichment(sourced.track, await settleEnrichmentBriefly(enrichPromise)),
           mp3: sourced.mp3,
+          alternatives: sourced.alternatives,
           rawQuery: query,
           allowLyricAlias: true,
         };
@@ -822,7 +878,7 @@ async function resolveMusicFromTextInternal(
         return [];
       }), aliasExpected);
     }
-    if (spBest) {
+    if (spBest && !identityContradictsText(spBest, query)) {
       const spTrack: IdentifiedTrack = {
         title: spBest.title,
         artist: spBest.artist,
@@ -855,15 +911,14 @@ async function resolveMusicFromTextInternal(
         preferPersian: spTrack.isPersian,
         instrumental,
         masterOnly,
+        signal,
       });
       if (sourced) {
         return {
           kind: "sourced",
-          track: applyMetadataEnrichment(
-            sourced.track,
-            await settleEnrichmentBriefly(enrichPromise)
-          ),
+          track: await enrichSourcedTrack(sourced.track, spTrack, enrichPromise, query),
           mp3: sourced.mp3,
+          alternatives: sourced.alternatives,
           rawQuery: query,
         };
       }
@@ -874,70 +929,30 @@ async function resolveMusicFromTextInternal(
   // Step 1: Identify canonical track via youtube-sr (با آستانهٔ اطمینان؛ نتیجهٔ ضعیف null است)
   const track = await searchYoutubeTrack(query, { signal, expectedTitle: requested?.title, expectedArtist: expectedRequest?.artist });
 
-  // Fallback when youtube-sr returns nothing (e.g. niche track or YouTube rate-limit)
-  if (!track) {
-    // ترتیب مرجع: کاتالوگ ساندکلاد/جیوساون قبل از سایت‌های ایرانی
-    const catalogHit = await searchDirectCatalogFallback(query);
-    if (catalogHit && (!expectedRequest || matchesRequestedTrack(catalogHit.track, expectedRequest))) {
-      if (!bypassCache) {
-        const cached = await lookupMusicCache({
-          cacheKey: catalogHit.track.cacheKey,
-          expectedDurationSec: catalogHit.track.durationSec,
-          rawQuery: query,
-          expectedIdentity: expectedIdentityOf(catalogHit.track),
-        });
-        if (cached) return { kind: "cache-hit", entry: cached, rawQuery: query };
-      }
-      const catalogEnrichment = await settleEnrichmentBriefly(
-        startMetadataEnrichment(catalogHit.track, query)
-      );
-      return {
-        kind: "sourced",
-        track: applyMetadataEnrichment(catalogHit.track, catalogEnrichment),
-        mp3: catalogHit.mp3,
+  // یوتیوب چیزی نداد، یا آهنگ دیگری از همان خواننده داد («تقدیر» ← «سرنوشت»): فقط متن کاربر ملاک است.
+  if (!track || identityContradictsText(track, query)) {
+    // masterOnly این‌جا اعمال نمی‌شود چون این مرحله فقط هویت را پیدا می‌کند؛ applyMasterPolicy خروجی را می‌بندد.
+    const found = await sourceMp3ForTrack(
+      { ...parsedQuery, cacheKey: buildTrackCacheKey(parsedQuery.artist, parsedQuery.title), isPersian: persianQuery, identifiedBy: "query" },
+      { rawQuery: query, preferPersian: persianQuery, instrumental, signal }
+    );
+    if (!found) return { kind: "not-found", reason: "track_not_found" };
+    if (!bypassCache) {
+      const cached = await lookupMusicCache({
+        cacheKey: found.track.cacheKey,
+        expectedDurationSec: found.track.durationSec,
         rawQuery: query,
-      };
+        expectedIdentity: expectedIdentityOf(found.track),
+      });
+      if (cached) return { kind: "cache-hit", entry: cached, rawQuery: query };
     }
-
-    // جستجوی مستقیم فارسی فقط وقتی کاتالوگ و یوتیوب نتیجه ندادند (آخرین مرجع)
-    if (persianQuery && !instrumental) {
-      const directPersian = await searchPersianMp3(query);
-      if (directPersian && (!expectedRequest || matchesRequestedTrack(directPersian, expectedRequest))) {
-        const artist = directPersian.artist || "Unknown Artist";
-        const title = directPersian.title || query;
-        const directTrack: IdentifiedTrack = {
-          title,
-          artist,
-          cacheKey: buildTrackCacheKey(artist, title),
-          isPersian: true,
-          durationSec: directPersian.durationSec,
-          coverUrl: directPersian.coverUrl,
-          identifiedBy: "query",
-        };
-
-        if (!bypassCache) {
-          const cached = await lookupMusicCache({
-            cacheKey: directTrack.cacheKey,
-            expectedDurationSec: directTrack.durationSec,
-            rawQuery: query,
-            expectedIdentity: expectedIdentityOf(directTrack),
-          });
-          if (cached) return { kind: "cache-hit", entry: cached, rawQuery: query };
-        }
-
-        const directEnrichment = await settleEnrichmentBriefly(
-          startMetadataEnrichment(directTrack, query)
-        );
-        return {
-          kind: "sourced",
-          track: applyMetadataEnrichment(directTrack, directEnrichment),
-          mp3: directPersian,
-          rawQuery: query,
-        };
-      }
-    }
-
-    return { kind: "not-found", reason: "track_not_found" };
+    return {
+      kind: "sourced",
+      track: await enrichSourcedTrack(found.track, null, null, query),
+      mp3: found.mp3,
+      alternatives: found.alternatives,
+      rawQuery: query,
+    };
   }
 
   // Step 2: Check Upstash Redis & Supabase cache using identified track & youtubeId
@@ -960,6 +975,7 @@ async function resolveMusicFromTextInternal(
     preferPersian: persianQuery || track.isPersian,
     instrumental,
     masterOnly,
+    signal,
   });
 
   if (!sourced) {
@@ -970,13 +986,11 @@ async function resolveMusicFromTextInternal(
     };
   }
 
-  sourced.track = applyMetadataEnrichment(sourced.track, await settleEnrichmentBriefly(enrichPromise));
-
-  // Metadata enrichment is cosmetic only, so the resolved cache key remains locked.
   return {
     kind: "sourced",
-    track: sourced.track,
+    track: await enrichSourcedTrack(sourced.track, track, enrichPromise, query),
     mp3: sourced.mp3,
+    alternatives: sourced.alternatives,
     rawQuery: query,
   };
 }
@@ -1015,6 +1029,7 @@ export async function resolveMusicFromMedia(
     filenameHint?: string;
     bypassCache?: boolean;
     masterOnly?: boolean;
+    deadlineMs?: number;
     /** Only true for Telegram audio files, not voice notes or short video clips. */
     fullTrack?: boolean;
   }
@@ -1026,7 +1041,7 @@ export async function resolveMusicFromMedia(
         await resolveMusicFromMediaInternal(mediaBuffer, options, signal),
         options ?? {}
       ),
-      MUSIC_RESOLVE_DEADLINE_MS,
+      options?.deadlineMs ?? MUSIC_RESOLVE_DEADLINE_MS,
       () => ({ kind: "not-found", reason: "timeout" }) as MusicResolution
     );
     summarizeResolution(resolution, startedAt, "resolveMusicFromMedia", Boolean(options?.bypassCache));
@@ -1204,6 +1219,7 @@ async function resolveMusicFromMediaInternal(
       enrichedTrack.isPersian || isLikelyPersianTrack(enrichedTrack.artist, enrichedTrack.title),
     instrumental: false,
     masterOnly,
+    signal,
   });
 
   if (!sourced) {
@@ -1218,5 +1234,6 @@ async function resolveMusicFromMediaInternal(
     kind: "sourced",
     track: applyMetadataEnrichment(sourced.track, await settleEnrichmentBriefly(enrichPromise)),
     mp3: sourced.mp3,
+    alternatives: sourced.alternatives,
   };
 }

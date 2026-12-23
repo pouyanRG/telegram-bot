@@ -26,8 +26,10 @@ jobs:
       matrix:
         # ایرانی‌ها: هر نسخه و هر سه آهنگ روی رانر جدا و با فاصله، تا سایت‌های فارسی ۴۲۹ ندهند
         include:
-          - { name: foreign, args: "--group foreign --passes 1" }
-          - { name: identity, args: "--only 17,18,20,21,27 --passes 10 --no-persian 1" }
+          - { name: foreign, args: "--group foreign --passes 4" }
+          # تکرار برای کم‌کردن اثر شانس؛ سایت‌های فارسی خاموش‌اند تا فقط شناسایی و ساندکلاد سنجیده شود
+          - { name: ir-soundcloud-a, args: "--group iranian --shard 1/2 --passes 3 --no-persian 1" }
+          - { name: ir-soundcloud-b, args: "--group iranian --shard 2/2 --passes 3 --no-persian 1" }
           - { name: ir-1-old, args: "--group iranian --shard 1/5 --versions old --gap 60" }
           - { name: ir-2-old, args: "--group iranian --shard 2/5 --versions old --gap 60" }
           - { name: ir-3-old, args: "--group iranian --shard 3/5 --versions old --gap 60" }

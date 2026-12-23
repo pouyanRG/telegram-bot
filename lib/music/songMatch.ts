@@ -1,0 +1,504 @@
+/**
+ * «آیا این نتیجه همان آهنگی است که کاربر خواسته؟»
+ *
+ * تنها مرجع تطبیق برای ساندکلاد و سایت‌های فارسی. اول با متن خود کاربر سنجیده می‌شود
+ * و فقط اگر چیزی پیدا نشد با عنوان/خوانندهٔ شناسایی‌شده. بیت‌ریت در تطبیق هیچ نقشی
+ * ندارد و فقط بین نسخه‌هایی که درستی‌شان یکسان است مقایسه می‌شود (compareSongs).
+ */
+import {
+  classifyUserInput,
+  cleanTrackQuery,
+  isGenericMusicArtist,
+  isLikelyPersianTrack,
+  isPersianText,
+  normalizeMusicText,
+  parseArtistAndTitle,
+  persianArtistNames,
+  resolvePersianArtistAlias,
+  type IdentifiedTrack,
+  type SongVerdict,
+  type SourcedMp3,
+} from "./types";
+
+// ───────────────────────── نرمال‌سازی و توکن ─────────────────────────
+
+/** ی/ي/ى، ک/ك، همزه و اعراب، نیم‌فاصله، ارقام فارسی و اکسان‌های لاتین یک‌شکل می‌شوند. */
+export function foldSongText(text: string): string {
+  return normalizeMusicText(text.normalize("NFKD"))
+    .replace(/[\u0300-\u036f\u0640]/g, "")
+    .replace(/ى/g, "ی")
+    .replace(/\u06d5/g, "ه")
+    .replace(/[\u200b-\u200f\u2060\ufeff]/g, "")
+    .replace(/['’‘`´]/g, "")
+    .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06f0))
+    .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660))
+    .toLowerCase();
+}
+
+export function songTokens(text: string): string[] {
+  return foldSongText(text).split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+}
+
+const words = (list: string) => new Set(songTokens(list));
+
+/** واژه‌های جستجو/انتشار که هیچ‌وقت بخشی از نام آهنگ حساب نمی‌شوند */
+const NOISE = words(
+  "official audio video music lyrics lyric hd hq uhd 4k 8k topic visualizer clip mp3 m4a 320 128 download free vevo song " +
+  "دانلود آهنگ موزیک ترانه ویدیو ویدئو کلیپ رسمی کیفیت متن جدید"
+);
+/** نبودنشان در عنوان نتیجه، آن را رد نمی‌کند */
+const OPTIONAL = words(
+  "the and a an of by feat ft featuring with prod original version full single album deluxe edition mono stereo " +
+  "remaster remastered و از با به نام بنام ی نسخه اصلی کامل قدیمی خواننده صدای اثر"
+);
+
+function requiredTokens(text: string): string[] {
+  const all = songTokens(text);
+  const meaningful = all.filter((token) => !NOISE.has(token));
+  const required = meaningful.filter((token) => !OPTIONAL.has(token));
+  return required.length ? required : meaningful.length ? meaningful : all;
+}
+
+// ───────────────────────── فارسی ↔ فینگلیش ─────────────────────────
+
+const LATIN_OF: Record<string, string> = {
+  ب: "b", پ: "p", ت: "t", ط: "t", ث: "s", س: "[sc]", ص: "s", ج: "(?:dj|j|g)", چ: "ch",
+  ح: "h", ه: "h", خ: "(?:kh|x)", د: "d", ذ: "z", ز: "z", ض: "z", ظ: "z", ر: "r", ژ: "(?:zh|j)",
+  ش: "sh", غ: "(?:gh|q|g)", ق: "(?:gh|q|g)", ف: "(?:ph|f)", ک: "(?:ck|k|c)", گ: "g", ل: "l",
+  م: "m", ن: "n",
+};
+const VOWEL_LETTERS = /[اعویء]/;
+const finglishCache = new Map<string, RegExp>();
+
+/** املای لاتینِ ممکن برای یک واژهٔ فارسی: صامت‌ها ثابت، مصوت‌ها آزاد */
+function finglishPattern(persian: string): RegExp {
+  const cached = finglishCache.get(persian);
+  if (cached) return cached;
+  let pattern = "";
+  let gap = "";
+  const flushGap = (position: "start" | "middle" | "end") => {
+    const most = gap.length + 2;
+    if (gap.startsWith("و") && position === "start") pattern += `[vw][aeiouy]{0,${most}}`;
+    else if (gap.includes("و")) pattern += `[aeiouyvw]{1,${most}}`;
+    else if (/[یا]/.test(gap)) pattern += `[aeiouy]{1,${Math.max(3, most)}}`;
+    else if (gap) pattern += "[aeiou]{0,3}";
+    else if (position !== "start") pattern += position === "middle" ? "[aeiou]{0,2}" : "";
+    gap = "";
+  };
+  const letters = [...persian];
+  letters.forEach((letter, i) => {
+    if (VOWEL_LETTERS.test(letter)) {
+      gap += letter;
+      return;
+    }
+    const last = i === letters.length - 1;
+    flushGap(i === 0 || pattern === "" ? "start" : "middle");
+    if (letter === "ه" && last && i > 0) pattern += "[ae]?h?";
+    else pattern += LATIN_OF[letter] ? `(?:${LATIN_OF[letter]})+` : letter.replace(/[^\p{L}\p{N}]/gu, "\\$&");
+  });
+  if (gap) flushGap(pattern === "" ? "start" : "end");
+  // کسرهٔ اضافه: «پوست شیر» ← Pooste Shir
+  const compiled = new RegExp(`^${pattern}(?:y?e)?$`);
+  if (finglishCache.size > 2000) finglishCache.clear();
+  finglishCache.set(persian, compiled);
+  return compiled;
+}
+
+/** یک کلید برای املاهای مختلف فینگلیش: taghdir/taqdir، kabe/kabeh، moein/moin */
+function finglishKey(token: string): string {
+  return token
+    .replace(/q/g, "gh").replace(/kh/g, "x").replace(/w/g, "v")
+    .replace(/oo|ou|u/g, "o").replace(/ee|ei|ie|y/g, "i").replace(/aa/g, "a")
+    .replace(/(.)\1+/g, "$1")
+    .replace(/(?:eh|ah|e|h)$/, "");
+}
+
+function sameToken(wanted: string, actual: string, persianContext: boolean): boolean {
+  if (wanted === actual) return true;
+  const wantedFa = isPersianText(wanted);
+  if (wantedFa !== isPersianText(actual)) {
+    return finglishPattern(wantedFa ? wanted : actual).test(wantedFa ? actual : wanted);
+  }
+  if (wantedFa || !persianContext || wanted.length < 4 || actual.length < 3) return false;
+  const key = finglishKey(wanted);
+  return key.length >= 3 && key === finglishKey(actual);
+}
+
+const withJoinedPairs = (tokens: string[]) => [...tokens, ...tokens.slice(1).map((token, i) => tokens[i] + token)];
+
+/** کدام توکن‌های خواسته‌شده در این متن هستند؛ «می خوام» و «میخوام» یکی حساب می‌شوند. */
+function coverage(wanted: string[], actualTokens: string[], persianContext: boolean): boolean[] {
+  const pool = withJoinedPairs(actualTokens);
+  const has = (token: string) => pool.some((actual) => sameToken(token, actual, persianContext));
+  const covered = wanted.map(has);
+  wanted.forEach((token, i) => {
+    if (i > 0 && !(covered[i] && covered[i - 1]) && has(wanted[i - 1] + token)) covered[i] = covered[i - 1] = true;
+  });
+  return covered;
+}
+
+const ratio = (covered: boolean[]) => (covered.length ? covered.filter(Boolean).length / covered.length : 0);
+
+// ───────────────────────── نسخه‌های دیگرِ همان آهنگ ─────────────────────────
+
+export type SongVariant = "live" | "cover" | "instrument" | "acoustic" | "remix" | "speed" | "clip" | "album";
+
+const phrase = (source: string) => new RegExp(`(?<![\\p{L}\\p{N}])(?:${source})(?![\\p{L}\\p{N}])`, "u");
+const VARIANTS: readonly (readonly [SongVariant, RegExp])[] = [
+  ["live", phrase("live|concert|unplugged|کنسرت|لایو|اجرا|اجرای|زنده|تمرین|rehearsal")],
+  ["cover", phrase("cover|covers|covered|coverd|tribute|parody|in the style of|originally performed|made famous|کاور|بازخوانی|بازسازی")],
+  ["instrument", phrase(
+    "instrumental|karaoke|backing track|minus one|violin|piano|guitar|fingerstyle|saxophone|sax|cello|flute|harp|kalimba|ukulele|" +
+    "music box|string quartet|orchestral|drum|drums|santoor|santur|setar|ringtone|" +
+    "بی ?کلام|کاراوکه|کارائوکه|کارایوکه|ویولن|ویالون|ویولون|پیانو|گیتار|سنتور|سه ?تار|تنبک|زنگ ?خور|زنگ موبایل"
+  )],
+  ["acoustic", phrase("acoustic|آکوستیک|اکوستیک")],
+  ["remix", phrase(
+    "remix|remixed|remixes|rmx|mash ?up|bootleg|rework|flip|megamix|mixtape|extended|vip mix|(?<!original )mix|dj|type beat|" +
+    "ریمیکس|رمیکس|ریمکس|میکس|مش ?اپ|دی ?جی"
+  )],
+  ["speed", phrase("slowed|sped ?up|speed ?up|nightcore|daycore|reverb|8d|bass ?boost(?:ed)?|432 ?hz|chopped|pitched|اسلو|اسلوشده")],
+  ["clip", phrase(
+    "demo|preview|snippet|teaser|trailer|reaction|tutorial|lesson|loop|1 hour|one hour|10 hours|interview|podcast|short version|" +
+    "دمو|تیزر|پیش ?نمایش|اموزش|قصه|داستان|تحلیل|پادکست|مصاحبه|گفتگو"
+  )],
+  ["album", phrase("full album|playlist|medley|greatest hits|best of|فول ?البوم|دانلود البوم|گلچین|پلی ?لیست|مجموعه اهنگ|همه اهنگ|تمام اهنگ|بهترین اهنگ|مدلی")],
+];
+
+export function songVariants(text: string): Set<SongVariant> {
+  const folded = foldSongText(text).replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+  return new Set(VARIANTS.filter(([, pattern]) => pattern.test(folded)).map(([kind]) => kind));
+}
+
+/** نام کانال هم لو می‌دهد (Piano Covers، Nightcore…)، ولی «Live Nation» یا «DJ» نه. */
+const UPLOADER_VARIANTS = new Set<SongVariant>(["cover", "instrument", "speed"]);
+/** واژه‌هایی که خودشان اسمِ نسخه‌اند؛ «کنسرت» کاربر با «Live» نتیجه برآورده می‌شود. */
+const isVariantWord = (token: string) => songVariants(token).size > 0;
+
+// ───────────────────────── خواستهٔ کاربر ─────────────────────────
+
+export interface SongRequest {
+  basis: "text" | "identity";
+  /** نام‌های قابل‌قبول خواننده؛ خالی یعنی جدا از نام آهنگ شناخته نشده */
+  singers: string[][];
+  /** نام آهنگ؛ برای عنوان دوزبانه هر گروه خط به‌تنهایی کافی است */
+  songs: string[][];
+  /** نام اصلی خواننده برای هم‌ارزی لاتین/فارسی */
+  singerName: string;
+  variants: Set<SongVariant>;
+  persian: boolean;
+  /** نام و خواننده با نوشتار خود کاربر، برای وقتی که نتیجه نام درستی ندارد */
+  display?: { artist: string; title: string };
+  /** مرز خواننده/آهنگ از یوتیوب آمده و ممکن است جابه‌جا باشد (Billie Jean / Michael Jackson) */
+  singerFromIdentity?: boolean;
+}
+
+/** نام خوانندهٔ معروف داخل متنِ بدون خط تیره */
+function knownSingerIn(tokens: string[]): string[] {
+  let best: string[] = [];
+  for (const name of persianArtistNames()) {
+    const parts = songTokens(name);
+    if (parts.length <= best.length) continue;
+    const at = tokens.findIndex((_, i) => parts.every((part, j) => tokens[i + j] === part));
+    if (at >= 0) best = parts;
+  }
+  return best;
+}
+
+function splitCredits(artist: string): string[] {
+  return artist
+    .split(/\s*(?:,|;|&|\/|\||\+|،)\s*|\s+(?:feat\.?|ft\.?|featuring|x|and|with|و)\s+/iu)
+    .map((part) => part.trim())
+    .filter((part) => part && !isGenericMusicArtist(part));
+}
+
+/** گروه‌بندی بر اساس خط: «Moein Kabeh معین کعبه» دو بیانِ یک نام است، نه چهار واژهٔ لازم. */
+function byScript(tokens: string[]): string[][] {
+  const persian = tokens.filter(isPersianText);
+  const latin = tokens.filter((token) => !isPersianText(token));
+  return [persian, latin].filter((group) => group.length > 0);
+}
+
+/** متن کاربر؛ برای لینک و شعر null است چون نام آهنگ در آن‌ها نیست. */
+export function songRequestFromText(rawQuery: string | undefined, track?: Pick<IdentifiedTrack, "artist">): SongRequest | null {
+  const raw = rawQuery?.trim();
+  if (!raw || /https?:\/\//i.test(raw)) return null;
+  const input = classifyUserInput(raw);
+  if (input.kind === "lyrics") return null;
+  const tokens = requiredTokens(input.cleanQuery || raw);
+  if (!tokens.length) return null;
+
+  // «کعبه - معین» هم نوشته می‌شود؛ خط تیره فقط وقتی تعیین‌کننده است که خواننده را از راه دیگری نشناسیم
+  const identitySinger = track && !isGenericMusicArtist(track.artist) ? requiredTokens(track.artist) : [];
+  let singer = knownSingerIn(tokens);
+  let singerFromIdentity = false;
+  if (!singer.length && identitySinger.length && identitySinger.every((token) => tokens.includes(token))) {
+    singer = identitySinger;
+    singerFromIdentity = true;
+  }
+  if (!singer.length) {
+    const parsed = parseArtistAndTitle(input.cleanQuery || raw);
+    if (parsed.artist !== "Unknown Artist") singer = requiredTokens(parsed.artist);
+  }
+  const song = tokens.filter((token) => !singer.includes(token));
+  // فقط نام خواننده نوشته شده؛ نام آهنگ را هویت شناسایی‌شده می‌دهد
+  if (!song.length && track) return null;
+  const typed = (input.cleanQuery || raw).split(/\s+/).filter((word) => songTokens(word).length > 0);
+  const isSingerWord = (word: string) => songTokens(word).every((token) => singer.includes(token));
+  return {
+    basis: "text",
+    singers: singer.length ? [singer] : [],
+    songs: [song.length ? song : tokens],
+    singerName: singer.join(" "),
+    variants: songVariants(raw),
+    persian: input.isPersian,
+    display: {
+      artist: typed.filter(isSingerWord).join(" ") || "Unknown Artist",
+      title: typed.filter((word) => !isSingerWord(word)).join(" ") || raw,
+    },
+    singerFromIdentity,
+  };
+}
+
+/** عنوان و خوانندهٔ شناسایی‌شده؛ نسخهٔ خاص فقط وقتی مجاز است که کاربر یا خودِ لینک خواسته باشد. */
+export function songRequestFromTrack(
+  track: Pick<IdentifiedTrack, "artist" | "title">,
+  requestedText?: string
+): SongRequest | null {
+  const known = !isGenericMusicArtist(track.artist);
+  const singers = known ? splitCredits(track.artist).map(requiredTokens).filter((group) => group.length) : [];
+  const singerTokens = new Set(singers.flat());
+  const title = requiredTokens(cleanTrackQuery("", track.title) || track.title);
+  const withoutYear = title.filter((token) => !/^(?:19|20)\d\d$/.test(token));
+  const base = withoutYear.length ? withoutYear : title;
+  const song = base.filter((token) => !singerTokens.has(token) && !isVariantWord(token));
+  if (!base.length) return null;
+  return {
+    basis: "identity",
+    singers,
+    songs: byScript(song.length ? song : base),
+    singerName: known ? track.artist : "",
+    variants: songVariants(requestedText?.trim() ? requestedText : track.title),
+    persian: isLikelyPersianTrack(track.artist, track.title, requestedText),
+  };
+}
+
+// ───────────────────────── تطبیق ─────────────────────────
+
+export interface SongCandidateText {
+  title: string;
+  /** نام کانال و خوانندهٔ اعلام‌شده؛ پست‌های فارسی فقط عنوان دارند */
+  artists?: (string | null | undefined)[];
+}
+
+export type SongMatch =
+  | { ok: true; /** خواننده در نام کانال/ناشر هم آمده، نه فقط در عنوان */ officialSinger: boolean }
+  | { ok: false; reason: "song_name_missing" | "singer_mismatch" | "unwanted_variant" };
+
+const GLUED_SUFFIX = /^(?:official|music|vevo|topic|band|tv|channel|records?|hq|songs?)+$/;
+
+export function matchSong(request: SongRequest, candidate: SongCandidateText): SongMatch {
+  const title = songTokens(candidate.title);
+  const artistNames = (candidate.artists ?? []).filter((name): name is string => Boolean(name?.trim()));
+  const artists = artistNames.flatMap(songTokens);
+  // EminemMusic، adeleofficial: نام خواننده چسبیده به پسوند
+  const glued = [...request.singers, ...(request.singers.length ? [] : request.songs)].flat();
+  const artistPool = [
+    ...artists,
+    ...artists.flatMap((name) => glued.filter((token) => token.length >= 4 && GLUED_SUFFIX.test(name.slice(token.length)) && name.startsWith(token))),
+  ];
+  const everything = [...title, ...artistPool];
+  const covers = (wanted: string[], pool: string[]) => coverage(wanted, pool, request.persian);
+
+  // ۱) نسخهٔ ناخواسته؛ قبل از هر امتیازی رد می‌شود
+  const found = songVariants(candidate.title);
+  for (const name of artistNames) {
+    for (const variant of songVariants(name)) if (UPLOADER_VARIANTS.has(variant)) found.add(variant);
+  }
+  for (const variant of found) {
+    if (!request.variants.has(variant)) return { ok: false, reason: "unwanted_variant" };
+  }
+
+  // ۲) نام آهنگ باید در عنوان باشد
+  const variantInResult = (token: string) => [...songVariants(token)].some((variant) => found.has(variant));
+  const songFound = request.songs.some((song) => {
+    if (request.basis === "identity") return ratio(covers(song, title)) >= 0.8;
+    const anywhere = covers(song, everything);
+    if (!song.every((token, i) => anywhere[i] || variantInResult(token))) return false;
+    const inTitle = ratio(covers(song, title));
+    // بدون خوانندهٔ معلوم، بخشی از متن می‌تواند نام خواننده باشد و فقط در نام کانال بیاید
+    return request.singers.length ? inTitle >= 0.6 : inTitle > 0;
+  });
+  if (!songFound) return { ok: false, reason: "song_name_missing" };
+
+  // ۳) خواننده در عنوان یا نام کانال
+  const singerIn = (pool: string[], text: string) => hasSinger(request, pool, text);
+  if (request.singers.length && !singerIn(everything, `${artistNames.join(" ")} ${candidate.title}`)) {
+    return { ok: false, reason: "singer_mismatch" };
+  }
+  return { ok: true, officialSinger: request.singers.length > 0 && singerIn(artistPool, artistNames.join(" ")) };
+}
+
+function hasSinger(request: SongRequest, pool: string[], text: string): boolean {
+  return request.singers.some((singer) => coverage(singer, pool, request.persian).every(Boolean)) ||
+    isSameKnownSinger(request.singerName, text);
+}
+
+/** خوانندهٔ این نتیجه همان خوانندهٔ خواسته است؟ خوانندهٔ نامعلوم = بله (چیزی برای رد کردن نیست). */
+export function matchesSinger(request: SongRequest, candidate: SongCandidateText): boolean {
+  if (!request.singers.length) return true;
+  const text = [...(candidate.artists ?? []), candidate.title].filter(Boolean).join(" ");
+  return hasSinger(request, songTokens(text), text);
+}
+
+/** هم‌ارزی نام‌های ثبت‌شده (Shadmehr = شادمهر عقیلی) در هر دو جهت لاتین/فارسی */
+export function isSameKnownSinger(wanted: string, candidateText: string): boolean {
+  const target = foldSongText(wanted).replace(/[^\p{L}\p{N}&]+/gu, " ").trim();
+  const text = foldSongText(candidateText).replace(/[^\p{L}\p{N}&]+/gu, " ").trim();
+  if (!target || !text) return false;
+  const targetFa = resolvePersianArtistAlias(target);
+  if (targetFa && text.includes(foldSongText(targetFa))) return true;
+  const candidateFa = resolvePersianArtistAlias(text);
+  return Boolean(candidateFa && foldSongText(candidateFa) === foldSongText(targetFa ?? target));
+}
+
+/**
+ * شناسایی یوتیوب گاهی آهنگ دیگری از همان خواننده برمی‌گرداند («تقدیر» ← «سرنوشت»).
+ * true یعنی خواننده همان است ولی هیچ واژه‌ای از نام آهنگِ کاربر در عنوان نیست.
+ */
+export function identityContradictsText(track: Pick<IdentifiedTrack, "artist" | "title">, rawQuery: string): boolean {
+  const request = songRequestFromText(rawQuery, track);
+  if (!request?.singers.length) return false;
+  const identity = songTokens(`${track.artist} ${track.title}`);
+  const sameSinger =
+    request.singers.some((singer) => coverage(singer, identity, request.persian).some(Boolean)) ||
+    isSameKnownSinger(request.singerName, `${track.artist} ${track.title}`);
+  const song = request.songs[0].filter((token) => !request.singers[0].includes(token));
+  if (!sameSinger || !song.length) return false;
+  return !coverage(song, identity, request.persian).some(Boolean) && !song.some((token) => nearlyIn(token, identity));
+}
+
+/** غلط تایپی یک‌حرفی نباید هویت درست را رد کند. */
+function nearlyIn(token: string, pool: string[]): boolean {
+  if (token.length < 4) return false;
+  return pool.some((actual) => {
+    if (Math.abs(actual.length - token.length) > 1) return false;
+    let i = 0;
+    while (i < token.length && token[i] === actual[i]) i++;
+    const rest = (value: string, skip: number) => value.slice(i + skip);
+    return rest(token, 1) === rest(actual, 1) || rest(token, 1) === rest(actual, 0) || rest(token, 0) === rest(actual, 1);
+  });
+}
+
+// ───────────────────────── انتخاب بین نسخه‌ها ─────────────────────────
+
+export interface SongTarget {
+  /** به ترتیب اولویت: متن کاربر، بعد عنوان/متادیتای شناسایی‌شده */
+  requests: SongRequest[];
+  identity: SongRequest | null;
+  durationSec?: number;
+  /** مدت اسپاتیفای/شزم مدتِ همان ضبط است؛ مدت ویدیوی یوتیوب فقط راهنماست */
+  exactDuration: boolean;
+  /** نام خواننده از کاتالوگ آمده، نه از نام کانال یوتیوب */
+  trustedArtist: boolean;
+}
+
+type TargetTrack = Pick<IdentifiedTrack, "artist" | "title" | "durationSec"> &
+  Partial<Pick<IdentifiedTrack, "identifiedBy" | "youtubeMusicTrack">>;
+
+export function buildSongTarget(track: TargetTrack, rawQuery?: string): SongTarget {
+  const typed = rawQuery && !/https?:\/\//i.test(rawQuery) && classifyUserInput(rawQuery).kind !== "lyrics" ? rawQuery : undefined;
+  const text = songRequestFromText(typed, track);
+  const identity = songRequestFromTrack(track, typed);
+  const swapped = text?.singerFromIdentity && track.identifiedBy === "youtube"
+    ? { ...text, singers: text.songs, songs: text.singers, singerName: text.songs[0].join(" ") }
+    : null;
+  const guessed = track.identifiedBy === "youtube" || track.identifiedBy === "query";
+  return {
+    requests: [text, swapped, identity].filter((request): request is SongRequest => request !== null),
+    identity,
+    durationSec: track.durationSec,
+    exactDuration: !guessed,
+    trustedArtist: !guessed || Boolean(track.youtubeMusicTrack),
+  };
+}
+
+const SAME_RECORDING_SEC = 3;
+/** همان سقفی که بعد از ارسال هم روی مدت فایل اعمال می‌شود */
+const DURATION_LIMIT = { sec: 30, ratio: 0.2 };
+const YOUTUBE_DURATION_LIMIT = { sec: 90, ratio: 0.35 };
+
+/** null یعنی این نتیجه آهنگِ خواسته‌شده نیست و بیت‌ریتش هرچه باشد کنار گذاشته می‌شود. */
+export function judgeSong(target: SongTarget, candidate: SongCandidateText & { durationSec?: number }): SongVerdict | null {
+  const expected = target.durationSec;
+  const gap = expected && candidate.durationSec ? Math.abs(candidate.durationSec - expected) : null;
+  const within = (limit: { sec: number; ratio: number }) =>
+    gap === null || (gap <= limit.sec && gap / expected! <= limit.ratio);
+  if (!within(target.exactDuration ? DURATION_LIMIT : YOUTUBE_DURATION_LIMIT)) return null;
+
+  const sameRecording = gap !== null && gap <= SAME_RECORDING_SEC;
+  for (const request of target.requests) {
+    const match = matchSong(request, candidate);
+    if (!match.ok) continue;
+    let confidence: SongVerdict["confidence"] = match.officialSinger || sameRecording ? 2 : 1;
+    // کاربر خواننده را ننوشته («Hello»)؛ همنامِ خوانندهٔ دیگر نباید جای آهنگ شناسایی‌شده بنشیند.
+    if (!request.singers.length && target.identity && !matchesSinger(target.identity, candidate)) {
+      if (target.trustedArtist && !sameRecording) continue;
+      confidence = sameRecording ? 1 : 0;
+    }
+    if (!within(DURATION_LIMIT)) confidence = 0;
+    return {
+      basis: request.basis,
+      confidence,
+      officialSinger: match.officialSinger,
+      durationGapSec: gap,
+      sameAsIdentity: Boolean(target.identity && matchSong(target.identity, candidate).ok),
+    };
+  }
+  return null;
+}
+
+type RankedSong = Pick<SourcedMp3, "match" | "kbps">;
+
+/** اول درستی، بعد بیت‌ریت؛ نسخهٔ نامطمئن‌تر با هیچ بیت‌ریتی از نسخهٔ مطمئن جلو نمی‌زند. */
+export function compareSongs(a: RankedSong, b: RankedSong): number {
+  const basis = (song: RankedSong) => (song.match?.basis === "text" ? 0 : 1);
+  return (
+    basis(a) - basis(b) ||
+    (b.match?.confidence ?? 0) - (a.match?.confidence ?? 0) ||
+    (b.kbps ?? 0) - (a.kbps ?? 0) ||
+    Number(b.match?.officialSinger ?? false) - Number(a.match?.officialSinger ?? false) ||
+    (a.match?.durationGapSec ?? 9_999) - (b.match?.durationGapSec ?? 9_999)
+  );
+}
+
+/** نامی که به کاربر نشان داده می‌شود؛ نام کانالِ آپلودکننده جای خواننده را نمی‌گیرد. */
+export function displayIdentity(target: SongTarget, hit: Pick<SourcedMp3, "artist" | "title">): { artist: string; title: string } {
+  const text = target.requests.find((request) => request.basis === "text");
+  if (hit.artist && hit.title && (!text || matchesSinger(text, { title: "", artists: [hit.artist] }))) {
+    return { artist: hit.artist, title: hit.title };
+  }
+  return text?.singers.length && text.display ? text.display
+    : { artist: hit.artist ?? "Unknown Artist", title: hit.title ?? text?.display?.title ?? "Unknown Track" };
+}
+
+/** کوئری‌های جستجو از هویت؛ عنوان دوزبانه («Kabeh معین ـ کعبه») به دو کوئری یک‌خطی می‌شکند. */
+export function identitySearchQueries(track: Pick<IdentifiedTrack, "artist" | "title">): string[] {
+  const artist = isGenericMusicArtist(track.artist) ? "" : track.artist;
+  const title = cleanTrackQuery("", track.title) || track.title;
+  const words = title.split(/[^\p{L}\p{N}'’]+/u).filter(Boolean);
+  const persian = words.filter(isPersianText);
+  const latin = words.filter((word) => !isPersianText(word));
+  const alias = artist ? resolvePersianArtistAlias(artist) : null;
+  const persianArtist = isPersianText(artist) ? artist : alias ?? "";
+  // عنوان معمولاً خواننده را هم دارد؛ دوبار نوشتنش جستجوی ساندکلاد را خالی برمی‌گرداند.
+  const join = (singer: string, part: string[]) => {
+    const said = new Set(songTokens(part.join(" ")));
+    const prefix = songTokens(singer).every((token) => said.has(token)) ? "" : singer;
+    return `${prefix} ${part.join(" ")}`.trim();
+  };
+  const queries = persian.length && latin.length
+    ? [join(persianArtist, persian), join(isPersianText(artist) ? "" : artist, latin)]
+    : [cleanTrackQuery(artist, title), join(persianArtist, words)];
+  return [...new Set(queries.filter(Boolean))];
+}

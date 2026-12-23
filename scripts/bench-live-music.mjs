@@ -9,7 +9,6 @@
  */
 import { fork } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { existsSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -77,12 +76,32 @@ async function collect(value) {
 // ───────────────────────── فرایند فرزند: یک نسخهٔ کد ─────────────────────────
 async function child(root, outDir, blockPersian) {
   const searches = [];
+  /** عنوانِ واقعی نزد منبع: برای داوری «آهنگ درست» باید معلوم باشد چه چیزی انتخاب و چه چیزی دیده شده */
+  const seen = new Map();
+  const picked = [];
+  const persianPages = [];
   const realFetch = globalThis.fetch;
-  globalThis.fetch = (input, init) => {
+  globalThis.fetch = async (input, init) => {
     const url = new URL(input instanceof Request ? input.url : String(input));
-    if (url.hostname === "api-v2.soundcloud.com" && url.pathname === "/search/tracks") searches.push(url.searchParams.get("q"));
-    if (blockPersian && PERSIAN_HOSTS.test(url.hostname)) return Promise.resolve(new Response("", { status: 503 }));
-    return realFetch(input, init);
+    if (blockPersian && PERSIAN_HOSTS.test(url.hostname)) return new Response("", { status: 503 });
+    const isSearch = url.hostname === "api-v2.soundcloud.com" && url.pathname === "/search/tracks";
+    if (isSearch) searches.push(url.searchParams.get("q"));
+    const media = seen.get(url.origin + url.pathname);
+    if (media) picked.push(media);
+    const response = await realFetch(input, init);
+    if (isSearch && response.ok) {
+      const { collection = [] } = await response.clone().json().catch(() => ({}));
+      for (const item of collection) {
+        const label = `${item.title} | ${item.user?.username} | ${Math.round((item.duration ?? 0) / 1000)}s | ${item.policy}`;
+        for (const { url: mediaUrl } of item.media?.transcodings ?? []) seen.set(String(mediaUrl).split("?")[0], label);
+        if (!item.media?.transcodings?.length) seen.set(`none:${item.id}`, label);
+      }
+    } else if (PERSIAN_HOSTS.test(url.hostname) && !/\.(?:mp3|m4a)$/i.test(url.pathname)) {
+      const html = response.ok ? await response.clone().text().catch(() => "") : "";
+      const heading = html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i)?.[1].replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 120) ?? "";
+      persianPages.push(`${url.hostname} ${response.status} ${url.searchParams.has("s") ? "search" : decodeURIComponent(url.pathname).slice(0, 80)} ${heading}`);
+    }
+    return response;
   };
   const dir = await mkdtemp(join(root, ".arena-music-masters-bench-"));
   const events = [];
@@ -108,8 +127,7 @@ async function child(root, outDir, blockPersian) {
       typeof column.default === "number" && `DEFAULT ${column.default}`,
     ].filter(Boolean).join(" ")).join(", ")})`);
   }
-  const migration = join(root, "drizzle/0004_music_masters.sql");
-  if (existsSync(migration)) await pg.exec(await readFile(migration, "utf8"));
+  // مثل production: migration 0004 اجرا نشده و MASTER_STORE_* هم نیست
   m.setDbForTests(drizzle(pg));
 
   let song = null;
@@ -132,6 +150,7 @@ async function child(root, outDir, blockPersian) {
         bytes = await collect(await payload.audio.toRaw());
       }
       const readyMs = Date.now() - current.startedAt;
+      current.pickedAt = picked.at(-1) ?? null;
       const ext = (payload.audio?.filename?.match(/\.([a-z0-9]+)$/i)?.[1] ?? "mp3").toLowerCase();
       const file = join(outDir, `${current.key}-${id}.${ext}`);
       await writeFile(file, bytes);
@@ -152,7 +171,8 @@ async function child(root, outDir, blockPersian) {
       return process.send({ reset: true });
     }
     events.length = 0;
-    searches.length = 0;
+    searches.length = picked.length = persianPages.length = 0;
+    seen.clear();
     const user = 1000 + ++updateId;
     song = { key, user, calls: 0, texts: [], deleted: [], audios: [], startedAt: Date.now() };
     const current = song;
@@ -168,7 +188,7 @@ async function child(root, outDir, blockPersian) {
     // کار رهاشدهٔ درخواست قبلی (بعد از timeout) هنوز لاگ می‌نویسد؛ فقط رویدادهای همین درخواست
     const parsed = summary ? all.filter((event) => event.correlationId === summary.correlationId) : all;
     process.send({
-      key, audio, error, searches: [...searches], totalMs: Date.now() - current.startedAt, texts: current.texts,
+      key, audio, error, delivered: audio ? current.pickedAt : null, searches: [...searches], picked: [...picked], seen: [...new Set(seen.values())].slice(0, 45), persianPages: persianPages.slice(0, 40), totalMs: Date.now() - current.startedAt, texts: current.texts,
       source: summary?.delivery?.source ?? parsed.filter((event) => event.event === "music_delivery" && event.status === "success").at(-1)?.source ?? null,
       claim: current.texts.flatMap((text) => text.match(/Quality ?: ?([^\n<]+)/)?.[1] ?? []).at(-1) ?? null,
       trace: parsed.filter((event) => event.status !== "started").map((event) => [
@@ -262,7 +282,7 @@ async function main() {
         const measured = result.audio ? await measure(tool, result.audio.file).catch((error) => ({ measureError: String(error).slice(0, 300) })) : null;
         results.push({ pass, index, group, query, version: name, ...result, measured });
         console.log(`p${pass} #${index} ${name.padEnd(3)} ${query} → ${result.audio
-          ? `${result.source} ${measured?.codec} ${measured?.kbps}k cutoff=${measured?.cutoffHz} ${(result.audio.readyMs / 1000).toFixed(1)}s | ${measured?.shazam}`
+          ? `${result.source} ${measured?.codec} ${measured?.kbps}k cutoff=${measured?.cutoffHz} ${(result.audio.readyMs / 1000).toFixed(1)}s | ${result.delivered} | ${measured?.shazam}`
           : `NOT DELIVERED ${(result.totalMs / 1000).toFixed(1)}s ${result.error ?? result.texts.at(-1)?.slice(0, 80)}`}`);
         if (result.audio) await rm(result.audio.file, { force: true });
         await writeFile(join(out, "results.json"), JSON.stringify(results));

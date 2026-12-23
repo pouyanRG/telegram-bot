@@ -43,6 +43,8 @@ import {
   safeFetchErrorFields,
 } from "./musicDiagnostics";
 import {
+  MUSIC_RESOLVE_DEADLINE_MS,
+  MUSIC_SEARCH_BUDGET_MS,
   resolveMusicFromMedia,
   resolveMusicFromText,
   sourceMp3ForTrack,
@@ -73,8 +75,14 @@ import { telegramErrorFields, textReplySignal } from "./telegramReply";
 
 const HTML = { parse_mode: "HTML" as const };
 const STREAM_FALLBACK_TIMEOUT_MS = 25_000;
-// قفل هم‌زمانی کاربر باید کل بدترین مسیر را پوشش دهد: resolve با deadline‏ ۲۸ ثانیه
-// + در صورت file_id کهنه، retryFresh با deadline تازه + تحویل فایل (I-02)
+/** از ۲۸ ثانیهٔ کل درخواست برای آپلود کنار می‌ماند؛ دانلود باید قبل از آن تمام شده باشد. */
+const UPLOAD_RESERVE_MS = 4_000;
+/** کمتر از این، دانلود یک نامزد دیگر فقط کاربر را بی‌نتیجه منتظر می‌گذارد. */
+const MIN_CANDIDATE_BUDGET_MS = 4_000;
+/** زیر این بیت‌ریت، نسخهٔ جایگزین از یک ۳۲۰ِ احتمالاً بازکدگذاری‌شده بهتر نیست. */
+const MIN_REENCODE_ALTERNATIVE_KBPS = 128;
+// قفل هم‌زمانی کاربر باید کل بدترین مسیر را پوشش دهد: ۲۸ ثانیهٔ درخواست + آپلودی که
+// وسط کار قطع نمی‌شود (I-02)
 const LOCK_TTL_SEC = 90;
 const MAX_MUSIC_TEXT_CHARS = 2000;
 const MAX_HLS_SEGMENTS = 240;
@@ -421,9 +429,17 @@ export function detectAudioContainerExt(
   return fallback ?? "mp3";
 }
 
+/** سقف خود عملیات یا زمان باقی‌ماندهٔ درخواست، هرکدام زودتر برسد. */
+function remainingWithin(limitMs: number, deadlineAt?: number): number {
+  const remaining = deadlineAt === undefined ? limitMs : deadlineAt - UPLOAD_RESERVE_MS - Date.now();
+  return Math.max(1, Math.min(limitMs, remaining));
+}
+const downloadSignal = (limitMs: number, deadlineAt?: number) => AbortSignal.timeout(remainingWithin(limitMs, deadlineAt));
+
 async function assembleHlsMp3Buffer(
   playlistUrl: string,
-  customHeaders?: Record<string, string>
+  customHeaders?: Record<string, string>,
+  deadlineAt?: number
 ): Promise<Buffer> {
   if (!isSafeHttpUrl(playlistUrl)) {
     throw new Error("Unsafe HLS playlist URL");
@@ -437,7 +453,7 @@ async function assembleHlsMp3Buffer(
   const playlistRes = await fetch(playlistUrl, {
     redirect: "follow",
     headers,
-    signal: AbortSignal.timeout(8_000),
+    signal: downloadSignal(8_000, deadlineAt),
   });
   if (!playlistRes.ok) {
     throw new Error(`HLS playlist fetch failed (${playlistRes.status})`);
@@ -483,7 +499,7 @@ async function assembleHlsMp3Buffer(
         const r = await fetch(segUrl, {
           redirect: "follow",
           headers,
-          signal: AbortSignal.timeout(8_000),
+          signal: downloadSignal(8_000, deadlineAt),
         });
         if (!r.ok) throw new Error(`HLS segment HTTP ${r.status}`);
         return Buffer.from(await r.arrayBuffer());
@@ -845,7 +861,22 @@ function runHandlerFfmpeg(binary: string, args: string[], timeoutMs = WEBM_TRANS
   });
 }
 
-export async function transcodeWebmToM4a(webmBuffer: Buffer, inputExt: "webm" | "ogg" = "webm"): Promise<Buffer | null> {
+/** بیت‌ریت خروجی هیچ‌وقت از ورودی بالاتر نمی‌رود؛ عدد بزرگ‌تر فقط کیفیت ساختگی نشان می‌دهد. */
+async function m4aBitrateFor(inputPath: string): Promise<string> {
+  const kbps = await runFfprobeJson(inputPath, { timeoutMs: 5_000 })
+    .then(({ json }) => {
+      const probe = json as { streams?: { bit_rate?: string }[]; format?: { bit_rate?: string } };
+      return Math.floor(Number(probe.streams?.[0]?.bit_rate ?? probe.format?.bit_rate) / 1000);
+    })
+    .catch(() => NaN);
+  return `${Number.isFinite(kbps) && kbps > 0 ? Math.min(192, Math.max(32, kbps)) : 64}k`;
+}
+
+export async function transcodeWebmToM4a(
+  webmBuffer: Buffer,
+  inputExt: "webm" | "ogg" = "webm",
+  timeoutMs = WEBM_TRANSCODE_TIMEOUT_MS
+): Promise<Buffer | null> {
   if (!webmBuffer.length) return null;
   const binary = resolveHandlerFfmpegBinary();
   if (!binary) return null;
@@ -864,11 +895,11 @@ export async function transcodeWebmToM4a(webmBuffer: Buffer, inputExt: "webm" | 
       "-c:a",
       "aac",
       "-b:a",
-      "192k",
+      await m4aBitrateFor(inputPath),
       "-movflags",
       "+faststart",
       outputPath,
-    ]);
+    ], timeoutMs);
 
     if (!existsSync(outputPath)) return null;
     const out = await readFile(outputPath);
@@ -1139,6 +1170,8 @@ type DeliveryOptions = {
   existingCoverMessage?: CoverMessageRef;
   /** حالت ۳۲۰: هیچ منبعی جز مستر، حتی به‌عنوان fallback */
   masterOnly: boolean;
+  /** پایان ۲۸ ثانیهٔ کل درخواست */
+  deadlineAt?: number;
 };
 type DeliveryOutcome = {
   ok: boolean;
@@ -1522,7 +1555,8 @@ async function finalizeUpload(
 async function prepareAudioUpload(
   candidate: SourcedMp3,
   meta: MusicReplyMeta,
-  cover: CoverAssets
+  cover: CoverAssets,
+  deadlineAt?: number
 ): Promise<PreparedUpload> {
   const startedAt = Date.now();
   const mp3Url = candidate.mp3Url;
@@ -1556,7 +1590,7 @@ async function prepareAudioUpload(
     let finalExt = ext;
     const embeddedCover = await prepareEmbeddedCover(cover.full ?? cover.thumb);
     if (finalExt === "webm" || finalExt === "ogg") {
-      const m4a = await transcodeWebmToM4a(buf, finalExt);
+      const m4a = await transcodeWebmToM4a(buf, finalExt, remainingWithin(WEBM_TRANSCODE_TIMEOUT_MS, deadlineAt));
       if (!m4a) throw new Error(`Could not normalize ${finalExt} into a tagged M4A`);
       finalBuf = m4a;
       finalExt = "m4a";
@@ -1577,7 +1611,7 @@ async function prepareAudioUpload(
   };
 
   if (isHlsPlaylistUrl(mp3Url)) {
-    const hlsBuffer = await assembleHlsMp3Buffer(mp3Url, candidate.requestHeaders);
+    const hlsBuffer = await assembleHlsMp3Buffer(mp3Url, candidate.requestHeaders, deadlineAt);
     const hlsExt = detectAudioContainerExt(hlsBuffer, "audio/mpeg", candidate.fileExtension);
     return await bufferedToFile(hlsBuffer, hlsExt);
   }
@@ -1591,7 +1625,7 @@ async function prepareAudioUpload(
   try {
     response = await fetch(mp3Url, {
       redirect: "follow",
-      signal: AbortSignal.timeout(STREAM_FALLBACK_TIMEOUT_MS),
+      signal: downloadSignal(STREAM_FALLBACK_TIMEOUT_MS, deadlineAt),
       headers,
     });
   } catch (error) {
@@ -1632,7 +1666,7 @@ async function prepareAudioUpload(
   ) {
     const finalPlaylistUrl = response.url && isSafeHttpUrl(response.url) ? response.url : mp3Url;
     await response.body.cancel().catch(() => {});
-    const hlsBuffer = await assembleHlsMp3Buffer(finalPlaylistUrl, candidate.requestHeaders);
+    const hlsBuffer = await assembleHlsMp3Buffer(finalPlaylistUrl, candidate.requestHeaders, deadlineAt);
     const hlsExt = detectAudioContainerExt(hlsBuffer, "audio/mpeg", candidate.fileExtension);
     const file = await bufferedToFile(hlsBuffer, hlsExt);
     emitMusicEvent({
@@ -1790,15 +1824,25 @@ async function prepareAudioUpload(
   throw new Error("Unsupported audio container");
 }
 
+/** طیف فایل می‌گوید «۳۲۰» احتمالاً از نسخهٔ کم‌کیفیت‌تر ساخته شده و نسخهٔ درست دیگری هم هست. */
+class ReencodedAudioError extends Error {
+  constructor() {
+    super("audio looks re-encoded from a lower bitrate");
+    this.name = "ReencodedAudioError";
+  }
+}
+
 async function sendSingleAudioCandidate(
   ctx: Context,
   candidate: SourcedMp3,
   meta: MusicReplyMeta,
   cover: CoverAssets,
-  replyToMessageId?: number
+  replyToMessageId?: number,
+  options: { deadlineAt?: number; rejectReencoded?: boolean } = {}
 ) {
   const uploadMeta = { ...meta, releaseDate: meta.releaseDate ?? candidate.releaseDate };
-  const upload = await prepareAudioUpload(candidate, uploadMeta, cover);
+  const upload = await prepareAudioUpload(candidate, uploadMeta, cover, options.deadlineAt);
+  if (options.rejectReencoded && upload.quality?.origin === "reencoded") throw new ReencodedAudioError();
   const message = await sendMusicAudioMessage(
     ctx,
     upload.file,
@@ -1837,6 +1881,9 @@ function formatMasterUnavailableOutcome(track: { artist: string; title: string }
     offerBestAvailable: true,
   };
 }
+
+const SEARCH_TIMEOUT_TEXT =
+  "⏱ جستجو این بار طول کشید و کامل نشد.\nیه بار دیگه امتحان کن؛ اگه باز هم نشد، اسم خواننده + آهنگ رو دقیق بنویس.";
 
 async function deliverMusicResolution(
   ctx: Context,
@@ -1879,8 +1926,7 @@ async function deliverMusicResolution(
     if (resolution.reason === "timeout") {
       return {
         ok: false,
-        errorText:
-          "⏱ جستجو این بار طول کشید و کامل نشد.\nیه بار دیگه امتحان کن؛ اگه باز هم نشد، اسم خواننده + آهنگ رو دقیق بنویس.",
+        errorText: SEARCH_TIMEOUT_TEXT,
       };
     }
     if (resolution.reason === "shazam_no_match") {
@@ -2042,8 +2088,14 @@ async function deliverMusicResolution(
 
   // resolution.kind === "sourced"
   const { mp3, rawQuery, track } = resolution;
-  const candidateQueue: SourcedMp3[] = [mp3];
+  const candidateQueue: SourcedMp3[] = [mp3, ...(resolution.alternatives ?? [])];
   const triedSources = new Set<SourcedMp3["source"]>();
+  const { deadlineAt } = options;
+  const remainingMs = () => (deadlineAt === undefined ? Infinity : deadlineAt - UPLOAD_RESERVE_MS - Date.now());
+  /** ۳۲۰ِ مشکوکی که کنار گذاشته شد؛ اگر جایگزین نرسید همان را با کپشن صادقانه می‌فرستیم. */
+  let suspect: SourcedMp3 | null = null;
+  const expectedDuration = (candidate: SourcedMp3) =>
+    candidate.match ? candidate.durationSec ?? track.durationSec : track.durationSec;
 
   const replyMeta: MusicReplyMeta = {
     title: track.title,
@@ -2072,8 +2124,13 @@ async function deliverMusicResolution(
   const failures: Array<Record<string, unknown>> = [];
 
   while (idx < candidateQueue.length) {
+    if (idx > 0 && remainingMs() < MIN_CANDIDATE_BUDGET_MS) break;
     const current = candidateQueue[idx++];
     const attemptStartedAt = Date.now();
+    // نسخهٔ درستِ منبع دیگر؛ فایل‌های سایت‌های فارسی معمولاً کپی یکدیگرند
+    const replacementAt = suspect || remainingMs() < 2 * MIN_CANDIDATE_BUDGET_MS ? -1 : candidateQueue.findIndex((next, i) =>
+      i >= idx && next.source !== current.source && next.match?.basis === current.match?.basis &&
+      (next.match?.confidence ?? 0) >= (current.match?.confidence ?? 0) && (next.kbps ?? 0) >= MIN_REENCODE_ALTERNATIVE_KBPS);
     try {
       if (!sharedCover.full && !sharedCover.thumb && current.coverUrl && current.coverUrl !== replyMeta.coverUrl) {
         const extra = await resolveCoverAssets(
@@ -2086,13 +2143,14 @@ async function deliverMusicResolution(
       const delivery = await sendSingleAudioCandidate(
         ctx,
         current,
-        { ...replyMeta, durationSec: track.durationSec ?? current.durationSec },
+        { ...replyMeta, durationSec: expectedDuration(current) ?? current.durationSec },
         sharedCover,
-        coverMessage.messageId
+        coverMessage.messageId,
+        { deadlineAt, rejectReencoded: replacementAt >= 0 }
       );
       sent = delivery.message;
       deliveredQuality = delivery.quality;
-      if (!isDeliveredMusicDurationValid(sent.audio?.duration, track.durationSec)) {
+      if (!isDeliveredMusicDurationValid(sent.audio?.duration, expectedDuration(current))) {
         const mismatchedMessageId = sent.message_id;
         const actualDuration = sent.audio?.duration;
         sent = null;
@@ -2100,7 +2158,7 @@ async function deliverMusicResolution(
           await ctx.api.deleteMessage(ctx.chat.id, mismatchedMessageId).catch(() => {});
         }
         throw new Error(
-          `Telegram audio duration mismatch: expected ${track.durationSec ?? "unknown"}, received ${actualDuration ?? "unknown"}`
+          `Telegram audio duration mismatch: expected ${expectedDuration(current) ?? "unknown"}, received ${actualDuration ?? "unknown"}`
         );
       }
       deliveredCandidateIndex = idx - 1;
@@ -2119,6 +2177,20 @@ async function deliverMusicResolution(
       });
       break;
     } catch (err) {
+      if (err instanceof ReencodedAudioError) {
+        emitMusicEvent({
+          event: "music_download",
+          stage: "candidate_delivery",
+          status: "skipped",
+          failureReason: "suspected_reencode",
+          startedAt: attemptStartedAt,
+          details: { attemptIndex: idx - 1, source: current.source, kbps: current.kbps ?? null },
+        });
+        suspect = current;
+        const [replacement] = candidateQueue.splice(replacementAt, 1);
+        candidateQueue.splice(idx, 0, replacement, current);
+        continue;
+      }
       if (err instanceof UserError && !(err.message.includes("۵۰") || err.message.includes("50"))) {
         const safe = safeFetchErrorFields(err);
         emitMusicEvent({
@@ -2189,11 +2261,12 @@ async function deliverMusicResolution(
 
       // فایل این منبع تحویل‌پذیر نبود؛ منبع بعدیِ مجاز برای همین حالت پرسیده می‌شود.
       triedSources.add(current.source);
-      if (idx >= candidateQueue.length) {
+      if (idx >= candidateQueue.length && remainingMs() > 2 * MIN_CANDIDATE_BUDGET_MS) {
         const next = await sourceMp3ForTrack(track, {
           rawQuery,
           masterOnly: options.masterOnly,
           exclude: triedSources,
+          signal: deadlineAt === undefined ? undefined : AbortSignal.timeout(Math.floor(remainingMs() - MIN_CANDIDATE_BUDGET_MS)),
         }).catch((error: unknown) => {
           const safeNext = safeFetchErrorFields(error);
           emitMusicEvent({
@@ -2205,7 +2278,7 @@ async function deliverMusicResolution(
           });
           return null;
         });
-        if (next) candidateQueue.push(next.mp3);
+        if (next) candidateQueue.push(next.mp3, ...next.alternatives);
       }
     }
   }
@@ -2224,6 +2297,7 @@ async function deliverMusicResolution(
     if (lastTooLargeError) {
       return { ok: false, errorText: lastTooLargeError.message };
     }
+    if (remainingMs() < MIN_CANDIDATE_BUDGET_MS) return { ok: false, errorText: SEARCH_TIMEOUT_TEXT };
     if (options.masterOnly) {
       // مستر هست ولی به کاربر نرسید؛ «موجود نیست» گفتن این‌جا نادرست است.
       return { ok: false, errorText: "😕 نسخهٔ ۳۲۰ این آهنگ رو دارم، ولی الان ارسالش نشد. چند دقیقه دیگه دوباره امتحان کن." };
@@ -2241,7 +2315,8 @@ async function deliverMusicResolution(
 
   const telegramFileId = sent.audio?.file_id;
   const actualDurationSec = sent.audio?.duration;
-  const durationValidated = isDeliveredMusicDurationValid(actualDurationSec, track.durationSec);
+  const expectedDurationSec = expectedDuration(deliveredSource);
+  const durationValidated = isDeliveredMusicDurationValid(actualDurationSec, expectedDurationSec);
   const candidateYoutubeId = track.youtubeId;
   // A late fallback's YouTube ID is transport metadata, not a reason to alter
   // the locked cache identity. Persist it only when the existing cache key stays
@@ -2277,8 +2352,8 @@ async function deliverMusicResolution(
       {
         identifiedBy: track.identifiedBy,
         confidence: track.confidence,
-        expectedDurationSec: track.durationSec,
-        expectedIdentity: { artist: track.artist, title: track.title, durationSec: track.durationSec },
+        expectedDurationSec,
+        expectedIdentity: { artist: track.artist, title: track.title, durationSec: expectedDurationSec },
       }
     );
     emitMusicEvent({
@@ -2291,14 +2366,14 @@ async function deliverMusicResolution(
     emitDelivery("partial_failure", "cache_save_skipped_unvalidated_duration", {
       cached: false,
       source: deliveredSource.source,
-      expectedDurationSec: track.durationSec ?? null,
+      expectedDurationSec: expectedDurationSec ?? null,
       actualDurationSec: actualDurationSec ?? null,
       identifiedBy: track.identifiedBy,
     });
     console.warn("music cache save skipped: delivered duration/identity was not validated", {
       cacheKey: track.cacheKey,
       actualDurationSec,
-      expectedDurationSec: track.durationSec,
+      expectedDurationSec,
       identifiedBy: track.identifiedBy,
     });
   }
@@ -2654,9 +2729,7 @@ async function handleSpotifyArtistBulk(
               identifiedBy: "spotify",
               confidence: "high",
             };
-            const sourced = await sourceMp3ForTrack(track, {
-              rawQuery: `${ref.artist} - ${ref.title}`,
-            }).catch((error: unknown) => {
+            const sourced = await sourceMp3ForTrack(track, {}).catch((error: unknown) => {
               const safe = safeFetchErrorFields(error);
               emitMusicEvent({
                 event: "music_resolve",
@@ -2697,7 +2770,7 @@ async function handleSpotifyArtistBulk(
                   return {} as CoverAssets;
                 }
               );
-              for (const candidate of [sourced.mp3]) {
+              for (const candidate of [sourced.mp3, ...sourced.alternatives]) {
                 try {
                   const { message: sent, quality } = await sendSingleAudioCandidate(ctx, candidate, meta, cover);
                   const fid = sent.audio?.file_id;
@@ -2879,6 +2952,12 @@ async function wantsMasterOnly(userId: number): Promise<boolean> {
   return (await getMusicQualityMode(userId)) === "strict";
 }
 
+/** سهم جستجو از زمان باقی‌مانده؛ جستجوی دوباره (کش کهنه) از همان ۲۸ ثانیه کم می‌کند، نه از نو. */
+function searchBudget(deadlineAt: number): number {
+  const deliveryShare = MUSIC_RESOLVE_DEADLINE_MS - MUSIC_SEARCH_BUDGET_MS;
+  return Math.max(1_000, Math.min(MUSIC_SEARCH_BUDGET_MS, deadlineAt - deliveryShare - Date.now()));
+}
+
 async function resolveAndDeliverText(
   ctx: Context,
   userId: number,
@@ -2886,11 +2965,14 @@ async function resolveAndDeliverText(
   replyToId: number,
   existingCoverMessage?: CoverMessageRef
 ): Promise<DeliveryOutcome> {
+  const deadlineAt = Date.now() + MUSIC_RESOLVE_DEADLINE_MS;
   const masterOnly = await wantsMasterOnly(userId);
-  const resolve = (bypassCache: boolean) => resolveMusicFromText(query, { bypassCache, masterOnly });
+  const resolve = (bypassCache: boolean) =>
+    resolveMusicFromText(query, { bypassCache, masterOnly, deadlineMs: searchBudget(deadlineAt) });
   return await deliverMusicResolution(ctx, await resolve(false), replyToId, () => resolve(true), {
     masterOnly,
     existingCoverMessage,
+    deadlineAt,
   });
 }
 
@@ -3106,11 +3188,12 @@ async function handleMusicMedia(
   });
   try {
     await runWithSearchStatus(ctx, msg.message_id, async () => {
+      const deadlineAt = Date.now() + MUSIC_RESOLVE_DEADLINE_MS;
       const buffer = await downloadTelegramFile(
         ctx.api,
         file.fileId,
         MAX_MUSIC_INPUT_BYTES,
-        25_000
+        12_000
       );
       emitMusicEvent({
         event: "music_download",
@@ -3126,8 +3209,9 @@ async function handleMusicMedia(
           fullTrack: file.fullTrack,
           bypassCache,
           masterOnly,
+          deadlineMs: searchBudget(deadlineAt),
         });
-      return await deliverMusicResolution(ctx, await resolve(false), msg.message_id, () => resolve(true), { masterOnly });
+      return await deliverMusicResolution(ctx, await resolve(false), msg.message_id, () => resolve(true), { masterOnly, deadlineAt });
     }, { route: "music_media" });
   } finally {
     await releaseMusicLock(userId);

@@ -50,7 +50,7 @@ function readFrameHeader(buf: Buffer, offset: number): FrameHeader | null {
   return { size: Math.floor((samples / 8) * ((kbps * 1000) / sampleRate)) + padding, kbps, sampleRate, samples };
 }
 
-function id3v2Size(buf: Buffer): number {
+export function id3v2Size(buf: Buffer): number {
   if (buf.length < 10 || buf.toString("latin1", 0, 3) !== "ID3") return 0;
   return 10 + (((buf[6] & 0x7f) << 21) | ((buf[7] & 0x7f) << 14) | ((buf[8] & 0x7f) << 7) | (buf[9] & 0x7f));
 }
@@ -98,6 +98,37 @@ export function scanMp3Frames(buf: Buffer): Mp3FrameScan | null {
     durationSec,
     sampleRate,
   };
+}
+
+/**
+ * بیت‌ریت و مدت از چند کیلوبایت اول، برای انتخاب بین نامزدها پیش از دانلود. ادعایی در
+ * کپشن نمی‌سازد؛ مرجع کپشن همچنان measureFinalAudio روی کل فایل است.
+ */
+export function readMp3Head(head: Buffer, audioBytes: number): { kbps: number; durationSec: number } | null {
+  for (let start = 0; start + 4 <= head.length && start < 8_192; start++) {
+    const first = readFrameHeader(head, start);
+    if (!first) continue;
+    const kbpsSeen: number[] = [];
+    let offset = start;
+    for (let frame = readFrameHeader(head, offset); frame && kbpsSeen.length < 40; frame = readFrameHeader(head, offset)) {
+      kbpsSeen.push(frame.kbps);
+      offset += frame.size;
+    }
+    if (kbpsSeen.length < 3) continue;
+
+    const tagAt = head.subarray(start, start + 64).toString("latin1").search(/Xing|Info/);
+    if (tagAt >= 0 && start + tagAt + 16 <= head.length) {
+      const flags = head.readUInt32BE(start + tagAt + 4);
+      const frames = flags & 1 ? head.readUInt32BE(start + tagAt + 8) : 0;
+      const bytes = flags & 2 ? head.readUInt32BE(start + tagAt + (flags & 1 ? 12 : 8)) : audioBytes;
+      const durationSec = (frames * first.samples) / first.sampleRate;
+      if (durationSec > 1) return { kbps: Math.round((bytes * 8) / durationSec / 1000), durationSec };
+    }
+    const audio = kbpsSeen.slice(1);
+    const kbps = Math.round(audio.reduce((sum, value) => sum + value, 0) / audio.length);
+    return { kbps, durationSec: (audioBytes * 8) / (kbps * 1000) };
+  }
+  return null;
 }
 
 async function withTempFile<T>(buf: Buffer, ext: string, work: (path: string) => Promise<T>): Promise<T> {

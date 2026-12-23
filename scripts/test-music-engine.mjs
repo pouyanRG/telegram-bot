@@ -40,6 +40,7 @@ await writeFile(
   [
     `export * from ${JSON.stringify(join(root, "lib/music/types"))};`,
     `export * from ${JSON.stringify(join(root, "lib/music/persian"))};`,
+    `export * from ${JSON.stringify(join(root, "lib/music/songMatch"))};`,
     `export * from ${JSON.stringify(join(root, "lib/music/cobalt"))};`,
     `export * from ${JSON.stringify(join(root, "lib/music/providers"))};`,
     `export * from ${JSON.stringify(join(root, "lib/music/youtube"))};`,
@@ -103,6 +104,9 @@ async function test(name, fn) {
     console.error("  ❌ " + name + "\n     " + (err?.stack || err?.message || err));
   }
 }
+
+/** همان هدفی که از متن خام کاربر، بدون شناسایی قبلی، ساخته می‌شود */
+const textTarget = (query) => m.buildSongTarget({ ...m.parseArtistAndTitle(query), identifiedBy: "query" }, query);
 
 // ---------- In-memory Redis & Drizzle mocks ----------
 function createMockRedis() {
@@ -318,8 +322,7 @@ await test("cheerio persian parser: جستجو و استخراج لینک 320kbp
     </body></html>
   `;
   const candidates = m.parseMusicFaSearchHtml(searchHtml, "https://music-fa.com", "محسن چاوشی کوه");
-  assert.equal(candidates.length, 2);
-  assert.equal(candidates[0].url, "https://music-fa.com/music/mohsen-chavoshi-kooh/");
+  assert.deepEqual(candidates.map((c) => c.url), ["https://music-fa.com/music/mohsen-chavoshi-kooh/"], "ریمیکس وقتی خواسته نشده اصلاً نامزد نیست");
 
   const postHtml = `
     <html><head>
@@ -1358,8 +1361,8 @@ await test("persian m4a & wp rest: پشتیبانی از لینک‌های m4a �
   assert.equal(wpHit.qualityLabel, "320kbps");
   assert.equal(wpHit.mp3Url, "https://dl.music-fa.com/Ali-Yasini-Mah-320.mp3");
 
-  // And searchPersianMp3 automatically falls back to WP REST when ?s= HTML has no match
-  const endToEndWp = await m.searchPersianMp3("علی یاسینی ماه");
+  // And findPersianSongs automatically falls back to WP REST when ?s= HTML has no match
+  const [endToEndWp] = await m.findPersianSongs(textTarget("علی یاسینی ماه"), ["علی یاسینی ماه"]);
   assert.ok(endToEndWp);
   assert.equal(endToEndWp.mp3Url, "https://dl.music-fa.com/Ali-Yasini-Mah-320.mp3");
 
@@ -1578,7 +1581,7 @@ await test("shazam 3 windows + cover download + webm->m4a transcode", async () =
     globalThis.fetch = origFetch;
   }
 
-  // 3) transcodeWebmToM4a uses -vn -c:a aac -b:a 192k and falls back safely when ffmpeg missing
+  // 3) transcodeWebmToM4a never raises the bitrate and falls back safely when ffmpeg missing
   let capturedArgs = null;
   m.setHandlerFfmpegForTests(async (args) => {
     capturedArgs = args;
@@ -1587,7 +1590,8 @@ await test("shazam 3 windows + cover download + webm->m4a transcode", async () =
   });
   const m4aOut = await m.transcodeWebmToM4a(Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0x01]));
   assert.ok(m4aOut);
-  assert.ok(capturedArgs.includes("-vn") && capturedArgs.includes("aac") && capturedArgs.includes("192k"));
+  assert.ok(capturedArgs.includes("-vn") && capturedArgs.includes("aac"));
+  assert.equal(capturedArgs[capturedArgs.indexOf("-b:a") + 1], "64k", "بیت‌ریتِ نامعلوم نباید به ۱۹۲ بالا برود");
 
   m.setHandlerFfmpegForTests(async () => {
     throw new Error("ffmpeg error");
@@ -2829,10 +2833,9 @@ await test("persian best-hit: بهترین پست برنده است، نه او�
     return new Response("not found", { status: 404 });
   });
 
-  const hit = await m.searchPersianMp3("محسن چاوشی کوه");
-  assert.ok(hit);
-  assert.equal(hit.mp3Url, "https://dl.musics-fa.com/kooh-320.mp3");
-  assert.ok((hit.matchScore ?? 0) > 110, `matchScore=${hit.matchScore}`);
+  const hits = await m.findPersianSongs(textTarget("محسن چاوشی کوه"), ["محسن چاوشی کوه"]);
+  assert.deepEqual(hits.map((hit) => hit.mp3Url), ["https://dl.musics-fa.com/kooh-320.mp3"]);
+  assert.equal(hits[0].match.confidence, 2);
   m.setPersianFetchForTests(null);
 });
 
@@ -4138,6 +4141,238 @@ await test("Music diagnostics: logging failures stay fail-open", async () => {
   } finally {
     console.info = original;
   }
+});
+
+// ============================================================================
+// آهنگ درست، بعد کیفیت — داده‌ها از مقایسهٔ واقعی ۳۰ آهنگ آمده‌اند
+// ============================================================================
+
+/** نتیجهٔ ساندکلاد؛ kbps بیت‌ریت‌های AAC موجود است */
+const scItem = (title, uploader, durationSec, kbps = [160]) => {
+  const id = m.hashMusicIdentifier(`${title}|${uploader}|${durationSec}`);
+  return {
+    id, title, duration: durationSec * 1000, full_duration: durationSec * 1000, policy: "ALLOW", streamable: true,
+    track_authorization: "tok", user: { username: uploader },
+    media: { transcodings: kbps.map((rate) => ({
+      url: `https://api-v2.soundcloud.com/media/${id}/${rate}`, preset: `aac_${rate}k`, quality: "sq",
+      format: { protocol: "hls", mime_type: 'audio/mp4; codecs="mp4a.40.2"' },
+    })) },
+  };
+};
+
+/** یک MP3 معتبر (فقط فریم‌های خالی) با بیت‌ریت و مدت دلخواه برای خواندن هدر از راه دور */
+const mp3File = (kbps, durationSec) => {
+  const index = { 128: 9, 320: 14 }[kbps];
+  const frame = Buffer.alloc(Math.floor((144 * kbps * 1000) / 44100));
+  frame.set([0xff, 0xfb, index << 4, 0x64]);
+  return { head: Buffer.concat(Array.from({ length: 64 }, () => frame)), totalBytes: Math.round((durationSec * kbps * 1000) / 8) };
+};
+const rangeResponse = ({ head, totalBytes }) => new Response(head, {
+  status: 206, headers: { "content-range": `bytes 0-${head.length - 1}/${totalBytes}`, "content-type": "audio/mpeg" },
+});
+
+/**
+ * شبکهٔ ساختگی برای یک جستجو. search(q) نتیجهٔ ساندکلاد و post(q) پست سایت فارسی را می‌دهد؛
+ * هر دو کوئری را ثبت می‌کنند تا معلوم شود چه متنی واقعاً جستجو شده است.
+ */
+async function withSongs({ youtube = [], search = () => [], post = () => null }, work) {
+  const soundCloudQueries = [], persianQueries = [];
+  m.setRedisForTests(createMockRedis());
+  m.setDbForTests(createMockDb());
+  m.setYoutubeSearchForTests(async () => youtube);
+  m.setProviderFetchForTests(async (input) => {
+    const url = new URL(String(input));
+    if (url.hostname === "m.soundcloud.com") return new Response('{"clientId":"scClient1234567890abcdef"}');
+    if (url.pathname === "/search/tracks") {
+      soundCloudQueries.push(url.searchParams.get("q"));
+      return Response.json({ collection: await search(url.searchParams.get("q")) });
+    }
+    if (url.pathname.startsWith("/media/")) return Response.json({ url: `https://cf-media.sndcdn.com${url.pathname}.m4a` });
+    return new Response("not found", { status: 404 });
+  });
+  m.setPersianFetchForTests(async (input, init) => {
+    const url = new URL(String(input));
+    if (url.hostname === "dl.example.ir") {
+      const [, kbps, seconds] = url.pathname.match(/-(\d+)-(\d+)s\.mp3$/);
+      return rangeResponse(mp3File(Number(kbps), Number(seconds)));
+    }
+    const query = url.searchParams.get("s");
+    if (query !== null) {
+      persianQueries.push(query);
+      const found = await post(query, url.hostname, init);
+      return new Response(found ? `<article><h2><a href="/p/?t=${encodeURIComponent(JSON.stringify(found))}">${found.title}</a></h2></article>` : "");
+    }
+    const found = url.searchParams.get("t") && JSON.parse(url.searchParams.get("t"));
+    return found ? new Response(`<h1>${found.title}</h1><a href="https://dl.example.ir/${found.file}">دانلود با کیفیت 320</a>`) : new Response("", { status: 404 });
+  });
+  try {
+    return await work({ soundCloudQueries, persianQueries });
+  } finally {
+    m.setYoutubeSearchForTests(null);
+    m.setProviderFetchForTests(null);
+    m.setPersianFetchForTests(null);
+    m.setRedisForTests(undefined);
+    m.setDbForTests(null);
+  }
+}
+const ytVideo = (title, channel, durationSec, music) => ({
+  id: `yt${m.hashMusicIdentifier(title)}`.slice(0, 11), title, url: `https://www.youtube.com/watch?v=${`yt${m.hashMusicIdentifier(title)}`.slice(0, 11)}`,
+  duration: durationSec * 1000, live: false, shorts: false, views: 900_000, channel: { name: channel, verified: true }, ...(music && { music: [music] }),
+});
+
+await test("آهنگ ۷ (Coldplay): کاور ویولن رد می‌شود، حتی با بیت‌ریت بالاتر یا وقتی تنها نتیجه است", async () => {
+  const violin = scItem("Mohit Jha - Viva la Vida Coldplay Original Violin impact ft. MJ", "Mohit Jha", 229, [256]);
+  const original = scItem("Coldplay - Viva la Vida", "Coldplay", 247, [96, 160]);
+  const youtube = [ytVideo("Coldplay - Viva La Vida (Official Video)", "Coldplay", 242, { title: "Viva La Vida", artist: "Coldplay" })];
+  await withSongs({ youtube, search: () => [violin, original] }, async () => {
+    const result = await m.resolveMusicFromText("Coldplay Viva La Vida", { bypassCache: true });
+    assert.equal(result.kind, "sourced", JSON.stringify(result));
+    assert.equal(result.mp3.durationSec, 247);
+    assert.equal(result.mp3.kbps, 160, "بین دو استریمِ همان آهنگ، بیت‌ریت بالاتر");
+    assert.equal(result.track.artist, "Coldplay");
+  });
+  await withSongs({ youtube, search: () => [violin] }, async () => {
+    assert.equal((await m.resolveMusicFromText("Coldplay Viva La Vida", { bypassCache: true })).kind, "not-found");
+  });
+  await withSongs({ youtube, search: () => [violin] }, async () => {
+    const asked = await m.resolveMusicFromText("Coldplay Viva La Vida violin", { bypassCache: true });
+    assert.equal(asked.kind, "sourced", "اگر کاربر خودش ویولن خواسته باشد همان را می‌گیرد");
+  });
+});
+
+await test("آهنگ ۱۷ (تقدیر): یوتیوب «سرنوشت» را بدهد هم آهنگِ متن کاربر می‌آید، نه «سرنوشت»", async () => {
+  const wrong = scItem("شادمهر عقیلی - سرنوشت", "Shadmehr Fans", 241);
+  const right = scItem("شادمهر عقیلی - تقدیر", "Vivid Nova Tv", 278);
+  const youtube = [ytVideo("شادمهر عقیلی - سرنوشت", "Shadmehr Aghili", 241, { title: "سرنوشت", artist: "شادمهر عقیلی" })];
+  await withSongs({ youtube, search: (q) => (q.includes("سرنوشت") ? [wrong] : [wrong, right]) }, async ({ soundCloudQueries }) => {
+    const result = await m.resolveMusicFromText("شادمهر عقیلی تقدیر", { bypassCache: true });
+    assert.equal(result.kind, "sourced", JSON.stringify(result));
+    assert.equal(result.mp3.durationSec, 278);
+    assert.match(result.track.title, /تقدیر/);
+    assert.equal(result.track.youtubeId, undefined, "شناسهٔ ویدیوی «سرنوشت» روی «تقدیر» نمی‌نشیند");
+    assert.equal(soundCloudQueries[0], "شادمهر عقیلی تقدیر", "اولین جستجو متن خود کاربر است");
+  });
+  await withSongs({ youtube, search: () => [wrong] }, async () => {
+    assert.equal((await m.resolveMusicFromText("شادمهر عقیلی تقدیر", { bypassCache: true })).kind, "not-found", "«پیدا نشد» از آهنگ اشتباه بهتر است");
+  });
+});
+
+await test("«کعبه» و «پوست شیر»: متن کاربر جستجو می‌شود، نه هویت دوزبانهٔ به‌هم‌ریخته", async () => {
+  const cases = [
+    {
+      query: "معین کعبه", youtube: ytVideo("Moein - Kabeh معین ـ کعبه", "Moein", 330, { title: "Kabeh معین ـ کعبه", artist: "Moein" }),
+      right: scItem("Moein - Kabeh | معین - کعبه", "Persian Classics", 332), wrong: [scItem("معین - همدم", "Moein", 330), scItem("معین زد - کعبه عشق (کاور)", "معین زد", 300, [256])],
+    },
+    {
+      query: "ابی پوست شیر", youtube: ytVideo("Ebi - Pooste Shir ابی پوست شیر", "Ebi", 300, { title: "Pooste Shir ابی پوست شیر", artist: "Ebi" }),
+      right: scItem("Ebi - Pooste Shir", "ebi_official", 301), wrong: [scItem("ابی - پوست شیر (اجرای زنده کنسرت)", "Ebi", 298, [256])],
+    },
+  ];
+  for (const { query, youtube, right, wrong } of cases) {
+    await withSongs({ youtube: [youtube], search: (q) => (q === query ? [...wrong, right] : []) }, async ({ soundCloudQueries, persianQueries }) => {
+      const result = await m.resolveMusicFromText(query, { bypassCache: true });
+      assert.equal(result.kind, "sourced", `${query}: ${JSON.stringify(result)}`);
+      assert.equal(result.mp3.durationSec, right.duration / 1000, query);
+      assert.equal(soundCloudQueries[0], query);
+      assert.equal(persianQueries[0], query);
+    });
+    await withSongs({ youtube: [youtube], search: () => wrong }, async () => {
+      assert.equal((await m.resolveMusicFromText(query, { bypassCache: true })).kind, "not-found", query);
+    });
+  }
+});
+
+await test("بین نسخه‌های درست بیت‌ریت بالاتر برنده است؛ آهنگ اشتباه با ۳۲۰ هم نه", async () => {
+  const youtube = [ytVideo("معین - کعبه", "Moein", 330)];
+  const search = () => [scItem("معین - کعبه", "Moein", 332)];
+  await withSongs({ youtube, search, post: () => ({ title: "دانلود آهنگ معین کعبه", file: "kabeh-320-331s.mp3" }) }, async () => {
+    const result = await m.resolveMusicFromText("معین کعبه", { bypassCache: true });
+    assert.deepEqual([result.mp3.source, result.mp3.kbps, result.mp3.durationSec], ["persian", 320, 331]);
+    assert.deepEqual(result.alternatives.map((hit) => hit.source).at(-1), "soundcloud", "نسخهٔ بعدی برای وقتی دانلود اول شکست بخورد");
+  });
+  await withSongs({ youtube, search, post: () => ({ title: "دانلود آهنگ معین کعبه", file: "kabeh-128-331s.mp3" }) }, async () => {
+    const result = await m.resolveMusicFromText("معین کعبه", { bypassCache: true });
+    assert.deepEqual([result.mp3.source, result.mp3.kbps], ["soundcloud", 160], "برچسب «۳۲۰» سایت مهم نیست؛ هدر فایل ۱۲۸ است");
+  });
+  await withSongs({ youtube, search, post: () => ({ title: "دانلود آهنگ معین زد عاشقی", file: "asheghi-320-331s.mp3" }) }, async () => {
+    const result = await m.resolveMusicFromText("معین کعبه", { bypassCache: true });
+    assert.equal(result.mp3.source, "soundcloud");
+  });
+});
+
+await test("نام و خواننده: ي/ك عربی، نیم‌فاصله، فینگلیش و خوانندهٔ دیگر", async () => {
+  const judge = (query, title, uploader = "Some Channel") => m.judgeSong(textTarget(query), { title, artists: [uploader] });
+  assert.ok(judge("شکیلا كوچه", "شكيلا - کوچه"));
+  assert.ok(judge("محسن یگانه می‌خوام", "محسن يگانه - میخوام"));
+  assert.ok(judge("شادمهر عقیلی تقدیر", "Shadmehr Aghili - Taghdir"));
+  assert.ok(judge("shadmehr taqdir", "شادمهر عقیلی - تقدیر"));
+  assert.equal(judge("معین کعبه", "محسن چاوشی - کعبه"), null, "خوانندهٔ دیگر");
+  assert.equal(judge("معین کعبه", "معین - همدم"), null, "نام آهنگ در عنوان نیست");
+});
+
+await test("متن کاربر جواب ندهد، یا لینک باشد: جستجو با عنوان و متادیتای آهنگ", async () => {
+  const track = { artist: "Coldplay", title: "Viva La Vida", durationSec: 242, identifiedBy: "spotify" };
+  const right = scItem("Coldplay - Viva la Vida", "Coldplay", 242);
+  await withSongs({ search: (q) => (q === "Coldplay Viva La Vida" ? [right] : []) }, async ({ soundCloudQueries }) => {
+    const hit = await m.searchSoundCloudMp3(track, "vivalavida کلدپلی");
+    assert.equal(hit?.match.basis, "identity");
+    assert.equal(soundCloudQueries.length >= 2 && soundCloudQueries[1], "Coldplay Viva La Vida");
+  });
+  await withSongs({ search: () => [right] }, async ({ soundCloudQueries }) => {
+    const hit = await m.searchSoundCloudMp3(track, "https://open.spotify.com/track/1mea3bSkSGXuIRvnydlB5b");
+    assert.equal(hit?.match.basis, "identity");
+    assert.equal(soundCloudQueries.some((q) => /http|spotify/.test(q)), false);
+  });
+});
+
+await test("سایت‌های فارسی هم‌زمان‌اند و سایت گیرکرده بقیه را نگه نمی‌دارد", async () => {
+  let running = 0, peak = 0;
+  const post = async (_query, host, init) => {
+    peak = Math.max(peak, ++running);
+    if (host === "music-fa.com") await new Promise((_, reject) => init.signal.addEventListener("abort", () => reject(init.signal.reason), { once: true }));
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    running--;
+    return host === "ganja2music.com" ? { title: "دانلود آهنگ معین کعبه", file: "kabeh-320-331s.mp3" } : null;
+  };
+  await withSongs({ post }, async () => {
+    const startedAt = Date.now();
+    const hits = await m.findPersianSongs(textTarget("معین کعبه"), ["معین کعبه"]);
+    assert.equal(hits[0]?.kbps, 320);
+    assert.equal(peak, 7);
+    assert.ok(Date.now() - startedAt < 2_000, `${Date.now() - startedAt}ms`);
+  });
+});
+
+await test("زمان جستجو تمام شود: همهٔ درخواست‌های باز قطع می‌شوند و پاسخ به‌موقع برمی‌گردد", async () => {
+  const signals = [];
+  const hang = (init) => new Promise((_, reject) => {
+    signals.push(init.signal);
+    init.signal.addEventListener("abort", () => reject(init.signal.reason), { once: true });
+  });
+  await withSongs({ youtube: [ytVideo("معین - کعبه", "Moein", 330)] }, async () => {
+    m.setProviderFetchForTests(async (url, init) => String(url) === "https://m.soundcloud.com"
+      ? new Response('{"clientId":"scClient1234567890abcdef"}')
+      : String(url).includes("/search/tracks") ? hang(init) : new Response("", { status: 404 }));
+    m.setPersianFetchForTests((_url, init) => hang(init));
+    const startedAt = Date.now();
+    const result = await m.resolveMusicFromText("معین کعبه", { bypassCache: true, deadlineMs: 400 });
+    assert.equal(result.kind, "not-found");
+    assert.ok(Date.now() - startedAt < 1_500, `${Date.now() - startedAt}ms`);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.ok(signals.length >= 8);
+    assert.equal(signals.every((signal) => signal.aborted), true);
+  });
+});
+
+await test("opus → m4a: بیت‌ریت خروجی از ورودی بالاتر نمی‌رود (ffmpeg واقعی)", async () => {
+  const require = createRequire(import.meta.url);
+  const ffmpeg = require("@ffmpeg-installer/ffmpeg").path;
+  const ffprobe = require("ffprobe-static").path;
+  const input = join(dir, "low.webm"), output = join(dir, "low.m4a");
+  execFileSync(ffmpeg, ["-v", "error", "-y", "-f", "lavfi", "-i", "anoisesrc=color=pink:duration=8:sample_rate=48000", "-ac", "2", "-c:a", "libopus", "-b:a", "64k", input]);
+  await writeFile(output, await m.transcodeWebmToM4a(await readFile(input)));
+  const kbps = (path) => Number(JSON.parse(execFileSync(ffprobe, ["-v", "error", "-show_entries", "format=bit_rate", "-of", "json", path], { encoding: "utf8" })).format.bit_rate) / 1000;
+  assert.ok(kbps(output) <= kbps(input) * 1.08, `${kbps(input)} → ${kbps(output)}`);
 });
 
 

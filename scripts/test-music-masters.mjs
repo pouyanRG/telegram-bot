@@ -6,6 +6,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -67,15 +68,19 @@ try {
   const m = await import(pathToFileURL(path("entry.mjs")).href);
 
   // ---------- دیتابیس: جدول‌های قدیمی از اسکما، جدول‌های مستر از همان migration ----------
-  const pg = new PGlite();
-  for (const table of [m.schema.cache, m.schema.musicCache, m.schema.admins, m.schema.operationalErrors]) {
-    const { name, columns } = getTableConfig(table);
-    await pg.exec(`CREATE TABLE ${name} (${columns.map((column) => [
-      `"${column.name}"`, column.getSQLType(), column.primary && "PRIMARY KEY",
-      column.hasDefault && column.getSQLType().startsWith("timestamp") && "DEFAULT now()",
-      typeof column.default === "number" && `DEFAULT ${column.default}`,
-    ].filter(Boolean).join(" ")).join(", ")})`);
-  }
+  const databaseBefore0004 = async () => {
+    const db = new PGlite();
+    for (const table of [m.schema.cache, m.schema.musicCache, m.schema.admins, m.schema.operationalErrors]) {
+      const { name, columns } = getTableConfig(table);
+      await db.exec(`CREATE TABLE ${name} (${columns.map((column) => [
+        `"${column.name}"`, column.getSQLType(), column.primary && "PRIMARY KEY", column.isUnique && "UNIQUE",
+        column.hasDefault && column.getSQLType().startsWith("timestamp") && "DEFAULT now()",
+        typeof column.default === "number" && `DEFAULT ${column.default}`,
+      ].filter(Boolean).join(" ")).join(", ")})`);
+    }
+    return db;
+  };
+  const pg = await databaseBefore0004();
   const migration = await readFile("drizzle/0004_music_masters.sql", "utf8");
   await pg.exec(migration);
   await pg.exec(migration);
@@ -88,6 +93,8 @@ try {
   let jamendo = () => Response.json({ headers: { status: "success" }, results: [] });
   let jamendoQuery = null;
   let jamendoFile = null;
+  let audioFile = async () => new Response("missing", { status: 404 });
+  const realFetch = globalThis.fetch;
   globalThis.fetch = async (input, init) => {
     const request = input instanceof Request ? input : new Request(input, init?.body ? { ...init, duplex: "half" } : init);
     const url = new URL(request.url);
@@ -107,6 +114,7 @@ try {
       return jamendo();
     }
     if (url.hostname === "dl.jamendo.example") return new Response(jamendoFile);
+    if (url.hostname === "cdn.example") return audioFile(url, init);
     return new Response("not found", { status: 404 });
   };
   const configureStore = () => Object.assign(process.env, {
@@ -356,6 +364,101 @@ try {
     assert.deepEqual(await rows("SELECT key FROM cache WHERE key IN ('music_q:old', 'profile_step:9')"), [], "پاک‌سازی واقعاً اجرا شده");
     assert.equal(await m.getMusicQualityMode(5), "strict");
   });
+
+  // ---------- همان وضعیت production: بدون migration 0004 و بدون MASTER_STORE_* ----------
+  console.log("\nحالت «بهترین نسخه» بدون migration و بدون انبار");
+  for (const key of Object.keys(process.env)) if (/^(?:MASTER_STORE_|JAMENDO_|MUSIC_)/.test(key)) delete process.env[key];
+  const oldPg = await databaseBefore0004();
+  const oldQueries = [];
+  m.setDbForTests(drizzle(oldPg, { logger: { logQuery: (query) => oldQueries.push(query) } }));
+  const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const persianVideo = async () => [{
+    id: "kabehkabehk", title: "معین - کعبه", url: "https://www.youtube.com/watch?v=kabehkabehk", duration: 41_000,
+    live: false, shorts: false, views: 1000, channel: { name: "Moein", verified: true },
+  }];
+  /** ساندکلاد با یک نتیجهٔ درست ۴۰ ثانیه‌ای؛ file نام فایل روی cdn.example است */
+  const soundCloudWith = (file, delayMs = 0) => async (input) => {
+    const url = new URL(input);
+    if (url.hostname === "m.soundcloud.com") return new Response('{"clientId":"scClient1234567890abcdef"}');
+    if (url.pathname.startsWith("/media/")) return Response.json({ url: `https://cdn.example/${file}` });
+    if (url.pathname !== "/search/tracks") return new Response("not found", { status: 404 });
+    await wait(delayMs);
+    return Response.json({ collection: [{
+      id: 1, title: "معین - کعبه", duration: 40_000, full_duration: 40_000, policy: "ALLOW", streamable: true, user: { username: "Moein" },
+      media: { transcodings: [{ url: "https://api-v2.soundcloud.com/media/1", preset: "aac_160k", format: { protocol: "progressive", mime_type: "audio/mp4" } }] },
+    }] });
+  };
+  const persianSiteWith = (file) => async (input, init) => {
+    const url = new URL(input);
+    if (url.hostname === "cdn.example") {
+      const bytes = await readFile(path(file));
+      return new Response(bytes.subarray(0, 65_536), { status: 206, headers: { "content-range": `bytes 0-65535/${bytes.length}` } });
+    }
+    if (init.signal.aborted) throw init.signal.reason;
+    if (url.searchParams.has("s")) return new Response('<article><h2><a href="/kabeh/">دانلود آهنگ معین کعبه</a></h2></article>');
+    return url.pathname === "/kabeh/"
+      ? new Response(`<h1>معین - کعبه</h1><a href="https://cdn.example/${file}">دانلود 320</a>`)
+      : new Response("", { status: 404 });
+  };
+  const serveFiles = async (url) => new Response(await readFile(path(url.pathname.slice(1))), {
+    headers: { "content-type": url.pathname.endsWith(".mp3") ? "audio/mpeg" : "audio/mp4" },
+  });
+
+  await test("پیش‌فرض best: فایل می‌رسد، در کش می‌ماند و هیچ کوئری‌ای به جدول‌های 0004 نمی‌رود", async () => {
+    encode(original, "sc-160.m4a", "-c:a", "aac", "-b:a", "160k");
+    audioFile = serveFiles;
+    m.setYoutubeSearchForTests(persianVideo);
+    m.setProviderFetchForTests(soundCloudWith("sc-160.m4a"));
+    m.setPersianFetchForTests(async () => new Response("", { status: 404 }));
+    assert.equal(await m.getMusicQualityMode(5), "best");
+    const first = await say("معین کعبه");
+    assert.ok(audioOf(first)[0]?.bytes, textOf(first));
+    assert.match(textOf(first), /Quality : M4A|Quality : AAC/);
+    assert.doesNotMatch(textOf(first), /320/);
+    const second = await say("معین کعبه");
+    assert.equal(typeof audioOf(second)[0]?.audio, "string", "بار دوم از کش");
+    assert.equal((await oldPg.query("SELECT count(*)::int AS n FROM music_cache")).rows[0].n, 1);
+    assert.ok(oldQueries.length > 0);
+    assert.deepEqual(oldQueries.filter((query) => /music_(?:tracks|masters|deliveries|upgrade_queue)/.test(query)), []);
+    assert.deepEqual((await oldPg.query("SELECT * FROM operational_errors")).rows, []);
+  });
+  await test("۳۲۰ واقعی‌نما: «۳۲۰»ِ ساخته‌شده از ۱۲۸ کنار می‌رود و نسخهٔ درست ساندکلاد ارسال می‌شود", async () => {
+    await oldPg.exec("DELETE FROM music_cache; DELETE FROM cache");
+    m.setPersianFetchForTests(persianSiteWith("upscaled.mp3"));
+    const calls = await say("معین کعبه");
+    assert.equal(audioOf(calls).length, 1);
+    assert.doesNotMatch(textOf(calls), /320/);
+  });
+  await test("اگر تنها نسخه همان «۳۲۰»ِ مشکوک باشد ارسال می‌شود، ولی کپشن آن را ۳۲۰ واقعی نمی‌نامد", async () => {
+    await oldPg.exec("DELETE FROM music_cache; DELETE FROM cache");
+    m.setProviderFetchForTests(async () => new Response("not found", { status: 404 }));
+    const calls = await say("معین کعبه");
+    assert.equal(audioOf(calls).length, 1, textOf(calls));
+    assert.doesNotMatch(textOf(calls), /از FLAC/);
+    assert.match(textOf(calls), /Quality : /);
+    console.log("     کپشن:", textOf(calls).match(/Quality : .*/)?.[0]);
+  });
+  await test("بدترین حالت: جستجوی کند + دانلودی که هیچ‌وقت تمام نمی‌شود، پاسخ قبل از ۲۸ ثانیه", async () => {
+    await oldPg.exec("DELETE FROM music_cache; DELETE FROM cache");
+    m.setYoutubeSearchForTests(async () => { await wait(4_000); return persianVideo(); });
+    m.setProviderFetchForTests(soundCloudWith("sc-160.m4a", 5_000));
+    // سرور واقعی: فایل را شروع می‌کند و هیچ‌وقت تمام نمی‌کند؛ سایت‌های فارسی اصلاً جواب نمی‌دهند
+    const server = createServer((request, response) => {
+      if (request.url === "/audio") response.writeHead(200, { "content-type": "audio/mp4" }).write("x");
+    });
+    await new Promise((done) => server.listen(0, "127.0.0.1", done));
+    const stuck = `http://127.0.0.1:${server.address().port}`;
+    m.setPersianFetchForTests((_url, init) => realFetch(`${stuck}/page`, init));
+    audioFile = (_url, init) => realFetch(`${stuck}/audio`, init);
+    const startedAt = Date.now();
+    const calls = await say("معین کعبه").finally(() => { server.closeAllConnections(); server.close(); });
+    const seconds = (Date.now() - startedAt) / 1000;
+    assert.equal(audioOf(calls).length, 0);
+    assert.match(textOf(calls), /جستجو این بار طول کشید/);
+    assert.ok(seconds < 28, `${seconds}s`);
+    console.log(`     زمان: ${seconds.toFixed(1)} ثانیه`);
+  });
+  await oldPg.close();
 } finally {
   await rm(dir, { recursive: true, force: true });
 }
