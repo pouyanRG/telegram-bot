@@ -4429,11 +4429,26 @@ await test("خوانندهٔ نوشته‌شده توسط آپلودکننده،
     scItem("Hozier - Take Me To Church", "xmusicx", 241, [96]),
   ]);
   assert.equal(church?.durationSec, 241);
-  // «آهنگ (خواننده)» در کانال دیگران؛ با هر بیت‌ریتی بعد از آپلود ساده می‌آید
-  const jean = await pickFrom("Michael Jackson Billie Jean", "Michael Jackson", "Billie Jean", [
-    scItem("Billie Jean (Michael Jackson)", "Old School Rockers", 291, [160]), scItem("Michael Jackson - Billie Jean", "Mena Swift", 299, [96]),
-  ]);
-  assert.equal(jean?.durationSec, 299);
+  // بدون نسخهٔ رسمی در فهرست هم همین‌طور: ادعای آپلودکننده با بیت‌ریت بالاتر برنده نمی‌شود
+  assert.equal((await pickFrom("Hozier Take Me to Church", "Hozier", "Take Me To Church", [
+    withClaim(scItem("Take Me To Church", "craig crossan", 225, [160]), "Hozier"), scItem("Hozier - Take Me To Church", "xmusicx", 241, [96]),
+  ]))?.durationSec, 241);
+  // کاربر «ابی» را نوشته؛ هویتِ بدون خواننده راهِ دور زدنِ شرط خواننده نیست
+  assert.equal(await pickFrom("ابی پوست شیر", "Unknown Artist", "پوست شیر", [scItem("پوست شیر", "Neda Danesh", 201)]), null);
+  // آهنگ ۸ و ۹: گروه یادبود و «آهنگ (خوانندهٔ اصلی)» در کانال دیگران؛ شزم در هیچ‌کدام نسخهٔ اصلی را نشناخت
+  const jean = (...items) => pickFrom("Michael Jackson Billie Jean", "Michael Jackson", "Billie Jean", [lockedItem("Billie Jean", "Michael Jackson", 294), ...items]);
+  const rockers = scItem("Billie Jean (Michael Jackson)", "Old School Rockers", 291, [160]);
+  assert.equal(await jean(rockers), null);
+  assert.equal((await jean(rockers, scItem("Michael Jackson - Billie Jean", "Mena Swift", 299, [96])))?.durationSec, 299);
+  assert.equal(await pickFrom("Nirvana Smells Like Teen Spirit", "Nirvana", "Smells Like Teen Spirit", [
+    lockedItem("Smells Like Teen Spirit", "Nirvana", 302), scItem("Smells Like Teen Spirit", "Lithium/Nirvana", 292),
+  ]), null);
+  // آهنگ ۲۰ و ۲۱: آپلودکننده خودش را اجراکننده معرفی کرده؛ آپلود خودِ خواننده با همین شکل قبول است
+  assert.equal(await pickFrom("ابی پوست شیر", "Unknown Artist", "اجرایی زیبا از آهنگ پوست شیر با صدای ابی", [withClaim(scItem("ابی (پوست شیر ) یزدان", "yazdan3", 414), "yazdan3")]), null);
+  assert.equal(await pickFrom("گوگوش پل", "گوگوش", "پل", [withClaim(scItem("پل (گوگوش)", "yazdan3", 429), "yazdan3")]), null);
+  assert.ok(await pickFrom("گوگوش پل", "گوگوش", "پل", [scItem("پل (گوگوش)", "Some Fan", 349)]));
+  assert.ok(await pickFrom("حامد همایون چتر خیس", "حامد همایون", "چتر خیس", [withClaim(scItem("Hamed Homayoun - Chatre Khis", "HamedHomayoun", 232), "Hamed Homayoun")]));
+  assert.equal(await pickFrom("محسن چاوشی سنگ صبور", "محسن چاوشی", "سنگ صبور", [withClaim(scItem("محسن چاوشی/سنگ صبور", "Mehdi Jamaati", 284), "Remix Elham 364")]), null);
 });
 
 await test("مدت نسخهٔ رسمیِ قفل مرجع است: نزدیک جلوتر می‌آید، کمی دورتر آخرین چاره است، خیلی دور رد می‌شود", async () => {
@@ -4446,6 +4461,10 @@ await test("مدت نسخهٔ رسمیِ قفل مرجع است: نزدیک جل
   assert.equal(last?.durationSec, 220, "تنها گزینه‌ای که خواننده و آهنگ را دقیق می‌گوید می‌ماند");
   assert.equal(last?.match.confidence, 0);
   assert.equal(await pick(scItem("Coldplay - Viva La Vida", "someone", 170)), null);
+  // آهنگ ۱۱: «Fixed Version» همان ضبط است (شزم تأیید کرد) و با ۶٪ اختلاف آخرین چاره می‌ماند
+  assert.equal((await pickFrom("Dua Lipa Levitating", "Dua Lipa", "Levitating", [
+    lockedItem("Levitating", "Dua Lipa", 204), scItem("Dua Lipa - Levitating (Fixed Version)", "Loveblonde", 191),
+  ]))?.durationSec, 191);
   // نسخهٔ feat رسمی مرجع نسخهٔ اصلی نیست
   assert.ok(await pickFrom("Imagine Dragons Believer", "Imagine Dragons", "Believer", [
     lockedItem("Believer (feat. Lil Wayne)", "Imagine Dragons", 260), scItem("Imagine Dragons - Believer", "Evolution", 199),
@@ -4462,6 +4481,12 @@ await test("آهنگ ۱۶: کنسرتِ بدون برچسب از روی مدتِ
   const identity = ["محسن یگانه", "Behet Ghol Midam concert کنسرت محسن یگانه بهت قول میدم"];
   const pick = (query) => pickFrom(query, ...identity, [...concerts, studio], { durationSec: 286 });
   assert.equal((await pick("محسن یگانه بهت قول میدم"))?.durationSec, 217);
+  // یوتیوب همان کنسرت را بدون برچسب و با چند ثانیه مقدمه داده؛ کنسرت رد می‌شود، نه این‌که فقط عقب برود
+  const plainIdentity = (...items) => pickFrom("محسن یگانه بهت قول میدم", "محسن یگانه", "بهت قول میدم", items, { durationSec: 291 });
+  const chosen = await plainIdentity(...concerts, studio);
+  assert.equal(chosen?.durationSec, 217);
+  assert.equal(chosen?.match.confidence, 1, "مدت کنسرت اطمینان به نسخهٔ استودیویی را کم نمی‌کند");
+  assert.equal(await plainIdentity(...concerts), null);
   const alone = await pickFrom("محسن یگانه بهت قول میدم", ...identity, [studio], { durationSec: 286 });
   assert.equal(alone?.match.confidence, 1, "مدت ویدیوی کنسرت مرجع نسخهٔ استودیویی نیست");
   assert.ok((await pick("محسن یگانه بهت قول میدم کنسرت"))?.durationSec >= 285, "کاربر خودش کنسرت خواسته");

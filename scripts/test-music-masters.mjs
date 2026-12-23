@@ -438,6 +438,27 @@ try {
     assert.match(textOf(calls), /Quality : /);
     console.log("     کپشن:", textOf(calls).match(/Quality : .*/)?.[0]);
   });
+  await test("سرور فایلِ اول گیر کند: نسخهٔ درستِ ساندکلاد در همان درخواست می‌رسد", async () => {
+    await oldPg.exec("DELETE FROM music_cache; DELETE FROM cache");
+    m.setYoutubeSearchForTests(persianVideo);
+    m.setProviderFetchForTests(soundCloudWith("sc-160.m4a"));
+    m.setPersianFetchForTests(persianSiteWith("real.mp3"));
+    const server = createServer((_request, response) => response.writeHead(200, { "content-type": "audio/mpeg" }).write("x"));
+    await new Promise((done) => server.listen(0, "127.0.0.1", done));
+    const served = [];
+    audioFile = (url, init) => {
+      served.push(url.pathname);
+      return url.pathname.endsWith(".mp3") ? realFetch(`http://127.0.0.1:${server.address().port}`, init) : serveFiles(url);
+    };
+    const startedAt = Date.now();
+    const calls = await say("معین کعبه").finally(() => { server.closeAllConnections(); server.close(); });
+    const seconds = (Date.now() - startedAt) / 1000;
+    assert.match(served[0] ?? "", /\.mp3$/, "اول ۳۲۰ سایت فارسی امتحان شده");
+    assert.equal(audioOf(calls).length, 1, textOf(calls));
+    assert.match(textOf(calls), /Quality : (?:M4A|AAC)/);
+    assert.ok(seconds < 24, `${seconds}s`);
+    console.log(`     زمان: ${seconds.toFixed(1)} ثانیه`);
+  });
   await test("بدترین حالت: جستجوی کند + دانلودی که هیچ‌وقت تمام نمی‌شود، پاسخ قبل از ۲۸ ثانیه", async () => {
     await oldPg.exec("DELETE FROM music_cache; DELETE FROM cache");
     m.setYoutubeSearchForTests(async () => { await wait(4_000); return persianVideo(); });

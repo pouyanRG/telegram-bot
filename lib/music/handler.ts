@@ -79,6 +79,8 @@ const STREAM_FALLBACK_TIMEOUT_MS = 25_000;
 const UPLOAD_RESERVE_MS = 4_000;
 /** کمتر از این، دانلود یک نامزد دیگر فقط کاربر را بی‌نتیجه منتظر می‌گذارد. */
 const MIN_CANDIDATE_BUDGET_MS = 4_000;
+/** وقتی نسخهٔ درستِ دیگری هم هست، سرورِ کند حق ندارد زمان آن را هم مصرف کند. */
+const FALLBACK_SHARE_MS = 6_000;
 /** زیر این بیت‌ریت، نسخهٔ جایگزین از یک ۳۲۰ِ احتمالاً بازکدگذاری‌شده بهتر نیست. */
 const MIN_REENCODE_ALTERNATIVE_KBPS = 128;
 // قفل هم‌زمانی کاربر باید کل بدترین مسیر را پوشش دهد: ۲۸ ثانیهٔ درخواست + آپلودی که
@@ -2131,6 +2133,8 @@ async function deliverMusicResolution(
     const replacementAt = suspect || remainingMs() < 2 * MIN_CANDIDATE_BUDGET_MS ? -1 : candidateQueue.findIndex((next, i) =>
       i >= idx && next.source !== current.source && next.match?.basis === current.match?.basis &&
       (next.match?.confidence ?? 0) >= (current.match?.confidence ?? 0) && (next.kbps ?? 0) >= MIN_REENCODE_ALTERNATIVE_KBPS);
+    const keepsFallback = idx < candidateQueue.length && remainingMs() >= 2 * FALLBACK_SHARE_MS;
+    const attemptDeadline = deadlineAt !== undefined && keepsFallback ? deadlineAt - FALLBACK_SHARE_MS : deadlineAt;
     try {
       if (!sharedCover.full && !sharedCover.thumb && current.coverUrl && current.coverUrl !== replyMeta.coverUrl) {
         const extra = await resolveCoverAssets(
@@ -2146,7 +2150,7 @@ async function deliverMusicResolution(
         { ...replyMeta, durationSec: expectedDuration(current) ?? current.durationSec },
         sharedCover,
         coverMessage.messageId,
-        { deadlineAt, rejectReencoded: replacementAt >= 0 }
+        { deadlineAt: attemptDeadline, rejectReencoded: replacementAt >= 0 }
       );
       sent = delivery.message;
       deliveredQuality = delivery.quality;
