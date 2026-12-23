@@ -44,7 +44,7 @@ jobs:
             (cd $v && npm ci --no-audit --no-fund && node scripts/ensure-ffprobe-executable.mjs)
           done
       - name: Deliver 30 real songs with both versions
-        run: node new/scripts/bench-live-music.mjs --old old --new new --out out --passes 2
+        run: node new/scripts/bench-live-music.mjs --old old --new new --out out --passes 3
       - name: Publish results as check runs
         if: always()
         env:

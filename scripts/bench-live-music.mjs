@@ -60,6 +60,10 @@ async function bundle(root, dir, files, extra = []) {
   return import(pathToFileURL(outfile).href);
 }
 
+function details({ event, correlationId, timestamp, stage, status, source, provider, failureReason, elapsedMs, attempts, ...rest }) {
+  return JSON.stringify(rest).slice(0, 500);
+}
+
 async function collect(value) {
   if (value instanceof Uint8Array) return Buffer.from(value);
   const parts = [];
@@ -88,7 +92,7 @@ async function child(root, outDir) {
   for (const table of [m.schema.cache, m.schema.musicCache, m.schema.admins, m.schema.operationalErrors]) {
     const { name, columns } = getTableConfig(table);
     await pg.exec(`CREATE TABLE ${name} (${columns.map((column) => [
-      `"${column.name}"`, column.getSQLType(), column.primary && "PRIMARY KEY",
+      `"${column.name}"`, column.getSQLType(), column.primary && "PRIMARY KEY", column.isUnique && "UNIQUE",
       column.hasDefault && column.getSQLType().startsWith("timestamp") && "DEFAULT now()",
       typeof column.default === "number" && `DEFAULT ${column.default}`,
     ].filter(Boolean).join(" ")).join(", ")})`);
@@ -147,14 +151,17 @@ async function child(root, outDir) {
       error = String(caught?.stack ?? caught).slice(0, 600);
     }
     const audio = current.audios.filter((item) => !current.deleted.includes(item.id)).at(-1) ?? null;
-    const parsed = events.flatMap((line) => { try { return [JSON.parse(line)]; } catch { return []; } });
-    const summary = parsed.filter((event) => event.event === "music_request_summary").at(-1);
+    const all = events.flatMap((line) => { try { return [JSON.parse(line)]; } catch { return []; } });
+    const summary = all.filter((event) => event.event === "music_request_summary").at(-1);
+    // کار رهاشدهٔ درخواست قبلی (بعد از timeout) هنوز لاگ می‌نویسد؛ فقط رویدادهای همین درخواست
+    const parsed = summary ? all.filter((event) => event.correlationId === summary.correlationId) : all;
     process.send({
       key, audio, error, totalMs: Date.now() - current.startedAt, texts: current.texts,
       source: summary?.delivery?.source ?? parsed.filter((event) => event.event === "music_delivery" && event.status === "success").at(-1)?.source ?? null,
       claim: current.texts.flatMap((text) => text.match(/Quality ?: ?([^\n<]+)/)?.[1] ?? []).at(-1) ?? null,
       trace: parsed.filter((event) => event.status !== "started").map((event) => [
         event.stage, event.status, event.source ?? event.provider ?? "", event.failureReason ?? "", event.elapsedMs ?? "",
+        /^(?:provider_resolution|quality_probe|persian_|youtube_search|source_mp3)/.test(event.stage) ? details(event) : "",
       ].join("|")),
       otherLogs: events.filter((line) => !line.startsWith("{")).slice(0, 15).map((line) => line.slice(0, 200)),
     });
@@ -195,6 +202,7 @@ async function main() {
   const out = resolve(arg("out", "bench-out"));
   const songs = SONGS.slice(0, Number(arg("limit", SONGS.length)));
   await mkdir(join(out, "audio"), { recursive: true });
+  process.chdir(roots.new); // ffprobe از cwd پیدا می‌شود
   const toolDir = await mkdtemp(join(roots.new, ".arena-music-masters-bench-"));
   const tool = await bundle(roots.new, toolDir, ["lib/music/deliveredQuality", "lib/music/spectral", "lib/ffmpeg", "lib/music/shazam"]);
 
