@@ -3,7 +3,9 @@
  * فقط Bot API شبیه‌سازی می‌شود، پس زمانِ آپلود به تلگرام در «زمان تحویل» نیست.
  * هر دو نسخه با یک ابزار مشترک سنجیده می‌شوند، نه با کپشن خودشان.
  *
- * اجرا: node scripts/bench-live-music.mjs --old <checkout> --new <checkout> --out <dir> [--passes 2] [--limit N]
+ * اجرا: node scripts/bench-live-music.mjs --old <checkout> --new <checkout> --out <dir>
+ *   [--passes 2] [--group foreign|iranian] [--only 17,18] [--shard 1/5] [--versions old,new] [--gap <ثانیه بین آهنگ‌ها>]
+ *   [--no-persian 1]  سایت‌های فارسی فوراً رد می‌شوند؛ فقط برای سنجش مرحلهٔ هویت/SoundCloud
  */
 import { fork } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -47,6 +49,7 @@ const SONGS = [
   ["iranian", "حامد همایون چتر خیس"],
 ];
 const SONG_TIMEOUT_MS = 90_000;
+const PERSIAN_HOSTS = /(?:music-fa|upmusics|ganja2music|rozmusic|tabamusic|musics-fa)\.com$|pop-music\.ir$/;
 
 async function bundle(root, dir, files, extra = []) {
   const { build } = createRequire(join(root, "package.json"))("esbuild");
@@ -72,7 +75,15 @@ async function collect(value) {
 }
 
 // ───────────────────────── فرایند فرزند: یک نسخهٔ کد ─────────────────────────
-async function child(root, outDir) {
+async function child(root, outDir, blockPersian) {
+  const searches = [];
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (input, init) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+    if (url.hostname === "api-v2.soundcloud.com" && url.pathname === "/search/tracks") searches.push(url.searchParams.get("q"));
+    if (blockPersian && PERSIAN_HOSTS.test(url.hostname)) return Promise.resolve(new Response("", { status: 503 }));
+    return realFetch(input, init);
+  };
   const dir = await mkdtemp(join(root, ".arena-music-masters-bench-"));
   const events = [];
   for (const level of ["log", "info", "warn", "error"]) {
@@ -141,6 +152,7 @@ async function child(root, outDir) {
       return process.send({ reset: true });
     }
     events.length = 0;
+    searches.length = 0;
     const user = 1000 + ++updateId;
     song = { key, user, calls: 0, texts: [], deleted: [], audios: [], startedAt: Date.now() };
     const current = song;
@@ -156,7 +168,7 @@ async function child(root, outDir) {
     // کار رهاشدهٔ درخواست قبلی (بعد از timeout) هنوز لاگ می‌نویسد؛ فقط رویدادهای همین درخواست
     const parsed = summary ? all.filter((event) => event.correlationId === summary.correlationId) : all;
     process.send({
-      key, audio, error, totalMs: Date.now() - current.startedAt, texts: current.texts,
+      key, audio, error, searches: [...searches], totalMs: Date.now() - current.startedAt, texts: current.texts,
       source: summary?.delivery?.source ?? parsed.filter((event) => event.event === "music_delivery" && event.status === "success").at(-1)?.source ?? null,
       claim: current.texts.flatMap((text) => text.match(/Quality ?: ?([^\n<]+)/)?.[1] ?? []).at(-1) ?? null,
       trace: parsed.filter((event) => event.status !== "started").map((event) => [
@@ -184,23 +196,34 @@ async function measure(m, file) {
   const pcm = new Int16Array(stdout.buffer.slice(stdout.byteOffset, stdout.byteOffset + stdout.length - (stdout.length % 4)));
   const spectrum = m.analyzeSpectrum(pcm, rate);
   const quality = await m.measureFinalAudio(buf, ext);
-  // شاهد مستقل برای «آهنگ درست»: شازم روی ۱۲ ثانیه از وسط فایل
-  const clip = await m.runFfmpeg(["-ss", (duration * 0.45).toFixed(2), "-t", "14", "-i", file, "-map", "0:a:0", "-ac", "1", "-ar", "44100", "-f", "wav", "-"], { timeoutMs: 30_000 });
-  const heard = await m.identifyWithShazam(clip.stdout, { filenameHint: "clip.wav" }).catch(() => null);
+  // شاهد مستقل برای «آهنگ درست»: شازم روی سه بخش جدا از فایل
+  const heard = [];
+  for (const at of [0.25, 0.45, 0.7]) {
+    const clip = await m.runFfmpeg(["-ss", (duration * at).toFixed(2), "-t", "14", "-i", file, "-map", "0:a:0", "-ac", "1", "-ar", "44100", "-f", "wav", "-"], { timeoutMs: 30_000 });
+    const hit = await m.identifyWithShazam(clip.stdout, { filenameHint: "clip.wav" }).catch(() => null);
+    heard.push(hit ? `${hit.artist} - ${hit.title}` : null);
+  }
   return {
     codec: stream?.codec_name ?? null, sampleRate: rate, bytes: buf.length, duration: Math.round(duration),
     kbps: scan?.kbps ?? (Math.round(Number(stream?.bit_rate ?? json.format?.bit_rate) / 1000) || null),
     cbr: scan ? scan.constantBitrate : null, origin: quality?.origin ?? null,
     cutoffHz: spectrum.cutoffHz, verdict: spectrum.verdict, highBandDb: spectrum.highBandDb,
-    shazam: heard ? `${heard.artist} - ${heard.title}` : null, sha: createHash("sha256").update(buf).digest("hex").slice(0, 12),
+    shazam: heard, sha: createHash("sha256").update(buf).digest("hex").slice(0, 12),
   };
 }
 
 async function main() {
-  const arg = (name, fallback) => { const i = process.argv.indexOf(`--${name}`); return i > 0 ? process.argv[i + 1] : fallback; };
+  const arg = (name, fallback) => { const i = process.argv.lastIndexOf(`--${name}`); return i > 0 ? process.argv[i + 1] : fallback; };
   const roots = { old: resolve(arg("old")), new: resolve(arg("new")) };
   const out = resolve(arg("out", "bench-out"));
-  const songs = SONGS.slice(0, Number(arg("limit", SONGS.length)));
+  const versions = arg("versions", "old,new").split(",");
+  const only = arg("only", "").split(",").filter(Boolean).map(Number);
+  const [shard, shards] = arg("shard", "1/1").split("/").map(Number);
+  const gapMs = Number(arg("gap", 0)) * 1000;
+  const songs = SONGS.map(([group, query], i) => ({ index: i + 1, group, query }))
+    .filter((song) => !only.length || only.includes(song.index))
+    .filter((song) => arg("group", song.group) === song.group)
+    .filter((_, i) => i % shards === shard - 1);
   await mkdir(join(out, "audio"), { recursive: true });
   process.chdir(roots.new); // ffprobe از cwd پیدا می‌شود
   const toolDir = await mkdtemp(join(roots.new, ".arena-music-masters-bench-"));
@@ -208,7 +231,7 @@ async function main() {
 
   const workers = {};
   const start = (name) => new Promise((ready, fail) => {
-    const worker = fork(fileURLToPath(import.meta.url), ["--child", roots[name], join(out, "audio")], { cwd: roots[name] });
+    const worker = fork(fileURLToPath(import.meta.url), ["--child", roots[name], join(out, "audio"), arg("no-persian", "")], { cwd: roots[name] });
     worker.on("message", (message) => message.ready && ready(worker));
     worker.on("exit", (code) => fail(new Error(`${name} worker exited (${code})`)));
     workers[name] = worker;
@@ -226,18 +249,19 @@ async function main() {
     worker.on("message", finish);
     worker.send(message);
   });
-  await Promise.all(["old", "new"].map(start));
+  await Promise.all(versions.map(start));
 
   const results = [];
   for (let pass = 1; pass <= Number(arg("passes", 2)); pass++) {
-    for (const name of ["old", "new"]) await ask(name, { reset: true });
-    for (const [index, [group, query]] of songs.entries()) {
+    for (const name of versions) await ask(name, { reset: true });
+    for (const { index, group, query } of songs) {
+      if (gapMs && results.length) await new Promise((done) => setTimeout(done, gapMs));
       // نوبت‌ها یکی‌درمیان عوض می‌شود تا هیچ نسخه‌ای همیشه از کش سرورهای مبدأ سود نبرد
-      for (const name of (index + pass) % 2 ? ["old", "new"] : ["new", "old"]) {
-        const result = await ask(name, { key: `p${pass}-${index + 1}-${name}`, query });
+      for (const name of (index + pass) % 2 ? versions : versions.toReversed()) {
+        const result = await ask(name, { key: `p${pass}-${index}-${name}`, query });
         const measured = result.audio ? await measure(tool, result.audio.file).catch((error) => ({ measureError: String(error).slice(0, 300) })) : null;
-        results.push({ pass, index: index + 1, group, query, version: name, ...result, measured });
-        console.log(`p${pass} #${index + 1} ${name.padEnd(3)} ${query} → ${result.audio
+        results.push({ pass, index, group, query, version: name, ...result, measured });
+        console.log(`p${pass} #${index} ${name.padEnd(3)} ${query} → ${result.audio
           ? `${result.source} ${measured?.codec} ${measured?.kbps}k cutoff=${measured?.cutoffHz} ${(result.audio.readyMs / 1000).toFixed(1)}s | ${measured?.shazam}`
           : `NOT DELIVERED ${(result.totalMs / 1000).toFixed(1)}s ${result.error ?? result.texts.at(-1)?.slice(0, 80)}`}`);
         if (result.audio) await rm(result.audio.file, { force: true });
@@ -249,5 +273,5 @@ async function main() {
   await rm(toolDir, { recursive: true, force: true });
 }
 
-if (process.argv[2] === "--child") await child(process.argv[3], process.argv[4]);
+if (process.argv[2] === "--child") await child(process.argv[3], process.argv[4], Boolean(process.argv[5]));
 else { await main(); process.exit(0); }

@@ -20,7 +20,24 @@ concurrency:
 jobs:
   compare:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        # ایرانی‌ها: هر نسخه و هر سه آهنگ روی رانر جدا و با فاصله، تا سایت‌های فارسی ۴۲۹ ندهند
+        include:
+          - { name: foreign, args: "--group foreign --passes 1" }
+          - { name: identity, args: "--only 17,18,20,21,27 --passes 10 --no-persian 1" }
+          - { name: ir-1-old, args: "--group iranian --shard 1/5 --versions old --gap 60" }
+          - { name: ir-2-old, args: "--group iranian --shard 2/5 --versions old --gap 60" }
+          - { name: ir-3-old, args: "--group iranian --shard 3/5 --versions old --gap 60" }
+          - { name: ir-4-old, args: "--group iranian --shard 4/5 --versions old --gap 60" }
+          - { name: ir-5-old, args: "--group iranian --shard 5/5 --versions old --gap 60" }
+          - { name: ir-1-new, args: "--group iranian --shard 1/5 --versions new --gap 60" }
+          - { name: ir-2-new, args: "--group iranian --shard 2/5 --versions new --gap 60" }
+          - { name: ir-3-new, args: "--group iranian --shard 3/5 --versions new --gap 60" }
+          - { name: ir-4-new, args: "--group iranian --shard 4/5 --versions new --gap 60" }
+          - { name: ir-5-new, args: "--group iranian --shard 5/5 --versions new --gap 60" }
     env:
       # همان پرچم‌های غیرمحرمانهٔ Production برای کد قدیم؛ کد جدید فقط MUSIC_MATCH_STRICT را می‌خواند.
       MUSIC_QUALITY_PROBE: "on"
@@ -43,8 +60,8 @@ jobs:
           for v in old new; do
             (cd $v && npm ci --no-audit --no-fund && node scripts/ensure-ffprobe-executable.mjs)
           done
-      - name: Deliver 30 real songs with both versions
-        run: node new/scripts/bench-live-music.mjs --old old --new new --out out --passes 3
+      - name: Deliver real songs
+        run: node new/scripts/bench-live-music.mjs --old old --new new --out out --passes 1 ${{ matrix.args }}
       - name: Publish results as check runs
         if: always()
         env:
@@ -54,7 +71,7 @@ jobs:
           gzip -9c out/results.json | base64 -w0 > out/results.b64
           split -b 60000 -d out/results.b64 out/part-
           for part in out/part-*; do
-            jq -n --rawfile text "$part" --arg name "bench-$(basename "$part")" --arg sha "$GITHUB_SHA" \
+            jq -n --rawfile text "$part" --arg name "bench-${{ matrix.name }}-$(basename "$part")" --arg sha "$GITHUB_SHA" \
               '{name:$name, head_sha:$sha, status:"completed", conclusion:"neutral",
                 output:{title:"results.json.gz (base64)", summary:"data chunk", text:$text}}' |
               gh api -X POST "repos/$GITHUB_REPOSITORY/check-runs" --input - --jq .name
