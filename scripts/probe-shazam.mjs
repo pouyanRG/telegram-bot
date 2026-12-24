@@ -2,6 +2,7 @@
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { createRequire } from "node:module";
+import https from "node:https";
 import { pathToFileURL } from "node:url";
 
 const root = resolve(".");
@@ -10,6 +11,14 @@ await writeFile(join(dir, "entry.ts"), ["lib/music/providers", "lib/music/shazam
 await createRequire(join(root, "package.json"))("esbuild").build({ entryPoints: [join(dir, "entry.ts")], outfile: join(dir, "entry.mjs"), bundle: true, packages: "external", platform: "node", format: "esm", logLevel: "error", tsconfig: join(root, "tsconfig.json") });
 const m = await import(pathToFileURL(join(dir, "entry.mjs")).href);
 console.info = console.warn = () => {};
+let answers = [];
+const request = https.request;
+https.request = (...args) => {
+  const sent = request.apply(https, args);
+  if (String(args[0]?.hostname ?? args[0]).includes("shazam")) sent.on("response", (r) => answers.push(`${r.statusCode}/${r.headers["content-length"] ?? "?"}${r.headers["retry-after"] ? ` retry ${r.headers["retry-after"]}` : ""}`));
+  return sent;
+};
+const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const [, , group] = process.argv;
 const SONGS = {
@@ -44,16 +53,28 @@ for (const [artist, title, durationSec] of SONGS) {
       const t0 = Date.now();
       const audio = await download(hit.mp3Url);
       row.downloadMs = Date.now() - t0;
-      for (const pass of [1, 2]) {
+      await pause(7_000);
+      for (const mode of ["all", "early"]) {
+        answers = [];
         const t1 = Date.now();
-        const heard = await m.listenToAudio(audio, { durationSec: hit.durationSec, timeoutMs: 15_000 });
-        (row.passes ??= []).push({ ms: Date.now() - t1, verdict: m.judgeHeard(target, heard).verdict, heard: heard.sort((a, b) => a.atSec - b.atSec).map((h) => `${h.atSec}→${h.offsetSec?.toFixed(1)} ${h.artist} - ${h.title}`) });
+        const heard = await m.listenToAudio(audio, { durationSec: hit.durationSec, timeoutMs: 15_000, ...(mode === "early" && { enough: (h) => m.judgeHeard(target, h).verdict === "same" }) });
+        (row.passes ??= []).push({ http: answers.join(" "), ms: Date.now() - t1, verdict: m.judgeHeard(target, heard).verdict, heard: heard.sort((a, b) => a.atSec - b.atSec).map((h) => `${h.atSec}→${h.offsetSec?.toFixed(1)} ${h.artist} - ${h.title}`) });
       }
     } catch (error) { row.error = String(error).slice(0, 200); }
     console.log(JSON.stringify(row));
     out.push(row);
     hit = await hit.next?.().catch(() => null);
   }
+}
+// آخر کار عمداً از سقف می‌گذرد تا معلوم شود شزم سقف را چطور اعلام می‌کند
+{
+  const file = join(dir, "noise.wav");
+  await m.runFfmpeg(["-f", "lavfi", "-i", "anoisesrc=d=60:c=pink", file], { timeoutMs: 30_000 });
+  const { readFile } = await import("node:fs/promises");
+  const noise = await readFile(file);
+  answers = [];
+  for (let i = 0; i < 20; i++) await m.listenToAudio(noise, { durationSec: 60, timeoutMs: 15_000 });
+  out.push({ query: "limit", i: 0, as: answers.join(" "), sec: 60, match: "" });
 }
 await writeFile("probe.json", JSON.stringify(out));
 await rm(dir, { recursive: true, force: true });

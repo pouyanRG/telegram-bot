@@ -1870,7 +1870,7 @@ async function isAnotherSong(
     status: verdict === "same" ? "success" : verdict === "other" ? "skipped" : "empty",
     failureReason: verdict === "same" ? null : verdict === "other" ? "shazam_named_another_song" : "shazam_not_sure",
     startedAt,
-    details: { source: candidate.source, answeredClips: clips.length, title: heard?.title ?? null, artist: heard?.artist ?? null },
+    details: { source: candidate.source, answeredClips: clips.length, heardHash: heard ? hashMusicIdentifier(`${heard.artist} ${heard.title}`) : null },
   });
   return verdict === "other";
 }

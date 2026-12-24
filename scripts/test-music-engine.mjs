@@ -4565,6 +4565,105 @@ await test("آهنگ ۱۷: کپشن نام آهنگ را نشان می‌دهد�
 });
 
 
+/** سه تکه در ۲۵، ۴۵ و ۷۰٪ آهنگ؛ جای هر تکه در ضبط مرجع به‌طور پیش‌فرض همان جای فایل است */
+const hearing = (names, { shift = 0, offsets } = {}) => names.flatMap((name, i) => {
+  if (!name) return [];
+  const [artist, ...title] = name.split(" - ");
+  const atSec = [70, 126, 196][i];
+  return [{ atSec, artist, title: title.join(" - "), offsetSec: offsets ? offsets[i] : atSec + shift }];
+});
+const listen = (query, artist, title, names, options) =>
+  m.judgeHeard(m.buildSongTarget({ artist, title, identifiedBy: "youtube" }, query), hearing(names, options)).verdict;
+
+await test("شزم: فایلی که صریحاً کاور، کنسرت یا آهنگ دیگری نامیده شده رد می‌شود", () => {
+  const cover = "Justrumental - Hello Instrumental Version Adele Cover";
+  assert.equal(listen("Adele Hello", "Adele", "Hello", [null, cover, cover]), "other", "آهنگ ۱");
+  assert.equal(listen("Adele Hello", "Adele", "Hello", [cover, cover, cover], { shift: -3 }), "other", "سکوت اول فایل فرق می‌کند");
+  assert.equal(listen("Ed Sheeran Shape of You", "Ed Sheeran", "Shape of You", Array(3).fill("精彩強Sir - Shape of You Remix")), "other", "آهنگ ۳");
+  assert.equal(listen("Queen Bohemian Rhapsody", "Queen", "Bohemian Rhapsody", Array(3).fill("Valensia - Bohemian Rhapsody")), "other", "آهنگ ۵");
+  assert.equal(listen("Michael Jackson Billie Jean", "Michael Jackson", "Billie Jean", Array(3).fill("Dj Ale - Billie Jean")), "other", "آهنگ ۹");
+  assert.equal(listen("Adele Hello", "Adele", "Hello", Array(3).fill("Adele - Someone Like You")), "other", "آهنگ دیگرِ همان خواننده");
+  assert.equal(listen("محسن یگانه بهت قول میدم", "محسن یگانه", "بهت قول میدم", Array(3).fill("Mohsen Yeganeh - Behet Ghol Midam Live Version - Single")), "other", "آهنگ ۱۶");
+  assert.equal(listen("ابی پوست شیر", "ابی", "پوست شیر", Array(3).fill("Ebi - Santa Monica 1 Part 1 Live")), "other", "آهنگ ۲۰");
+  assert.equal(listen("معین کعبه", "معین", "کعبه", Array(3).fill("Ahmet Kilic - Living On My Own")), "other");
+});
+
+await test("شزم: آهنگ درست با هیچ جوابِ ناقص، پرت یا ترجمه‌شده‌ای رد نمی‌شود", () => {
+  const dua = "Dua Lipa - Levitating";
+  assert.equal(listen("Dua Lipa Levitating", "Dua Lipa", "Levitating", [dua, dua, "Alejo Arda - Test Invalid FLAC Remix"]), "same", "آهنگ ۱۱");
+  assert.equal(listen("حامد همایون چتر خیس", "حامد همایون", "چتر خیس",
+    ["Hamed Homayoun - Chatre Khis", "Ahmet Kilic - Living On My Own", "Hamed Homayoun - Chatre Khis"]), "same", "آهنگ ۳۰");
+  assert.equal(listen("سیروان خسروی قاب عکس خالی", "سیروان خسروی", "قاب عکس خالی",
+    ["DJ Fere - Weekend 2", "Sirvan Khosravi - Ghabe Akse Khali", "Kahzad Tehrani - Nab Cast EP 78"]), "same", "آهنگ ۲۴");
+  assert.equal(listen("Coldplay Viva La Vida", "Coldplay", "Viva la Vida",
+    ["Vitamin String Quartet - Viva La Vida Violin Version", "Van Ripper - The Life", "Coldplay - Viva La Vida"]), "same", "آهنگ ۷");
+  assert.equal(listen("Billie Eilish bad guy", "Billie Eilish", "bad guy", ["Billie Eilish & Justin Bieber - bad guy"]), "same", "آهنگ ۴");
+  assert.equal(listen("هایده سوغاتی", "هایده", "سوغاتی", ["هایده - Soghati"]), "same", "آهنگ ۱۹");
+  assert.equal(listen("Daft Punk Get Lucky", "Daft Punk", "Get Lucky", ["Daft Punk Feat. Pharrell Williams & Nile Rodgers - Get Lucky (Radio Edit)"]), "same", "آهنگ ۱۲");
+
+  const translated = "Homayoun Shajarian & Tahmoures Pournazeri - Why Did You Leave Me?";
+  assert.equal(listen("همایون شجریان چرا رفتی", "همایون شجریان", "چرا رفتی", Array(3).fill(translated)), "unknown", "آهنگ ۲۵");
+  assert.equal(listen("Кино Группа крови", "Кино", "Группа крови", Array(3).fill("Viktor Tsoi - Gruppa krovi")), "unknown", "دو خط متفاوت");
+  assert.equal(listen("Imagine Dragons Believer", "Imagine Dragons", "Believer", [null, "Kidomet - Believer", null]), "unknown", "یک تکه کافی نیست");
+  assert.equal(listen("Adele Hello", "Adele", "Hello", ["A - B", "C - D", "E - F"]), "unknown", "سه نام مختلف");
+  assert.equal(listen("Adele Hello", "Adele", "Hello", [null, null, null]), "unknown", "شزم چیزی نشناخت");
+});
+
+await test("شزم: آهنگی که تکه‌ای از این آهنگ را تکرار کرده، دلیل رد نیست", () => {
+  const sampled = Array(3).fill("Skw9q, Emooxde - I Don't Know Why");
+  const verdict = (options) => listen("Arctic Monkeys Do I Wanna Know", "Arctic Monkeys", "Do I Wanna Know?", sampled, options);
+  assert.equal(verdict({ offsets: [30.2, 30.4, 52.1] }), "unknown", "هر سه تکه به یک جای آن آهنگ می‌خورند");
+  assert.equal(verdict({ offsets: [null, null, null] }), "unknown");
+  assert.equal(verdict(), "other", "کل فایل پابه‌پای آن ضبط پیش می‌رود");
+});
+
+await test("شزم: کاربر خودش کاور یا کنسرت خواسته، نامِ نسخهٔ دیگر دلیل رد نیست", () => {
+  assert.equal(listen("Adele Hello instrumental", "Adele", "Hello", Array(3).fill("Justrumental - Hello Instrumental Version")), "unknown");
+  assert.equal(listen("محسن یگانه بهت قول میدم کنسرت", "محسن یگانه", "بهت قول میدم", Array(3).fill("Mohsen Yeganeh - Behet Ghol Midam Live Version")), "unknown");
+});
+
+await test("آهنگ ۱: بعد از رد شدن فایل اول، همان جستجو نتیجهٔ درستِ بعدی را هم می‌دهد", async () => {
+  const listing = [
+    lockedItem("Hello", "Adele", 296), scItem("ADELE - HELLO❤", "Mayra Oliveira", 282), scItem("Hello", "Hello Adele", 291),
+  ];
+  await withSongs({ search: () => listing }, async () => {
+    const first = await m.searchSoundCloudMp3({ artist: "Adele", title: "Hello", identifiedBy: "youtube" }, "Adele Hello");
+    assert.equal(first?.durationSec, 291);
+    const second = await first.next();
+    assert.equal(second?.durationSec, 282);
+    assert.equal(second.match.basis, "text");
+    assert.equal((await second.next()) ?? null, null);
+  });
+});
+
+await test("آهنگ ۱۲: مدتِ نسخهٔ بلندِ آلبوم در یوتیوب، تک‌آهنگِ رسمیِ همان خواننده را رد نمی‌کند", async () => {
+  const guests = "(feat. Pharrell Williams and Nile Rodgers)";
+  const album = lockedItem(`Get Lucky ${guests}`, "Daft Punk", 370);
+  const single = lockedItem("Get Lucky (Radio Edit - feat. Pharrell Williams and Nile Rodgers)", "Daft Punk", 248);
+  const upload = scItem("Get Lucky [Original Version] - Daft Punk", "DJ KB", 246);
+  const remix = scItem("Daft Punk - Get Lucky (Pretty Pink Edit) [Free Download]", "Pretty Pink", 249);
+  const pick = (durationSec, listing, extra) =>
+    pickFrom("Daft Punk Get Lucky", "Daft Punk", "Get Lucky ft. Pharrell Williams, Nile Rodgers", listing, { durationSec, ...extra });
+  for (const youtube of [248, 369]) {
+    const hit = await pick(youtube, [album, single, remix, upload]);
+    assert.equal(hit?.durationSec, 246, `یوتیوب ${youtube} ثانیه`);
+    assert.ok(hit.match.confidence >= 1);
+  }
+  assert.equal((await pick(369, [album, single, upload, scItem("Daft Punk - Get Lucky", "someone", 368, [96])]))?.durationSec, 368, "هم‌مدتِ یوتیوب جلوتر است");
+  assert.equal(await pick(369, [album, upload]), null, "بدون نسخهٔ رسمیِ کوتاه، فایل کوتاه بریده حساب می‌شود");
+  assert.equal(await pick(369, [album, single, upload], { identifiedBy: "spotify" }), null, "مدت اسپاتیفای دقیقاً همان ضبط است");
+});
+
+await test("نام‌هایی مثل Daft Punk و Taylor Swift در جستجو نصفه نمی‌شوند", async () => {
+  const searches = [];
+  await withSongs({ youtube: [], search: (query) => { searches.push(query); return []; } }, async () => {
+    await m.searchSoundCloudMp3({ artist: "Daft Punk", title: "Get Lucky (feat. Pharrell Williams)", identifiedBy: "youtube" }, "Daft Punk Get Lucky");
+    await m.searchSoundCloudMp3({ artist: "Taylor Swift", title: "Shake It Off ft. Someone", identifiedBy: "youtube" });
+  });
+  assert.ok(searches.length >= 2);
+  for (const query of searches) assert.doesNotMatch(query, /^(?:Da|Taylor Swi) /, query);
+});
+
 } finally {
   rmSync(dir, { recursive: true, force: true });
   rmSync(outFile, { force: true });

@@ -669,12 +669,15 @@ function judgeHeardName(target: SongTarget, heard: Pick<HeardClip, "title" | "ar
 
   const title = songTokens(heard.title);
   const everything = [...title, ...songTokens(heard.artist)];
-  const singerHeard = target.requests.some((request) =>
-    request.singers.some((singer) => coverage(singer, everything, request.persian).some(Boolean)) ||
-    isSameKnownSinger(request.singerName, heard.artist));
-  const songHeard = target.requests.some((request) => request.songs.some((song) => ratio(coverage(song, title, request.persian)) >= 0.6));
-  if (singerHeard && songHeard) return "unknown";
-  if (songHeard) return "other";
+  // هر برداشت جدا سنجیده می‌شود: در برداشتِ برعکسِ متن، «Bohemian Rhapsody» جای خواننده نشسته است
+  const readings = target.requests.map((request) => ({
+    singer: request.singers.some((singer) => coverage(singer, everything, request.persian).some(Boolean)) ||
+      isSameKnownSinger(request.singerName, heard.artist),
+    song: request.songs.some((song) => ratio(coverage(song, title, request.persian)) >= 0.6),
+  }));
+  if (readings.some(({ singer, song }) => singer && song)) return "unknown";
+  if (readings.some(({ song }) => song)) return "other";
+  const singerHeard = readings.some(({ singer }) => singer);
   const persian = target.requests.some((request) => request.persian);
   // «چرا رفتی» در شزم «Why Did You Leave Me?» است: نام دیگر از همان خواننده شاید فقط ترجمه باشد
   if (persian) return singerHeard ? "unknown" : "other";

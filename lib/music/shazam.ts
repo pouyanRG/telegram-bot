@@ -440,16 +440,19 @@ export async function identifyWithShazam(
   }
 }
 
-/** شروع، میانه و آخرِ آهنگ؛ مقدمه و پایان معمولاً ناشناختنی‌اند */
-const LISTEN_AT = [0.25, 0.45, 0.7];
+/** مقدمه و پایان معمولاً ناشناختنی‌اند. اولی تکه‌ای است که شزم بیشتر از بقیه می‌شناسد */
+const LISTEN_AT = [0.7, 0.45, 0.25];
+/** اگر تکهٔ اول تا این مدت جواب نداد، منتظرش نمی‌مانیم و بقیه را هم می‌فرستیم */
+const LISTEN_FIRST_WAIT_MS = 1_500;
 /** بلندترین تکه‌ای که با یک درخواست به شزم فرستاده می‌شود */
 const LISTEN_CLIP_SEC = 12;
 /** کوتاه‌تر از این، سه تکهٔ جدا ندارد */
 const LISTEN_MIN_SONG_SEC = 45;
 
 /**
- * سه تکه از فایلِ دانلودشده را هم‌زمان به شزم می‌دهد و هرچه شناخته شد برمی‌گرداند. هیچ‌وقت خطا نمی‌دهد:
- * جواب ندادن شزم یعنی «نمی‌دانیم». با اولین تکه‌ای که `enough` را راضی کند منتظر بقیه نمی‌ماند.
+ * یک تکه از فایلِ دانلودشده را به شزم می‌دهد و فقط اگر `enough` راضی نشد دو تکهٔ دیگر را هم؛ شزم از هر IP
+ * حدود ۳۰ درخواست در دقیقه جواب می‌دهد و بعد از آن همه‌چیز را «نشناختم» می‌گوید.
+ * هیچ‌وقت خطا نمی‌دهد: جواب ندادن شزم یعنی «نمی‌دانیم».
  */
 export async function listenToAudio(
   audio: Buffer,
@@ -465,6 +468,7 @@ export async function listenToAudio(
   });
   let tempDir: string | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let firstTimer: ReturnType<typeof setTimeout> | undefined;
   try {
     const dir = tempDir = await mkdtemp(join(tmpdir(), "music-listen-"));
     const input = join(dir, "input.bin");
@@ -475,20 +479,34 @@ export async function listenToAudio(
       ...clips.flatMap(({ path }, i) => ["-map", `${i}:a:0`, "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", "-f", "wav", path]),
     ], timeoutMs);
     const shazam: ShazamClientLike = _shazamFactory ? _shazamFactory() : (new Shazam() as unknown as ShazamClientLike);
-    await new Promise<void>((done) => {
-      timer = setTimeout(done, Math.max(1, startedAt + timeoutMs - Date.now()));
-      void Promise.all(clips.map(async ({ atSec, path }) => {
+    let finished = false;
+    const listen = async ({ atSec, path }: (typeof clips)[number]) => {
+      try {
         const root = await shazam.recognise(path, "en-US", false);
         if (!root?.track?.title) return;
-        const offset = Number(root.matches?.[0]?.offset);
+        const offset = Number(root.matches?.[0]?.offset ?? NaN);
         heard.push({ atSec, title: root.track.title, artist: root.track.subtitle ?? "", offsetSec: Number.isFinite(offset) ? offset : null });
-        if (enough?.(heard)) done();
-      }).map((clip) => clip.catch((error: unknown) => fail(error, "shazam.recognise")))).then(() => done());
+      } catch (error) {
+        if (!finished) fail(error, "shazam.recognise");
+      }
+    };
+    await new Promise<void>((resolve) => {
+      const done = () => { finished = true; resolve(); };
+      const listenAll = async () => {
+        const [first, ...rest] = clips;
+        const firstAnswer = listen(first);
+        await Promise.race([firstAnswer, new Promise((next) => { firstTimer = setTimeout(next, LISTEN_FIRST_WAIT_MS); })]);
+        if (finished || enough?.(heard)) return;
+        await Promise.all([firstAnswer, ...rest.map(listen)].map((answer) => answer.then(() => { if (enough?.(heard)) done(); })));
+      };
+      timer = setTimeout(done, Math.max(1, startedAt + timeoutMs - Date.now()));
+      void listenAll().then(done, done);
     });
   } catch (error) {
     fail(error, "listenToAudio");
   } finally {
     clearTimeout(timer);
+    clearTimeout(firstTimer);
     if (tempDir) await rm(tempDir, { recursive: true, force: true }).catch(() => {});
   }
   return [...heard];
