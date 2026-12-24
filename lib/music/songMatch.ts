@@ -686,9 +686,13 @@ function judgeHeardName(target: SongTarget, heard: Pick<HeardClip, "title" | "ar
   return [...wanted, ...everything].every((token) => LATIN_TOKEN.test(token)) ? "other" : "unknown";
 }
 
+/** سکوت یا مقدمهٔ اضافه در اول فایل؛ بیشتر از این یعنی فقط تکه‌ای از آن ضبط در فایل هست (ریمیکس، میکس دی‌جی) */
+const HEARD_SHIFT_SEC = 10;
+
 /**
- * فایل فقط وقتی رد می‌شود که دو تکه‌اش یک ضبطِ دیگر را اسم ببرند و فاصلهٔ آن دو تکه در آن ضبط هم همان باشد؛
- * یعنی خودِ فایل همان ضبط است، نه آهنگی که تکه‌ای از این آهنگ را تکرار کرده.
+ * فایل فقط وقتی رد می‌شود که خودِ ضبطِ دیگری باشد، نه این‌که تکهٔ مشترکی با آن داشته باشد:
+ * - دو تکه همان ضبط را اسم ببرند و جای هر دو در آن ضبط همان جای فایل باشد.
+ * - نسخهٔ دیگرِ خودِ خواننده (ریمیکس، کنسرت) معمولاً صدای مشترک با نسخهٔ اصلی دارد، پس هر سه تکه لازم است.
  */
 export function judgeHeard(target: SongTarget, clips: HeardClip[]): { verdict: HeardVerdict; heard?: HeardClip } {
   // کاور یا کنسرت را خودِ کاربر خواسته؛ شزم معمولاً نام نسخهٔ اصلی را می‌گوید
@@ -696,11 +700,14 @@ export function judgeHeard(target: SongTarget, clips: HeardClip[]): { verdict: H
   const judged = clips.map((clip) => ({ clip, verdict: judgeHeardName(target, clip) }));
   const same = judged.find(({ verdict }) => verdict === "same");
   if (same) return { verdict: "same", heard: same.clip };
-  const others = judged.filter(({ verdict }) => verdict === "other").map(({ clip }) => clip);
   const name = (clip: HeardClip) => songTokens(`${clip.artist} ${clip.title}`).join(" ");
-  const inStep = (a: HeardClip, b: HeardClip) => a.offsetSec !== null && b.offsetSec !== null &&
-    Math.abs((b.offsetSec - a.offsetSec) - (b.atSec - a.atSec)) <= SAME_RECORDING_SEC;
-  const heard = others.find((a, i) => others.slice(i + 1).some((b) => name(a) === name(b) && inStep(a, b)));
+  const others = judged
+    .filter(({ clip, verdict }) => verdict === "other" && clip.offsetSec !== null && Math.abs(clip.offsetSec - clip.atSec) <= HEARD_SHIFT_SEC)
+    .map(({ clip }) => clip);
+  const heard = others.find((clip) => {
+    const own = target.requests.some((request) => hasSinger(request, songTokens(clip.artist), clip.artist));
+    return others.filter((other) => name(other) === name(clip)).length >= (own ? 3 : 2);
+  });
   return heard ? { verdict: "other", heard } : { verdict: "unknown" };
 }
 

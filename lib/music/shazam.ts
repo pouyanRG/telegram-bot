@@ -444,6 +444,8 @@ export async function identifyWithShazam(
 const LISTEN_AT = [0.7, 0.45, 0.25];
 /** اگر تکهٔ اول تا این مدت جواب نداد، منتظرش نمی‌مانیم و بقیه را هم می‌فرستیم */
 const LISTEN_FIRST_WAIT_MS = 1_500;
+/** بالای سقف، شزم خطای ۴۲۹ می‌دهد و چند صد میلی‌ثانیه بعد معمولاً دوباره جواب می‌دهد */
+const LISTEN_RETRY_MS = 700;
 /** بلندترین تکه‌ای که با یک درخواست به شزم فرستاده می‌شود */
 const LISTEN_CLIP_SEC = 12;
 /** کوتاه‌تر از این، سه تکهٔ جدا ندارد */
@@ -451,7 +453,7 @@ const LISTEN_MIN_SONG_SEC = 45;
 
 /**
  * یک تکه از فایلِ دانلودشده را به شزم می‌دهد و فقط اگر `enough` راضی نشد دو تکهٔ دیگر را هم؛ شزم از هر IP
- * حدود ۳۰ درخواست در دقیقه جواب می‌دهد و بعد از آن همه‌چیز را «نشناختم» می‌گوید.
+ * فقط حدود ۳۰ درخواست در دقیقه را جواب می‌دهد.
  * هیچ‌وقت خطا نمی‌دهد: جواب ندادن شزم یعنی «نمی‌دانیم».
  */
 export async function listenToAudio(
@@ -480,14 +482,17 @@ export async function listenToAudio(
     ], timeoutMs);
     const shazam: ShazamClientLike = _shazamFactory ? _shazamFactory() : (new Shazam() as unknown as ShazamClientLike);
     let finished = false;
-    const listen = async ({ atSec, path }: (typeof clips)[number]) => {
+    const listen = async (clip: (typeof clips)[number], lastTry = false): Promise<void> => {
       try {
-        const root = await shazam.recognise(path, "en-US", false);
+        const root = await shazam.recognise(clip.path, "en-US", false);
         if (!root?.track?.title) return;
         const offset = Number(root.matches?.[0]?.offset ?? NaN);
-        heard.push({ atSec, title: root.track.title, artist: root.track.subtitle ?? "", offsetSec: Number.isFinite(offset) ? offset : null });
+        heard.push({ atSec: clip.atSec, title: root.track.title, artist: root.track.subtitle ?? "", offsetSec: Number.isFinite(offset) ? offset : null });
       } catch (error) {
-        if (!finished) fail(error, "shazam.recognise");
+        if (finished) return;
+        if (lastTry) return fail(error, "shazam.recognise");
+        await new Promise((next) => setTimeout(next, LISTEN_RETRY_MS));
+        if (!finished) await listen(clip, true);
       }
     };
     await new Promise<void>((resolve) => {
@@ -497,7 +502,7 @@ export async function listenToAudio(
         const firstAnswer = listen(first);
         await Promise.race([firstAnswer, new Promise((next) => { firstTimer = setTimeout(next, LISTEN_FIRST_WAIT_MS); })]);
         if (finished || enough?.(heard)) return;
-        await Promise.all([firstAnswer, ...rest.map(listen)].map((answer) => answer.then(() => { if (enough?.(heard)) done(); })));
+        await Promise.all([firstAnswer, ...rest.map((clip) => listen(clip))].map((answer) => answer.then(() => { if (enough?.(heard)) done(); })));
       };
       timer = setTimeout(done, Math.max(1, startedAt + timeoutMs - Date.now()));
       void listenAll().then(done, done);
