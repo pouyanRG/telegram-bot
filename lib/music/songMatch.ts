@@ -150,7 +150,8 @@ export type SongVariant = "live" | "cover" | "instrument" | "vocals" | "acoustic
 const phrase = (source: string) => new RegExp(`(?<![\\p{L}\\p{N}])(?:${source})(?![\\p{L}\\p{N}])`, "u");
 /** «Original/Album/Radio Version» خود آهنگ است؛ هر «... Version» دیگری ضبط دیگری است. */
 const PLAIN_VERSION = "original|album|single|full|official|main|explicit|clean|radio|hq|hd|audio|studio|long|final|complete|fixed|mp3|lyrics?|video|quality";
-const PLAIN_VERSION_WORDS = new Set(PLAIN_VERSION.split("|"));
+/** «edit»ِ تنها قبلاً به‌عنوان ریمیکس رد شده؛ آنچه می‌ماند «Radio Edit» است */
+const PLAIN_VERSION_WORDS = new Set([...PLAIN_VERSION.split("|"), "edit"]);
 const VARIANTS: readonly (readonly [SongVariant, RegExp])[] = [
   ["live", phrase("live|liveaid|concert|consert|unplugged|کنسرت|لایو|اجرا|اجرای|زنده|تمرین|rehearsal")],
   ["cover", phrase("cover|covers|covered|coverd|tribute|parody|in the style of|originally performed|made famous|fan ?made|sound ?alike|" +
@@ -225,6 +226,8 @@ export interface SongRequest {
   singers: string[][];
   /** نام آهنگ؛ برای عنوان دوزبانه هر گروه خط به‌تنهایی کافی است */
   songs: string[][];
+  /** خواننده‌های مهمان («ft. Pharrell Williams»)؛ بودنشان در عنوان، نسخه را عوض نمی‌کند */
+  guests?: string[];
   /** نام اصلی خواننده برای هم‌ارزی لاتین/فارسی */
   singerName: string;
   variants: Set<SongVariant>;
@@ -404,7 +407,7 @@ export function matchSong(request: SongRequest, candidate: SongCandidateText): S
     !singerIn([...artistPool, ...songTokens(claimed)], `${artistNames.join(" ")} ${claimed}`)) {
     return { ok: false, reason: "unwanted_variant" };
   }
-  const known = [...request.songs, ...request.singers].flat();
+  const known = [...request.songs, ...request.singers, request.guests ?? []].flat();
   const plainTitle = title.every((token) =>
     NOISE.has(token) || OPTIONAL.has(token) || PLAIN_VERSION_WORDS.has(token) || /^\d+$/.test(token) ||
     known.some((wanted) => sameToken(wanted, token, request.persian) || (wanted.length > token.length && token.length > 1 && wanted.includes(token))) ||
@@ -503,13 +506,16 @@ export interface SongTarget {
 type TargetTrack = Pick<IdentifiedTrack, "artist" | "title" | "durationSec"> &
   Partial<Pick<IdentifiedTrack, "identifiedBy" | "youtubeMusicTrack">>;
 
+const GUESTS = /(?<![\p{L}\p{N}])(?:feat(?:uring)?|ft)\.?\s+([^()[\]]+)/iu;
+
 export function buildSongTarget(track: TargetTrack, rawQuery?: string): SongTarget {
   const typed = rawQuery && !/https?:\/\//i.test(rawQuery) && classifyUserInput(rawQuery).kind !== "lyrics" ? rawQuery : undefined;
   const asTyped = songRequestFromText(typed, track);
   const splitUnsure = Boolean(asTyped?.singerFromIdentity) && track.identifiedBy === "youtube";
-  const text: SongRequest | null = asTyped && { ...asTyped, splitUnsure };
+  const guests = songTokens(GUESTS.exec(track.title)?.[1] ?? "");
+  const text: SongRequest | null = asTyped && { ...asTyped, splitUnsure, guests };
   const trackRequest = songRequestFromTrack(track, typed);
-  const fromTrack: SongRequest | null = trackRequest && { ...trackRequest, splitUnsure };
+  const fromTrack: SongRequest | null = trackRequest && { ...trackRequest, splitUnsure, guests };
   // هویتِ بی‌خواننده نباید شرطِ خواننده‌ای را که کاربر نوشته دور بزند
   const identity = fromTrack && !fromTrack.singers.length && text?.singers.length
     ? { ...fromTrack, singers: text.singers, singerName: text.singerName }
@@ -601,7 +607,9 @@ export function judgeSong(
   const gap = expected && length ? Math.abs(length - expected) : null;
   const within = (limit: { sec: number; ratio: number }) =>
     gap === null || (gap <= limit.sec && gap / expected! <= limit.ratio);
-  if (!within(target.exactDuration ? DURATION_LIMIT : YOUTUBE_DURATION_LIMIT)) return null;
+  // یوتیوب گاهی نسخهٔ ۶ دقیقه‌ایِ آلبوم را می‌دهد و خودِ خواننده نسخهٔ ۴ دقیقه‌ای هم منتشر کرده («Get Lucky»)
+  const officialRelease = !target.exactDuration && Boolean(length) && sameAs(officialDurations, length!);
+  if (!officialRelease && !within(target.exactDuration ? DURATION_LIMIT : YOUTUBE_DURATION_LIMIT)) return null;
 
   const sameRecording = Boolean(length) && sameAs(expected ? [...officialDurations, expected] : officialDurations, length!);
   // ضبط‌های قدیمی ایرانی چند انتقال با مدت‌های مختلف دارند؛ آن‌جا مدت رسمی فقط اطمینان می‌دهد، رد نمی‌کند.
@@ -623,7 +631,8 @@ export function judgeSong(
       if (target.trustedArtist && !sameRecording) continue;
       confidence = sameRecording ? 1 : 0;
     }
-    if (!within(DURATION_LIMIT) || !nearOfficial(officialNearSec) || !match.singerShown) confidence = 0;
+    if (!within(DURATION_LIMIT)) confidence = officialRelease && confidence ? 1 : 0;
+    if (!nearOfficial(officialNearSec) || !match.singerShown) confidence = 0;
     return {
       basis: request.basis,
       confidence,
@@ -633,6 +642,63 @@ export function judgeSong(
     };
   }
   return null;
+}
+
+// ───────────────────────── آنچه شزم از خودِ فایل شنیده ─────────────────────────
+
+/** نامی که شزم برای یک تکه از فایل گفته */
+export interface HeardClip {
+  /** تکه از کدام ثانیهٔ فایل بریده شده */
+  atSec: number;
+  title: string;
+  artist: string;
+  /** جای همین تکه در ضبطی که شزم اسم برده */
+  offsetSec: number | null;
+}
+
+/** same: همان آهنگ | other: صریحاً آهنگ یا نسخهٔ دیگری | unknown: چیزی ثابت نشده، پس فایل رد نمی‌شود */
+export type HeardVerdict = "same" | "other" | "unknown";
+
+const LATIN_TOKEN = /^[\p{Script=Latin}\p{N}]+$/u;
+
+function judgeHeardName(target: SongTarget, heard: Pick<HeardClip, "title" | "artist">): HeardVerdict {
+  const candidate = { title: heard.title, artists: [heard.artist] };
+  const matches = target.requests.map((request) => matchSong(request, candidate));
+  if (matches.some((match) => match.ok)) return "same";
+  if (matches.some((match) => !match.ok && match.reason === "unwanted_variant")) return "other";
+
+  const title = songTokens(heard.title);
+  const everything = [...title, ...songTokens(heard.artist)];
+  const singerHeard = target.requests.some((request) =>
+    request.singers.some((singer) => coverage(singer, everything, request.persian).some(Boolean)) ||
+    isSameKnownSinger(request.singerName, heard.artist));
+  const songHeard = target.requests.some((request) => request.songs.some((song) => ratio(coverage(song, title, request.persian)) >= 0.6));
+  if (singerHeard && songHeard) return "unknown";
+  if (songHeard) return "other";
+  const persian = target.requests.some((request) => request.persian);
+  // «چرا رفتی» در شزم «Why Did You Leave Me?» است: نام دیگر از همان خواننده شاید فقط ترجمه باشد
+  if (persian) return singerHeard ? "unknown" : "other";
+  // «Группа крови» با «Gruppa krovi» قابل مقایسه نیست
+  const wanted = target.requests.flatMap((request) => [...request.songs, ...request.singers].flat());
+  return [...wanted, ...everything].every((token) => LATIN_TOKEN.test(token)) ? "other" : "unknown";
+}
+
+/**
+ * فایل فقط وقتی رد می‌شود که دو تکه‌اش یک ضبطِ دیگر را اسم ببرند و فاصلهٔ آن دو تکه در آن ضبط هم همان باشد؛
+ * یعنی خودِ فایل همان ضبط است، نه آهنگی که تکه‌ای از این آهنگ را تکرار کرده.
+ */
+export function judgeHeard(target: SongTarget, clips: HeardClip[]): { verdict: HeardVerdict; heard?: HeardClip } {
+  // کاور یا کنسرت را خودِ کاربر خواسته؛ شزم معمولاً نام نسخهٔ اصلی را می‌گوید
+  if (target.requests[0]?.variants.size) return { verdict: "unknown" };
+  const judged = clips.map((clip) => ({ clip, verdict: judgeHeardName(target, clip) }));
+  const same = judged.find(({ verdict }) => verdict === "same");
+  if (same) return { verdict: "same", heard: same.clip };
+  const others = judged.filter(({ verdict }) => verdict === "other").map(({ clip }) => clip);
+  const name = (clip: HeardClip) => songTokens(`${clip.artist} ${clip.title}`).join(" ");
+  const inStep = (a: HeardClip, b: HeardClip) => a.offsetSec !== null && b.offsetSec !== null &&
+    Math.abs((b.offsetSec - a.offsetSec) - (b.atSec - a.atSec)) <= SAME_RECORDING_SEC;
+  const heard = others.find((a, i) => others.slice(i + 1).some((b) => name(a) === name(b) && inStep(a, b)));
+  return heard ? { verdict: "other", heard } : { verdict: "unknown" };
 }
 
 type RankedSong = Pick<SourcedMp3, "match" | "kbps">;

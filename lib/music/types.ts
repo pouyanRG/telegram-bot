@@ -72,6 +72,8 @@ export interface SourcedMp3 {
   kbps?: number;
   /** چرا این فایل همان آهنگِ خواسته‌شده حساب شده */
   match?: SongVerdict;
+  /** نتیجهٔ درستِ بعدیِ همان جستجو؛ وقتی لازم است که شزم بگوید این فایل آهنگ دیگری است */
+  next?: () => Promise<SourcedMp3 | null>;
   /** فقط برای source = "master": مشخصات مستری که این فایل از آن انکود شده */
   master?: MasterDeliveryRef;
 }

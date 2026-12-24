@@ -1,0 +1,32 @@
+name: Shazam probe (temporary)
+on:
+  push:
+    branches: ["arena/8e5668b3-telegram-bot"]
+    paths: [".github/workflows/shazam-probe.yml", "scripts/probe-shazam.mjs"]
+permissions:
+  contents: read
+  checks: write
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [foreign, iranian]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - run: npm ci --no-audit --no-fund && node scripts/ensure-ffprobe-executable.mjs
+      - run: node scripts/probe-shazam.mjs ${{ matrix.group }}
+      - if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test -s probe.json || exit 0
+          gzip -9c probe.json | base64 -w0 > probe.b64
+          jq -n --rawfile text probe.b64 --arg name "probe-${{ matrix.group }}" --arg sha "$GITHUB_SHA" \
+            '{name:$name, head_sha:$sha, status:"completed", conclusion:"neutral", output:{title:"probe", summary:"data", text:$text}}' |
+            gh api -X POST "repos/$GITHUB_REPOSITORY/check-runs" --input - --jq .name

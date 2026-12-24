@@ -50,6 +50,8 @@ import {
   sourceMp3ForTrack,
   type MusicResolution,
 } from "./pipeline";
+import { listenToAudio } from "./shazam";
+import { buildSongTarget, compareSongs, judgeHeard, type SongTarget } from "./songMatch";
 import {
   fetchSpotifyArtistInfoForTrack,
   fetchSpotifyArtistTracks,
@@ -81,6 +83,8 @@ const UPLOAD_RESERVE_MS = 4_000;
 const MIN_CANDIDATE_BUDGET_MS = 4_000;
 /** وقتی نسخهٔ درستِ دیگری هم هست، سرورِ کند حق ندارد زمان آن را هم مصرف کند. */
 const FALLBACK_SHARE_MS = 6_000;
+/** شزم دیرتر از این جواب بدهد، فایل بدون نظر آن فرستاده می‌شود. */
+const SONG_CHECK_TIMEOUT_MS = 5_000;
 /** زیر این بیت‌ریت، نسخهٔ جایگزین از یک ۳۲۰ِ احتمالاً بازکدگذاری‌شده بهتر نیست. */
 const MIN_REENCODE_ALTERNATIVE_KBPS = 128;
 // قفل هم‌زمانی کاربر باید کل بدترین مسیر را پوشش دهد: ۲۸ ثانیهٔ درخواست + آپلودی که
@@ -1558,7 +1562,8 @@ async function prepareAudioUpload(
   candidate: SourcedMp3,
   meta: MusicReplyMeta,
   cover: CoverAssets,
-  deadlineAt?: number
+  deadlineAt?: number,
+  onDownloaded?: (audio: Buffer) => void
 ): Promise<PreparedUpload> {
   const startedAt = Date.now();
   const mp3Url = candidate.mp3Url;
@@ -1588,6 +1593,7 @@ async function prepareAudioUpload(
   }
 
   const bufferedToFile = async (buf: Buffer, ext: MusicAudioExtension): Promise<PreparedUpload> => {
+    onDownloaded?.(buf);
     let finalBuf = buf;
     let finalExt = ext;
     const embeddedCover = await prepareEmbeddedCover(cover.full ?? cover.thumb);
@@ -1804,6 +1810,7 @@ async function prepareAudioUpload(
       await reader.cancel().catch(() => {});
     }
     const original = Buffer.concat(chunks, totalBytes);
+    onDownloaded?.(original);
     const embeddedCover = await prepareEmbeddedCover(cover.full ?? cover.thumb);
     const tagged = tagMp3WithRetryOrOriginal(original, meta, embeddedCover);
     const prepared = await finalizeUpload(tagged, "mp3", candidate, meta);
@@ -1834,16 +1841,74 @@ class ReencodedAudioError extends Error {
   }
 }
 
+/** شزم صریحاً آهنگ یا نسخهٔ دیگری را اسم برده است. */
+class WrongSongError extends Error {
+  constructor() {
+    super("the downloaded audio is another recording");
+    this.name = "WrongSongError";
+  }
+}
+
+async function isAnotherSong(
+  audio: Buffer,
+  candidate: SourcedMp3,
+  target: SongTarget,
+  durationSec: number | undefined,
+  deadlineAt?: number
+): Promise<boolean> {
+  if (candidate.source === "master") return false;
+  const startedAt = Date.now();
+  const clips = await listenToAudio(audio, {
+    durationSec,
+    timeoutMs: remainingWithin(SONG_CHECK_TIMEOUT_MS, deadlineAt),
+    enough: (heard) => judgeHeard(target, heard).verdict === "same",
+  });
+  const { verdict, heard } = judgeHeard(target, clips);
+  emitMusicEvent({
+    event: "music_download",
+    stage: "song_check",
+    status: verdict === "same" ? "success" : verdict === "other" ? "skipped" : "empty",
+    failureReason: verdict === "same" ? null : verdict === "other" ? "shazam_named_another_song" : "shazam_not_sure",
+    startedAt,
+    details: { source: candidate.source, answeredClips: clips.length, title: heard?.title ?? null, artist: heard?.artist ?? null },
+  });
+  return verdict === "other";
+}
+
+/** نتیجهٔ درستِ بعدیِ همان جستجو را در صف، به ترتیب کیفیت، می‌گذارد. */
+async function queueNextVersion(
+  queue: SourcedMp3[],
+  at: number,
+  rejected: SourcedMp3,
+  options: { before?: SourcedMp3 | null; timeoutMs?: number } = {}
+): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const next = await Promise.race([
+    rejected.next?.() ?? null,
+    new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), options.timeoutMs ?? STREAM_FALLBACK_TIMEOUT_MS); }),
+  ]).catch(() => null).finally(() => clearTimeout(timer));
+  if (!next) return false;
+  const worse = queue.findIndex((other, i) => i >= at && (other === options.before || compareSongs(next, other) < 0));
+  queue.splice(worse < 0 ? queue.length : worse, 0, next);
+  return true;
+}
+
 async function sendSingleAudioCandidate(
   ctx: Context,
   candidate: SourcedMp3,
   meta: MusicReplyMeta,
   cover: CoverAssets,
   replyToMessageId?: number,
-  options: { deadlineAt?: number; rejectReencoded?: boolean } = {}
+  options: { deadlineAt?: number; rejectReencoded?: boolean; target?: SongTarget } = {}
 ) {
   const uploadMeta = { ...meta, releaseDate: meta.releaseDate ?? candidate.releaseDate };
-  const upload = await prepareAudioUpload(candidate, uploadMeta, cover, options.deadlineAt);
+  const { target, deadlineAt } = options;
+  // شزم هم‌زمان با تگ‌زدن و سنجش کیفیت گوش می‌دهد تا زمان کمتری به درخواست اضافه شود
+  let anotherSong: Promise<boolean> | undefined;
+  const upload = await prepareAudioUpload(candidate, uploadMeta, cover, deadlineAt, (audio) => {
+    if (target) anotherSong = isAnotherSong(audio, candidate, target, candidate.durationSec ?? meta.durationSec, deadlineAt).catch(() => false);
+  });
+  if (await anotherSong) throw new WrongSongError();
   if (options.rejectReencoded && upload.quality?.origin === "reencoded") throw new ReencodedAudioError();
   const message = await sendMusicAudioMessage(
     ctx,
@@ -1859,14 +1924,16 @@ function formatMp3NotFoundOutcome(track: {
   artist: string;
   title: string;
   youtubeUrl?: string;
-}): { ok: false; errorText: string; youtubeUrl?: string } {
+}, onlyWrongSongs = false): { ok: false; errorText: string; youtubeUrl?: string } {
   const label =
     track.artist !== "Unknown Artist"
       ? `${escapeHtml(track.artist)} - ${escapeHtml(track.title)}`
       : escapeHtml(track.title);
   return {
     ok: false,
-    errorText: `🎵 <b>${label}</b> رو پیدا کردم، ولی لینک MP3‌ش باز نشد.\n👇 از این لینک گوش بده`,
+    errorText: onlyWrongSongs
+      ? `🎵 <b>${label}</b> رو شناختم، ولی فایل‌هایی که پیدا شد نسخهٔ خودِ این آهنگ نبود.\n👇 از این لینک گوش بده`
+      : `🎵 <b>${label}</b> رو پیدا کردم، ولی لینک MP3‌ش باز نشد.\n👇 از این لینک گوش بده`,
     youtubeUrl: track.youtubeUrl,
   };
 }
@@ -2094,6 +2161,7 @@ async function deliverMusicResolution(
   const triedSources = new Set<SourcedMp3["source"]>();
   const { deadlineAt } = options;
   const remainingMs = () => (deadlineAt === undefined ? Infinity : deadlineAt - UPLOAD_RESERVE_MS - Date.now());
+  const target = buildSongTarget(track, rawQuery);
   /** ۳۲۰ِ مشکوکی که کنار گذاشته شد؛ اگر جایگزین نرسید همان را با کپشن صادقانه می‌فرستیم. */
   let suspect: SourcedMp3 | null = null;
   const expectedDuration = (candidate: SourcedMp3) =>
@@ -2123,6 +2191,7 @@ async function deliverMusicResolution(
   let deliveredCandidateIndex = 0;
   let idx = 0;
   let lastTooLargeError: UserError | null = null;
+  let wrongSongs = 0;
   const failures: Array<Record<string, unknown>> = [];
 
   while (idx < candidateQueue.length) {
@@ -2150,7 +2219,7 @@ async function deliverMusicResolution(
         { ...replyMeta, durationSec: expectedDuration(current) ?? current.durationSec },
         sharedCover,
         coverMessage.messageId,
-        { deadlineAt: attemptDeadline, rejectReencoded: replacementAt >= 0 }
+        { deadlineAt: attemptDeadline, rejectReencoded: replacementAt >= 0, target }
       );
       sent = delivery.message;
       deliveredQuality = delivery.quality;
@@ -2230,9 +2299,13 @@ async function deliverMusicResolution(
         });
         throw err;
       }
+      const wrongSong = err instanceof WrongSongError;
+      if (wrongSong) wrongSongs++;
       const safe = safeFetchErrorFields(err, undefined);
       const failureReason = isTooLarge
         ? "audio_file_too_large"
+        : wrongSong
+        ? "shazam_named_another_song"
         : err instanceof Error && err.message.startsWith("Telegram audio duration mismatch")
           ? "telegram_audio_duration_mismatch"
           : safe.failureReason;
@@ -2262,6 +2335,11 @@ async function deliverMusicResolution(
         `music candidate delivery failed (${current.source}):`,
         err instanceof Error ? err.message : "unknown"
       );
+
+      // فقط همین فایل اشتباه بود، نه کل منبع
+      const nextWithinMs = remainingMs() - MIN_CANDIDATE_BUDGET_MS;
+      if (wrongSong && nextWithinMs > 0 &&
+        await queueNextVersion(candidateQueue, idx, current, { before: suspect, timeoutMs: Math.min(nextWithinMs, STREAM_FALLBACK_TIMEOUT_MS) })) continue;
 
       // فایل این منبع تحویل‌پذیر نبود؛ منبع بعدیِ مجاز برای همین حالت پرسیده می‌شود.
       triedSources.add(current.source);
@@ -2306,7 +2384,7 @@ async function deliverMusicResolution(
       // مستر هست ولی به کاربر نرسید؛ «موجود نیست» گفتن این‌جا نادرست است.
       return { ok: false, errorText: "😕 نسخهٔ ۳۲۰ این آهنگ رو دارم، ولی الان ارسالش نشد. چند دقیقه دیگه دوباره امتحان کن." };
     }
-    return formatMp3NotFoundOutcome(track);
+    return formatMp3NotFoundOutcome(track, wrongSongs > 0 && wrongSongs === failures.length);
   }
 
   if (deliveredQuality) {
@@ -2774,9 +2852,12 @@ async function handleSpotifyArtistBulk(
                   return {} as CoverAssets;
                 }
               );
-              for (const candidate of [sourced.mp3, ...sourced.alternatives]) {
+              const queue = [sourced.mp3, ...sourced.alternatives];
+              const target = buildSongTarget(sourced.track);
+              for (let i = 0; i < queue.length; i++) {
+                const candidate = queue[i];
                 try {
-                  const { message: sent, quality } = await sendSingleAudioCandidate(ctx, candidate, meta, cover);
+                  const { message: sent, quality } = await sendSingleAudioCandidate(ctx, candidate, meta, cover, undefined, { target });
                   const fid = sent.audio?.file_id;
                   const candidateDuration = sent.audio?.duration;
                   if (fid && isDeliveredMusicDurationValid(candidateDuration, sourced.track.durationSec)) {
@@ -2807,6 +2888,7 @@ async function handleSpotifyArtistBulk(
                   });
                 } catch (error: unknown) {
                   // نامزد بعدی را امتحان می‌کنیم
+                  if (error instanceof WrongSongError) await queueNextVersion(queue, i + 1, candidate);
                   const safe = safeFetchErrorFields(error);
                   emitMusicEvent({
                     event: "music_download",

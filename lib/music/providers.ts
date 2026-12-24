@@ -107,7 +107,7 @@ function isTransientDnsBusy(error: unknown): boolean {
 
 function simplifiedMusicSearchQuery(artist: string, title: string): string {
   const simplified = (value: string) => cleanMediaTitle(value)
-    .replace(/\s*(?:\(|\[)?\s*(?:feat(?:uring)?|ft)\.?\s+.*$/iu, " ")
+    .replace(/(?<![\p{L}\p{N}])(?:feat(?:uring)?|ft)\.?\s+.*$/iu, " ")
     .replace(/\([^)]*\)|\[[^\]]*\]/g, " ")
     .replace(/\b(?:official|audio|lyrics?|visualizer|remix)\b/giu, " ")
     .replace(/[^\p{L}\p{N}]+/gu, " ").replace(/\s+/g, " ").trim();
@@ -892,6 +892,7 @@ function soundCloudQueries(track: Pick<IdentifiedTrack, "artist" | "title" | "id
 
 /** بالاترین بیت‌ریتی که در آزمایش‌ها از ساندکلاد گرفته‌ایم؛ با رسیدن به آن جستجوی بعدی لازم نیست. */
 const SOUNDCLOUD_TOP_KBPS = 160;
+const SOUNDCLOUD_MAX_STREAMS = 4;
 
 export async function searchSoundCloudMp3(
   track: Pick<IdentifiedTrack, "artist" | "title" | "durationSec"> &
@@ -1013,11 +1014,19 @@ export async function searchSoundCloudMp3(
     }
   }
 
-  for (const { item, match } of judged.slice(0, 4)) {
-    if (signal?.aborted) break;
-    const resolved = await resolveSoundCloudStreamFromItem(item, clientId);
-    if (resolved) return finish({ ...resolved, match });
-  }
+  const best = judged.slice(0, SOUNDCLOUD_MAX_STREAMS);
+  const openClientId = clientId;
+  /** لینک استریم زود منقضی می‌شود؛ هر نتیجه همان وقتی باز می‌شود که لازم است. */
+  const openFrom = async (from: number): Promise<SourcedMp3 | null> => {
+    for (let i = from; i < best.length; i++) {
+      if (from === 0 && signal?.aborted) break;
+      const resolved = await resolveSoundCloudStreamFromItem(best[i].item, openClientId);
+      if (resolved) return { ...resolved, match: best[i].match, next: () => openFrom(i + 1) };
+    }
+    return null;
+  };
+  const hit = await openFrom(0);
+  if (hit) return finish(hit);
   if (judged.length) attempts.push({ attempt: "stream", status: "empty", failureReason: "no_stream_resolved" });
   return finish(null);
   });

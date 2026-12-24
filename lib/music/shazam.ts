@@ -18,6 +18,7 @@ import {
   toSmallCoverUrl,
   type IdentifiedTrack,
 } from "./types";
+import type { HeardClip } from "./songMatch";
 import { emitMusicEvent, emitMusicFailure } from "./musicDiagnostics";
 
 const SHAZAM_FFMPEG_TIMEOUT_MS = 18_000;
@@ -49,7 +50,7 @@ function resolveFfmpegBinary(): string | null {
   try { return ffmpegBinary(); } catch { return null; }
 }
 
-function runFfmpeg(binary: string, args: string[]): Promise<void> {
+function runFfmpeg(binary: string, args: string[], timeoutMs = SHAZAM_FFMPEG_TIMEOUT_MS): Promise<void> {
   if (_ffmpegRunnerOverride) {
     return _ffmpegRunnerOverride(args);
   }
@@ -62,7 +63,7 @@ function runFfmpeg(binary: string, args: string[]): Promise<void> {
     const timer = setTimeout(() => {
       child.kill("SIGKILL");
       reject(new Error("ffmpeg audio extract timed out"));
-    }, SHAZAM_FFMPEG_TIMEOUT_MS);
+    }, timeoutMs);
 
     child.stderr?.on("data", (chunk: Buffer) => {
       if (stderr.length < 2000) stderr += chunk.toString("utf8").slice(0, 2000 - stderr.length);
@@ -437,4 +438,58 @@ export async function identifyWithShazam(
       });
     }
   }
+}
+
+/** شروع، میانه و آخرِ آهنگ؛ مقدمه و پایان معمولاً ناشناختنی‌اند */
+const LISTEN_AT = [0.25, 0.45, 0.7];
+/** بلندترین تکه‌ای که با یک درخواست به شزم فرستاده می‌شود */
+const LISTEN_CLIP_SEC = 12;
+/** کوتاه‌تر از این، سه تکهٔ جدا ندارد */
+const LISTEN_MIN_SONG_SEC = 45;
+
+/**
+ * سه تکه از فایلِ دانلودشده را هم‌زمان به شزم می‌دهد و هرچه شناخته شد برمی‌گرداند. هیچ‌وقت خطا نمی‌دهد:
+ * جواب ندادن شزم یعنی «نمی‌دانیم». با اولین تکه‌ای که `enough` را راضی کند منتظر بقیه نمی‌ماند.
+ */
+export async function listenToAudio(
+  audio: Buffer,
+  options: { durationSec?: number; timeoutMs: number; enough?: (heard: HeardClip[]) => boolean }
+): Promise<HeardClip[]> {
+  const { durationSec = 0, timeoutMs, enough } = options;
+  const binary = resolveFfmpegBinary();
+  if (!binary || durationSec < LISTEN_MIN_SONG_SEC) return [];
+  const heard: HeardClip[] = [];
+  const startedAt = Date.now();
+  const fail = (error: unknown, operation: string) => emitMusicFailure({
+    event: "music_metadata", stage: "song_check", error, failureReason: "shazam_check_failed", startedAt, details: { operation },
+  });
+  let tempDir: string | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const dir = tempDir = await mkdtemp(join(tmpdir(), "music-listen-"));
+    const input = join(dir, "input.bin");
+    await writeFile(input, audio, { flag: "wx" });
+    const clips = LISTEN_AT.map((share, i) => ({ atSec: Math.floor(durationSec * share), path: join(dir, `${i}.wav`) }));
+    await runFfmpeg(binary, [
+      ...clips.flatMap(({ atSec }) => ["-ss", String(atSec), "-t", String(LISTEN_CLIP_SEC), "-i", input]),
+      ...clips.flatMap(({ path }, i) => ["-map", `${i}:a:0`, "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", "-f", "wav", path]),
+    ], timeoutMs);
+    const shazam: ShazamClientLike = _shazamFactory ? _shazamFactory() : (new Shazam() as unknown as ShazamClientLike);
+    await new Promise<void>((done) => {
+      timer = setTimeout(done, Math.max(1, startedAt + timeoutMs - Date.now()));
+      void Promise.all(clips.map(async ({ atSec, path }) => {
+        const root = await shazam.recognise(path, "en-US", false);
+        if (!root?.track?.title) return;
+        const offset = Number(root.matches?.[0]?.offset);
+        heard.push({ atSec, title: root.track.title, artist: root.track.subtitle ?? "", offsetSec: Number.isFinite(offset) ? offset : null });
+        if (enough?.(heard)) done();
+      }).map((clip) => clip.catch((error: unknown) => fail(error, "shazam.recognise")))).then(() => done());
+    });
+  } catch (error) {
+    fail(error, "listenToAudio");
+  } finally {
+    clearTimeout(timer);
+    if (tempDir) await rm(tempDir, { recursive: true, force: true }).catch(() => {});
+  }
+  return [...heard];
 }
