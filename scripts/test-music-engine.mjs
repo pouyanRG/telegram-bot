@@ -4696,6 +4696,9 @@ await test("ویدیوی خیلی بلندِ یوتیوب آهنگ را گم ن�
   assert.equal(await pickFrom("Ed Sheeran Shape of You", "Ed Sheeran", "Shape of You", [official, upload], { durationSec: 320, identifiedBy: "spotify" }), null);
   // آهنگ ایرانی با مدت رسمی رد نمی‌شود، پس سقفِ مدت یوتیوب باید برایش بماند
   assert.equal(await pickFrom("گوگوش پل", "گوگوش", "پل", [lockedItem("پل", "گوگوش", 349), scItem("پل - گوگوش", "someone", 900)], { durationSec: 349 }), null);
+  // آهنگ ۲۰: ویدیوی یوتیوب اجرای تلویزیونیِ بلندی است؛ مدت و نام آن مرجع نیست
+  const lion = await pickFrom("ابی پوست شیر", "MBC PERSIA", "اجرایی زیبا از آهنگ پوست شیر با صدای ابی", [scItem("ابی پوست شیر", "mitra a", 200, [96])], { durationSec: 420 });
+  assert.equal(lion?.durationSec, 200);
   // تیزر یک‌دقیقه‌ایِ خودِ خواننده مرجع مدت نیست
   assert.equal((await pick(234, [lockedItem("Shape of You", "Ed Sheeran", 62), upload]))?.durationSec, 218);
 });

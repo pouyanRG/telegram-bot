@@ -153,7 +153,7 @@ const PLAIN_VERSION = "original|album|single|full|official|main|explicit|clean|r
 /** «edit»ِ تنها قبلاً به‌عنوان ریمیکس رد شده؛ آنچه می‌ماند «Radio Edit» است */
 const PLAIN_VERSION_WORDS = new Set([...PLAIN_VERSION.split("|"), "edit"]);
 const VARIANTS: readonly (readonly [SongVariant, RegExp])[] = [
-  ["live", phrase("live|liveaid|concert|consert|unplugged|کنسرت|لایو|اجرا|اجرای|زنده|تمرین|rehearsal")],
+  ["live", phrase("live|liveaid|concert|consert|unplugged|کنسرت|لایو|اجرا|اجرای|اجرایی|زنده|تمرین|rehearsal")],
   ["cover", phrase("cover|covers|covered|coverd|tribute|parody|in the style of|originally performed|made famous|fan ?made|sound ?alike|" +
     "re ?recorded|arrange|arrangement|ai version|کاور|بازخوانی|بازسازی|هوش مصنوعی")],
   ["instrument", phrase(
