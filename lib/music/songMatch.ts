@@ -703,7 +703,7 @@ const HEARD_SHIFT_SEC = 10;
 
 /**
  * فایل فقط وقتی رد می‌شود که خودِ ضبطِ دیگری باشد: چند تکه همان نام را بگیرند و جای هرکدام در آن ضبط
- * همان جای فایل باشد. برای کاورِ همین آهنگ دو تکه بس است. برای نام‌های دیگر هر سه تکه لازم است، چون
+ * همان جای فایل باشد (یا هر سه به یک اندازه جابه‌جا). برای کاورِ همین آهنگ دو تکه بس است. برای نام‌های دیگر هر سه تکه لازم است، چون
  * ریمیکسِ خودِ خواننده صدای مشترک دارد («Diamonds») و در شزم انتشارهای قلابی با نام بی‌ربط روی ضبط اصلی
  * هست («Take Me To Church» → «Rangdari Pe Raj»).
  */
@@ -714,10 +714,16 @@ export function judgeHeard(target: SongTarget, clips: HeardClip[]): { verdict: H
   const same = judged.find(({ kind }) => kind === "same");
   if (same) return { verdict: "same", heard: same.clip };
   const name = (clip: HeardClip) => songTokens(`${clip.artist} ${clip.title}`).join(" ");
+  // تکه‌ای بریده از یک کاور («Lose Yourself» از GranDimez): هر سه تکه همان نام و همه با یک جابه‌جایی
+  const cutCover = () => {
+    const shifts = judged.map(({ clip }) => (clip.offsetSec ?? NaN) - clip.atSec);
+    return judged.length >= 3 && judged.every(({ clip, kind }) => kind === "cover" && name(clip) === name(judged[0].clip)) &&
+      Math.max(...shifts) - Math.min(...shifts) <= HEARD_SHIFT_SEC ? judged[0] : undefined;
+  };
   const others = judged.filter(({ clip, kind }) =>
     kind !== "unknown" && clip.offsetSec !== null && Math.abs(clip.offsetSec - clip.atSec) <= HEARD_SHIFT_SEC);
   const wrong = others.find(({ clip, kind }) =>
-    others.filter((other) => name(other.clip) === name(clip)).length >= (kind === "cover" ? 2 : 3));
+    others.filter((other) => name(other.clip) === name(clip)).length >= (kind === "cover" ? 2 : 3)) ?? cutCover();
   return wrong ? { verdict: "other", heard: wrong.clip } : { verdict: "unknown" };
 }
 

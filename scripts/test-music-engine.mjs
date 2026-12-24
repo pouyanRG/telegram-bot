@@ -4575,6 +4575,18 @@ const hearing = (names, { shift = 0, offsets } = {}) => names.flatMap((name, i) 
 const listen = (query, artist, title, names, options) =>
   m.judgeHeard(m.buildSongTarget({ artist, title, identifiedBy: "youtube" }, query), hearing(names, options)).verdict;
 
+await test("شزم: تکه‌ای بریده از یک کاور هم رد می‌شود، ولی فقط وقتی هر سه تکه با یک جابه‌جایی بخوانند (آهنگ ۶)", () => {
+  const cover = Array(3).fill("GranDimez - Lose Yourself");
+  const verdict = (names, options) => listen("Eminem Lose Yourself", "Eminem", "Lose Yourself", names, options);
+  const at = hearing(cover).map(({ atSec }) => atSec);
+  assert.equal(verdict(cover, { shift: 40 }), "other");
+  assert.equal(verdict(cover, { offsets: at.map((sec, i) => sec + 40 + i * 15) }), "unknown", "ریمیکس ترتیب بخش‌ها را عوض می‌کند");
+  assert.equal(verdict([null, ...cover.slice(1)], { shift: 40 }), "unknown", "دو تکهٔ جابه‌جا کافی نیست");
+  assert.equal(verdict([...cover.slice(1), "Someone Else - Lose Yourself"], { shift: 40 }), "unknown", "دو نام مختلف");
+  assert.equal(verdict(Array(3).fill("Someone Else - Another Song"), { shift: 40 }), "unknown", "نام بی‌ربط با جابه‌جایی مدرک نیست");
+  assert.equal(verdict(cover, { offsets: [null, null, null] }), "unknown", "بدون جای تکه‌ها");
+});
+
 await test("شزم: فایلی که صریحاً کاور، کنسرت یا آهنگ دیگری نامیده شده رد می‌شود", () => {
   const cover = "Justrumental - Hello Instrumental Version Adele Cover";
   assert.equal(listen("Adele Hello", "Adele", "Hello", [null, cover, cover]), "other", "آهنگ ۱");
