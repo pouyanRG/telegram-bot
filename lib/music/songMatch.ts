@@ -22,9 +22,13 @@ import {
 
 // ───────────────────────── نرمال‌سازی و توکن ─────────────────────────
 
-/** ی/ي/ى، ک/ك، همزه و اعراب، نیم‌فاصله، ارقام فارسی و اکسان‌های لاتین یک‌شکل می‌شوند. */
+/** «Eᴅɪᴛ» و «Rᴇᴍɪx»: حروف کوچک‌بزرگِ تزئینی که NFKD بازشان نمی‌کند */
+const SMALL_CAPS = "ᴀʙᴄᴅᴇꜰɢʜɪᴊᴋʟᴍɴᴏᴘǫʀꜱᴛᴜᴠᴡʏᴢ";
+const SMALL_CAPS_LATIN = "abcdefghijklmnopqrstuvwyz";
+
+/** ی/ي/ى، ک/ك، همزه و اعراب، نیم‌فاصله، ارقام فارسی، اکسان‌ها و حروف تزئینی لاتین یک‌شکل می‌شوند. */
 export function foldSongText(text: string): string {
-  return normalizeMusicText(text.normalize("NFKD"))
+  return normalizeMusicText(text.normalize("NFKD").replace(new RegExp(`[${SMALL_CAPS}]`, "g"), (c) => SMALL_CAPS_LATIN[SMALL_CAPS.indexOf(c)]))
     .replace(/[\u0300-\u036f\u0640]/g, "")
     .replace(/ى/g, "ی")
     .replace(/\u06d5/g, "ه")
@@ -481,6 +485,8 @@ export interface SongTarget {
   /** به ترتیب اولویت: متن کاربر، بعد عنوان/متادیتای شناسایی‌شده */
   requests: SongRequest[];
   identity: SongRequest | null;
+  /** کاربر نامی را اول نوشته که یوتیوب نام آهنگ می‌داند، نه نام خواننده */
+  typedAgainstIdentity: boolean;
   /** ویدیوی یوتیوب نسخه‌ای است که کاربر نخواسته (بی‌کلام، کنسرت)؛ مدت و نامش مرجع نیست */
   identityIsOtherVersion: boolean;
   durationSec?: number;
@@ -517,6 +523,7 @@ export function buildSongTarget(track: TargetTrack, rawQuery?: string): SongTarg
   return {
     requests: [text, swapped, identity].filter((request): request is SongRequest => request !== null),
     identity,
+    typedAgainstIdentity: Boolean(typed && asTyped && splitUnsure) && !asTyped!.singers[0].includes(requiredTokens(typed!)[0]),
     identityIsOtherVersion: otherVersion,
     durationSec: otherVersion ? undefined : track.durationSec,
     exactDuration: !guessed,
@@ -642,10 +649,13 @@ export function compareSongs(a: RankedSong, b: RankedSong): number {
   );
 }
 
-/** نام فایل، خواننده و آهنگ را درست برعکسِ یوتیوب می‌گوید («Billie Jean — Michael Jackson»). */
+/**
+ * یوتیوب خواننده و آهنگ را برعکس گفته («Billie Jean — Michael Jackson»). عنوان فایل به‌تنهایی کافی
+ * نیست، چون خیلی‌ها «آهنگ - خواننده» می‌نویسند؛ ترتیب متن کاربر هم باید خلاف یوتیوب باشد.
+ */
 function reversesIdentity(target: SongTarget, hit: Pick<SourcedMp3, "artist" | "title">): boolean {
   const { identity } = target;
-  if (!identity?.splitUnsure || !identity.singers.length || !hit.artist || !hit.title) return false;
+  if (!target.typedAgainstIdentity || !identity?.singers.length || !hit.artist || !hit.title) return false;
   const says = (wanted: string[][], text: string) => wanted.some((group) => coverage(group, songTokens(text), identity.persian).every(Boolean));
   return says(identity.songs, hit.artist) && says(identity.singers, hit.title) && !says(identity.singers, hit.artist);
 }

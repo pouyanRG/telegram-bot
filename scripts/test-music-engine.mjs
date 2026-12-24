@@ -4396,6 +4396,7 @@ await test("میکس چند آهنگ، ریمیک، «فقط وکال»، جَز
     ["Ed Sheeran Shape of You", "Ed Sheeran", "Shape of You", scItem("Ed Sheeran & Sia - Shape of You / The Greatest / Cheap Thrills", "Antwan Atef", 236)],
     ["Billie Eilish bad guy", "Billie Eilish", "bad guy", withClaim(scItem("bad guy (KTTK Treat)", "KTTK", 244), "Billie Eilish")],
     ["هایده سوغاتی", "هایده", "سوغاتی", scItem("هایده - سوغاتی jazz version", "Noton Studio", 214)],
+    ["Coldplay Viva La Vida", "Coldplay", "Viva La Vida", scItem("𝖢𝗈𝗅𝖽𝗉𝗅𝖺𝗒 ➪ 𝗩𝗶𝘃𝗮 𝗟𝗮 𝗩𝗶𝗱𝗮 [RᴀᴜᴍGᴇʀᴀ̈ᴜsᴄʜ Eᴅɪᴛ]", "RaumGeräusch", 468)],
     ["ابی پوست شیر", "ابی", "پوست شیر", withClaim(scItem("Pooste Shir- Vocals only", "Mikey", 184), "Ebi")],
     ["هیچکس اختلاف", "هیچکس", "اختلاف", scItem("Hichkas - Ekhtelaf [Remake Iman Raeisi]", "Iman Raeisi", 228)],
   ];
@@ -4465,6 +4466,9 @@ await test("نام روی فایل: ویدیوی بی‌کلام یا نامِ �
   assert.equal(rap.youtubeId, undefined, "شناسهٔ ویدیوی بی‌کلام هم روی آهنگ نمی‌ماند");
   const jean = await named("Michael Jackson Billie Jean", ytVideo("Billie Jean - Michael Jackson", "Some Channel", 295), scItem("Michael Jackson - Billie Jean", "Mena Swift", 299));
   assert.deepEqual([jean.artist, jean.title], ["Michael Jackson", "Billie Jean"]);
+  // «Bad Guy - Billie Eilish»: فقط عنوان فایل برعکس است؛ یوتیوب و متن کاربر هم‌نظرند
+  const guy = await named("Billie Eilish bad guy", ytVideo("Billie Eilish - bad guy (Official Music Video)", "Billie Eilish", 206), scItem("Bad Guy - Billie Eilish", "Persia Holder", 193));
+  assert.deepEqual([guy.artist, guy.title], ["Billie Eilish", "bad guy"]);
   const right = await named("Coldplay Viva La Vida", ytVideo("Coldplay - Viva La Vida (Official Video)", "Coldplay", 242), scItem("Coldplay - Viva La Vida", "someone", 241));
   assert.equal(right.artist, "Coldplay");
   assert.ok(right.youtubeId, "وقتی یوتیوب درست گفته، هویتش می‌ماند");
