@@ -4671,6 +4671,23 @@ await test("آهنگ ۱۲: مدتِ نسخهٔ بلندِ آلبوم در یوت
   assert.equal(await pick(369, [album, single, upload], { identifiedBy: "spotify" }), null, "مدت اسپاتیفای دقیقاً همان ضبط است");
 });
 
+await test("ویدیوی خیلی بلندِ یوتیوب آهنگ را گم نمی‌کند وقتی مدت رسمی معلوم است (آهنگ ۳)", async () => {
+  const official = lockedItem("Shape of You", "Ed Sheeran", 234);
+  const upload = scItem("Ed Sheeran - Shape Of You (Original)", "M.A.P. videos", 218, [96]);
+  const long = scItem("Ed Sheeran - Shape Of You", "someone", 330, [160]);
+  const pick = (durationSec, listing) => pickFrom("Ed Sheeran Shape of You", "Ed Sheeran", "Shape of You", listing, { durationSec });
+  for (const durationSec of [234, 263, 320, 420, 700]) {
+    assert.equal((await pick(durationSec, [official, long, upload]))?.durationSec, 218, `یوتیوب ${durationSec} ثانیه`);
+  }
+  // بدون مدت رسمی فقط مدت یوتیوب را داریم؛ لینکِ دقیق هم مدت خودش را نگه می‌دارد
+  assert.equal(await pick(420, [upload]), null);
+  assert.equal(await pickFrom("Ed Sheeran Shape of You", "Ed Sheeran", "Shape of You", [official, upload], { durationSec: 320, identifiedBy: "spotify" }), null);
+  // آهنگ ایرانی با مدت رسمی رد نمی‌شود، پس سقفِ مدت یوتیوب باید برایش بماند
+  assert.equal(await pickFrom("گوگوش پل", "گوگوش", "پل", [lockedItem("پل", "گوگوش", 349), scItem("پل - گوگوش", "someone", 900)], { durationSec: 349 }), null);
+  // تیزر یک‌دقیقه‌ایِ خودِ خواننده مرجع مدت نیست
+  assert.equal((await pick(234, [lockedItem("Shape of You", "Ed Sheeran", 62), upload]))?.durationSec, 218);
+});
+
 await test("نام‌هایی مثل Daft Punk و Taylor Swift در جستجو نصفه نمی‌شوند", async () => {
   const searches = [];
   await withSongs({ youtube: [], search: (query) => { searches.push(query); return []; } }, async () => {

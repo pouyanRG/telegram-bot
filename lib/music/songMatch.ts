@@ -572,9 +572,10 @@ export function learnDurations(
       return;
     }
     const match = matchSong(request, { title, artists: [uploader] });
-    // «Believer (feat. Lil Wayne)» ضبط دیگری است و «Billie Jean | 882s» میکس بلند؛ هیچ‌کدام مرجع نیست
+    // «Believer (feat. Lil Wayne)» ضبط دیگری است و «Billie Jean | 882s» میکس بلند؛ هیچ‌کدام مرجع نیست.
+    // کوتاه‌تر بودن طبیعی است: یوتیوب گاهی ویدیویی چند برابرِ خودِ آهنگ می‌دهد.
     const expected = target.durationSec;
-    const plausible = !expected || Math.abs(length - expected) / expected <= YOUTUBE_DURATION_LIMIT.ratio;
+    const plausible = !expected || (length <= expected * (1 + YOUTUBE_DURATION_LIMIT.ratio) && length >= expected * 0.3);
     if (locked && plausible && match.ok && match.plainTitle && isSingersOwnAccount(request, uploader)) {
       target.officialDurations.push(length);
       return;
@@ -607,13 +608,15 @@ export function judgeSong(
   const gap = expected && length ? Math.abs(length - expected) : null;
   const within = (limit: { sec: number; ratio: number }) =>
     gap === null || (gap <= limit.sec && gap / expected! <= limit.ratio);
-  // یوتیوب گاهی نسخهٔ ۶ دقیقه‌ایِ آلبوم را می‌دهد و خودِ خواننده نسخهٔ ۴ دقیقه‌ای هم منتشر کرده («Get Lucky»)
-  const officialRelease = !target.exactDuration && Boolean(length) && sameAs(officialDurations, length!);
-  if (!officialRelease && !within(target.exactDuration ? DURATION_LIMIT : YOUTUBE_DURATION_LIMIT)) return null;
-
-  const sameRecording = Boolean(length) && sameAs(expected ? [...officialDurations, expected] : officialDurations, length!);
   // ضبط‌های قدیمی ایرانی چند انتقال با مدت‌های مختلف دارند؛ آن‌جا مدت رسمی فقط اطمینان می‌دهد، رد نمی‌کند.
   const persian = target.requests.some((request) => request.persian);
+  // یوتیوب گاهی نسخهٔ ۶ دقیقه‌ایِ آلبوم یا ویدیویی بلند را می‌دهد و خودِ خواننده نسخهٔ ۴ دقیقه‌ای هم منتشر کرده
+  // («Get Lucky»). وقتی مدت رسمی معلوم است، پایین‌تر با همان سنجیده می‌شود، نه با ویدیو.
+  const officialRelease = !target.exactDuration && Boolean(length) && sameAs(officialDurations, length!);
+  const knowsOfficial = !target.exactDuration && !persian && officialDurations.length > 0;
+  if (!officialRelease && !knowsOfficial && !within(target.exactDuration ? DURATION_LIMIT : YOUTUBE_DURATION_LIMIT)) return null;
+
+  const sameRecording = Boolean(length) && sameAs(expected ? [...officialDurations, expected] : officialDurations, length!);
   const checkOfficial = Boolean(length) && officialDurations.length > 0 && !persian && !sameRecording;
   const nearOfficial = (limitSec: (official: number) => number) =>
     !checkOfficial || officialDurations.some((official) => Math.abs(length! - official) <= limitSec(official));

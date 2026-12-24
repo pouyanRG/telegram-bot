@@ -141,6 +141,8 @@ async function child(root, outDir, blockPersian) {
     const message = { message_id: id, date: 0, chat: { id: current.user, type: "private" } };
     const text = payload.caption ?? payload.text;
     if (text) current.texts.push(String(text));
+    // وقتی فایل فرستاده نشود، لینکِ دکمه می‌گوید یوتیوب کدام ویدیو را داده بود
+    current.links.push(...(payload.reply_markup?.inline_keyboard ?? []).flat().flatMap((button) => button.url ?? []));
     if (method === "deleteMessage") current.deleted.push(payload.message_id);
     if (method === "sendAudio") {
       let bytes;
@@ -177,7 +179,7 @@ async function child(root, outDir, blockPersian) {
     searches.length = picked.length = persianPages.length = 0;
     seen.clear();
     const user = 1000 + ++updateId;
-    song = { key, user, calls: 0, texts: [], deleted: [], audios: [], startedAt: Date.now() };
+    song = { key, user, calls: 0, texts: [], links: [], deleted: [], audios: [], startedAt: Date.now() };
     const current = song;
     let error = null;
     try {
@@ -191,7 +193,7 @@ async function child(root, outDir, blockPersian) {
     // کار رهاشدهٔ درخواست قبلی (بعد از timeout) هنوز لاگ می‌نویسد؛ فقط رویدادهای همین درخواست
     const parsed = summary ? all.filter((event) => event.correlationId === summary.correlationId) : all;
     process.send({
-      key, audio, error, delivered: audio ? current.pickedAt : null, searches: [...searches], picked: [...picked], seen: [...new Set(seen.values())].slice(0, 45), persianPages: persianPages.slice(0, 40), totalMs: Date.now() - current.startedAt, texts: current.texts,
+      key, audio, error, delivered: audio ? current.pickedAt : null, searches: [...searches], picked: [...picked], seen: [...new Set(seen.values())].slice(0, 45), persianPages: persianPages.slice(0, 40), totalMs: Date.now() - current.startedAt, texts: current.texts, links: [...new Set(current.links)],
       source: summary?.delivery?.source ?? parsed.filter((event) => event.event === "music_delivery" && event.status === "success").at(-1)?.source ?? null,
       claim: current.texts.flatMap((text) => text.match(/Quality ?: ?([^\n<]+)/)?.[1] ?? []).at(-1) ?? null,
       trace: parsed.filter((event) => event.status !== "started").map((event) => [
