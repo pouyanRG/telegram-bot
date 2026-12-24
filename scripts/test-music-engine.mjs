@@ -4175,7 +4175,7 @@ const rangeResponse = ({ head, totalBytes }) => new Response(head, {
  * شبکهٔ ساختگی برای یک جستجو. search(q) نتیجهٔ ساندکلاد و post(q) پست سایت فارسی را می‌دهد؛
  * هر دو کوئری را ثبت می‌کنند تا معلوم شود چه متنی واقعاً جستجو شده است.
  */
-async function withSongs({ youtube = [], search = () => [], post = () => null }, work) {
+async function withSongs({ youtube = [], search = () => [], post = () => null, page = () => {} }, work) {
   const soundCloudQueries = [], persianQueries = [];
   m.setRedisForTests(createMockRedis());
   m.setDbForTests(createMockDb());
@@ -4203,6 +4203,7 @@ async function withSongs({ youtube = [], search = () => [], post = () => null },
       return new Response(found ? `<article><h2><a href="/p/?t=${encodeURIComponent(JSON.stringify(found))}">${found.title}</a></h2></article>` : "");
     }
     const found = url.searchParams.get("t") && JSON.parse(url.searchParams.get("t"));
+    if (found) await page(url.hostname, init);
     return found ? new Response(`<h1>${found.title}</h1><a href="https://dl.example.ir/${found.file}">دانلود با کیفیت 320</a>`) : new Response("", { status: 404 });
   });
   try {
@@ -4439,6 +4440,8 @@ await test("خوانندهٔ نوشته‌شده توسط آپلودکننده،
   const jean = (...items) => pickFrom("Michael Jackson Billie Jean", "Michael Jackson", "Billie Jean", [lockedItem("Billie Jean", "Michael Jackson", 294), ...items]);
   const rockers = scItem("Billie Jean (Michael Jackson)", "Old School Rockers", 291, [160]);
   assert.equal(await jean(rockers), null);
+  // یوتیوب گاهی برعکس می‌گوید: خواننده «Billie Jean»، آهنگ «Michael Jackson»
+  assert.equal(await pickFrom("Michael Jackson Billie Jean", "Billie Jean", "Michael Jackson", [rockers]), null);
   assert.equal((await jean(rockers, scItem("Michael Jackson - Billie Jean", "Mena Swift", 299, [96])))?.durationSec, 299);
   assert.equal(await pickFrom("Nirvana Smells Like Teen Spirit", "Nirvana", "Smells Like Teen Spirit", [
     lockedItem("Smells Like Teen Spirit", "Nirvana", 302), scItem("Smells Like Teen Spirit", "Lithium/Nirvana", 292),
@@ -4449,6 +4452,59 @@ await test("خوانندهٔ نوشته‌شده توسط آپلودکننده،
   assert.ok(await pickFrom("گوگوش پل", "گوگوش", "پل", [scItem("پل (گوگوش)", "Some Fan", 349)]));
   assert.ok(await pickFrom("حامد همایون چتر خیس", "حامد همایون", "چتر خیس", [withClaim(scItem("Hamed Homayoun - Chatre Khis", "HamedHomayoun", 232), "Hamed Homayoun")]));
   assert.equal(await pickFrom("محسن چاوشی سنگ صبور", "محسن چاوشی", "سنگ صبور", [withClaim(scItem("محسن چاوشی/سنگ صبور", "Mehdi Jamaati", 284), "Remix Elham 364")]), null);
+});
+
+await test("نام روی فایل: ویدیوی بی‌کلام یا نامِ برعکسِ یوتیوب روی آهنگ نمی‌نشیند (آهنگ ۲۷ و ۹)", async () => {
+  const named = async (query, video, item) => withSongs({ youtube: [video], search: () => [item] }, async () => {
+    const result = await m.resolveMusicFromText(query, { bypassCache: true });
+    assert.equal(result.kind, "sourced", JSON.stringify(result));
+    return result.track;
+  });
+  const rap = await named("هیچکس اختلاف", ytVideo("Hichkas - Ekhtelaf Instrumental / هیچکس - اختلاف بیت", "Some Beats", 172), scItem("Hichkas - Ekhtelaf", "A$hkan", 172));
+  assert.deepEqual([rap.artist, rap.title], ["Hichkas", "Ekhtelaf"]);
+  assert.equal(rap.youtubeId, undefined, "شناسهٔ ویدیوی بی‌کلام هم روی آهنگ نمی‌ماند");
+  const jean = await named("Michael Jackson Billie Jean", ytVideo("Billie Jean - Michael Jackson", "Some Channel", 295), scItem("Michael Jackson - Billie Jean", "Mena Swift", 299));
+  assert.deepEqual([jean.artist, jean.title], ["Michael Jackson", "Billie Jean"]);
+  const right = await named("Coldplay Viva La Vida", ytVideo("Coldplay - Viva La Vida (Official Video)", "Coldplay", 242), scItem("Coldplay - Viva La Vida", "someone", 241));
+  assert.equal(right.artist, "Coldplay");
+  assert.ok(right.youtubeId, "وقتی یوتیوب درست گفته، هویتش می‌ماند");
+});
+
+await test("آهنگ ۳۰: عنوان یوتیوب نام لاتین آهنگ را نداشته باشد، فهرست خودِ خواننده جستجو می‌شود", async () => {
+  const right = withClaim(scItem("Hamed Homayoun - Chatre Khis", "HamedHomayoun", 232), "Hamed Homayoun");
+  const other = withClaim(scItem("Hamed Homayoun - Divane", "HamedHomayoun", 210), "Hamed Homayoun");
+  await withSongs({
+    youtube: [ytVideo("Hamed Homayoun - OFFICIAL TRACK حامد همایون -چتر خیس", "Hamed Homayoun", 232)],
+    search: (q) => (q === "Hamed Homayoun" ? [other, right] : []),
+  }, async () => {
+    const result = await m.resolveMusicFromText("حامد همایون چتر خیس", { bypassCache: true });
+    assert.equal(result.kind, "sourced", JSON.stringify(result));
+    assert.equal(result.mp3.durationSec, 232);
+  });
+});
+
+await test("آهنگ ۲۴: ساندکلاد چیزی ندارد و سایت فارسی کند است؛ تا ۱۴ ثانیه منتظر می‌مانیم، ولی با اولین نسخهٔ درست تمام می‌شود", async () => {
+  const wait = (ms, signal) => new Promise((resolve, reject) => {
+    const timer = setTimeout(resolve, ms);
+    signal?.addEventListener("abort", () => { clearTimeout(timer); reject(signal.reason); }, { once: true });
+  });
+  const query = "سیروان خسروی قاب عکس خالی";
+  // هر درخواست زیر سقف ۶٫۵ ثانیه است، ولی جستجو و صفحهٔ پست با هم از ۹ ثانیه می‌گذرند
+  await withSongs({
+    post: async (_q, host, init) => {
+      const slowest = !host.includes("rozmusic");
+      await wait(slowest ? 6_300 : 5_000, init?.signal);
+      return { title: `دانلود آهنگ ${query}`, file: slowest ? "ghab-320-279s.mp3" : "ghab-128-279s.mp3" };
+    },
+    page: (host, init) => wait(host.includes("rozmusic") ? 5_000 : 6_300, init?.signal),
+  }, async () => {
+    const startedAt = Date.now();
+    const result = await m.resolveMusicFromText(query, { bypassCache: true });
+    const tookSec = (Date.now() - startedAt) / 1000;
+    assert.equal(result.kind, "sourced", JSON.stringify(result));
+    assert.equal(result.mp3.source, "persian");
+    assert.ok(tookSec > 9 && tookSec < 12, `${tookSec}s`);
+  });
 });
 
 await test("مدت نسخهٔ رسمیِ قفل مرجع است: نزدیک جلوتر می‌آید، کمی دورتر آخرین چاره است، خیلی دور رد می‌شود", async () => {

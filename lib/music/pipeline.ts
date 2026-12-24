@@ -18,7 +18,7 @@ import {
   type SpotifyTrackRef,
 } from "./providers";
 import { identifyFromFilenameHint, identifyWithShazam } from "./shazam";
-import { buildSongTarget, compareSongs, displayIdentity, identityContradictsText } from "./songMatch";
+import { buildSongTarget, compareSongs, displayIdentity, identityContradictsText, identityMislabels } from "./songMatch";
 import {
   buildTrackCacheKey,
   classifyUserInput,
@@ -259,7 +259,8 @@ type SourcedTrack = { mp3: SourcedMp3; alternatives: SourcedMp3[]; track: Identi
  * فقط با متن کاربر جور باشد، شناسهٔ یوتیوب/اسپاتیفای آهنگ دیگری نباید روی آن بنشیند.
  */
 function trackForHit(track: IdentifiedTrack, mp3: SourcedMp3, rawQuery?: string): IdentifiedTrack {
-  if (track.identifiedBy !== "query" && mp3.match?.sameAsIdentity !== false) {
+  const target = buildSongTarget(track, rawQuery);
+  if (track.identifiedBy !== "query" && mp3.match?.sameAsIdentity !== false && !identityMislabels(target, mp3)) {
     const youtubeDuration = track.identifiedBy === "youtube";
     return {
       ...track,
@@ -269,7 +270,7 @@ function trackForHit(track: IdentifiedTrack, mp3: SourcedMp3, rawQuery?: string)
       releaseDate: track.releaseDate ?? mp3.releaseDate,
     };
   }
-  const { artist, title } = displayIdentity(buildSongTarget(track, rawQuery), mp3);
+  const { artist, title } = displayIdentity(target, mp3);
   return {
     title,
     artist,

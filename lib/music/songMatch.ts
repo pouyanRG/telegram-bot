@@ -43,7 +43,7 @@ const words = (list: string) => new Set(songTokens(list));
 
 /** واژه‌های جستجو/انتشار که هیچ‌وقت بخشی از نام آهنگ حساب نمی‌شوند */
 const NOISE = words(
-  "official audio video music lyrics lyric hd hq uhd 4k 8k topic visualizer clip mp3 m4a 320 128 download free vevo song " +
+  "official audio video music lyrics lyric hd hq uhd 4k 8k topic visualizer clip mp3 m4a 320 128 download free vevo song track " +
   "دانلود آهنگ موزیک ترانه ویدیو ویدئو کلیپ رسمی کیفیت متن جدید"
 );
 /** نبودنشان در عنوان نتیجه، آن را رد نمی‌کند */
@@ -215,8 +215,8 @@ const isVariantWord = (token: string) => songVariants(token).size > 0;
 
 export interface SongRequest {
   basis: "text" | "identity";
-  /** یوتیوب خواننده و آهنگ را جابه‌جا داده بود؛ این درخواست برعکسش را امتحان می‌کند */
-  swapped?: boolean;
+  /** مرز خواننده/آهنگ را فقط یوتیوب گفته و شاید برعکس باشد؛ هر دو نام باید بیرون پرانتز دیده شوند */
+  splitUnsure?: boolean;
   /** نام‌های قابل‌قبول خواننده؛ خالی یعنی جدا از نام آهنگ شناخته نشده */
   singers: string[][];
   /** نام آهنگ؛ برای عنوان دوزبانه هر گروه خط به‌تنهایی کافی است */
@@ -411,9 +411,9 @@ export function matchSong(request: SongRequest, candidate: SongCandidateText): S
   const singerInTitle = !request.singers.length || singerIn(songTokens(shownTitle), shownTitle);
   const singerShown = singerInTitle || singerIn(artistPool, artistNames.join(" "));
   const singerClaimed = singerIn(songTokens(claimed), claimed);
-  const swappedCredit = request.swapped && !request.persian &&
+  const songOnlyCredited = request.splitUnsure && !request.persian &&
     !request.songs.some((song) => covers(song, [...songTokens(shownTitle), ...artistPool, ...songTokens(claimed)]).every(Boolean));
-  if ((!singerShown && !singerClaimed) || swappedCredit) return { ok: false, reason: "unwanted_variant" };
+  if ((!singerShown && !singerClaimed) || songOnlyCredited) return { ok: false, reason: "unwanted_variant" };
   return { ok: true, plainTitle, singerInTitle, singerShown, officialSinger: request.singers.length > 0 && singerIn(artistPool, artistNames.join(" ")) };
 }
 
@@ -481,6 +481,8 @@ export interface SongTarget {
   /** به ترتیب اولویت: متن کاربر، بعد عنوان/متادیتای شناسایی‌شده */
   requests: SongRequest[];
   identity: SongRequest | null;
+  /** ویدیوی یوتیوب نسخه‌ای است که کاربر نخواسته (بی‌کلام، کنسرت)؛ مدت و نامش مرجع نیست */
+  identityIsOtherVersion: boolean;
   durationSec?: number;
   /** مدت اسپاتیفای/شزم مدتِ همان ضبط است؛ مدت ویدیوی یوتیوب فقط راهنماست */
   exactDuration: boolean;
@@ -497,14 +499,17 @@ type TargetTrack = Pick<IdentifiedTrack, "artist" | "title" | "durationSec"> &
 
 export function buildSongTarget(track: TargetTrack, rawQuery?: string): SongTarget {
   const typed = rawQuery && !/https?:\/\//i.test(rawQuery) && classifyUserInput(rawQuery).kind !== "lyrics" ? rawQuery : undefined;
-  const text = songRequestFromText(typed, track);
-  const fromTrack = songRequestFromTrack(track, typed);
+  const asTyped = songRequestFromText(typed, track);
+  const splitUnsure = Boolean(asTyped?.singerFromIdentity) && track.identifiedBy === "youtube";
+  const text: SongRequest | null = asTyped && { ...asTyped, splitUnsure };
+  const trackRequest = songRequestFromTrack(track, typed);
+  const fromTrack: SongRequest | null = trackRequest && { ...trackRequest, splitUnsure };
   // هویتِ بی‌خواننده نباید شرطِ خواننده‌ای را که کاربر نوشته دور بزند
   const identity = fromTrack && !fromTrack.singers.length && text?.singers.length
     ? { ...fromTrack, singers: text.singers, singerName: text.singerName }
     : fromTrack;
-  const swapped = text?.singerFromIdentity && track.identifiedBy === "youtube"
-    ? { ...text, swapped: true, singers: text.songs, songs: text.singers, singerName: text.songs[0].join(" ") }
+  const swapped = text && splitUnsure
+    ? { ...text, singers: text.songs, songs: text.singers, singerName: text.songs[0].join(" ") }
     : null;
   const guessed = track.identifiedBy === "youtube" || track.identifiedBy === "query";
   // یوتیوب گاهی ویدیوی کنسرت را می‌دهد؛ مدت آن نباید مرجعِ نسخهٔ استودیویی باشد
@@ -512,6 +517,7 @@ export function buildSongTarget(track: TargetTrack, rawQuery?: string): SongTarg
   return {
     requests: [text, swapped, identity].filter((request): request is SongRequest => request !== null),
     identity,
+    identityIsOtherVersion: otherVersion,
     durationSec: otherVersion ? undefined : track.durationSec,
     exactDuration: !guessed,
     officialDurations: [],
@@ -636,8 +642,21 @@ export function compareSongs(a: RankedSong, b: RankedSong): number {
   );
 }
 
+/** نام فایل، خواننده و آهنگ را درست برعکسِ یوتیوب می‌گوید («Billie Jean — Michael Jackson»). */
+function reversesIdentity(target: SongTarget, hit: Pick<SourcedMp3, "artist" | "title">): boolean {
+  const { identity } = target;
+  if (!identity?.splitUnsure || !identity.singers.length || !hit.artist || !hit.title) return false;
+  const says = (wanted: string[][], text: string) => wanted.some((group) => coverage(group, songTokens(text), identity.persian).every(Boolean));
+  return says(identity.songs, hit.artist) && says(identity.singers, hit.title) && !says(identity.singers, hit.artist);
+}
+
+/** نام و کاورِ یوتیوب روی این فایل نمی‌نشیند: ویدیوی یوتیوب نسخهٔ دیگری بود (بی‌کلام، کنسرت) یا نام‌ها برعکس بودند. */
+export const identityMislabels = (target: SongTarget, hit: Pick<SourcedMp3, "artist" | "title">): boolean =>
+  target.identityIsOtherVersion || reversesIdentity(target, hit);
+
 /** نامی که به کاربر نشان داده می‌شود؛ نام کانالِ آپلودکننده جای خواننده را نمی‌گیرد. */
 export function displayIdentity(target: SongTarget, hit: Pick<SourcedMp3, "artist" | "title">): { artist: string; title: string } {
+  if (hit.artist && hit.title && reversesIdentity(target, hit)) return { artist: hit.artist, title: hit.title };
   const text = target.requests.find((request) => request.basis === "text");
   // «شادمهر عقیلی | تقدیر» گاهی به عنوانِ «شادمهر عقیلی» خوانده می‌شود؛ عنوانِ بدون نام آهنگ نشان داده نمی‌شود
   const namesSong = (title: string) => !text || text.songs.some((song) => coverage(song, songTokens(title), text.persian).every(Boolean));
@@ -663,8 +682,12 @@ export function identitySearchQueries(track: Pick<IdentifiedTrack, "artist" | "t
     const prefix = songTokens(singer).every((token) => said.has(token)) ? "" : singer;
     return `${prefix} ${part.join(" ")}`.trim();
   };
+  const latinArtist = isPersianText(artist) ? "" : artist;
+  const singer = new Set(songTokens(artist));
+  // «OFFICIAL TRACK حامد همایون - چتر خیس»: بخش لاتین نام آهنگ را ندارد؛ فهرست خودِ خواننده جستجو می‌شود
+  const namesSong = latin.some((word) => songTokens(word).some((token) => !NOISE.has(token) && !singer.has(token)));
   const queries = persian.length && latin.length
-    ? [join(persianArtist, persian), join(isPersianText(artist) ? "" : artist, latin)]
+    ? [join(persianArtist, persian), namesSong ? join(latinArtist, latin) : latinArtist]
     : [cleanTrackQuery(artist, title), join(persianArtist, words)];
   return [...new Set(queries.filter(Boolean))];
 }

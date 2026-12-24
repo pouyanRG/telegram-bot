@@ -30,7 +30,9 @@ import type { DiagnosticAttempt } from "./spotifyMusicVideoDiagnostics";
 
 const PERSIAN_SCRAPE_TIMEOUT_MS = 6_500;
 /** سقف هر سایت برای کل کارش (جستجو + صفحهٔ پست + هدر فایل)؛ سایت کند جلوی بقیه را نمی‌گیرد. */
-export const PERSIAN_SITE_TIMEOUT_MS = 9_000;
+export const PERSIAN_SITE_TIMEOUT_MS = 14_000;
+/** بعد از این، اولین نسخهٔ درست کافی است و منتظر سایت‌های کندتر نمی‌مانیم */
+export const PERSIAN_FIRST_HIT_AFTER_MS = 9_000;
 const AUDIO_HEAD_BYTES = 64 * 1024;
 const MAX_ID3_SKIP_BYTES = 3 * 1024 * 1024;
 
@@ -576,6 +578,10 @@ export async function findPersianSongs(
     const found: (SourcedMp3 | null)[] = sites.map(() => null);
     const failures: DiagnosticAttempt[] = [];
 
+    const isSure = (hit: SourcedMp3 | null) => (hit?.match?.confidence ?? 0) > 0;
+    const enoughTimer = setTimeout(() => {
+      if (found.some(isSure)) stop.abort();
+    }, PERSIAN_FIRST_HIT_AFTER_MS);
     const searches = sites.map(async (site, index) => {
       const siteStop = new AbortController();
       let timer: ReturnType<typeof setTimeout> | undefined;
@@ -593,7 +599,8 @@ export async function findPersianSongs(
         ]);
         found[index] = hit;
         // نسخهٔ قطعی با ۳۲۰ پیدا شد؛ منتظر سایت‌های کندتر ماندن چیزی اضافه نمی‌کند
-        if (hit?.match?.confidence === 2 && hit.match.basis === target.requests[0].basis && (hit.kbps ?? 0) >= 320) stop.abort();
+        const best = hit?.match?.confidence === 2 && hit.match.basis === target.requests[0].basis && (hit.kbps ?? 0) >= 320;
+        if (best || (isSure(hit) && Date.now() - startedAt >= PERSIAN_FIRST_HIT_AFTER_MS)) stop.abort();
       } catch (error) {
         failures.push({
           attempt: safeHostLabel(site),
@@ -612,6 +619,7 @@ export async function findPersianSongs(
         else stopped.addEventListener("abort", () => resolve(), { once: true });
       }),
     ]);
+    clearTimeout(enoughTimer);
 
     const hits = found.filter((hit): hit is SourcedMp3 => hit !== null).sort(compareSongs);
     emitProviderOutcome({
