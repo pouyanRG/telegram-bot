@@ -4609,12 +4609,14 @@ await test("شزم: آهنگ درست با هیچ جوابِ ناقص، پرت �
   assert.equal(listen("Adele Hello", "Adele", "Hello", [null, null, null]), "unknown", "شزم چیزی نشناخت");
 });
 
-await test("شزم: آهنگی که تکه‌ای از این آهنگ را تکرار کرده، دلیل رد نیست", () => {
-  const sampled = Array(3).fill("Skw9q, Emooxde - I Don't Know Why");
-  const verdict = (options) => listen("Arctic Monkeys Do I Wanna Know", "Arctic Monkeys", "Do I Wanna Know?", sampled, options);
-  assert.equal(verdict({ offsets: [30.2, 30.4, 52.1] }), "unknown", "هر سه تکه به یک جای آن آهنگ می‌خورند");
-  assert.equal(verdict({ offsets: [null, null, null] }), "unknown");
-  assert.equal(verdict(), "other", "کل فایل پابه‌پای آن ضبط پیش می‌رود");
+await test("شزم: ریمیکسِ خودِ خواننده که همان صدا را دارد، نسخهٔ اصلی را رد نمی‌کند", () => {
+  const remix = "Rihanna - Diamonds (Remix) [feat. Kanye West]";
+  const verdict = (names, offsets) => listen("Rihanna Diamonds", "Rihanna", "Diamonds", names, { offsets });
+  assert.equal(verdict([remix, remix, null], [122, 178, null]), "unknown", "۵۲ ثانیه جابه‌جا: فقط تکهٔ مشترک است");
+  assert.equal(verdict([remix, remix, null], [70, 126, null]), "unknown", "تکهٔ سوم بی‌جواب مانده؛ شاید نسخهٔ اصلی باشد");
+  assert.equal(verdict([remix, remix, remix], [70, 126, 196]), "other", "هر سه تکه ریمیکس است");
+  assert.equal(listen("سیروان خسروی قاب عکس خالی", "سیروان خسروی", "قاب عکس خالی",
+    Array(3).fill("Kahzad Tehrani - Nab Cast EP 78"), { shift: 1_400 }), "unknown", "پادکستی که این آهنگ وسطش پخش شده");
 });
 
 await test("شزم: کاربر خودش کاور یا کنسرت خواسته، نامِ نسخهٔ دیگر دلیل رد نیست", () => {

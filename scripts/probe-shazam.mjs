@@ -22,22 +22,27 @@ const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const [, , group] = process.argv;
 const LATIN = {
-  "محسن یگانه": ["Mohsen Yeganeh", "Behet Ghol Midam"], "شادمهر عقیلی": ["Shadmehr Aghili", "Taghdir"], "معین": ["Moein", "Kaabeh"], "هایده": ["Hayedeh", "Soghati"],
-  "ابی": ["Ebi", "Pooste Shir"], "گوگوش": ["Googoosh", "Pol"], "داریوش": ["Dariush", "Cheshme Man"], "محسن چاوشی": ["Mohsen Chavoshi", "Sange Saboor"],
-  "سیروان خسروی": ["Sirvan Khosravi", "Ghabe Akse Khali"], "همایون شجریان": ["Homayoun Shajarian", "Chera Rafti"], "محمدرضا شجریان": ["Mohammad Reza Shajarian", "Morghe Sahar"],
-  "هیچکس": ["Hichkas", "Ekhtelaf"], "آرون افشار": ["Aron Afshar", "Shabe Royaei"], "ماکان بند": ["Macan Band", "Har Bar In Daro"], "حامد همایون": ["Hamed Homayoun", "Chatre Khis"],
+  "محسن چاوشی": ["Mohsen Chavoshi", "Kojaei"], "مهستی": ["Mahasti", "Nameh"], "اندی": ["Andy", "Khoshgela"], "منصور": ["Mansour", "Divooneh"], "امید": ["Omid", "Saghare Hasti"], "بهنام بانی": ["Behnam Bani", "Ghorse Ghamar"],
+  "محمد علیزاده": ["Mohammad Alizadeh", "Joz To"], "فرزاد فرزین": ["Farzad Farzin", "Shock"], "یاس": ["Yas", "Sefareshi"], "سیروان خسروی": ["Sirvan Khosravi", "Ghabe Akse Khali"], "ابی": ["Ebi", "Pooste Shir"],
+  "داریوش": ["Dariush", "Cheshme Man"], "ستار": ["Sattar", "Shazdeh Khanoom"], "عارف": ["Aref", "Soltane Ghalbha"], "احسان خواجه امیری": ["Ehsan Khajehamiri", "Salame Akhar"], "روزبه بمانی": ["Roozbeh Bemani", "Koja Bayad Beram"],
 };
 const SONGS = {
-  foreign: [["Adele", "Hello", 296], ["The Weeknd", "Blinding Lights", 200], ["Ed Sheeran", "Shape of You", 234], ["Billie Eilish", "bad guy", 194], ["Queen", "Bohemian Rhapsody", 355],
-    ["Eminem", "Lose Yourself", 326], ["Coldplay", "Viva La Vida", 242], ["Nirvana", "Smells Like Teen Spirit", 301], ["Michael Jackson", "Billie Jean", 294], ["Imagine Dragons", "Believer", 204],
-    ["Dua Lipa", "Levitating", 204], ["Daft Punk", "Get Lucky ft. Pharrell Williams, Nile Rodgers", 248], ["Arctic Monkeys", "Do I Wanna Know?", 272], ["Hozier", "Take Me To Church", 242], ["Metallica", "Nothing Else Matters", 388],
-    ["Taylor Swift", "Shake It Off", 219], ["Bruno Mars", "Just The Way You Are", 221], ["Linkin Park", "Numb", 187], ["Sia", "Chandelier", 216], ["Rihanna", "Diamonds", 225]],
-  iranian: [["محسن یگانه", "بهت قول میدم"], ["شادمهر عقیلی", "تقدیر"], ["معین", "کعبه"], ["هایده", "سوغاتی"], ["ابی", "پوست شیر"], ["گوگوش", "پل"], ["داریوش", "چشم من"], ["محسن چاوشی", "سنگ صبور"],
-    ["سیروان خسروی", "قاب عکس خالی"], ["همایون شجریان", "چرا رفتی"], ["محمدرضا شجریان", "مرغ سحر"], ["هیچکس", "اختلاف"], ["آرون افشار", "شب رویایی"], ["ماکان بند", "هر بار این درو"], ["حامد همایون", "چتر خیس"],
-    ["سیاوش قمیشی", "پرنده"], ["مهدی احمدوند", "بی تفاوت"], ["بابک جهانبخش", "زیبای بی تاب"], ["رضا صادقی", "وایسا دنیا"], ["آرش", "برو برو"]],
+  disputed: [["Queen", "Bohemian Rhapsody", 355], ["Arctic Monkeys", "Do I Wanna Know?", 272], ["Taylor Swift", "Shake It Off", 219], ["Billie Eilish", "bad guy", 194], ["Imagine Dragons", "Believer", 204],
+    ["Metallica", "Nothing Else Matters", 388], ["Hozier", "Take Me To Church", 242], ["Dua Lipa", "Levitating", 204], ["Michael Jackson", "Billie Jean", 294], ["Eminem", "Lose Yourself", 326],
+    ["Ed Sheeran", "Shape of You", 234], ["Bruno Mars", "Just The Way You Are", 221], ["Linkin Park", "Numb", 187], ["Nirvana", "Smells Like Teen Spirit", 301]],
+  a: [["Eagles", "Hotel California", 391], ["Radiohead", "Creep", 239], ["Oasis", "Wonderwall", 259], ["Linkin Park", "In The End", 217], ["Eminem", "Without Me", 290], ["Rihanna", "Umbrella", 276],
+    ["Lady Gaga", "Bad Romance", 295], ["Katy Perry", "Firework", 228], ["Maroon 5", "Sugar", 235], ["OneRepublic", "Counting Stars", 257], ["Passenger", "Let Her Go", 253], ["Lewis Capaldi", "Someone You Loved", 182],
+    ["John Legend", "All of Me", 270], ["The Weeknd", "Starboy", 230], ["Harry Styles", "As It Was", 167], ["Miley Cyrus", "Flowers", 200]],
+  b: [["Avicii", "Wake Me Up", 247], ["Coldplay", "Yellow", 267], ["Adele", "Rolling in the Deep", 228], ["Adele", "Someone Like You", 285], ["ABBA", "Dancing Queen", 231], ["Toto", "Africa", 295],
+    ["a-ha", "Take On Me", 225], ["Bee Gees", "Stayin Alive", 285], ["Evanescence", "Bring Me To Life", 235], ["Red Hot Chili Peppers", "Californication", 329], ["The Cranberries", "Zombie", 306],
+    ["Stromae", "Alors on danse", 208], ["Modern Talking", "Cheri Cheri Lady", 225], ["Sam Smith", "Stay With Me", 172], ["Scorpions", "Wind of Change", 312], ["Bon Jovi", "It's My Life", 224]],
+  iranian: [["محسن چاوشی", "کجایی"], ["مهستی", "نامه"], ["اندی", "خوشگلا باید برقصن"], ["منصور", "دیوونه"], ["امید", "ساغر هستی"], ["علی یاسینی", "دیوار"], ["گرشا رضایی", "دریا دریا"], ["بهنام بانی", "قرص قمر"],
+    ["محمد علیزاده", "جز تو"], ["فرزاد فرزین", "شوک"], ["علیرضا طلیسچی", "دوست دارم"], ["زانیار خسروی", "پرواز"], ["یاس", "سفارشی"], ["سیروان خسروی", "قاب عکس خالی"], ["ابی", "پوست شیر"], ["داریوش", "چشم من"],
+    ["ستار", "شازده خانوم"], ["عارف", "سلطان قلبها"], ["احسان خواجه امیری", "سلام آخر"], ["روزبه بمانی", "کجا باید برم"]],
 }[group];
 const out = [];
 // ---------- مرجع حقیقت: پیش‌نمایش ۳۰ ثانیه‌ایِ نسخهٔ رسمی در دیزر، با اثرانگشت کروماپرینت ----------
+const get = async (url) => { const r = await fetch(url, { signal: AbortSignal.timeout(20_000) }); if (!r.ok) throw new Error(`http ${r.status}`); return Buffer.from(await r.arrayBuffer()); };
 const glue = await import("rusty-chromaprint-wasm/dist/rusty_chromaprint_wasm_bg.js");
 const { instance } = await WebAssembly.instantiate(await readFile(join(root, "node_modules/rusty-chromaprint-wasm/dist/rusty_chromaprint_wasm_bg.wasm")), { "./rusty_chromaprint_wasm_bg.js": glue });
 glue.__wbg_set_wasm(instance.exports);
@@ -72,11 +77,22 @@ async function officialPreviews(artist, title) {
       found.push(t);
     }
   }
-  return Promise.all(found.map(async (t) => {
-    const file = join(dir, `preview-${t.id}.mp3`);
-    await writeFile(file, Buffer.from(await fetch(t.preview).then((r) => r.arrayBuffer())));
+  const { results = [] } = await fetch(`https://itunes.apple.com/search?entity=song&limit=50&country=US&term=${encodeURIComponent(`${artist} ${title}`)}`, { signal: AbortSignal.timeout(15_000) }).then((r) => r.json()).catch(() => ({}));
+  let apple = 0;
+  for (const t of results) {
+    if (!t.previewUrl || !plain(t.artistName ?? "").includes(plain(artist)) || !plain(t.trackName ?? "").startsWith(plain(title)) || apple >= 2) continue;
+    if (/karaoke|remix|live|cover|instrumental|acoustic|sped|slowed|demo|mix\b/i.test(`${t.trackName} ${t.collectionName}`)) continue;
+    apple++;
+    found.push({ id: `apple${t.trackId}`, preview: t.previewUrl, duration: Math.round(t.trackTimeMillis / 1000), title: `${t.trackName} (apple)`, artist: { name: t.artistName } });
+  }
+  const files = await Promise.all(found.map(async (t) => {
+    const file = join(dir, `preview-${t.id}.bin`);
+    const body = await get(t.preview).catch(() => null);
+    if (!body?.length) return null;
+    await writeFile(file, body);
     return { file, sec: t.duration, title: `${t.artist.name} - ${t.title}` };
   }));
+  return files.filter(Boolean);
 }
 async function truth(previews, audio, fileSec) {
   const file = join(dir, "whole.bin");
@@ -88,13 +104,19 @@ async function truth(previews, audio, fileSec) {
     const speeds = new Set([1, guess, ...Array.from({ length: 13 }, (_, i) => 0.94 + i * 0.015)]);
     for (const speed of speeds) for (const pitch of speed === 1 ? ["same"] : ["moves", "kept"]) {
       const filter = speed === 1 ? [] : pitch === "moves" ? ["-af", `aresample=44100,asetrate=${Math.round(44100 * speed)}`] : ["-af", `atempo=${speed}`];
-      const found = distance(await print(preview.file, filter), whole);
-      if (!best || found.error < best.error) best = { ...found, speed: +speed.toFixed(3), pitch, of: `${preview.title} ${preview.sec}s` };
+      const fingerprint = await print(preview.file, filter).catch(() => null);
+      if (!fingerprint || fingerprint.length < 100) continue;
+      // تکه‌های حدود ۱۰ ثانیه‌ای هم، برای وقتی که اول یا وسط آهنگ در فایل بریده شده
+      const size = Math.floor(fingerprint.length / 3);
+      for (const [name, part] of [["30s", fingerprint], ...[0, 1, 2].map((k) => [`10s#${k}`, fingerprint.slice(k * size, (k + 1) * size)])]) {
+        const found = distance(part, whole);
+        const target = name === "30s" ? "full" : "piece";
+        if (!best?.[target] || found.error < best[target].error) best = { ...best, [target]: { ...found, error: +found.error.toFixed(3), speed: +speed.toFixed(3), pitch, of: `${preview.title} ${preview.sec}s` } };
+      }
     }
   }
-  return best && { ...best, error: +best.error.toFixed(3) };
+  return best;
 }
-const get = async (url) => { const r = await fetch(url, { signal: AbortSignal.timeout(20_000) }); if (!r.ok) throw new Error(`http ${r.status}`); return Buffer.from(await r.arrayBuffer()); };
 async function download(url) {
   const body = await get(url);
   if (!body.subarray(0, 7).toString().startsWith("#EXTM3U")) return body;
@@ -118,7 +140,7 @@ for (const [artist, title, durationSec] of SONGS) {
       const audio = await download(hit.mp3Url);
       row.downloadMs = Date.now() - t0;
       row.truth = await truth(previews, audio, hit.durationSec).catch((e) => ({ failed: String(e).slice(0, 150) }));
-      await pause(9_000);
+      await pause(8_000);
       for (const mode of ["all"]) {
         answers = [];
         const t1 = Date.now();

@@ -56,8 +56,9 @@ try {
     `export { setDbForTests } from ${JSON.stringify(join(root, "lib/db"))};`,
     `export { housekeeping } from ${JSON.stringify(join(root, "lib/middleware"))};`,
     `export { setYoutubeSearchForTests } from ${JSON.stringify(join(root, "lib/music/youtube"))};`,
-    `export { setProviderFetchForTests } from ${JSON.stringify(join(root, "lib/music/providers"))};`,
+    `export { resetSpotifyCanvasForTests, setProviderFetchForTests } from ${JSON.stringify(join(root, "lib/music/providers"))};`,
     `export { setPersianFetchForTests } from ${JSON.stringify(join(root, "lib/music/persian"))};`,
+    `export { setShazamFactoryForTests } from ${JSON.stringify(join(root, "lib/music/shazam"))};`,
     `export { GET as masterCron } from ${JSON.stringify(join(root, "app/api/cron/music-masters/route"))};`,
     `export * as schema from ${JSON.stringify(join(root, "lib/schema"))};`
   ).join("\n"));
@@ -66,6 +67,7 @@ try {
     platform: "node", format: "esm", logLevel: "error", tsconfig: join(root, "tsconfig.json"),
   });
   const m = await import(pathToFileURL(path("entry.mjs")).href);
+  m.setShazamFactoryForTests(() => ({ recognise: async () => null }));
 
   // ---------- دیتابیس: جدول‌های قدیمی از اسکما، جدول‌های مستر از همان migration ----------
   const databaseBefore0004 = async () => {
@@ -266,13 +268,14 @@ try {
 
   console.log("\nربات (هندلر واقعی)");
   const sentCalls = [];
+  let telegramDuration = 40;
   const bot = new Bot("1:TEST", { botInfo: { id: 1, is_bot: true, first_name: "t", username: "t_bot", can_join_groups: true, can_read_all_group_messages: false, supports_inline_queries: false, can_connect_to_business: false, has_main_web_app: false } });
   bot.api.config.use(async (_prev, method, payload) => {
     const call = { method, ...payload };
     if (method === "sendAudio" && typeof payload.audio !== "string") call.bytes = Buffer.from(await payload.audio.toRaw());
     sentCalls.push(call);
     const message = { message_id: 100 + sentCalls.length, date: 0, chat: { id: 5, type: "private" } };
-    if (method === "sendAudio") message.audio = { file_id: call.bytes ? `file-${sentCalls.length}` : payload.audio, file_unique_id: "u", duration: 40 };
+    if (method === "sendAudio") message.audio = { file_id: call.bytes ? `file-${sentCalls.length}` : payload.audio, file_unique_id: "u", duration: telegramDuration };
     return { ok: true, result: message };
   });
   m.registerMusic(bot);
@@ -479,6 +482,131 @@ try {
     assert.ok(seconds < 28, `${seconds}s`);
     console.log(`     زمان: ${seconds.toFixed(1)} ثانیه`);
   });
+
+  // ---------- شزم فایل دانلودشده را قبل از ارسال می‌شنود ----------
+  console.log("\nبررسی فایل با شزم قبل از ارسال");
+  {
+    const long = pinkNoise("long.flac", 60, 11);
+    encode(long, "right.m4a", "-c:a", "aac", "-b:a", "128k");
+    encode(long, "cover.m4a", "-c:a", "aac", "-b:a", "160k");
+    telegramDuration = 60;
+    const COVER = ["Justrumental", "Hello (Instrumental Version) [Adele Cover]"];
+    const RIGHT = ["Adele", "Hello"];
+    let playing, asked;
+    /** says: نام فایل → چیزی که شزم در آن می‌شنود */
+    const shazamHears = (says) => {
+      asked = [];
+      m.setShazamFactoryForTests(() => ({ recognise: async (clip) => {
+        asked.push(playing);
+        const name = await says[playing]?.();
+        // تکه‌ها به ترتیب از ۷۰٪، ۴۵٪ و ۲۵٪ِ ۶۰ ثانیه‌اند و همان‌جای ضبط اصلی را نشان می‌دهند
+        const offset = [42, 27, 15][Number(/(\d)\.wav$/.exec(clip)[1])];
+        return name ? { matches: [{ offset }], track: { title: name[1], subtitle: name[0] } } : null;
+      } }));
+    };
+    const served = [];
+    audioFile = async (url) => { playing = url.pathname.slice(1); served.push(playing); return serveFiles(url); };
+    const listing = (...uploads) => async (input) => {
+      const url = new URL(input);
+      if (url.hostname === "m.soundcloud.com") return new Response('{"clientId":"scClient1234567890abcdef"}');
+      if (url.pathname.startsWith("/media/")) return Response.json({ url: `https://cdn.example/${url.pathname.slice(7)}` });
+      if (url.pathname !== "/search/tracks") return new Response("not found", { status: 404 });
+      return Response.json({ collection: uploads.map(([title, username, file, preset], id) => ({
+        id, title, duration: 60_000, full_duration: 60_000, policy: "ALLOW", streamable: true, user: { username },
+        media: { transcodings: [{ url: `https://api-v2.soundcloud.com/media/${file}`, preset, format: { protocol: "progressive", mime_type: "audio/mp4" } }] },
+      })) });
+    };
+    const uploads = [["Hello - Adele", "Hello Adele", "cover.m4a", "aac_160k"], ["Adele - Hello", "Mayra Oliveira", "right.m4a", "aac_96k"]];
+    const ask = async (says, { listed = uploads, text = "Adele Hello", video = ["Adele", "Hello"] } = {}) => {
+      await oldPg.exec("DELETE FROM music_cache; DELETE FROM cache");
+      served.length = 0;
+      m.setYoutubeSearchForTests(async () => [{
+        id: "hellohello1", title: `${video[0]} - ${video[1]}`, url: "https://www.youtube.com/watch?v=hellohello1", duration: 61_000,
+        live: false, shorts: false, views: 1000, channel: { name: video[0], verified: true },
+      }]);
+      m.setProviderFetchForTests(listing(...listed));
+      m.setPersianFetchForTests(async () => new Response("", { status: 404 }));
+      shazamHears(says);
+      const startedAt = Date.now();
+      const calls = await say(text);
+      return { calls, seconds: (Date.now() - startedAt) / 1000 };
+    };
+    const cached = async () => (await oldPg.query("SELECT count(*)::int AS n FROM music_cache")).rows[0].n;
+
+    await test("آهنگ ۱: شزم فایل اول را کاور بی‌کلام می‌نامد؛ کاربر فقط فایل درستِ بعدی را می‌گیرد", async () => {
+      const { calls } = await ask({ "cover.m4a": () => COVER, "right.m4a": () => RIGHT });
+      assert.deepEqual(served, ["cover.m4a", "right.m4a"]);
+      assert.equal(audioOf(calls).length, 1, textOf(calls));
+      assert.ok(audioOf(calls)[0].bytes.length < (await readFile(path("cover.m4a"))).length, "فایل ۱۲۸، نه کاور ۱۶۰");
+      assert.equal(await cached(), 1);
+      assert.deepEqual(asked, ["cover.m4a", "cover.m4a", "cover.m4a", "right.m4a"], "فایل درست فقط یک درخواست شزم می‌خواهد");
+    });
+    await test("همهٔ فایل‌ها کاور بودند: چیزی فرستاده و کش نمی‌شود و پیام دلیلش را می‌گوید", async () => {
+      const { calls } = await ask({ "cover.m4a": () => COVER, "right.m4a": () => COVER });
+      assert.deepEqual(served, ["cover.m4a", "right.m4a"]);
+      assert.equal(audioOf(calls).length, 0);
+      assert.match(textOf(calls), /نسخهٔ خودِ این آهنگ نبود/);
+      assert.equal(await cached(), 0);
+    });
+    await test("شزم نشناخت یا خطا داد: همان فایل اول بدون معطلی می‌رسد", async () => {
+      for (const answer of [() => null, () => { throw new Error("shazam is down"); }]) {
+        const { calls, seconds } = await ask({ "cover.m4a": answer });
+        assert.deepEqual(served, ["cover.m4a"]);
+        assert.equal(audioOf(calls).length, 1, textOf(calls));
+        assert.ok(seconds < 3, `${seconds}s`);
+      }
+    });
+    await test("شزم هیچ‌وقت جواب نداد: بعد از ۵ ثانیه فایل بدون نظر آن می‌رسد", async () => {
+      const { calls, seconds } = await ask({ "cover.m4a": () => new Promise(() => {}) });
+      assert.equal(audioOf(calls).length, 1, textOf(calls));
+      assert.ok(seconds > 4.5 && seconds < 7, `${seconds}s`);
+    });
+    await test("آهنگ ایرانی که شزم با نام انگلیسی می‌شناسد رد نمی‌شود", async () => {
+      const { calls } = await ask({ "right.m4a": () => ["Homayoun Shajarian", "Why Did You Leave Me?"] }, {
+        listed: [["همایون شجریان - چرا رفتی", "Homayoun Shajarian", "right.m4a", "aac_160k"]],
+        text: "همایون شجریان چرا رفتی", video: ["همایون شجریان", "چرا رفتی"],
+      });
+      assert.equal(audioOf(calls).length, 1, textOf(calls));
+      assert.equal(asked.length, 3);
+    });
+    await test("«۳۲۰»ِ مشکوک کنار گذاشته شد و فایل بعدی کاور بود: نسخهٔ درستِ سوم جلوتر از مشکوک است", async () => {
+      encode(encode(long, "low.mp3", "-b:a", "128k"), "suspect.mp3", "-b:a", "320k");
+      const persian = ["معین", "کعبه"];
+      const listed = [["معین - کعبه", "Moein", "cover.m4a", "aac_160k"], ["معین کعبه", "someone", "right.m4a", "aac_96k"]];
+      await oldPg.exec("DELETE FROM music_cache; DELETE FROM cache");
+      served.length = 0;
+      m.setYoutubeSearchForTests(async () => [{ ...(await persianVideo())[0], duration: 60_000 }]);
+      m.setProviderFetchForTests(listing(...listed));
+      m.setPersianFetchForTests(persianSiteWith("suspect.mp3"));
+      shazamHears({ "cover.m4a": () => ["Ahmet Kilic", "Living On My Own"], "right.m4a": () => persian, "suspect.mp3": () => persian });
+      const calls = await say("معین کعبه");
+      assert.deepEqual(served, ["suspect.mp3", "cover.m4a", "right.m4a"]);
+      assert.equal(audioOf(calls).length, 1, textOf(calls));
+      assert.doesNotMatch(textOf(calls), /320/);
+    });
+    await test("بالک ادمین (لینک آرتیست): کاور کش نمی‌شود، فایل درستِ بعدی کش می‌شود", async () => {
+      await oldPg.exec("DELETE FROM music_cache; DELETE FROM cache; INSERT INTO admins (user_id, added_by, permissions) VALUES (5, 1, '[]')");
+      served.length = 0;
+      const soundCloud = listing(...uploads);
+      m.setProviderFetchForTests(async (input, init) => {
+        const { hostname, pathname } = new URL(input);
+        if (pathname === "/get_access_token") return Response.json({ accessToken: "token", accessTokenExpirationTimestampMs: Date.now() + 3_600_000 });
+        if (hostname !== "api.spotify.com") return soundCloud(input, init);
+        if (/^\/v1\/artists\/[^/]+$/.test(pathname)) return Response.json({ name: "Adele" });
+        const track = { id: "4aebBr4JAihzJQR0CiIZJv", name: "Hello", duration_ms: 61_000, artists: [{ name: "Adele" }] };
+        if (pathname.endsWith("/top-tracks")) return Response.json({ tracks: [track] });
+        if (pathname === "/v1/search") return Response.json({ tracks: { items: [track] } });
+        return Response.json({ items: [] });
+      });
+      shazamHears({ "cover.m4a": () => COVER, "right.m4a": () => RIGHT });
+      m.resetSpotifyCanvasForTests();
+      const calls = await say("https://open.spotify.com/artist/4dpARuHxo51G3z768sgnrY");
+      assert.deepEqual(served, ["cover.m4a", "right.m4a"], textOf(calls));
+      assert.equal(audioOf(calls).length, 1);
+      assert.equal(await cached(), 1);
+    });
+    m.setShazamFactoryForTests(() => ({ recognise: async () => null }));
+  }
   await oldPg.close();
 } finally {
   await rm(dir, { recursive: true, force: true });
