@@ -660,14 +660,22 @@ export interface HeardClip {
 export type HeardVerdict = "same" | "other" | "unknown";
 
 const LATIN_TOKEN = /^[\p{Script=Latin}\p{N}]+$/u;
+/** «Take On Me (1984 7" Version)» از خودِ خواننده انتشار دیگری از همان ضبط است؛ Live و Karaoke جدا شناخته می‌شوند */
+const PLAIN_RELEASE = /\b(?:version|ver|edit)\b/giu;
 
-function judgeHeardName(target: SongTarget, heard: Pick<HeardClip, "title" | "artist">): HeardVerdict {
-  const candidate = { title: heard.title, artists: [heard.artist] };
-  const matches = target.requests.map((request) => matchSong(request, candidate));
+/**
+ * نامی که شزم برای یک تکه گفته:
+ * - cover: همین آهنگ با اجرای کس دیگری
+ * - unrelated: نسخهٔ دیگرِ خودِ خواننده یا نامی کاملاً بی‌ربط؛ هیچ‌کدام به‌تنهایی مدرک محکمی نیست
+ */
+function judgeHeardName(target: SongTarget, heard: Pick<HeardClip, "title" | "artist">): "same" | "cover" | "unrelated" | "unknown" {
+  const own = target.requests.some((request) => hasSinger(request, songTokens(heard.artist), heard.artist));
+  const name = own ? heard.title.replace(PLAIN_RELEASE, " ") : heard.title;
+  const matches = target.requests.map((request) => matchSong(request, { title: name, artists: [heard.artist] }));
   if (matches.some((match) => match.ok)) return "same";
-  if (matches.some((match) => !match.ok && match.reason === "unwanted_variant")) return "other";
+  const otherVersion = matches.some((match) => !match.ok && match.reason === "unwanted_variant");
 
-  const title = songTokens(heard.title);
+  const title = songTokens(name);
   const everything = [...title, ...songTokens(heard.artist)];
   // هر برداشت جدا سنجیده می‌شود: در برداشتِ برعکسِ متن، «Bohemian Rhapsody» جای خواننده نشسته است
   const readings = target.requests.map((request) => ({
@@ -675,40 +683,39 @@ function judgeHeardName(target: SongTarget, heard: Pick<HeardClip, "title" | "ar
       isSameKnownSinger(request.singerName, heard.artist),
     song: request.songs.some((song) => ratio(coverage(song, title, request.persian)) >= 0.6),
   }));
+  const songHeard = readings.some(({ song }) => song);
+  if (otherVersion) return songHeard && !own ? "cover" : "unrelated";
   if (readings.some(({ singer, song }) => singer && song)) return "unknown";
-  if (readings.some(({ song }) => song)) return "other";
-  const singerHeard = readings.some(({ singer }) => singer);
+  if (songHeard) return "cover";
   const persian = target.requests.some((request) => request.persian);
   // «چرا رفتی» در شزم «Why Did You Leave Me?» است: نام دیگر از همان خواننده شاید فقط ترجمه باشد
-  if (persian) return singerHeard ? "unknown" : "other";
+  if (persian) return readings.some(({ singer }) => singer) ? "unknown" : "unrelated";
   // «Группа крови» با «Gruppa krovi» قابل مقایسه نیست
   const wanted = target.requests.flatMap((request) => [...request.songs, ...request.singers].flat());
-  return [...wanted, ...everything].every((token) => LATIN_TOKEN.test(token)) ? "other" : "unknown";
+  return [...wanted, ...everything].every((token) => LATIN_TOKEN.test(token)) ? "unrelated" : "unknown";
 }
 
 /** سکوت یا مقدمهٔ اضافه در اول فایل؛ بیشتر از این یعنی فقط تکه‌ای از آن ضبط در فایل هست (ریمیکس، میکس دی‌جی) */
 const HEARD_SHIFT_SEC = 10;
 
 /**
- * فایل فقط وقتی رد می‌شود که خودِ ضبطِ دیگری باشد، نه این‌که تکهٔ مشترکی با آن داشته باشد:
- * - دو تکه همان ضبط را اسم ببرند و جای هر دو در آن ضبط همان جای فایل باشد.
- * - نسخهٔ دیگرِ خودِ خواننده (ریمیکس، کنسرت) معمولاً صدای مشترک با نسخهٔ اصلی دارد، پس هر سه تکه لازم است.
+ * فایل فقط وقتی رد می‌شود که خودِ ضبطِ دیگری باشد: چند تکه همان نام را بگیرند و جای هرکدام در آن ضبط
+ * همان جای فایل باشد. برای کاورِ همین آهنگ دو تکه بس است. برای نام‌های دیگر هر سه تکه لازم است، چون
+ * ریمیکسِ خودِ خواننده صدای مشترک دارد («Diamonds») و در شزم انتشارهای قلابی با نام بی‌ربط روی ضبط اصلی
+ * هست («Take Me To Church» → «Rangdari Pe Raj»).
  */
 export function judgeHeard(target: SongTarget, clips: HeardClip[]): { verdict: HeardVerdict; heard?: HeardClip } {
   // کاور یا کنسرت را خودِ کاربر خواسته؛ شزم معمولاً نام نسخهٔ اصلی را می‌گوید
   if (target.requests[0]?.variants.size) return { verdict: "unknown" };
-  const judged = clips.map((clip) => ({ clip, verdict: judgeHeardName(target, clip) }));
-  const same = judged.find(({ verdict }) => verdict === "same");
+  const judged = clips.map((clip) => ({ clip, kind: judgeHeardName(target, clip) }));
+  const same = judged.find(({ kind }) => kind === "same");
   if (same) return { verdict: "same", heard: same.clip };
   const name = (clip: HeardClip) => songTokens(`${clip.artist} ${clip.title}`).join(" ");
-  const others = judged
-    .filter(({ clip, verdict }) => verdict === "other" && clip.offsetSec !== null && Math.abs(clip.offsetSec - clip.atSec) <= HEARD_SHIFT_SEC)
-    .map(({ clip }) => clip);
-  const heard = others.find((clip) => {
-    const own = target.requests.some((request) => hasSinger(request, songTokens(clip.artist), clip.artist));
-    return others.filter((other) => name(other) === name(clip)).length >= (own ? 3 : 2);
-  });
-  return heard ? { verdict: "other", heard } : { verdict: "unknown" };
+  const others = judged.filter(({ clip, kind }) =>
+    kind !== "unknown" && clip.offsetSec !== null && Math.abs(clip.offsetSec - clip.atSec) <= HEARD_SHIFT_SEC);
+  const wrong = others.find(({ clip, kind }) =>
+    others.filter((other) => name(other.clip) === name(clip)).length >= (kind === "cover" ? 2 : 3));
+  return wrong ? { verdict: "other", heard: wrong.clip } : { verdict: "unknown" };
 }
 
 type RankedSong = Pick<SourcedMp3, "match" | "kbps">;

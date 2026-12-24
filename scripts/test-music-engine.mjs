@@ -4619,6 +4619,21 @@ await test("شزم: ریمیکسِ خودِ خواننده که همان صدا 
     Array(3).fill("Kahzad Tehrani - Nab Cast EP 78"), { shift: 1_400 }), "unknown", "پادکستی که این آهنگ وسطش پخش شده");
 });
 
+await test("شزم: انتشار دیگری از همان خواننده یا نام قلابی روی ضبط اصلی، دلیل رد نیست", () => {
+  for (const release of ["Take On Me (2015 Remastered Version)", 'Take On Me (1984 7" Version)', "Take On Me (Edit)"]) {
+    assert.equal(listen("a-ha Take On Me", "a-ha", "Take On Me", Array(3).fill(`a-ha - ${release}`)), "same", release);
+  }
+  assert.equal(listen("a-ha Take On Me", "a-ha", "Take On Me", Array(3).fill("a-ha - Take On Me (Live Version)")), "other");
+  assert.equal(listen("a-ha Take On Me", "a-ha", "Take On Me", Array(3).fill("a-ha - Take On Me (Karaoke Version)")), "other");
+  // هر دو فایل با پیش‌نمایش رسمی مقایسه شدند و ضبط اصلی بودند
+  const raj = "Raj Yadav - Rangdari Pe Raj";
+  assert.equal(listen("Hozier Take Me to Church", "Hozier", "Take Me to Church", [raj, null, raj]), "unknown");
+  assert.equal(listen("Coldplay Yellow", "Coldplay", "Yellow", ["DJ Aristocat - Yellow / I Need a Beat", "LoLo - FERNET HIELO", "LoLo - FERNET HIELO"]), "unknown");
+  // خواننده‌ای که اسمش در نام آهنگِ کاور آمده باز هم کاور است؛ دو تکه بس است
+  assert.equal(listen("Harry Styles As It Was", "Harry Styles", "As It Was", [null, "Ilse Houben - As it was", "Ilse Houben - As it was"]), "other");
+  assert.equal(listen("Sam Smith Stay With Me", "Sam Smith", "Stay With Me", ["Music Vault - Stay With Me (Oringially Performed by Sam Smith)", null, "Music Vault - Stay With Me (Oringially Performed by Sam Smith)"]), "other");
+});
+
 await test("شزم: کاربر خودش کاور یا کنسرت خواسته، نامِ نسخهٔ دیگر دلیل رد نیست", () => {
   assert.equal(listen("Adele Hello instrumental", "Adele", "Hello", Array(3).fill("Justrumental - Hello Instrumental Version")), "unknown");
   assert.equal(listen("محسن یگانه بهت قول میدم کنسرت", "محسن یگانه", "بهت قول میدم", Array(3).fill("Mohsen Yeganeh - Behet Ghol Midam Live Version")), "unknown");

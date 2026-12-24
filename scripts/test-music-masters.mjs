@@ -556,6 +556,23 @@ try {
         assert.ok(seconds < 3, `${seconds}s`);
       }
     });
+    await test("سقف درخواست شزم (۴۲۹) با یک تلاش دیگر رد می‌شود و کاور باز هم به کاربر نمی‌رسد", async () => {
+      const limited = () => {
+        if (asked.length === 1) throw new TypeError("Cannot read properties of undefined (reading 'length')");
+        return COVER;
+      };
+      const { calls, seconds } = await ask({ "cover.m4a": limited, "right.m4a": () => RIGHT });
+      assert.deepEqual(served, ["cover.m4a", "right.m4a"]);
+      assert.equal(audioOf(calls).length, 1);
+      assert.equal(asked.filter((file) => file === "cover.m4a").length, 4, "تکهٔ اول یک بار دیگر پرسیده شده");
+      assert.ok(seconds < 5, `${seconds}s`);
+    });
+    await test("تکهٔ اول گیر کرد: دو تکهٔ دیگر کاور را لو می‌دهند", async () => {
+      const { calls, seconds } = await ask({ "cover.m4a": () => (asked.length === 1 ? new Promise(() => {}) : COVER), "right.m4a": () => RIGHT });
+      assert.deepEqual(served, ["cover.m4a", "right.m4a"]);
+      assert.equal(audioOf(calls).length, 1);
+      assert.ok(seconds < 8, `${seconds}s`);
+    });
     await test("شزم هیچ‌وقت جواب نداد: بعد از ۵ ثانیه فایل بدون نظر آن می‌رسد", async () => {
       const { calls, seconds } = await ask({ "cover.m4a": () => new Promise(() => {}) });
       assert.equal(audioOf(calls).length, 1, textOf(calls));
