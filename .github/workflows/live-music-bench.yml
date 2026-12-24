@@ -25,9 +25,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # ایرانی‌ها: هر نسخه و هر سه آهنگ روی رانر جدا و با فاصله، تا سایت‌های فارسی ۴۲۹ ندهند
+        # هر سه آهنگ روی رانر جدا و با فاصله، تا شزم (برای خارجی‌ها) و سایت‌های فارسی ۴۲۹ ندهند
         include:
-          - { name: foreign, args: "--group foreign --passes 4" }
+          - { name: foreign-1, args: "--group foreign --shard 1/5 --passes 4 --gap 60" }
+          - { name: foreign-2, args: "--group foreign --shard 2/5 --passes 4 --gap 60" }
+          - { name: foreign-3, args: "--group foreign --shard 3/5 --passes 4 --gap 60" }
+          - { name: foreign-4, args: "--group foreign --shard 4/5 --passes 4 --gap 60" }
+          - { name: foreign-5, args: "--group foreign --shard 5/5 --passes 4 --gap 60" }
           # تکرار برای کم‌کردن اثر شانس؛ سایت‌های فارسی خاموش‌اند تا فقط شناسایی و ساندکلاد سنجیده شود
           - { name: ir-soundcloud-a, args: "--group iranian --shard 1/2 --passes 3 --no-persian 1" }
           - { name: ir-soundcloud-b, args: "--group iranian --shard 2/2 --passes 3 --no-persian 1" }
