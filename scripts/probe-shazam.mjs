@@ -1,5 +1,5 @@
 /** موقت: برای هر نتیجهٔ پذیرفته‌شدهٔ ساندکلاد، شزم در سه تکه چه می‌شنود (با جای تکه در ضبط مرجع). */
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
@@ -22,19 +22,28 @@ const SONGS = {
     ["سیاوش قمیشی", "پرنده"], ["مهدی احمدوند", "بی تفاوت"], ["بابک جهانبخش", "زیبای بی تاب"], ["رضا صادقی", "وایسا دنیا"], ["آرش", "برو برو"]],
 }[group];
 const out = [];
+const get = async (url) => { const r = await fetch(url, { signal: AbortSignal.timeout(20_000) }); if (!r.ok) throw new Error(`http ${r.status}`); return Buffer.from(await r.arrayBuffer()); };
+async function download(url) {
+  const body = await get(url);
+  if (!body.subarray(0, 7).toString().startsWith("#EXTM3U")) return body;
+  const text = body.toString();
+  const init = /#EXT-X-MAP:URI="([^"]+)"/.exec(text)?.[1];
+  const parts = [...(init ? [init] : []), ...text.split("\n").map((l) => l.trim()).filter((l) => l && !l.startsWith("#"))].map((l) => new URL(l, url).href);
+  const buffers = [];
+  for (let i = 0; i < parts.length; i += 8) buffers.push(...await Promise.all(parts.slice(i, i + 8).map(get)));
+  return Buffer.concat(buffers);
+}
 for (const [artist, title, durationSec] of SONGS) {
   const query = `${artist} ${title.replace(/ ft\..*/, "")}`;
   const track = { artist, title, durationSec, identifiedBy: "youtube" };
   const target = m.buildSongTarget(track, query);
   let hit = await m.searchSoundCloudMp3(track, query).catch((e) => (console.log(String(e)), null));
   for (let i = 0; hit && i < 4; i++) {
-    const file = join(dir, "audio.wav");
     const row = { query, i, as: `${hit.artist} - ${hit.title}`, sec: hit.durationSec, match: `${hit.match.basis}${hit.match.confidence}` };
     try {
       const t0 = Date.now();
-      await m.runFfmpeg(["-i", hit.mp3Url, "-vn", "-ac", "2", "-ar", "44100", file], { timeoutMs: 60_000 });
+      const audio = await download(hit.mp3Url);
       row.downloadMs = Date.now() - t0;
-      const audio = await readFile(file);
       for (const pass of [1, 2]) {
         const t1 = Date.now();
         const heard = await m.listenToAudio(audio, { durationSec: hit.durationSec, timeoutMs: 15_000 });
