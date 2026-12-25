@@ -1,0 +1,66 @@
+name: Verify retained YouTube media
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "Completed smoke run ID containing verified-youtube-<run_id>"
+        required: true
+        type: string
+      video_id:
+        description: "Expected 11-character YouTube video ID / retained MP4 basename"
+        required: true
+        type: string
+      expected_duration_sec:
+        description: "Expected media duration in seconds; empty skips the duration comparison"
+        required: false
+        default: ""
+        type: string
+      expected_artist:
+        description: "Expected acoustic artist; required when identity is enabled"
+        required: false
+        default: ""
+        type: string
+      expected_title:
+        description: "Expected acoustic title; required when identity is enabled"
+        required: false
+        default: ""
+        type: string
+      identity:
+        description: "Set to 1 to run Shazam on three independently decoded clips"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - name: Install dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Download retained artifact from the completed run
+        uses: actions/download-artifact@v4
+        with:
+          name: verified-youtube-${{ inputs.run_id }}
+          path: .retained-verification
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Probe, fully decode, and optionally acoustically verify retained bytes
+        run: node scripts/verify-retained-youtube.mjs
+        env:
+          YOUTUBE_VERIFY_DIR: .retained-verification
+          YOUTUBE_VERIFY_VIDEO_ID: ${{ inputs.video_id }}
+          YOUTUBE_VERIFY_EXPECTED_DURATION_SEC: ${{ inputs.expected_duration_sec }}
+          YOUTUBE_VERIFY_EXPECTED_ARTIST: ${{ inputs.expected_artist }}
+          YOUTUBE_VERIFY_EXPECTED_TITLE: ${{ inputs.expected_title }}
+          YOUTUBE_VERIFY_IDENTITY: ${{ inputs.identity }}

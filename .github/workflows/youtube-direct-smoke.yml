@@ -104,7 +104,6 @@ on:
 
 permissions:
   contents: read
-  actions: write
 
 concurrency:
   group: youtube-direct-smoke-${{ github.ref }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || 'pr' }}
@@ -203,7 +202,7 @@ jobs:
           YOUTUBE_SMOKE_CLIENT: mweb
           YOUTUBE_SMOKE_FFMPEG: installer-fallback
       - name: Upload verified full-length media (manual opt-in)
-        if: ${{ always() && inputs.retain_audio == '1' }}
+        if: ${{ inputs.retain_audio == '1' && success() }}
         uses: actions/upload-artifact@v4
         with:
           name: verified-youtube-${{ github.run_id }}
