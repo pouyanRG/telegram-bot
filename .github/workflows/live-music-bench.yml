@@ -40,10 +40,6 @@ jobs:
           - { name: foreign-3, args: "--group foreign --shard 3/5 --passes 4 --gap 60" }
           - { name: foreign-4, args: "--group foreign --shard 4/5 --passes 4 --gap 60" }
           - { name: foreign-5, args: "--group foreign --shard 5/5 --passes 4 --gap 60" }
-          # چهار بار اجرای واقعی برای شرایط fallback قبلی: یوتیوب خالی، ساندکلاد/تحویل واقعی.
-          # این flag فقط به worker نسخهٔ new داده می‌شود؛ مقایسهٔ عمومی نسخه‌ها دست‌نخورده می‌ماند.
-          - { name: fallback-nirvana, args: "--group foreign --only 8 --passes 4 --versions new --gap 60", noYoutube: "1" }
-          - { name: fallback-michael, args: "--group foreign --only 9 --passes 4 --versions new --gap 60", noYoutube: "1" }
           # تکرار برای کم‌کردن اثر شانس؛ سایت‌های فارسی خاموش‌اند تا فقط شناسایی و ساندکلاد سنجیده شود
           - { name: ir-soundcloud-a, args: "--group iranian --shard 1/2 --passes 3 --no-persian 1" }
           - { name: ir-soundcloud-b, args: "--group iranian --shard 2/2 --passes 3 --no-persian 1" }
@@ -129,12 +125,32 @@ jobs:
         if: always()
         env:
           GH_TOKEN: ${{ github.token }}
+          BENCH_NAME: ${{ matrix.name }}
         run: |
-          test -s out/results.json || exit 0
-          gzip -9c out/results.json | base64 -w0 > out/results.b64
-          split -b 60000 -d out/results.b64 out/part-
-          for part in out/part-*; do
-            jq -n --rawfile text "$part" --arg name "bench-${{ matrix.name }}-$(basename "$part")" --arg sha "$GITHUB_SHA" \
-              '{name:$name, head_sha:$sha, status:"completed", conclusion:"neutral",
-                output:{title:"results.json.gz (base64)", summary:"data chunk", text:$text}}' |
-              gh api -X POST "repos/$GITHUB_REPOSITORY/check-runs" --input - --jq .name
+          node --input-type=module <<'NODE'
+          import { readFile } from "node:fs/promises";
+          import { gzipSync } from "node:zlib";
+          const input = await readFile("out/results.json");
+          const encoded = gzipSync(input).toString("base64");
+          const chunks = encoded.match(/[\s\S]{1,60000}/g) ?? [];
+          if (!chunks.length) throw new Error("empty benchmark result");
+          for (const [index, text] of chunks.entries()) {
+            const response = await fetch(`https://api.github.com/repos/${process.env.GITHUB_REPOSITORY}/check-runs`, {
+              method: "POST",
+              headers: {
+                Authorization: `Bearer ${process.env.GH_TOKEN}`,
+                Accept: "application/vnd.github+json",
+                "Content-Type": "application/json",
+                "X-GitHub-Api-Version": "2022-11-28",
+              },
+              body: JSON.stringify({
+                name: `bench-${process.env.BENCH_NAME}-part-${String(index).padStart(2, "0")}`,
+                head_sha: process.env.GITHUB_SHA,
+                status: "completed",
+                conclusion: "neutral",
+                output: { title: "results.json.gz (base64)", summary: "data chunk", text },
+              }),
+            });
+            if (!response.ok) throw new Error(`check-run ${index}: ${response.status} ${await response.text()}`);
+          }
+          NODE
