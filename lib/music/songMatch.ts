@@ -403,23 +403,40 @@ export function inferQueryIdentity(
 ): Pick<IdentifiedTrack, "artist" | "title" | "durationSec"> | null {
   if (!rawQuery?.trim()) return null;
   const input = classifyUserInput(rawQuery);
-  const wanted = songTokens(input.cleanQuery || rawQuery).sort();
+  const wanted = songTokens(input.cleanQuery || rawQuery);
   if (wanted.length < 2) return null;
+  const sorted = (tokens: string[]) => [...tokens].sort();
   const sameTokens = (left: string[], right: string[]) =>
-    left.length === right.length && [...left].sort().every((token, i) => token === [...right].sort()[i]);
+    left.length === right.length && sorted(left).every((token, i) => token === sorted(right)[i]);
+  const accountKey = (text: string) => songTokens(text).join("")
+    .replace(/^the(?=.{3})/, "")
+    .replace(/(?:official|music|vevo|topic|band|channel|tv)+$/, "");
+  const matches: Array<Pick<IdentifiedTrack, "artist" | "title" | "durationSec">> = [];
   for (const item of evidence) {
-    const parsed = parseArtistAndTitle(item.title, item.claimedArtist || item.uploader);
+    const parsed = parseArtistAndTitle(item.title, item.uploader || item.claimedArtist);
     if (isGenericMusicArtist(parsed.artist) || !parsed.title || parsed.title === "Unknown Track") continue;
     const artist = songTokens(parsed.artist);
     const title = songTokens(parsed.title);
     if (!artist.length || !title.length || !sameTokens([...artist, ...title], wanted)) continue;
-    return {
+    const evidenceArtist = item.uploader || item.claimedArtist || "";
+    // عنوان برعکسِ «Billie Jean - Michael Jackson» با حسابِ Michael Jackson
+    // هویتِ برعکس نمی‌سازد؛ حساب یا aliasِ خواننده باید همان نام را تایید کند.
+    if (!evidenceArtist || (accountKey(parsed.artist) !== accountKey(evidenceArtist) && !isSameKnownSinger(parsed.artist, evidenceArtist))) continue;
+    matches.push({
       artist: parsed.artist,
       title: parsed.title,
       ...(item.durationSec && item.durationSec >= 60 ? { durationSec: item.durationSec } : {}),
-    };
+    });
   }
-  return null;
+  const identities = new Set(matches.map((match) => songTokens(`${match.artist} ${match.title}`).join(" ")));
+  if (identities.size !== 1) return null;
+  const [match] = matches;
+  const durations = [...new Set(matches.map((item) => item.durationSec).filter((duration): duration is number => Boolean(duration)))];
+  return {
+    artist: match.artist,
+    title: match.title,
+    ...(durations.length === 1 ? { durationSec: durations[0] } : {}),
+  };
 }
 
 // ───────────────────────── تطبیق ─────────────────────────

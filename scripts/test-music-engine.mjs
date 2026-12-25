@@ -4613,6 +4613,12 @@ await test("fallback بدون هویت یوتیوب: مرز خواننده از 
   });
 
   const michaelQuery = "Michael Jackson Billie Jean";
+  assert.equal(m.inferQueryIdentity(michaelQuery, [
+    { title: "Billie Jean - Michael Jackson", uploader: "Michael Jackson", durationSec: 294 },
+  ]), null, "عنوانِ برعکس با حسابِ همان خواننده، هویتِ برعکس نمی‌سازد");
+  assert.equal(m.inferQueryIdentity(michaelQuery, [
+    { title: "Billie Jean", uploader: "Michael Jackson", durationSec: 294 },
+  ])?.artist, "Michael Jackson");
   await withSongs({ youtube: [], search: () => [
     lockedItem("Billie Jean", "Michael Jackson", 294),
     scItem("Billie Jean (Michael Jackson)", "Old School Rockers", 291),
