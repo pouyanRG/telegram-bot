@@ -1075,6 +1075,10 @@ export async function searchSoundCloudMp3(
       }
       judged = judgeAll();
       const [best] = judged;
+      if (track.identifiedBy === "query" && best?.match.confidence !== 2) {
+        const artist = queryIdentity?.artist ?? queryHintIdentity?.artist ?? target.identity?.singerName;
+        if (artist && !isGenericMusicArtist(artist)) queueQueries([artist]);
+      }
       if (best?.match.basis === target.requests[0]?.basis && best.match.confidence === 2 && best.kbps >= SOUNDCLOUD_TOP_KBPS) break;
       if (!best) attempts.push({ attempt: "search", status: "empty", failureReason: "no_matching_song", httpStatus: res.status });
     } catch (err) {

@@ -4647,7 +4647,7 @@ await test("fallback بعد از بازسازی هویت، کوئری canonical 
   const michaelOfficial = lockedItem("Billie Jean", "Michael Jackson", 294);
   await withSongs({
     youtube: [],
-    search: (q) => q === "Billie Jean"
+    search: (q) => q === "Michael Jackson"
       ? [michaelOfficial, scItem("Michael Jackson - Billie Jean", "Mena Swift", 299)]
       : [michaelOfficial, scItem("Billie Jean (Michael Jackson)", "Old School Rockers", 291)],
   }, async ({ soundCloudQueries }) => {
@@ -4655,6 +4655,7 @@ await test("fallback بعد از بازسازی هویت، کوئری canonical 
     assert.equal(result.kind, "sourced", JSON.stringify(result));
     assert.equal(result.mp3.durationSec, 299);
     assert.ok(soundCloudQueries.includes("Billie Jean"), "canonical title query must follow inferred identity");
+    assert.ok(soundCloudQueries.includes("Michael Jackson"), "artist query must be the final fallback");
   });
 
   await withSongs({
