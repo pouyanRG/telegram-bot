@@ -9,7 +9,7 @@
  *
  * Run (CI / machine with internet): node scripts/smoke-youtube-public-resolver.mjs
  */
-import { appendFileSync, mkdtempSync, rmSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { writeFile } from "node:fs/promises";
@@ -18,6 +18,7 @@ import { build } from "esbuild";
 
 const root = process.cwd();
 const videoId = process.env.YOUTUBE_SMOKE_VIDEO_ID?.trim() || "-5ZXrO_lYSA";
+const artifactDirectory = process.env.YOUTUBE_SMOKE_ARTIFACT_DIR?.trim() || "";
 const directory = mkdtempSync(join(tmpdir(), "youtube-public-resolver-smoke-"));
 const bundlePath = join(root, `.arena-public-resolver-smoke-${process.pid}.mjs`);
 const MAX_BYTES = 50 * 1024 * 1024;
@@ -222,6 +223,9 @@ function asDirectClient(providerName, adapted) {
 }
 
 try {
+  if (!/^[A-Za-z0-9_-]{11}$/.test(videoId)) {
+    throw new Error("YOUTUBE_SMOKE_VIDEO_ID must be an 11-character video ID");
+  }
   const entryPath = join(directory, "entry.ts");
   await writeFile(entryPath, [
     `export { downloadDirectYoutubePlan, planDirectYoutubeFormats } from ${JSON.stringify(join(root, "lib/music/youtubeDirectVideo"))};`,
@@ -318,6 +322,13 @@ try {
         youtubeDurationSec: winner.adapted.durationSec,
         expectedDurationSec: num(process.env.YOUTUBE_SMOKE_SPOTIFY_DURATION_SEC),
       });
+      let retainedArtifact = null;
+      if (verification.valid && artifactDirectory) {
+        mkdirSync(artifactDirectory, { recursive: true });
+        const artifactPath = join(artifactDirectory, `${videoId}.mp4`);
+        writeFileSync(artifactPath, downloaded.buffer);
+        retainedArtifact = artifactPath;
+      }
       let identity = null;
       if (process.env.YOUTUBE_SMOKE_IDENTITY === "1" && verification.valid) {
         identity = [];
@@ -355,6 +366,7 @@ try {
         audioCodec: verification.audioCodec,
         mediaVerified: verification.valid,
         packetStreamVerified: verification.packetStreamVerified,
+        ...(retainedArtifact ? { retainedArtifact } : {}),
         ...(identity ? { identity } : {}),
         failureReason: verification.failureReason,
         elapsedMs: Date.now() - startedAt,

@@ -12,13 +12,14 @@
  *
  * Run: YOUTUBE_SMOKE_VIDEO_ID=-5ZXrO_lYSA node scripts/smoke-youtube-bot-relay.mjs
  */
-import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { build } from "esbuild";
 
 const root = process.cwd();
 const videoId = process.env.YOUTUBE_SMOKE_VIDEO_ID?.trim() || "-5ZXrO_lYSA";
+const artifactDirectory = process.env.YOUTUBE_SMOKE_ARTIFACT_DIR?.trim() || "";
 const dir = mkdtempSync(join(root, ".youtube-bot-relay-smoke-"));
 
 const KNOWN = {
@@ -373,6 +374,13 @@ try {
         relayChannel: relayIdentity.channel,
       };
     }
+    let retainedArtifact = null;
+    if (result && verification?.valid && artifactDirectory) {
+      mkdirSync(artifactDirectory, { recursive: true });
+      const artifactPath = join(artifactDirectory, `${videoId}.mp4`);
+      writeFileSync(artifactPath, result.buffer);
+      retainedArtifact = artifactPath;
+    }
     report({
       correlationId: diagnostics.correlationId,
       allEventsShareCorrelationId: rawEvents.every((event) => event.correlationId === diagnostics.correlationId),
@@ -393,6 +401,7 @@ try {
       deliveryMode: providerEvent?.deliveryMode ?? null,
       relayAttempted: attempts.some((a) => String(a.attempt).startsWith("invidious")),
       bytes: result?.buffer.length ?? 0,
+      ...(retainedArtifact ? { retainedArtifact } : {}),
       mediaVerified: verification?.valid ?? false,
       structureValid: verification?.inspection?.structureValid ?? false,
       packetStreamVerified: verification?.packetStreamVerified ?? false,

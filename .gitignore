@@ -27,6 +27,7 @@ my-bot/
 # artifacts of media tests/bench
 .arena-media-test/
 .arena-media-bench/
+.smoke-artifacts/
 
 # working dir of the 320 guarantee tests
 .arena-music-masters-*/

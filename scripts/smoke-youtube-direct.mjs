@@ -5,7 +5,7 @@
  */
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { appendFileSync, chmodSync, copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -15,6 +15,7 @@ import { build } from "esbuild";
 const root = process.cwd();
 const require = createRequire(join(root, "package.json"));
 const videoId = process.env.YOUTUBE_SMOKE_VIDEO_ID?.trim() || "dQw4w9WgXcQ";
+const artifactDirectory = process.env.YOUTUBE_SMOKE_ARTIFACT_DIR?.trim() || "";
 const requestedClient = process.env.YOUTUBE_SMOKE_CLIENT?.trim() || "default";
 const sessionMode = process.env.YOUTUBE_SMOKE_SESSION === "1";
 let sessionReport = {};
@@ -179,6 +180,13 @@ try {
     };
     throw new Error("production media verification rejected the download");
   }
+  let retainedArtifact = null;
+  if (artifactDirectory) {
+    mkdirSync(artifactDirectory, { recursive: true });
+    const artifactPath = join(artifactDirectory, `${videoId}.mp4`);
+    copyFileSync(outputPath, artifactPath);
+    retainedArtifact = artifactPath;
+  }
 
   phase = "probe";
   // Some npm mirrors do not preserve the optional ffprobe package's exec bit.
@@ -222,6 +230,7 @@ try {
     audioDurationSeconds: verification.audioDurationSec,
     mediaVerified: verification.valid,
     packetStreamVerified: verification.packetStreamVerified,
+    ...(retainedArtifact ? { retainedArtifact } : {}),
     packetProbeSource: verification.probeSource,
     videoCodec: video.codec_name,
     audioCodec: audio.codec_name,

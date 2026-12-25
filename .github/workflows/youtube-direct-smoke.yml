@@ -81,6 +81,26 @@ on:
         required: false
         default: ""
         type: string
+      retain_audio:
+        description: "Set to 1 to upload the verified full-length MP4 as a workflow artifact"
+        required: false
+        default: ""
+        type: string
+      track_title:
+        description: "Expected song title for the production BOT_CHECK relay smoke"
+        required: false
+        default: ""
+        type: string
+      track_artist:
+        description: "Expected primary artist for the production BOT_CHECK relay smoke"
+        required: false
+        default: ""
+        type: string
+      track_query:
+        description: "Optional YouTube search query for the production BOT_CHECK relay smoke"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
@@ -116,6 +136,7 @@ jobs:
           YOUTUBE_SMOKE_VIDEO_ID: ${{ inputs.video_id || 'dQw4w9WgXcQ' }}
           YOUTUBE_SMOKE_SPOTIFY_DURATION_SEC: ${{ inputs.spotify_duration_sec || '' }}
           YOUTUBE_SMOKE_IDENTITY: ${{ inputs.audio_identity || '' }}
+          YOUTUBE_SMOKE_ARTIFACT_DIR: ${{ inputs.retain_audio == '1' && '.smoke-artifacts' || '' }}
       - name: Offline BOT_CHECK relay gate tests
         run: node scripts/test-youtube-bot-relay.mjs
       - name: Independent file, Telegram, and cache stage tests (mocked integrations)
@@ -128,12 +149,19 @@ jobs:
           YOUTUBE_SMOKE_VIDEO_ID: ${{ inputs.video_id || '-5ZXrO_lYSA' }}
           SMOKE_DEBUG_IDENTITY: ${{ inputs.debug_probe || '' }}
           SMOKE_PROBE_MEDIA: ${{ inputs.debug_probe || '' }}
+          SMOKE_TRACK_TITLE: ${{ inputs.track_title || '' }}
+          SMOKE_TRACK_ARTIST: ${{ inputs.track_artist || '' }}
+          SMOKE_TRACK_QUERY: ${{ inputs.track_query || '' }}
       - name: Production BOT_CHECK relay end-to-end (manual opt-in)
         if: ${{ inputs.bot_relay == '1' }}
         run: node scripts/smoke-youtube-bot-relay.mjs
         env:
           YOUTUBE_SMOKE_VIDEO_ID: ${{ inputs.video_id || '-5ZXrO_lYSA' }}
           YOUTUBE_SMOKE_SPOTIFY_DURATION_SEC: ${{ inputs.spotify_duration_sec || '' }}
+          YOUTUBE_SMOKE_ARTIFACT_DIR: ${{ inputs.retain_audio == '1' && '.smoke-artifacts' || '' }}
+          SMOKE_TRACK_TITLE: ${{ inputs.track_title || '' }}
+          SMOKE_TRACK_ARTIST: ${{ inputs.track_artist || '' }}
+          SMOKE_TRACK_QUERY: ${{ inputs.track_query || '' }}
           SMOKE_FORCE_BOT_CHECK: ${{ inputs.force_bot_check || '' }}
           SMOKE_FORCE_DIRECT_RETRY: ${{ inputs.force_direct_retry || '' }}
       - name: Download and validate with production client order
@@ -142,6 +170,7 @@ jobs:
         env:
           YOUTUBE_SMOKE_VIDEO_ID: ${{ inputs.video_id || 'dQw4w9WgXcQ' }}
           YOUTUBE_SMOKE_SPOTIFY_DURATION_SEC: ${{ inputs.spotify_duration_sec || '' }}
+          YOUTUBE_SMOKE_ARTIFACT_DIR: ${{ inputs.retain_audio == '1' && '.smoke-artifacts' || '' }}
           YOUTUBE_SMOKE_CLIENT: ${{ inputs.client || '' }}
       - name: Verify BOT_CHECK session escalation (manual opt-in, secrets required)
         if: ${{ inputs.session_escalation == '1' }}
@@ -149,6 +178,7 @@ jobs:
         env:
           YOUTUBE_SMOKE_VIDEO_ID: ${{ inputs.video_id || 'dQw4w9WgXcQ' }}
           YOUTUBE_SMOKE_SPOTIFY_DURATION_SEC: ${{ inputs.spotify_duration_sec || '' }}
+          YOUTUBE_SMOKE_ARTIFACT_DIR: ${{ inputs.retain_audio == '1' && '.smoke-artifacts' || '' }}
           YOUTUBE_SMOKE_SESSION: "1"
           YOUTUBE_COOKIE: ${{ secrets.YOUTUBE_COOKIE }}
           YOUTUBE_PROXY_URL: ${{ secrets.YOUTUBE_PROXY_URL }}
@@ -171,3 +201,11 @@ jobs:
           YOUTUBE_SMOKE_VIDEO_ID: dQw4w9WgXcQ
           YOUTUBE_SMOKE_CLIENT: mweb
           YOUTUBE_SMOKE_FFMPEG: installer-fallback
+      - name: Upload verified full-length media (manual opt-in)
+        if: ${{ always() && inputs.retain_audio == '1' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: verified-youtube-${{ github.run_id }}
+          path: .smoke-artifacts/*.mp4
+          if-no-files-found: ignore
+          retention-days: 7
