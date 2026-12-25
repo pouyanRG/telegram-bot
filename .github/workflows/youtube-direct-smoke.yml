@@ -104,6 +104,7 @@ on:
 
 permissions:
   contents: read
+  actions: write
 
 concurrency:
   group: youtube-direct-smoke-${{ github.ref }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || 'pr' }}
@@ -207,5 +208,6 @@ jobs:
         with:
           name: verified-youtube-${{ github.run_id }}
           path: .smoke-artifacts/*.mp4
-          if-no-files-found: ignore
+          if-no-files-found: error
+          include-hidden-files: true
           retention-days: 7
