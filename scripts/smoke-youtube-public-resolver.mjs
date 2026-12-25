@@ -227,6 +227,8 @@ try {
     `export { downloadDirectYoutubePlan, planDirectYoutubeFormats } from ${JSON.stringify(join(root, "lib/music/youtubeDirectVideo"))};`,
     `export { verifyMusicVideoBuffer } from ${JSON.stringify(join(root, "lib/music/musicVideoMedia"))};`,
     `export { validateMusicVideoCandidate } from ${JSON.stringify(join(root, "lib/music/musicVideoRules"))};`,
+    `export { runFfmpeg } from ${JSON.stringify(join(root, "lib/ffmpeg"))};`,
+    `export { identifyWithShazam } from ${JSON.stringify(join(root, "lib/music/shazam"))};`,
   ].join("\n"));
   const bundled = await build({
     entryPoints: [entryPath], bundle: true, write: false, format: "esm",
@@ -316,6 +318,25 @@ try {
         youtubeDurationSec: winner.adapted.durationSec,
         expectedDurationSec: num(process.env.YOUTUBE_SMOKE_SPOTIFY_DURATION_SEC),
       });
+      let identity = null;
+      if (process.env.YOUTUBE_SMOKE_IDENTITY === "1" && verification.valid) {
+        identity = [];
+        const outputPath = join(directory, "output.mp4");
+        await writeFile(outputPath, downloaded.buffer);
+        const duration = verification.actualDurationSec ?? winner.adapted.durationSec;
+        for (const at of [0.25, 0.45, 0.7]) {
+          try {
+            const clip = await m.runFfmpeg([
+              "-ss", (duration * at).toFixed(2), "-t", "14", "-i", outputPath,
+              "-map", "0:a:0", "-ac", "1", "-ar", "44100", "-f", "wav", "-",
+            ], { timeoutMs: 30_000 });
+            const hit = await m.identifyWithShazam(clip.stdout, { filenameHint: "clip.wav" }).catch(() => null);
+            identity.push(hit ? { artist: hit.artist ?? null, title: hit.title ?? null } : null);
+          } catch {
+            identity.push(null);
+          }
+        }
+      }
       report({
         ok: verification.valid,
         videoId,
@@ -334,6 +355,7 @@ try {
         audioCodec: verification.audioCodec,
         mediaVerified: verification.valid,
         packetStreamVerified: verification.packetStreamVerified,
+        ...(identity ? { identity } : {}),
         failureReason: verification.failureReason,
         elapsedMs: Date.now() - startedAt,
         instances: summary,

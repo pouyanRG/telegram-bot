@@ -46,6 +46,11 @@ on:
         required: false
         default: ""
         type: string
+      audio_identity:
+        description: "With public_resolver=1, also identify three decoded audio clips with Shazam"
+        required: false
+        default: ""
+        type: string
       bot_relay:
         description: "Set to 1 to run the unmocked production BOT_CHECK -> Invidious relay end-to-end check"
         required: false
@@ -110,6 +115,7 @@ jobs:
         env:
           YOUTUBE_SMOKE_VIDEO_ID: ${{ inputs.video_id || 'dQw4w9WgXcQ' }}
           YOUTUBE_SMOKE_SPOTIFY_DURATION_SEC: ${{ inputs.spotify_duration_sec || '' }}
+          YOUTUBE_SMOKE_IDENTITY: ${{ inputs.audio_identity || '' }}
       - name: Offline BOT_CHECK relay gate tests
         run: node scripts/test-youtube-bot-relay.mjs
       - name: Independent file, Telegram, and cache stage tests (mocked integrations)
