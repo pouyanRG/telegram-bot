@@ -54,7 +54,8 @@ function report(result) {
   console.log(json);
   if (process.env.GITHUB_ACTIONS === "true") {
     const annotation = json.replaceAll("%", "%25").replaceAll("\r", "%0D").replaceAll("\n", "%0A");
-    console.log(`::notice title=BOT_CHECK relay production smoke::${annotation}`);
+    const level = result.ok === false ? "error" : "notice";
+    console.log(`::${level} title=BOT_CHECK relay production smoke::${annotation}`);
   }
   if (process.env.GITHUB_STEP_SUMMARY) {
     appendFileSync(process.env.GITHUB_STEP_SUMMARY, `### BOT_CHECK relay production smoke\n\n\`\`\`json\n${JSON.stringify(result, null, 2)}\n\`\`\`\n`);
@@ -433,6 +434,17 @@ try {
     });
     if (!result) process.exitCode = 1;
   }
+} catch (error) {
+  // Keep unexpected failures visible as annotations without leaking upstream
+  // URLs, credentials, or raw network responses into the workflow log.
+  report({
+    ok: false,
+    videoId,
+    stage: "unhandled",
+    failureReason: "unhandled_error",
+    errorName: error instanceof Error ? error.name : "Error",
+  });
+  process.exitCode = 1;
 } finally {
   rmSync(dir, { recursive: true, force: true });
 }
