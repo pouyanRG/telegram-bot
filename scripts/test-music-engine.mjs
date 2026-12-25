@@ -472,6 +472,22 @@ await test("یوتیوب همیشه خطا می‌دهد: یک تلاش دیگر
   m.setYoutubeSearchForTests(null);
 });
 
+await test("لغو بین جستجوی خالی و جستجوی جایگزین: تلاش دوباره انجام نمی‌شود", async () => {
+  const controller = new AbortController();
+  const queries = [];
+  m.setYoutubeSearchForTests(async (query) => {
+    queries.push(query);
+    controller.abort();
+    return [];
+  });
+  try {
+    assert.equal(await m.searchYoutubeTrack("hello adele (Lyrics)", { signal: controller.signal }), null);
+    assert.equal(queries.length, 1, "بعد از لغو نباید عبارت جایگزین هم پرسیده شود");
+  } finally {
+    m.setYoutubeSearchForTests(null);
+  }
+});
+
 await test("یوتیوب خطا می‌دهد: همان جستجو یک بار دیگر؛ جستجوی موفقِ خالی دوباره نمی‌شود و عبارتِ خودِ کاربر پرسیده می‌شود", async () => {
   const hello = [{
     id: "helloadele1",

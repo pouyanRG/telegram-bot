@@ -2193,9 +2193,11 @@ async function deliverMusicResolution(
    *  شناسایی از جستجو نامش را از خودِ فایل گرفته؛ در متن کاربرِ بدون نام خواننده آن نام خواننده نیست. */
   const singerInText = target.requests.every((request) => request.singers.length);
   const fileCredit = (candidate: SourcedMp3): SongCredit => {
-    const { artist: listedArtist, ...listed } = track.credit ?? {};
+    // هر نامزد کاور/ریمیکسِ خودش را دارد؛ creditِ نامزد انتخاب‌شده نباید روی نامزد بعدی بنشیند.
+    const sourceCredit = candidate.credit ?? (candidate === mp3 ? track.credit : undefined);
+    const { artist: listedArtist, ...listed } = sourceCredit ?? {};
     return {
-      title: candidate.title ?? track.title,
+      title: candidate.title ?? listed.title ?? track.title,
       artist: candidate.credit?.artist ?? (singerInText ? candidate.artist ?? track.artist : undefined),
       ...listed,
       ...(listedArtist && singerInText ? { artist: candidate.credit?.artist ?? listedArtist } : {}),

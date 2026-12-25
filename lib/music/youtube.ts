@@ -750,6 +750,8 @@ export async function searchYoutubeTrack(
 
   // جستجوی موفق بدون نتیجه: عبارتی که کاربر با آن نوشته (بدون پسوند «song» یا عبارت پاک‌شده) پرسیده می‌شود
   if (!videos.length && queryForSearch !== plainQuery) {
+    // لغو شدن بین دو جستجو هم باید همان‌جا متوقف شود؛ جستجوی جایگزین هم «تلاش دوباره» است.
+    if (callerAborted()) return finish(null, "aborted");
     try {
       videos = await searchOnce(plainQuery, searchLimit, YT_SEARCH_TIMEOUT_MS);
       trace.searchError = undefined;

@@ -418,10 +418,16 @@ export async function sourceMp3ForTrack(
     const [mp3, ...alternatives] = [soundCloudHit, ...persianHits]
       .filter((hit): hit is SourcedMp3 => hit !== null)
       .sort(compareSongs);
-    emitStage(mp3 ? "success" : "empty", mp3 ?? null);
-    if (!mp3) return null;
+    if (!mp3) {
+      emitStage("empty", null);
+      return null;
+    }
     const chosen = withPlainName(trackForHit(track, mp3, rawQuery), mp3, rawQuery);
-    if (!chosen) return null;
+    if (!chosen) {
+      emitStage("empty", null);
+      return null;
+    }
+    emitStage("success", mp3);
     const kept = alternatives.filter((other) => plainNameIdentity(trackForHit(track, other, rawQuery), other, rawQuery) !== "uncredited");
     return { mp3, alternatives: kept, track: chosen };
   });
