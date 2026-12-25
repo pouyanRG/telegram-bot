@@ -4596,6 +4596,32 @@ await test("خوانندهٔ نوشته‌شده توسط آپلودکننده،
   assert.equal(await pickFrom("محسن چاوشی سنگ صبور", "محسن چاوشی", "سنگ صبور", [withClaim(scItem("محسن چاوشی/سنگ صبور", "Mehdi Jamaati", 284), "Remix Elham 364")]), null);
 });
 
+await test("fallback بدون هویت یوتیوب: مرز خواننده از آیتم قفل‌شده بازسازی می‌شود و کاور رد می‌ماند", async () => {
+  const query = "Nirvana Smells Like Teen Spirit";
+  const official = lockedItem("Smells Like Teen Spirit", "Nirvana", 302);
+  await withSongs({ youtube: [], search: () => [official, scItem("Smells Like Teen Spirit", "Lithium/Nirvana", 292)] }, async () => {
+    const result = await m.resolveMusicFromText(query, { bypassCache: true });
+    assert.equal(result.kind, "not-found", JSON.stringify(result));
+  });
+  await withSongs({ youtube: [], search: () => [official, scItem("Nirvana - Smells Like Teen Spirit", "Nirvana", 302)] }, async () => {
+    const result = await m.resolveMusicFromText(query, { bypassCache: true });
+    assert.equal(result.kind, "sourced", JSON.stringify(result));
+    assert.equal(result.track.artist, "Nirvana");
+    assert.equal(result.track.title, "Smells Like Teen Spirit");
+    assert.equal(result.track.durationSec, 302);
+    assert.equal(result.mp3.queryIdentity?.artist, "Nirvana");
+  });
+
+  const michaelQuery = "Michael Jackson Billie Jean";
+  await withSongs({ youtube: [], search: () => [
+    lockedItem("Billie Jean", "Michael Jackson", 294),
+    scItem("Billie Jean (Michael Jackson)", "Old School Rockers", 291),
+  ] }, async () => {
+    const result = await m.resolveMusicFromText(michaelQuery, { bypassCache: true });
+    assert.equal(result.kind, "not-found", JSON.stringify(result));
+  });
+});
+
 await test("نام روی فایل: ویدیوی بی‌کلام یا نامِ برعکسِ یوتیوب روی آهنگ نمی‌نشیند (آهنگ ۲۷ و ۹)", async () => {
   const named = async (query, video, item) => withSongs({ youtube: [video], search: () => [item] }, async () => {
     const result = await m.resolveMusicFromText(query, { bypassCache: true });

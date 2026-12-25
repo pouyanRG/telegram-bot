@@ -297,7 +297,14 @@ export function plainNameIdentity(
 }
 
 function trackForHit(track: IdentifiedTrack, mp3: SourcedMp3, rawQuery?: string): IdentifiedTrack {
-  const target = buildSongTarget(track, rawQuery);
+  const targetTrack = track.identifiedBy === "query" && mp3.queryIdentity
+    ? {
+        ...track,
+        ...mp3.queryIdentity,
+        cacheKey: buildTrackCacheKey(mp3.queryIdentity.artist, mp3.queryIdentity.title),
+      }
+    : track;
+  const target = buildSongTarget(targetTrack, rawQuery);
   // فایل همان آهنگ است؛ آنچه منبعش دربارهٔ هنرمندش گفته برای بررسی شزم نگه داشته می‌شود
   const credited = { credit: mp3.credit ?? mp3Credit(mp3) };
   if (track.identifiedBy !== "query" && mp3.match?.sameAsIdentity !== false && !identityMislabels(target, mp3)) {

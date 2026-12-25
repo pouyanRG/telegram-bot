@@ -29,6 +29,7 @@ import {
   buildSongTarget,
   compareSongs,
   identitySearchQueries,
+  inferQueryIdentity,
   isSameKnownSinger,
   judgeSong,
   learnDurations,
@@ -927,7 +928,8 @@ export async function searchSoundCloudMp3(
   }
 
   const doFetch = getFetch();
-  const target = buildSongTarget(track, rawQuery);
+  let target = buildSongTarget(track, rawQuery);
+  let queryIdentity: ReturnType<typeof inferQueryIdentity> = null;
   const searchSignal = () => signal
     ? AbortSignal.any([signal, AbortSignal.timeout(PROVIDER_TIMEOUT_MS)])
     : AbortSignal.timeout(PROVIDER_TIMEOUT_MS);
@@ -1010,6 +1012,31 @@ export async function searchSoundCloudMp3(
           locked: !isPlayableSoundCloudItem(item),
         });
       }
+      if (!queryIdentity && rawQuery && (!track.identifiedBy || track.identifiedBy === "query") && isGenericMusicArtist(track.artist)) {
+        const lockedEvidence = [...items.values()]
+          .filter((item) => !isPlayableSoundCloudItem(item))
+          .map((item) => ({
+            title: item.title ?? "",
+            uploader: item.user?.username ?? undefined,
+            claimedArtist: item.publisher_metadata?.artist ?? undefined,
+            durationSec: Number(item.full_duration ?? item.duration ?? 0) / 1000,
+          }));
+        const inferred = inferQueryIdentity(rawQuery, lockedEvidence);
+        if (inferred) {
+          queryIdentity = inferred;
+          target = buildSongTarget({ ...track, ...inferred, identifiedBy: track.identifiedBy ?? "query" }, rawQuery);
+          // با مرزِ تازه، مدتِ رسمیِ همان آیتم قفل‌شده هم باید دوباره یاد گرفته شود.
+          for (const item of items.values()) {
+            if (isPlayableSoundCloudItem(item)) continue;
+            learnDurations(target, {
+              title: item.title ?? "",
+              uploader: item.user?.username ?? undefined,
+              durationSec: Number(item.full_duration ?? item.duration ?? 0) / 1000,
+              locked: true,
+            });
+          }
+        }
+      }
       judged = judgeAll();
       const [best] = judged;
       if (best?.match.basis === target.requests[0]?.basis && best.match.confidence === 2 && best.kbps >= SOUNDCLOUD_TOP_KBPS) break;
@@ -1039,6 +1066,7 @@ export async function searchSoundCloudMp3(
             publisher: true,
           },
           match: best[i].match,
+          queryIdentity: queryIdentity ?? undefined,
           next: () => openFrom(i + 1),
         };
       }

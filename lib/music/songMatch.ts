@@ -383,6 +383,45 @@ export function songRequestFromTrack(
   };
 }
 
+export interface QueryIdentityEvidence {
+  title: string;
+  uploader?: string;
+  claimedArtist?: string;
+  /** مدتِ کامل، نه مدتِ پیش‌نمایشِ قفل‌شده */
+  durationSec?: number;
+}
+
+/**
+ * وقتی اسپاتیفای و یوتیوب هویتی نداده‌اند، یک آیتم قفل‌شده می‌تواند مرز خواننده/آهنگ را ثابت کند.
+ * شرط سخت‌گیرانه: نام خواننده و عنوانِ همان آیتم باید دقیقاً همهٔ توکن‌های متن کاربر را، بدون توکن اضافه، بسازند.
+ * بنابراین «Lithium/Nirvana» با عنوانِ فقط «Smells Like Teen Spirit» هویت «Nirvana» را نمی‌سازد.
+ * caller باید فقط از شواهد قفل‌شده برای بازسازیِ هدف استفاده کند؛ این تابع خود آیتم را تأیید نمی‌کند.
+ */
+export function inferQueryIdentity(
+  rawQuery: string | undefined,
+  evidence: readonly QueryIdentityEvidence[]
+): Pick<IdentifiedTrack, "artist" | "title" | "durationSec"> | null {
+  if (!rawQuery?.trim()) return null;
+  const input = classifyUserInput(rawQuery);
+  const wanted = songTokens(input.cleanQuery || rawQuery).sort();
+  if (wanted.length < 2) return null;
+  const sameTokens = (left: string[], right: string[]) =>
+    left.length === right.length && [...left].sort().every((token, i) => token === [...right].sort()[i]);
+  for (const item of evidence) {
+    const parsed = parseArtistAndTitle(item.title, item.claimedArtist || item.uploader);
+    if (isGenericMusicArtist(parsed.artist) || !parsed.title || parsed.title === "Unknown Track") continue;
+    const artist = songTokens(parsed.artist);
+    const title = songTokens(parsed.title);
+    if (!artist.length || !title.length || !sameTokens([...artist, ...title], wanted)) continue;
+    return {
+      artist: parsed.artist,
+      title: parsed.title,
+      ...(item.durationSec && item.durationSec >= 60 ? { durationSec: item.durationSec } : {}),
+    };
+  }
+  return null;
+}
+
 // ───────────────────────── تطبیق ─────────────────────────
 
 export interface SongCandidateText {
