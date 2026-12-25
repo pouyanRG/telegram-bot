@@ -18,7 +18,7 @@ import {
   type SpotifyTrackRef,
 } from "./providers";
 import { identifyFromFilenameHint, identifyWithShazam } from "./shazam";
-import { buildSongTarget, compareSongs, displayIdentity, identityContradictsText, identityMislabels } from "./songMatch";
+import { artistGuessedFromFile, buildSongTarget, compareSongs, displayIdentity, identityContradictsText, identityMislabels, songTokens, typedSongName } from "./songMatch";
 import {
   buildTrackCacheKey,
   classifyUserInput,
@@ -258,12 +258,54 @@ type SourcedTrack = { mp3: SourcedMp3; alternatives: SourcedMp3[]; track: Identi
  * هویت نهاییِ فایل انتخاب‌شده. اگر فایل همان آهنگِ شناسایی‌شده باشد هویت قفل می‌ماند؛ اگر
  * فقط با متن کاربر جور باشد، شناسهٔ یوتیوب/اسپاتیفای آهنگ دیگری نباید روی آن بنشیند.
  */
+/** همان فایل، با آنچه منبعش دربارهٔ هنرمندش گفته؛ تگ خودِ فایل هم وقتی منبع چیزی نگفته */
+export const mp3Credit = (mp3: Pick<SourcedMp3, "title" | "artist" | "credit">) => ({
+  ...mp3.credit,
+  title: mp3.credit?.title ?? mp3.title,
+  artist: mp3.credit?.artist ?? mp3.artist,
+});
+
+/** «Hello» که فقط آهنگِ همنامش پیدا شد: «Unknown Artist — Hello»، نه «Justrumental — Hello» */
+function plainTrackName(track: IdentifiedTrack, rawQuery?: string): IdentifiedTrack {
+  const typed = typedSongName(rawQuery);
+  if (!typed) return track;
+  const target = buildSongTarget(track, rawQuery);
+  if (!target.requests.length || !target.requests.every((request) => !request.singers.length && !request.persian)) return track;
+  const artist = artistGuessedFromFile(target, track.artist) || isGenericMusicArtist(track.artist) ? "Unknown Artist" : track.artist;
+  return { ...track, artist, title: typed, cacheKey: buildTrackCacheKey(artist, typed) };
+}
+
+/**
+ * «Hello» یا «Billie Jean» که به‌تنهایی نوشته شده: نام آهنگ است، نه «Billie Jean — Billie Jean» یا «Hello — Justrumental»
+ * که خودِ فایل گفته. نامِ متن کاربر نشان داده می‌شود و فایلی که خوانندهٔ شناخته‌شده‌ای نامیده (کاور) خودش را می‌گوید.
+ * وقتی خواننده در متن کاربر نیست و شناخته هم نشد، فایل آهنگِ کس دیگری است (بیلی آیلیش، ادل یا مایکل جکسون):
+ * آن فایل فرستاده نمی‌شود؛ درخواست پیدا‌نشد است، نه یک فایلِ بی‌نام.
+ */
+export function plainNameIdentity(
+  track: IdentifiedTrack,
+  mp3: SourcedMp3,
+  rawQuery?: string
+): Pick<IdentifiedTrack, "artist" | "title" | "cacheKey"> | "uncredited" | null {
+  const typed = typedSongName(rawQuery);
+  if (!typed) return null;
+  const target = buildSongTarget(track, rawQuery);
+  if (!target.requests.length || !target.requests.every((request) => !request.singers.length && !request.persian)) return null;
+  const guessed = (text: string) => songTokens(text).join(" ") === songTokens(typed).join(" ");
+  if (!guessed(track.title) && !guessed(mp3.title ?? "")) return null;
+  if (isGenericMusicArtist(track.artist) || artistGuessedFromFile(target, mp3.artist ?? "")) return "uncredited";
+  return { artist: track.artist, title: typed, cacheKey: buildTrackCacheKey(track.artist, typed) };
+}
+
 function trackForHit(track: IdentifiedTrack, mp3: SourcedMp3, rawQuery?: string): IdentifiedTrack {
   const target = buildSongTarget(track, rawQuery);
+  // فایل همان آهنگ است؛ آنچه منبعش دربارهٔ هنرمندش گفته برای بررسی شزم نگه داشته می‌شود
+  const credited = { credit: mp3.credit ?? mp3Credit(mp3) };
   if (track.identifiedBy !== "query" && mp3.match?.sameAsIdentity !== false && !identityMislabels(target, mp3)) {
     const youtubeDuration = track.identifiedBy === "youtube";
     return {
       ...track,
+      ...credited,
+      rawQuery: rawQuery ?? track.rawQuery,
       durationSec: youtubeDuration ? mp3.durationSec : track.durationSec,
       coverUrl: track.coverUrl ?? mp3.coverUrl,
       coverThumbUrl: track.coverThumbUrl ?? mp3.coverThumbUrl,
@@ -280,9 +322,18 @@ function trackForHit(track: IdentifiedTrack, mp3: SourcedMp3, rawQuery?: string)
     coverUrl: mp3.coverUrl,
     coverThumbUrl: mp3.coverThumbUrl,
     releaseDate: mp3.releaseDate,
+    ...credited,
+    rawQuery: rawQuery ?? track.rawQuery,
     identifiedBy: "catalog",
     confidence: "high",
   };
+}
+
+/** فایلی که فرستاده می‌شود با این نام، یا درخواستِ بدون خواننده‌ای که فقط آهنگِ کس دیگری پیدا شد (null) */
+function withPlainName(track: IdentifiedTrack, mp3: SourcedMp3, rawQuery?: string): IdentifiedTrack | null {
+  const plain = plainNameIdentity(track, mp3, rawQuery);
+  if (plain === "uncredited") return null;
+  return plain ? { ...track, ...plain } : track;
 }
 
 /**
@@ -368,7 +419,11 @@ export async function sourceMp3ForTrack(
       .filter((hit): hit is SourcedMp3 => hit !== null)
       .sort(compareSongs);
     emitStage(mp3 ? "success" : "empty", mp3 ?? null);
-    return mp3 ? { mp3, alternatives, track: trackForHit(track, mp3, rawQuery) } : null;
+    if (!mp3) return null;
+    const chosen = withPlainName(trackForHit(track, mp3, rawQuery), mp3, rawQuery);
+    if (!chosen) return null;
+    const kept = alternatives.filter((other) => plainNameIdentity(trackForHit(track, other, rawQuery), other, rawQuery) !== "uncredited");
+    return { mp3, alternatives: kept, track: chosen };
   });
 }
 
@@ -816,17 +871,21 @@ async function resolveMusicFromTextInternal(
       }
     );
     if (lrTrack) {
+      const typed = typedSongName(query);
+      const plain = typed ? withPlainName(lrTrack, { title: lrTrack.title, artist: lrTrack.artist } as SourcedMp3, query) : lrTrack;
+      if (!plain) return { kind: "not-found", reason: "mp3_not_found", track: plainTrackName(lrTrack, query) };
       if (!bypassCache) {
         const cached = await lookupMusicCache({
-          cacheKey: lrTrack.cacheKey,
-          expectedDurationSec: lrTrack.durationSec,
+          cacheKey: plain.cacheKey,
+          expectedDurationSec: plain.durationSec,
           rawQuery: query,
-          expectedIdentity: expectedIdentityOf(lrTrack),
+          expectedIdentity: expectedIdentityOf(plain),
         });
         if (cached) return { kind: "cache-hit", entry: cached, rawQuery: query };
       }
       const enrichPromise = startMetadataEnrichment(lrTrack, query);
       const sourced = await sourceMp3ForTrack(lrTrack, {
+        rawQuery: query,
         preferPersian: persianQuery || lrTrack.isPersian,
         instrumental: false,
         masterOnly,
@@ -842,7 +901,7 @@ async function resolveMusicFromTextInternal(
           allowLyricAlias: true,
         };
       }
-      return { kind: "not-found", reason: "mp3_not_found", track: lrTrack };
+      return { kind: "not-found", reason: "mp3_not_found", track: plain };
     }
     return { kind: "not-found", reason: "track_not_found" };
   }
@@ -923,7 +982,7 @@ async function resolveMusicFromTextInternal(
           rawQuery: query,
         };
       }
-      return { kind: "not-found", reason: "mp3_not_found", track: spTrack };
+      return { kind: "not-found", reason: "mp3_not_found", track: plainTrackName(spTrack, query) };
     }
   }
 
@@ -983,13 +1042,15 @@ async function resolveMusicFromTextInternal(
     return {
       kind: "not-found",
       reason: "mp3_not_found",
-      track: applyMetadataEnrichment(track, await settleEnrichmentBriefly(enrichPromise)),
+      track: plainTrackName(applyMetadataEnrichment(track, await settleEnrichmentBriefly(enrichPromise)), query),
     };
   }
 
+  const chosen = withPlainName(await enrichSourcedTrack(sourced.track, track, enrichPromise, query), sourced.mp3, query);
+  if (!chosen) return { kind: "not-found", reason: "mp3_not_found", track: plainTrackName(track, query) };
   return {
     kind: "sourced",
-    track: await enrichSourcedTrack(sourced.track, track, enrichPromise, query),
+    track: chosen,
     mp3: sourced.mp3,
     alternatives: sourced.alternatives,
     rawQuery: query,

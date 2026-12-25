@@ -414,6 +414,131 @@ await test("Shazam YouTube search continues with fallback queries after youtube-
   m.setYoutubeSearchForTests(null);
 });
 
+await test("یوتیوب یک بار خطا داد: همان جستجو فقط یک بار دیگر انجام می‌شود", async () => {
+  const babydoll = [{
+    id: "babydoll001",
+    title: "DANZO. & Ell3ven - Babydoll (Official Audio)",
+    url: "https://www.youtube.com/watch?v=babydoll001",
+    duration: 213000,
+    live: false,
+    shorts: false,
+    views: 1000,
+    channel: { name: "DANZO.", verified: true },
+    music: [{ title: "Babydoll", artist: "DANZO. & Ell3ven" }],
+  }];
+  const queries = [];
+  let trace;
+  const track = await m.searchYoutubeTrack("DANZO. & Ell3ven Babydoll", { musicVideoObserver: (value) => { trace = value; } });
+  assert.ok(track === null || track.youtubeId === "babydoll001");
+  m.setYoutubeSearchForTests(async (query) => {
+    queries.push(query);
+    if (queries.length === 1) throw new TypeError("fetch failed");
+    return babydoll;
+  });
+  const found = await m.searchYoutubeTrack("DANZO. & Ell3ven Babydoll", { musicVideoObserver: (value) => { trace = value; } });
+  assert.equal(found?.youtubeId, "babydoll001");
+  assert.deepEqual(queries, ["DANZO. & Ell3ven Babydoll", "DANZO. & Ell3ven Babydoll"], "همان جستجو، یک بار دیگر");
+  assert.equal(trace.searchAttempts, 2);
+  assert.equal(trace.searchError, undefined);
+  m.setYoutubeSearchForTests(null);
+});
+
+await test("یوتیوب همیشه خطا می‌دهد: یک تلاش دیگر و نه بیشتر؛ لغو درخواست تلاش دیگری ندارد", async () => {
+  let calls = 0;
+  m.setYoutubeSearchForTests(async () => { calls++; throw new TypeError("fetch failed"); });
+  const startedAt = Date.now();
+  let trace;
+  const track = await m.searchYoutubeTrack("Some Artist Some Song", { musicVideoObserver: (value) => { trace = value; } });
+  assert.equal(track, null);
+  assert.equal(calls, 2);
+  assert.equal(trace.searchAttempts, 2);
+  assert.equal(trace.failureReason, "network_error");
+  assert.ok(Date.now() - startedAt < 1_000);
+
+  const aborted = new AbortController();
+  aborted.abort();
+  calls = 0;
+  assert.equal(await m.searchYoutubeTrack("Some Artist Some Song", { signal: aborted.signal }), null);
+  assert.equal(calls, 1, "درخواست لغوشده دوباره جستجو نمی‌کند");
+
+  // جستجویی که هیچ‌وقت جواب نمی‌دهد: تلاش اول بعد از ۹ ثانیه و تلاش دوم بعد از ۵ ثانیه رها می‌شود
+  calls = 0;
+  m.setYoutubeSearchForTests(() => { calls++; return new Promise(() => {}); });
+  const hungAt = Date.now();
+  assert.equal(await m.searchYoutubeTrack("Some Artist Some Song"), null);
+  const hungMs = Date.now() - hungAt;
+  assert.equal(calls, 2);
+  assert.ok(hungMs >= 13_800 && hungMs < 8_000 + 5_000 + 1_500, `${hungMs}ms`);
+  m.setYoutubeSearchForTests(null);
+});
+
+await test("یوتیوب خطا می‌دهد: همان جستجو یک بار دیگر؛ جستجوی موفقِ خالی دوباره نمی‌شود و عبارتِ خودِ کاربر پرسیده می‌شود", async () => {
+  const hello = [{
+    id: "helloadele1",
+    title: "Adele - Hello (Official Audio)",
+    url: "https://www.youtube.com/watch?v=helloadele1",
+    duration: 295000,
+    live: false,
+    shorts: false,
+    views: 1000,
+    channel: { name: "Adele", verified: true },
+    music: [{ title: "Hello", artist: "Adele" }],
+  }];
+  const queries = [];
+  m.setYoutubeSearchForTests(async (query) => {
+    queries.push(query);
+    throw new TypeError("socket hang up");
+  });
+  assert.equal(await m.searchYoutubeTrack("hello adele (Lyrics)"), null);
+  assert.deepEqual(queries, ["hello adele (Lyrics)", "hello adele (Lyrics)"], "خطا: فقط همان جستجو، یک بار دیگر");
+
+  // جستجوی موفق بدون نتیجه دوباره نمی‌شود؛ عبارتِ خودِ کاربر، بدون «(Lyrics)»، پرسیده می‌شود
+  queries.length = 0;
+  m.setYoutubeSearchForTests(async (query) => { queries.push(query); return []; });
+  assert.equal(await m.searchYoutubeTrack("hello adele (Lyrics)"), null);
+  assert.deepEqual(queries, ["hello adele (Lyrics)", "hello adele"]);
+  // عبارتی که «song» به آن اضافه شده بود و نتیجه نداد: بدون آن پسوند یک بار دیگر
+  queries.length = 0;
+  m.setYoutubeSearchForTests(async (query) => { queries.push(query); return []; });
+  assert.equal(await m.searchYoutubeTrack("hello adele\nhello from the other side"), null);
+  assert.deepEqual(queries, ["hello adele hello from the other side song", "hello adele hello from the other side"]);
+  // ویدیویی که با عبارتِ خودِ کاربر پیدا شد
+  m.setYoutubeSearchForTests(async (query) => { queries.push(query); return query === "hello adele hello from the other side" ? hello : []; });
+  assert.equal((await m.searchYoutubeTrack("hello adele\nhello from the other side"))?.youtubeId, "helloadele1");
+  // اگر خودِ جستجوی پاک‌شده هم خطا داد، همان عبارت پاک‌شده یک بار دیگر تکرار می‌شود، نه جستجوی اولیه
+  queries.length = 0;
+  let plainAttempts = 0;
+  m.setYoutubeSearchForTests(async (query) => {
+    queries.push(query);
+    if (query === "hello adele") {
+      plainAttempts += 1;
+      if (plainAttempts === 1) throw new TypeError("fallback failed");
+      return hello;
+    }
+    return [];
+  });
+  assert.equal((await m.searchYoutubeTrack("hello adele (Lyrics)"))?.youtubeId, "helloadele1");
+  assert.deepEqual(queries, ["hello adele (Lyrics)", "hello adele", "hello adele"]);
+  // یوتیوب شزم: بعد از خطا، اول همان جستجو یک بار دیگر
+  queries.length = 0;
+  m.setYoutubeSearchForTests(async (query) => {
+    queries.push(query);
+    if (queries.length === 1) throw new TypeError("socket hang up");
+    return [{
+      id: "babydoll002",
+      title: "DANZO. & Ell3ven - Babydoll (Official Audio)",
+      url: "https://www.youtube.com/watch?v=babydoll002",
+      duration: 213000,
+      channel: { name: "DANZO.", verified: true },
+      music: [{ title: "Babydoll", artist: "DANZO. & Ell3ven" }],
+    }];
+  });
+  const fromShazam = await m.searchYoutubeTrack("DANZO. & Ell3ven Babydoll", { expectedTitle: "Babydoll", expectedArtist: "DANZO. & Ell3ven", identifiedByShazam: true });
+  assert.equal(fromShazam?.youtubeId, "babydoll002");
+  assert.deepEqual(queries, ["danzo ell3ven Babydoll", "danzo ell3ven Babydoll"], "پرس‌وجوهای بازیابی بعد از تلاش دوم‌اند");
+  m.setYoutubeSearchForTests(null);
+});
+
 await test("Shazam title-only identity does not require a fabricated Unknown Artist match", async () => {
   m.setYoutubeSearchForTests(async () => [{
     id: "titleOnly1234",
@@ -4575,6 +4700,9 @@ const hearing = (names, { shift = 0, offsets } = {}) => names.flatMap((name, i) 
 const listen = (query, artist, title, names, options) =>
   m.judgeHeard(m.buildSongTarget({ artist, title, identifiedBy: "youtube" }, query), hearing(names, options)).verdict;
 
+const judge = (query, artist, title, names, options) =>
+  m.judgeHeard(m.buildSongTarget({ artist, title, identifiedBy: "youtube" }, query), hearing(names, options));
+
 await test("شزم: تکه‌ای بریده از یک کاور هم رد می‌شود، ولی فقط وقتی هر سه تکه با یک جابه‌جایی بخوانند (آهنگ ۶)", () => {
   const cover = Array(3).fill("GranDimez - Lose Yourself");
   const verdict = (names, options) => listen("Eminem Lose Yourself", "Eminem", "Lose Yourself", names, options);
@@ -4583,8 +4711,62 @@ await test("شزم: تکه‌ای بریده از یک کاور هم رد می�
   assert.equal(verdict(cover, { offsets: at.map((sec, i) => sec + 40 + i * 15) }), "unknown", "ریمیکس ترتیب بخش‌ها را عوض می‌کند");
   assert.equal(verdict([null, ...cover.slice(1)], { shift: 40 }), "unknown", "دو تکهٔ جابه‌جا کافی نیست");
   assert.equal(verdict([...cover.slice(1), "Someone Else - Lose Yourself"], { shift: 40 }), "unknown", "دو نام مختلف");
+  assert.equal(verdict([null, ...cover.slice(1)], { offsets: [null, null, null] }), "unknown", "دو تکه بدون جای معلوم");
   assert.equal(verdict(Array(3).fill("Someone Else - Another Song"), { shift: 40 }), "unknown", "نام بی‌ربط با جابه‌جایی مدرک نیست");
   assert.equal(verdict(cover, { offsets: [null, null, null] }), "unknown", "بدون جای تکه‌ها");
+  assert.equal(judge("Eminem Lose Yourself", "Eminem", "Lose Yourself", cover, { shift: 40 }).coversOnly, undefined, "کاورِ بریدهٔ یک ضبطِ معلوم");
+  assert.equal(judge("Eminem Lose Yourself", "Eminem", "Lose Yourself", [null, ...cover.slice(1)], { shift: 40 }).coversOnly, undefined);
+});
+
+await test("شزم: هر سه تکه کاورِ همین آهنگ‌اند، حتی با نام‌های مختلف یا جای بی‌ربط: فایل رد می‌شود (آهنگ ۹)", () => {
+  // فایل ۲۹۹ ثانیه‌ایِ Billie Jean: شزم هر تکه را کاورِ دیگری نامید و جای تکه‌ها در آن‌ها با هم نمی‌خواند
+  const billie = (names, offsets) => judge("Michael Jackson Billie Jean", "Michael Jackson", "Billie Jean", names, { offsets });
+  const covers = ["Dj Ale - Billie Jean", "Ameritz - Karaoke - Billie Jean (In The Style Of Michael Jackson)", "Dj Ale - Billie Jean"];
+  assert.deepEqual(billie(covers, [74, 89.5, 209]), {
+    verdict: "other", heard: { atSec: 70, artist: "Dj Ale", title: "Billie Jean", offsetSec: 74 }, coversOnly: true,
+  });
+  assert.equal(billie(covers, [null, null, null]).verdict, "other", "بی‌جای تکه‌ها هم");
+  // کاربر فقط نام آهنگ را نوشته: خواننده معلوم نیست و «Dj Ale - Billie Jean» هم اجرای کس دیگری است؛ خودِ فایل تصمیم می‌گیرد
+  const noSinger = m.buildSongTarget({ artist: "Unknown Artist", title: "Billie Jean", identifiedBy: "query" }, "Billie Jean");
+  assert.ok(noSinger.requests.every((request) => !request.singers.length), "فقط نام آهنگ؛ خواننده‌ای شناخته نشده");
+  const clipOf = (name, i, offsetSec) => {
+    const dash = name.indexOf(" - ");
+    return { atSec: [70, 126, 196][i], artist: name.slice(0, dash), title: name.slice(dash + 3), offsetSec };
+  };
+  const different = ["Dj Ale - Billie Jean", "Ameritz - Karaoke - Billie Jean", "Karaoke Hits - Billie Jean (Karaoke Version)"].map((name, i) => clipOf(name, i, [74, 89.5, 209][i]));
+  const creditedFile = (file) => m.heardAllCoversOfSong(noSinger, different, file);
+  const heardAsCovers = m.judgeHeard(noSinger, different);
+  assert.equal(heardAsCovers.verdict, "unknown", "بدون خوانندهٔ معلوم");
+  assert.equal(m.heardAllCoversWithoutSinger(heardAsCovers), true);
+  assert.equal(creditedFile({ title: "Billie Jean", claimedArtist: "Michael Jackson", publisher: true }), false, "فایل خودش Michael Jackson را گفته: کاور نیست");
+  assert.equal(creditedFile({ title: "Michael Jackson - Billie Jean", artist: "someuser", publisher: true }), false);
+  assert.equal(creditedFile({ title: "Billie Jean", artist: "Michael Jackson" }), false, "تگ خودِ فایل");
+  assert.equal(creditedFile({ title: "Billie Jean", claimedArtist: "Dj Ale", publisher: true }), true, "هنرمندی دیگر");
+  assert.equal(creditedFile({ title: "Dj Ale - Billie Jean", artist: "someuser", publisher: true }), true);
+  assert.equal(creditedFile({ title: "Billie Jean", artist: "Unknown Artist" }), false, "فایل چیزی نگفته: رد نمی‌شود");
+  assert.equal(creditedFile({ title: "Billie Jean", artist: "someuser", publisher: true }), false, "نام حسابِ ساندکلاد خواننده را نمی‌گوید");
+  assert.equal(creditedFile({ title: "Billie Jean Cover", artist: "someuser", publisher: true }), false, "خودش گفته کاور است: همان");
+  assert.equal(creditedFile({ title: "Billie Jean" }), false);
+  assert.equal(m.judgeHeard(noSinger, different.slice(0, 2)).coversOnly, undefined, "دو تکه کافی نیست");
+  assert.equal(m.judgeHeard(noSinger, [...different.slice(0, 2), clipOf("LoLo - FERNET HIELO", 2, 209)]).coversOnly, undefined, "تکهٔ سوم چیز دیگری است");
+  const twoDj = covers.map((name, i) => clipOf(name, i, [74, 89.5, 209][i]));
+  assert.equal(m.heardAllCoversWithoutSinger(m.judgeHeard(noSinger, twoDj)), true, "همان دو نام کاورِ شناخته‌شده‌اند");
+  assert.equal(m.heardAllCoversOfSong(noSinger, twoDj, { title: "Billie Jean", claimedArtist: "Michael Jackson", publisher: true }), false);
+  assert.equal(billie(["Dj Ale - Billie Jean", "Michael Jackson - Billie Jean", "Ameritz - Karaoke - Billie Jean"], [74, 89.5, 209]).verdict, "same", "یک تکه خودِ آهنگ بر همه مقدم است");
+  assert.equal(billie([null, covers[0], covers[1]], [null, 89.5, 209]).verdict, "unknown", "دو تکه کاور؛ سومی بی‌جواب، شاید خودِ آهنگ");
+  assert.equal(billie([...covers.slice(0, 2), "LoLo - FERNET HIELO"], [74, 89.5, 209]).verdict, "unknown", "تکهٔ سوم چیز دیگری است");
+  assert.equal(billie([...covers.slice(0, 2), null], [74, 89.5, null]).verdict, "unknown");
+  assert.equal(listen("Michael Jackson Billie Jean karaoke", "Michael Jackson", "Billie Jean", covers), "unknown", "کاربر خودش کاراوکه خواسته");
+  // شزم آهنگ فارسی را با نام انگلیسی یا لاتینش می‌گوید؛ نام خواننده معلوم است
+  const yeganeh = ["Mohsen Yeganeh - Behet Ghol Midam (Live Version)", "Mohsen Yeganeh - Behet Ghol Midam (Karaoke Version)", "Karaoke Hits - Behet Ghol Midam (Karaoke Version)"];
+  assert.equal(listen("محسن یگانه بهت قول میدم", "محسن یگانه", "بهت قول میدم", yeganeh, { offsets: [90, 140, 260] }), "unknown", "خودِ خواننده با نسخهٔ دیگر: ریمیکس ضبط اصلی را کنار نمی‌زند");
+  const otherSinger = ["Mohsen Yeganeh - Behet Ghol Midam (Live Version)", "Mohsen Yeganeh - Behet Ghol Midam (Karaoke)", "Karaoke Hits - Behet Ghol Midam (Karaoke Version)"];
+  assert.equal(listen("محسن یگانه بهت قول میدم", "محسن یگانه", "بهت قول میدم", otherSinger, { offsets: [90, 140, 260] }), "unknown", "دو نسخهٔ خودِ خواننده و یک نام دیگر: ضبط اصلی را کنار نمی‌زند");
+  assert.equal(listen("محسن یگانه بهت قول میدم", "محسن یگانه", "بهت قول میدم", [...yeganeh.slice(0, 1), "Mohsen Yeganeh - Behet Ghol Midam", ...yeganeh.slice(1)], { offsets: [90, 140, 260] }), "same");
+  // ریمیکسِ خودِ خواننده: ضبط اصلی صدای مشترک دارد و شزم با جای تکه‌ها جدایش می‌کند؛ بی‌خوانندهٔ معلوم این مدرک نمی‌شود
+  const remix = Array(3).fill("Rihanna - Diamonds (Remix) [feat. Kanye West]");
+  assert.equal(listen("Rihanna Diamonds", "Rihanna", "Diamonds", remix, { offsets: [70, 126, 196] }), "other");
+  assert.equal(listen("Diamonds", "Rihanna", "Diamonds", remix, { offsets: [122, 178, 300] }), "unknown", "بدون خوانندهٔ معلوم؛ heardAllCoversOfSong با هنرمندِ فایل تصمیم می‌گیرد");
 });
 
 await test("شزم: فایلی که صریحاً کاور، کنسرت یا آهنگ دیگری نامیده شده رد می‌شود", () => {
@@ -4596,8 +4778,60 @@ await test("شزم: فایلی که صریحاً کاور، کنسرت یا آه
   assert.equal(listen("Michael Jackson Billie Jean", "Michael Jackson", "Billie Jean", Array(3).fill("Dj Ale - Billie Jean")), "other", "آهنگ ۹");
   assert.equal(listen("Adele Hello", "Adele", "Hello", Array(3).fill("Adele - Someone Like You")), "other", "آهنگ دیگرِ همان خواننده");
   assert.equal(listen("محسن یگانه بهت قول میدم", "محسن یگانه", "بهت قول میدم", Array(3).fill("Mohsen Yeganeh - Behet Ghol Midam Live Version - Single")), "other", "آهنگ ۱۶");
+  assert.equal(listen("محسن یگانه بهت قول میدم", "محسن یگانه", "بهت قول میدم", Array(3).fill("Mohsen Yeganeh - Behet Ghol Midam (Live)")), "other");
+  assert.equal(listen("محسن یگانه بهت قول میدم", "محسن یگانه", "بهت قول میدم", Array(3).fill("Mohsen Yeganeh - Behet Ghol Midam (Remix)")), "other");
+  assert.equal(listen("محسن یگانه بهت قول میدم", "محسن یگانه", "بهت قول میدم", Array(3).fill("Mohsen Yeganeh - Behet Ghol Midam")), "same");
+  assert.equal(listen("محسن یگانه بهت قول میدم", "محسن یگانه", "بهت قول میدم", Array(3).fill("Mohsen Yeganeh - Behet Ghol Midam (Live)")), "other", "نام لاتینِ همان خواننده، کنسرت");
+  assert.equal(listen("محسن یگانه بهت قول میدم کنسرت", "محسن یگانه", "بهت قول میدم", Array(3).fill("Mohsen Yeganeh - Behet Ghol Midam Live Version - Single")), "unknown", "کاربر خودش کنسرت خواسته");
+  assert.equal(listen("محسن یگانه بهت قول میدم", "محسن یگانه", "بهت قول میدم", Array(3).fill("محسن یگانه - بهت قول میدم (نسخه زنده)")), "other", "آهنگ ۱۶: کنسرت با نام فارسی");
+  assert.equal(listen("معین کعبه", "معین", "کعبه", Array(3).fill("Moein - Kabeh (Live)")), "other", "نام لاتینِ همان خوانندهٔ فارسی");
+  assert.equal(listen("گوگوش پل", "گوگوش", "پل", Array(3).fill("Googoosh - Pol (Live)")), "other");
+  assert.equal(listen("داریوش چشم من", "داریوش", "چشم من", Array(3).fill("Dariush - Cheshm Man (Karaoke)")), "other");
   assert.equal(listen("ابی پوست شیر", "ابی", "پوست شیر", Array(3).fill("Ebi - Santa Monica 1 Part 1 Live")), "other", "آهنگ ۲۰");
   assert.equal(listen("معین کعبه", "معین", "کعبه", Array(3).fill("Ahmet Kilic - Living On My Own")), "other");
+  assert.equal(listen("معین کعبه", "معین", "کعبه", ["Moein - Kabeh", "Ahmet Kilic - Living On My Own", "Moein - Kabeh"]), "same", "همان یک تکهٔ بی‌ربط، کنار دو تکهٔ درست");
+});
+
+await test("شزم: خوانندهٔ فارسی را با نام لاتینش می‌شناسد (Moein - Kabeh، Googoosh - Pol)", () => {
+  assert.equal(listen("معین کعبه", "معین", "کعبه", Array(3).fill("Moein - Kabeh")), "same");
+  assert.equal(listen("معین کعبه", "معین", "کعبه", Array(3).fill("Moein - Kabe")), "same", "املای دیگر");
+  assert.equal(listen("گوگوش پل", "گوگوش", "پل", Array(3).fill("Googoosh - Pol")), "same");
+  assert.equal(listen("شادمهر عقیلی تقدیر", "شادمهر عقیلی", "تقدیر", Array(3).fill("Shadmehr Aghili - Taghdir")), "same");
+  assert.equal(listen("سیروان خسروی قاب عکس خالی", "سیروان خسروی", "قاب عکس خالی", ["Sirvan Khosravi - Ghabe Akse Khali", "DJ Fere - Weekend 2", "Sirvan Khosravi - Ghab Akse Khali"]), "same");
+  assert.equal(listen("محمدرضا شجریان مرغ سحر", "محمدرضا شجریان", "مرغ سحر", ["Mohammad Reza Shajarian - Morgh e Sahar", "Mohammadreza Shajarian - Morgh Sahar", "Mohammad Reza Shajarian - Morgh-e-Sahar"]), "same");
+  assert.equal(listen("حامد همایون چتر خیس", "حامد همایون", "چتر خیس", ["Hamed Homayoun - Chatre Khis", "Ahmet Kilic - Living On My Own", "Hamed Homayoun - Chatre Khis"]), "same");
+  assert.equal(listen("ابی پوست شیر", "ابی", "پوست شیر", Array(3).fill("Ebi - Pooste Shir")), "same", "نام ثبت‌شدهٔ «ابی» ← Ebi");
+  // کاورِ لاتین با نام لاتینِ آهنگِ فارسی: «Kabeh» همان «کعبه» است ولی نام‌هایش باهم قابل مقایسه نیستند؛ رد نمی‌شود
+  assert.equal(listen("معین کعبه", "معین", "کعبه", Array(3).fill("Ahmet Kilic - Kabeh"), { offsets: [100, 400, 800] }), "unknown");
+  // خودِ خوانندهٔ ایرانی با نام لاتینش و نسخهٔ دیگرِ همین آهنگ: ضبط اصلی را کنار نمی‌زند
+  assert.equal(listen("محسن یگانه بهت قول میدم", "محسن یگانه", "بهت قول میدم",
+    ["Mohsen Yeganeh - Behet Ghol Midam (Live Version)", "Mohsen Yeganeh - Behet Ghol Midam (Karaoke Version)", "Mohsen Yeganeh - Behet Ghol Midam (Remix)"], { offsets: [90, 140, 260] }), "unknown");
+  assert.equal(listen("محسن یگانه بهت قول میدم", "محسن یگانه", "بهت قول میدم",
+    ["Mohsen Yeganeh - Behet Ghol Midam (Live Version)", "Mohsen Yeganeh - Behet Ghol Midam (Karaoke Version)", "Karaoke Hits - Behet Ghol Midam (Karaoke Version)"], { offsets: [90, 140, 260] }), "unknown",
+  "خودِ خواننده با نام لاتینش و نسخهٔ دیگر: ریمیکس ضبط اصلی را کنار نمی‌زند");
+  assert.equal(listen("محسن یگانه بهت قول میدم", "محسن یگانه", "بهت قول میدم",
+    ["Mohsen Yeganeh - Behet Ghol Midam Live Version - Single", "Mohsen Yeganeh - Behet Ghol Midam (Karaoke)", "Karaoke Hits - Behet Ghol Midam (Karaoke Version)"], { offsets: [90, 140, 260] }), "unknown",
+  "دو تکه نسخهٔ دیگرِ خودِ خواننده‌اند و سومی نامی لاتین است؛ ضبط اصلی را کنار نمی‌زند");
+  // نامی بین خواننده و نام آهنگ («BhgsT»): نسخهٔ دیگرِ خودِ خواننده است و جای تکه‌ها همان را نشان می‌دهد
+  const liveSingle = Array(3).fill("Mohsen Yeganeh - BhgsT - Behet Ghol Midam (Live Version - Single)");
+  assert.equal(listen("محسن یگانه بهت قول میدم", "محسن یگانه", "بهت قول میدم", liveSingle, { shift: 0 }), "other");
+  assert.equal(listen("محسن یگانه بهت قول میدم", "محسن یگانه", "بهت قول میدم", liveSingle, { offsets: [null, null, null] }), "unknown", "بدون جای تکه‌ها چیزی ثابت نیست");
+  assert.equal(listen("معین کعبه", "معین", "کعبه", Array(3).fill("Someone - Kabeh")), "unknown", "یک نام لاتین؛ ترجمه هم می‌تواند باشد");
+  // شزم خوانندهٔ فارسی را با نام لاتینش گفته، با آهنگِ دیگری: شاید ترجمهٔ نام آهنگ است
+  assert.equal(listen("شادمهر عقیلی تقدیر", "شادمهر عقیلی", "تقدیر", Array(3).fill("Shadmehr Aghili - Sarveshtam")), "unknown");
+});
+
+await test("شزم: عکس هنری به‌تنهایی فایل را تأیید یا رد نمی‌کند", () => {
+  const t = m.buildSongTarget({ artist: "Michael Jackson", title: "Billie Jean", identifiedBy: "youtube" }, "Michael Jackson Billie Jean");
+  const parts = (names) => names.flatMap((name, i) => name ? [{ atSec: [70, 126, 196][i], artist: name.slice(0, name.indexOf(" - ")), title: name.slice(name.indexOf(" - ") + 3), offsetSec: [74, 89.5, 209][i], fromArtwork: true }] : []);
+  const covers = ["Dj Ale - Billie Jean", "Ameritz - Karaoke - Billie Jean (In The Style Of Michael Jackson)", "Dj Ale - Billie Jean"];
+  assert.equal(m.judgeHeard(t, parts(covers)).verdict, "unknown", "عکس هنریِ آهنگِ اصلی روی کاورها");
+  assert.equal(m.judgeHeard(t, parts(["Michael Jackson - Billie Jean", "Michael Jackson - Billie Jean", "Michael Jackson - Billie Jean"])).verdict, "unknown");
+  assert.equal(m.judgeHeard(t, parts(["Michael Jackson - Billie Jean", "Michael Jackson - Billie Jean", null])).verdict, "unknown");
+  // همان نام‌ها و جای تکه‌ها، بدون عکس هنری: سه کاورِ همین آهنگ با خوانندهٔ معلوم رد می‌شوند
+  const plain = parts(covers).map(({ fromArtwork, ...clip }) => clip);
+  assert.equal(m.judgeHeard(t, plain).verdict, "other", "همان نام و جای تکه‌ها؛ بدون عکس هنری");
+  assert.equal(m.judgeHeard(t, plain).coversOnly, true);
 });
 
 await test("شزم: آهنگ درست با هیچ جوابِ ناقص، پرت یا ترجمه‌شده‌ای رد نمی‌شود", () => {
@@ -4616,6 +4850,7 @@ await test("شزم: آهنگ درست با هیچ جوابِ ناقص، پرت �
   const translated = "Homayoun Shajarian & Tahmoures Pournazeri - Why Did You Leave Me?";
   assert.equal(listen("همایون شجریان چرا رفتی", "همایون شجریان", "چرا رفتی", Array(3).fill(translated)), "unknown", "آهنگ ۲۵");
   assert.equal(listen("Кино Группа крови", "Кино", "Группа крови", Array(3).fill("Viktor Tsoi - Gruppa krovi")), "unknown", "دو خط متفاوت");
+  assert.equal(listen("Imagine Dragons Believer", "Imagine Dragons", "Believer", ["Imagine Dragons - Believer (Live)", "Imagine Dragons - Thunder", "Imagine Dragons - Thunder"], { offsets: [100, 500, 900] }), "unknown", "آهنگ دیگرِ همان خواننده با جای نامعلوم تکه‌ها");
   assert.equal(listen("Imagine Dragons Believer", "Imagine Dragons", "Believer", [null, "Kidomet - Believer", null]), "unknown", "یک تکه کافی نیست");
   assert.equal(listen("Adele Hello", "Adele", "Hello", ["A - B", "C - D", "E - F"]), "unknown", "سه نام مختلف");
   assert.equal(listen("Adele Hello", "Adele", "Hello", [null, null, null]), "unknown", "شزم چیزی نشناخت");

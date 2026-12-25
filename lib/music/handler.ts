@@ -51,7 +51,15 @@ import {
   type MusicResolution,
 } from "./pipeline";
 import { listenToAudio } from "./shazam";
-import { buildSongTarget, compareSongs, judgeHeard, type SongTarget } from "./songMatch";
+import {
+  buildSongTarget,
+  compareSongs,
+  heardAllCoversOfSong,
+  heardAllCoversWithoutSinger,
+  judgeHeard,
+  type CreditedFile,
+  type SongTarget,
+} from "./songMatch";
 import {
   fetchSpotifyArtistInfoForTrack,
   fetchSpotifyArtistTracks,
@@ -61,6 +69,7 @@ import {
 import {
   buildTrackCacheKey,
   formatReleaseDateLabel,
+  isGenericMusicArtist,
   isLikelyPersianTrack,
   isPersianText,
   isSafeHttpUrl,
@@ -69,6 +78,7 @@ import {
   parseMusicLink,
   type DeliveredQuality,
   type IdentifiedTrack,
+  type SongCredit,
   type MusicAudioExtension,
   type SourcedMp3,
 } from "./types";
@@ -1843,36 +1853,52 @@ class ReencodedAudioError extends Error {
 
 /** شزم صریحاً آهنگ یا نسخهٔ دیگری را اسم برده است. */
 class WrongSongError extends Error {
-  constructor() {
-    super("the downloaded audio is another recording");
+  readonly reason: "shazam_named_another_song" | "shazam_heard_only_covers";
+  constructor(reason: WrongSongError["reason"] = "shazam_named_another_song") {
+    super(reason === "shazam_heard_only_covers" ? "every Shazam clip named a cover of the requested song" : "the downloaded audio is another recording");
     this.name = "WrongSongError";
+    this.reason = reason;
   }
 }
 
-async function isAnotherSong(
+/** فایل آهنگ یا نسخهٔ دیگری است؛ null یعنی چیزی ثابت نشد. */
+async function wrongSongOf(
   audio: Buffer,
   candidate: SourcedMp3,
   target: SongTarget,
   durationSec: number | undefined,
-  deadlineAt?: number
-): Promise<boolean> {
-  if (candidate.source === "master") return false;
+  deadlineAt?: number,
+  fileCredit?: SongCredit
+): Promise<WrongSongError["reason"] | null> {
+  if (candidate.source === "master") return null;
   const startedAt = Date.now();
   const clips = await listenToAudio(audio, {
     durationSec,
     timeoutMs: remainingWithin(SONG_CHECK_TIMEOUT_MS, deadlineAt),
     enough: (heard) => judgeHeard(target, heard).verdict === "same",
   });
-  const { verdict, heard } = judgeHeard(target, clips);
+  const judged = judgeHeard(target, clips);
+  const { verdict, heard } = judged;
+  // خودِ فایل یا آپلودش نام خواننده را می‌گوید؛ «Hello» بدون «Adele» هم درست شناخته می‌شود
+  const credited: CreditedFile = {
+    title: candidate.title,
+    artist: candidate.artist,
+    ...fileCredit,
+  };
+  const onlyCovers = verdict === "other" ? Boolean(judged.coversOnly)
+    : heardAllCoversWithoutSinger(judged) || heardAllCoversOfSong(target, clips, credited);
+  const reason = verdict === "same" ? null : verdict === "other" || onlyCovers
+    ? (onlyCovers ? "shazam_heard_only_covers" as const : "shazam_named_another_song" as const)
+    : null;
   emitMusicEvent({
     event: "music_download",
     stage: "song_check",
-    status: verdict === "same" ? "success" : verdict === "other" ? "skipped" : "empty",
-    failureReason: verdict === "same" ? null : verdict === "other" ? "shazam_named_another_song" : "shazam_not_sure",
+    status: verdict === "same" ? "success" : reason ? "skipped" : "empty",
+    failureReason: verdict === "same" ? null : reason ?? "shazam_not_sure",
     startedAt,
     details: { source: candidate.source, answeredClips: clips.length, heardHash: heard ? hashMusicIdentifier(`${heard.artist} ${heard.title}`) : null },
   });
-  return verdict === "other";
+  return reason;
 }
 
 /** نتیجهٔ درستِ بعدیِ همان جستجو را در صف، به ترتیب کیفیت، می‌گذارد. */
@@ -1899,16 +1925,17 @@ async function sendSingleAudioCandidate(
   meta: MusicReplyMeta,
   cover: CoverAssets,
   replyToMessageId?: number,
-  options: { deadlineAt?: number; rejectReencoded?: boolean; target?: SongTarget } = {}
+  options: { deadlineAt?: number; rejectReencoded?: boolean; target?: SongTarget; credit?: SongCredit } = {}
 ) {
   const uploadMeta = { ...meta, releaseDate: meta.releaseDate ?? candidate.releaseDate };
   const { target, deadlineAt } = options;
   // شزم هم‌زمان با تگ‌زدن و سنجش کیفیت گوش می‌دهد تا زمان کمتری به درخواست اضافه شود
-  let anotherSong: Promise<boolean> | undefined;
+  let anotherSong: Promise<WrongSongError["reason"] | null> | undefined;
   const upload = await prepareAudioUpload(candidate, uploadMeta, cover, deadlineAt, (audio) => {
-    if (target) anotherSong = isAnotherSong(audio, candidate, target, candidate.durationSec ?? meta.durationSec, deadlineAt).catch(() => false);
+    if (target) anotherSong = wrongSongOf(audio, candidate, target, candidate.durationSec ?? meta.durationSec, deadlineAt, options.credit).catch(() => null);
   });
-  if (await anotherSong) throw new WrongSongError();
+  const wrong = await anotherSong;
+  if (wrong) throw new WrongSongError(wrong);
   if (options.rejectReencoded && upload.quality?.origin === "reencoded") throw new ReencodedAudioError();
   const message = await sendMusicAudioMessage(
     ctx,
@@ -1926,7 +1953,7 @@ function formatMp3NotFoundOutcome(track: {
   youtubeUrl?: string;
 }, onlyWrongSongs = false): { ok: false; errorText: string; youtubeUrl?: string } {
   const label =
-    track.artist !== "Unknown Artist"
+    !isGenericMusicArtist(track.artist)
       ? `${escapeHtml(track.artist)} - ${escapeHtml(track.title)}`
       : escapeHtml(track.title);
   return {
@@ -1939,7 +1966,7 @@ function formatMp3NotFoundOutcome(track: {
 }
 
 function formatMasterUnavailableOutcome(track: { artist: string; title: string }): DeliveryOutcome {
-  const label = track.artist !== "Unknown Artist"
+  const label = !isGenericMusicArtist(track.artist)
     ? `${escapeHtml(track.artist)} - ${escapeHtml(track.title)}`
     : escapeHtml(track.title);
   return {
@@ -2162,6 +2189,18 @@ async function deliverMusicResolution(
   const { deadlineAt } = options;
   const remainingMs = () => (deadlineAt === undefined ? Infinity : deadlineAt - UPLOAD_RESERVE_MS - Date.now());
   const target = buildSongTarget(track, rawQuery);
+  /** آنچه فایلِ انتخاب‌شده دربارهٔ هنرمندش می‌گوید؛ تگ‌های خودِ فایل بعد از دانلود کامل‌تر می‌شود.
+   *  شناسایی از جستجو نامش را از خودِ فایل گرفته؛ در متن کاربرِ بدون نام خواننده آن نام خواننده نیست. */
+  const singerInText = target.requests.every((request) => request.singers.length);
+  const fileCredit = (candidate: SourcedMp3): SongCredit => {
+    const { artist: listedArtist, ...listed } = track.credit ?? {};
+    return {
+      title: candidate.title ?? track.title,
+      artist: candidate.credit?.artist ?? (singerInText ? candidate.artist ?? track.artist : undefined),
+      ...listed,
+      ...(listedArtist && singerInText ? { artist: candidate.credit?.artist ?? listedArtist } : {}),
+    };
+  };
   /** ۳۲۰ِ مشکوکی که کنار گذاشته شد؛ اگر جایگزین نرسید همان را با کپشن صادقانه می‌فرستیم. */
   let suspect: SourcedMp3 | null = null;
   const expectedDuration = (candidate: SourcedMp3) =>
@@ -2219,7 +2258,7 @@ async function deliverMusicResolution(
         { ...replyMeta, durationSec: expectedDuration(current) ?? current.durationSec },
         sharedCover,
         coverMessage.messageId,
-        { deadlineAt: attemptDeadline, rejectReencoded: replacementAt >= 0, target }
+        { deadlineAt: attemptDeadline, rejectReencoded: replacementAt >= 0, target, credit: fileCredit(current) }
       );
       sent = delivery.message;
       deliveredQuality = delivery.quality;
@@ -2305,7 +2344,7 @@ async function deliverMusicResolution(
       const failureReason = isTooLarge
         ? "audio_file_too_large"
         : wrongSong
-        ? "shazam_named_another_song"
+        ? err.reason
         : err instanceof Error && err.message.startsWith("Telegram audio duration mismatch")
           ? "telegram_audio_duration_mismatch"
           : safe.failureReason;

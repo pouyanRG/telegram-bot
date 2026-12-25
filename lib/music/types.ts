@@ -49,6 +49,10 @@ export interface IdentifiedTrack {
   releaseDate?: string;
   identifiedBy: "shazam" | "youtube" | "query" | "spotify" | "catalog" | "lrclib" | "filename_hint";
   confidence?: "high" | "medium" | "low";
+  /** متن خام کاربر که با آن جستجو شد؛ برای نامی که خودِ فایل ساخته به‌جای متن کاربر */
+  rawQuery?: string;
+  /** آنچه منبع فایلِ انتخاب‌شده دربارهٔ هنرمندش گفته؛ برای بررسی شزم */
+  credit?: SongCredit;
 }
 
 export interface SourcedMp3 {
@@ -76,6 +80,22 @@ export interface SourcedMp3 {
   next?: () => Promise<SourcedMp3 | null>;
   /** فقط برای source = "master": مشخصات مستری که این فایل از آن انکود شده */
   master?: MasterDeliveryRef;
+  /** آنچه آپلودکننده یا سایت دربارهٔ هنرمند و آهنگِ این فایل گفته؛ شزم نام خوانندهٔ نامعلوم را با آن می‌سنجد */
+  credit?: SongCredit;
+  /**
+   * خواننده در متن کاربر نیست («Hello»، «Billie Jean») و خودِ خوانندهٔ این فایل معلوم نشد: فایل آهنگِ کس دیگری است.
+   * پذیرفته می‌شود (همان آهنگ است، با نام متن کاربر) ولی «پیدا نشد» نیست: اگر هیچ فایلِ بی‌نامی نبود، متن پاسخ همین را می‌گوید.
+   */
+  uncredited?: boolean;
+}
+
+/** گفتهٔ خودِ منبع فایل: تگ‌ها و هنرمندِ انتشار (soundcloud)، عنوان پست (سایت فارسی) یا تگ فایل */
+export interface SongCredit {
+  title?: string;
+  artist?: string;
+  claimedArtist?: string;
+  publisher?: boolean;
+  postTitle?: string;
 }
 
 export interface SongVerdict {

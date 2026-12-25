@@ -384,6 +384,7 @@ export function parseMusicFaPostHtml(
     coverUrl,
     coverThumbUrl: toSmallCoverUrl(coverUrl),
     releaseDate: metaReleaseDate,
+    credit: { postTitle: rawHeading || undefined, title: parsedMeta?.title, artist: parsedMeta?.artist && parsedMeta.artist !== "Unknown Artist" ? parsedMeta.artist : undefined },
   };
 }
 
@@ -445,7 +446,7 @@ async function verifyHit(
   const probe = hit.fileExtension === "mp3" ? await probeRemoteMp3(hit.mp3Url, signal) : null;
   const durationSec = probe ? Math.round(probe.durationSec) : hit.durationSec;
   const match = judgePost(target, postTitle, durationSec);
-  return match ? { ...hit, durationSec, kbps: probe?.kbps, match } : null;
+  return match ? { ...hit, durationSec, kbps: probe?.kbps, match, credit: { ...hit.credit, postTitle } } : null;
 }
 
 type WpRestPost = {

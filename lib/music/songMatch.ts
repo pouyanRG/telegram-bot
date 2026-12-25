@@ -7,6 +7,7 @@
  */
 import {
   classifyUserInput,
+  cleanMediaTitle,
   cleanTrackQuery,
   isGenericMusicArtist,
   isLikelyPersianTrack,
@@ -55,6 +56,9 @@ const OPTIONAL = words(
   "the and a an of by feat ft featuring with prod original version full single album deluxe edition mono stereo " +
   "remaster remastered و از با به نام بنام ی نسخه اصلی کامل قدیمی خواننده صدای اثر"
 );
+
+/** واژه‌ای که کنار نام هنرمند می‌آید ولی جزئی از آن نیست؛ در «خواننده - آهنگ» کامل حساب می‌شوند (NOISE) */
+const BARE_NAME_NOISE = words("official topic music موسیقی اهنگ کانال channel music group");
 
 function requiredTokens(text: string): string[] {
   const all = songTokens(text);
@@ -117,7 +121,10 @@ function finglishKey(token: string): string {
     .replace(/(?:eh|ah|e|h)$/, "");
 }
 
+const firstToken = (token: string) => token.replace(/^(?:the|a|an)(?=[^\s]{2})/u, "");
+
 function sameToken(wanted: string, actual: string, persianContext: boolean): boolean {
+  if (wanted === actual || firstToken(wanted) === firstToken(actual)) return true;
   if (wanted === actual) return true;
   const wantedFa = isPersianText(wanted);
   if (wantedFa !== isPersianText(actual)) {
@@ -126,6 +133,34 @@ function sameToken(wanted: string, actual: string, persianContext: boolean): boo
   if (wantedFa || !persianContext || wanted.length < 4 || actual.length < 3) return false;
   const key = finglishKey(wanted);
   return key.length >= 3 && key === finglishKey(actual);
+}
+
+/** حروف لاتینِ هر صامت فارسی، با یکی از املاهای رایج */
+const LATIN_OF_LETTER: Record<string, string> = {
+  ب: "b", پ: "p", ت: "t", ط: "t", ث: "s", س: "s", ص: "s", ج: "j", چ: "ch", ح: "h", ه: "h", خ: "kh", د: "d", ذ: "z", ز: "z",
+  ض: "z", ظ: "z", ر: "r", ژ: "zh", ش: "sh", غ: "gh", ق: "gh", ف: "f", ک: "k", گ: "g", ل: "l", م: "m", ن: "n",
+};
+const VOWEL_LETTER = /[اعویء]/;
+
+/**
+ * کلید یک واژهٔ فارسی به لاتین، تا «معین» و Moein یا «تقدیر» و Taghdir یکی حساب شوند: مصوت کوتاه نوشته نمی‌شود و
+ * هیچ‌کس دو املای لاتین را یکسان نمی‌نویسد، پس هر جای خالیِ مصوت فقط «a» یا «o» می‌شود و مصوت بلندِ آخر هم می‌آید.
+ * «کعبه» ← kabh و Kabeh ← kabh. فقط برای نام خواننده: «آن» و «این» یکی درمی‌آیند.
+ */
+export function persianSyllableKey(text: string): string {
+  let out = "";
+  let gap = "";
+  for (const letter of foldSongText(text).replace(/[^\p{L}]+/gu, "")) {
+    if (VOWEL_LETTER.test(letter)) {
+      gap += letter;
+      continue;
+    }
+    if (gap) out += /[او]/.test(gap) ? "o" : "a";
+    gap = "";
+    out += LATIN_OF_LETTER[letter] ?? letter;
+  }
+  if (gap) out += /[او]/.test(gap) ? "o" : "a";
+  return out.replace(/(.)\1+/g, "$1");
 }
 
 const withJoinedPairs = (tokens: string[]) => [...tokens, ...tokens.slice(1).map((token, i) => tokens[i] + token)];
@@ -236,6 +271,12 @@ export interface SongRequest {
   display?: { artist: string; title: string };
   /** مرز خواننده/آهنگ از یوتیوب آمده و ممکن است جابه‌جا باشد (Billie Jean / Michael Jackson) */
   singerFromIdentity?: boolean;
+  /** متن کاربر فقط نام آهنگ است («Billie Jean»، «Hello»): همین نام، خوانندهٔ آهنگ هم حساب نمی‌شود */
+  titleOnly?: boolean;
+  /** واژه‌های خودِ متن کاربر به همان ترتیب؛ نامی که با آن‌ها شروع می‌شود با خودِ آهنگ توضیح داده شده است */
+  typed?: string[];
+  /** همان واژه‌ها با حروف بزرگ و کوچهِ خودِ کاربر */
+  typedWords?: string[];
 }
 
 /** نام خوانندهٔ معروف داخل متنِ بدون خط تیره */
@@ -281,9 +322,19 @@ export function songRequestFromText(rawQuery: string | undefined, track?: Pick<I
     singer = identitySinger;
     singerFromIdentity = true;
   }
+  // «Billie Jean Michael Jackson»، «Adele Hello»: خواننده کنار نام آهنگ و بدون خط تیره
+  if (!singer.length && !/\s[-–—]\s/u.test(input.cleanQuery || raw)) singer = singerTypedWithTitle((input.cleanQuery || raw).split(/\s+/u));
+  // «Billie Jean»: خط تیره‌ای نیست و نام خوانندهٔ شناخته‌شده‌ای هم در متن نیست؛ خودِ این نام خواننده نیست، نام آهنگ است.
+  // «Hello - Adele»: همان خط تیره هم هنرمندی را معرفی نمی‌کند که خودِ نام آهنگ در آن است
+  let nameFirst = false;
   if (!singer.length) {
-    const parsed = parseArtistAndTitle(input.cleanQuery || raw);
-    if (parsed.artist !== "Unknown Artist") singer = requiredTokens(parsed.artist);
+    const query = input.cleanQuery || raw;
+    const parsed = parseArtistAndTitle(query);
+    const hasDash = /\s[-–—]\s/u.test(query);
+    const named = parsed.artist !== "Unknown Artist" ? requiredTokens(parsed.artist) : [];
+    const insideSong = !named.length || coverage(named, tokens, input.isPersian).every(Boolean);
+    if (hasDash && !insideSong) singer = named;
+    nameFirst = !hasDash;
   }
   const song = tokens.filter((token) => !singer.includes(token));
   // فقط نام خواننده نوشته شده؛ نام آهنگ را هویت شناسایی‌شده می‌دهد
@@ -295,6 +346,7 @@ export function songRequestFromText(rawQuery: string | undefined, track?: Pick<I
     singers: singer.length ? [singer] : [],
     songs: [song.length ? song : tokens],
     singerName: singer.join(" "),
+    ...(nameFirst ? { titleOnly: true } : {}),
     variants: songVariants(raw),
     persian: input.isPersian,
     display: {
@@ -307,10 +359,13 @@ export function songRequestFromText(rawQuery: string | undefined, track?: Pick<I
 
 /** عنوان و خوانندهٔ شناسایی‌شده؛ نسخهٔ خاص فقط وقتی مجاز است که کاربر یا خودِ لینک خواسته باشد. */
 export function songRequestFromTrack(
-  track: Pick<IdentifiedTrack, "artist" | "title">,
+  track: Pick<IdentifiedTrack, "artist" | "title"> & Partial<Pick<IdentifiedTrack, "identifiedBy">>,
   requestedText?: string
 ): SongRequest | null {
-  const known = !isGenericMusicArtist(track.artist);
+  // ویدیوی یوتیوبی که نامش فقط «Billie Jean» است خواننده را هم «Billie Jean» دارد؛ آن نام خواننده نیست
+  const named = !isGenericMusicArtist(track.artist) && !(track.identifiedBy === "youtube" && track.artist && track.title &&
+    songTokens(track.artist).join(" ") === songTokens(track.title).join(" "));
+  const known = named;
   const singers = known ? splitCredits(track.artist).map(requiredTokens).filter((group) => group.length) : [];
   const singerTokens = new Set(singers.flat());
   const title = requiredTokens(cleanTrackQuery("", track.title) || track.title);
@@ -432,7 +487,9 @@ function isSingersOwnAccount(request: SongRequest, uploader: string): boolean {
 }
 
 function hasSinger(request: SongRequest, pool: string[], text: string): boolean {
-  return request.singers.some((singer) => coverage(singer, pool, request.persian).every(Boolean)) ||
+  return request.singers.some((singer) => coverage(singer, pool, request.persian).every(Boolean) ||
+    // خوانندهٔ انگلیسی که کاربر فارسی نوشته («اد شیرن» برای Ed Sheeran)
+    (request.persian && singer.every((token) => pool.some((actual) => sameToken(token, actual, true))))) ||
     isSameKnownSinger(request.singerName, text);
 }
 
@@ -441,6 +498,19 @@ export function matchesSinger(request: SongRequest, candidate: SongCandidateText
   if (!request.singers.length) return true;
   const text = [...(candidate.artists ?? []), candidate.title].filter(Boolean).join(" ");
   return hasSinger(request, songTokens(text), text);
+}
+
+/**
+ * لاتین‌نویسی یک نام فارسی («معین» ← Moein، «شادمهر عقیلی» ← Shadmehr Aghili)؛ نام‌های ثبت‌شده یک معادل دارند و
+ * بقیه با کلید هجا سنجیده می‌شوند. یک واژهٔ کوتاهِ ثبت‌شده برای «ابی» و Ebi هم کافی است.
+ */
+function isSameTransliteration(persian: string, latin: string, anyLength = false): boolean {
+  if (!isPersianText(persian) || isPersianText(latin)) return false;
+  const known = foldSongText(resolvePersianArtistAlias(latin) ?? "");
+  if (known && (known === foldSongText(persian) || (anyLength && songTokens(persian).length === 1 && songTokens(known)[0] === songTokens(persian)[0]))) return true;
+  if (!latin.trim()) return false;
+  const key = persianSyllableKey(persian);
+  return key.length >= 3 && key === persianSyllableKey(latin);
 }
 
 /** هم‌ارزی نام‌های ثبت‌شده (Shadmehr = شادمهر عقیلی) در هر دو جهت لاتین/فارسی */
@@ -513,21 +583,40 @@ export function buildSongTarget(track: TargetTrack, rawQuery?: string): SongTarg
   const asTyped = songRequestFromText(typed, track);
   const splitUnsure = Boolean(asTyped?.singerFromIdentity) && track.identifiedBy === "youtube";
   const guests = songTokens(GUESTS.exec(track.title)?.[1] ?? "");
-  const text: SongRequest | null = asTyped && { ...asTyped, splitUnsure, guests };
+  const typedTokens = typed ? requiredTokens(typed) : [];
+  // «Hello»: عنوان ویدیوی یوتیوب هم همین است، پس خواننده‌ای که یوتیوب نوشته از متن کاربر نیامده؛ «Hello» نام خواننده نیست.
+  // ولی «Hello Adele» روی ویدیوی «Adele - Hello»: خودِ خواننده در متن کاربر هست، فقط خط تیره ندارد
+  const plainTitle = Boolean(asTyped?.titleOnly && !(track.identifiedBy ?? "query").startsWith("query") &&
+    songTokens(track.title ?? "").join(" ") === typedTokens.join(" "));
+  const typedSinger = plainTitle ? knownSingerIn(typedTokens) : [];
+  const songWithoutSinger = typedTokens.filter((token) => !typedSinger.includes(token));
+  const text: SongRequest | null = asTyped && {
+    ...asTyped, splitUnsure, guests, typed: typedTokens, ...(typed ? { typedWords: typed.trim().split(/\s+/u) } : {}),
+    ...(plainTitle && typedSinger.length && songWithoutSinger.length
+      ? { singers: [typedSinger], songs: [songWithoutSinger], singerName: typedSinger.join(" ") }
+      : plainTitle ? { singers: [], singerName: "" } : {}),
+  };
   const trackRequest = songRequestFromTrack(track, typed);
   const fromTrack: SongRequest | null = trackRequest && { ...trackRequest, splitUnsure, guests };
   // هویتِ بی‌خواننده نباید شرطِ خواننده‌ای را که کاربر نوشته دور بزند
   const identity = fromTrack && !fromTrack.singers.length && text?.singers.length
     ? { ...fromTrack, singers: text.singers, singerName: text.singerName }
     : fromTrack;
-  const swapped = text && splitUnsure
+  // «Billie Jean» روی ویدیوی «Michael Jackson - Billie Jean»: یوتیوب مرز خواننده/آهنگ را گفته و همین متن است
+  const shownOnVideo = Boolean(text && !text.singers.length && !text.titleOnly && track.identifiedBy === "youtube" && fromTrack?.singers.length &&
+    fromTrack.songs.some((song) => song.join(" ") === typedTokens.join(" ")));
+  const swapped = text && (splitUnsure || shownOnVideo)
     ? { ...text, singers: text.songs, songs: text.singers, singerName: text.songs[0].join(" ") }
     : null;
   const guessed = track.identifiedBy === "youtube" || track.identifiedBy === "query";
   // یوتیوب گاهی ویدیوی کنسرت را می‌دهد؛ مدت آن نباید مرجعِ نسخهٔ استودیویی باشد
   const otherVersion = guessed && [...songVariants(track.title)].some((variant) => !(text ?? identity)?.variants.has(variant));
+  // «Billie Jean Michael Jackson»: خواننده را خودِ کاربر کنار نام آهنگ نوشته؛ همین یک نام است، نه برداشتِ برعکس هم
+  const typedWithSinger = Boolean(text?.titleOnly && text.singers.length);
+  const wanted = (request: SongRequest | null) => request && !(typedWithSinger && swapped && request === swapped) ? request : null;
+  const requests = [wanted(text), wanted(swapped), identity].filter((request): request is SongRequest => request !== null);
   return {
-    requests: [text, swapped, identity].filter((request): request is SongRequest => request !== null),
+    requests,
     identity,
     typedAgainstIdentity: Boolean(typed && asTyped && splitUnsure) && !asTyped!.singers[0].includes(requiredTokens(typed!)[0]),
     identityIsOtherVersion: otherVersion,
@@ -657,49 +746,482 @@ export interface HeardClip {
   artist: string;
   /** جای همین تکه در ضبطی که شزم اسم برده */
   offsetSec: number | null;
+  /** عکس هنری آهنگ (همین آهنگ، این اجرا)، نه یک ضبطِ معلوم؛ نبودن یعنی ضبط معلوم است */
+  fromArtwork?: boolean;
 }
 
 /** same: همان آهنگ | other: صریحاً آهنگ یا نسخهٔ دیگری | unknown: چیزی ثابت نشده، پس فایل رد نمی‌شود */
 export type HeardVerdict = "same" | "other" | "unknown";
 
+/** false: عکس هنری به‌تنهایی فایل را تأیید یا رد نمی‌کند */
+const ARTWORK_SURE = false;
 const LATIN_TOKEN = /^[\p{Script=Latin}\p{N}]+$/u;
 /** «Take On Me (1984 7" Version)» از خودِ خواننده انتشار دیگری از همان ضبط است؛ Live و Karaoke جدا شناخته می‌شوند */
-const PLAIN_RELEASE = /\b(?:version|ver|edit)\b/giu;
+/** «Edit» هم در شزم نسخهٔ اصلی است («Take On Me (Edit)»)؛ پیش از نامِ نسخهٔ دیگر، مثل Live Version، نه */
+const PLAIN_RELEASE = /\bversion\b|(?<!\p{L}\s)\b(?:ver|edit)\b/giu;
 
 /**
  * نامی که شزم برای یک تکه گفته:
  * - cover: همین آهنگ با اجرای کس دیگری
  * - unrelated: نسخهٔ دیگرِ خودِ خواننده یا نامی کاملاً بی‌ربط؛ هیچ‌کدام به‌تنهایی مدرک محکمی نیست
  */
-function judgeHeardName(target: SongTarget, heard: Pick<HeardClip, "title" | "artist">): "same" | "cover" | "unrelated" | "unknown" {
-  const own = target.requests.some((request) => hasSinger(request, songTokens(heard.artist), heard.artist));
-  const name = own ? heard.title.replace(PLAIN_RELEASE, " ") : heard.title;
-  const matches = target.requests.map((request) => matchSong(request, { title: name, artists: [heard.artist] }));
-  if (matches.some((match) => match.ok)) return "same";
-  const otherVersion = matches.some((match) => !match.ok && match.reason === "unwanted_variant");
+type HeardKind = "same" | "cover" | "unrelated" | "unknown";
 
-  const title = songTokens(name);
-  const everything = [...title, ...songTokens(heard.artist)];
+function judgeHeardName(target: SongTarget, heard: Pick<HeardClip, "title" | "artist" | "fromArtwork">): HeardKind {
+  return judgeHeardNameOf(target.requests, heard);
+}
+
+const isOwnSinger = (requests: SongRequest[], artist: string) =>
+  requests.some((request) => hasSinger(request, songTokens(artist), artist)) ||
+  requests.some((request) => request.persian && [...request.singers, ...(request.singers.length ? [] : request.songs)]
+    .some((group) => isSameTransliteration(group.join(" "), artist, true)));
+
+function judgeHeardNameOf(requests: SongRequest[], heard: Pick<HeardClip, "title" | "artist" | "fromArtwork">): HeardKind {
+  const kind = heardKindOf(requests, heard);
+  if (kind !== "unrelated" || heard.fromArtwork) return kind;
+  const singerOnly = requests.every((request) => !request.singers.length);
+  return otherSingerKind(requests, heard, singerOnly && Boolean(resolvePersianArtistAlias(heard.artist)));
+}
+
+function heardKindOf(requests: SongRequest[], heard: Pick<HeardClip, "title" | "artist" | "fromArtwork">): HeardKind {
+  // عکس هنری فقط «همین آهنگ» را می‌گوید و معمولاً عکس اجرای اصلی است؛ سه تکهٔ کاور با عکس اصلی هنوز کاورند
+  if (heard.fromArtwork && !ARTWORK_SURE) return "unknown";
+  if (isOwnSinger(requests, heard.artist)) {
+    // «Live Version»: واژهٔ نسخه را حذف کردن «Behet Ghol Midam Live» می‌سازد که «Behet Ghol Midam» نیست و کاور حساب می‌شد.
+    // نام فقط وقتی ساده می‌شود که خودِ آهنگ باشد و نسخهٔ دیگری در آن نباشد (Remix، Karaoke، Live)؛ وگرنه همان نام قبلی سنجیده می‌شود
+    const plainName = heard.title.replace(PLAIN_RELEASE, " ");
+    const versioned = plainName !== heard.title && songVariants(heard.title).size > 0;
+    const matches = requests.map((request) => matchSong(request, { title: plainName, artists: [heard.artist] }));
+    if (versioned && !matches.some((match) => match.ok)) {
+      const asHeard = requests.map((request) => matchSong(request, { title: heard.title, artists: [heard.artist] }));
+      return judgeHeardSong(requests, heard, heard.title, asHeard.some((match) => !match.ok && match.reason === "unwanted_variant"), true, true);
+    }
+    if (matches.some((match) => match.ok)) return "same";
+    return judgeHeardSong(requests, heard, plainName, matches.some((match) => !match.ok && match.reason === "unwanted_variant"), true);
+  }
+  // «Moein - Kabeh»، «Shadmehr Aghili - Taghdir»: شزم خوانندهٔ فارسی را لاتین می‌نویسد
+  const latin = judgeHeardLatin(requests, heard);
+  if (latin) return latin;
+  const matches = requests.map((request) => matchSong(request, { title: heard.title, artists: [heard.artist] }));
+  if (matches.some((match) => match.ok)) return "same";
+  return judgeHeardSong(requests, heard, heard.title, matches.some((match) => !match.ok && match.reason === "unwanted_variant"), false);
+}
+
+/**
+ * «Dj Ale - Billie Jean»، «The Piano Guys - Hello»، «Billie Jean Cover»: نامی که با خودِ نام آهنگ شروع می‌کند هنرمندی
+ * دیگر است، نه خودِ خواننده. نبودن خواننده در متن کاربر («Billie Jean») همین‌جا معلوم می‌شود.
+ */
+function leadingName(requests: SongRequest[], heard: Pick<HeardClip, "title" | "artist">, ownSinger?: boolean): boolean {
+  if (!heard.artist.trim()) return false;
+  if (ownSinger === undefined ? isOwnSinger(requests, heard.artist) : ownSinger) return false;
+  const artist = songTokens(heard.artist);
+  const bare = artist.filter((token) => !BARE_NAME_NOISE.has(token));
+  const artistTitle = songTokens(`${heard.artist} ${heard.title}`);
+  // «Billie Jean» روی نام «Billie Jean Cover»، «Hello» روی «Hello Adele»: خودِ آهنگ است با نام نسخه یا خواننده‌اش
+  const namedSong = (typed: string[], words: string[], rest: string[]) => {
+    const fits = typed.length > 0 && words.length > typed.length && typed.every((token, i) => sameToken(token, words[i] ?? "", false));
+    return fits && (typed.length === 1 ? rest.every((word) => BARE_NAME_NOISE.has(word)) : songVariants(rest.join(" ")).size > 0);
+  };
+  return requests.some((request) => {
+    if (request.singers.length || !request.songs.length || request.variants.size) return false;
+    const typed = request.typed ?? request.songs[0];
+    if (!typed.length) return false;
+    // نامی که دقیقاً همین متن کاربر است، هنرمندی دیگر نیست («Hello»)
+    if (artist.join(" ") === typed.join(" ")) return false;
+    if (namedSong(typed, artist, artist.slice(typed.length))) return false;
+    const atStart = (tokens: string[]) => typed.every((token, i) => sameToken(token, tokens[i] ?? "", request.persian));
+    return (bare.length > typed.length && atStart(bare)) || (artistTitle.length > typed.length && atStart(artistTitle) && !namedSong(typed, artistTitle, artistTitle.slice(typed.length)));
+  });
+}
+
+/** نامی که خودِ خواننده نگفته: آهنگ در آن هست؟ */
+function judgeHeardSong(requests: SongRequest[], heard: Pick<HeardClip, "title" | "artist">, name: string, otherVersion: boolean, own: boolean, versionClip = false): HeardKind {
+  // «BhgsT - Behet Ghol Midam (Live Version - Single)»: نامی بین خواننده و نام آهنگ شاید بخشی از نام آهنگ است؛ ولی خودِ
+  // نامی که شزم گفته فقط وقتی یک واژه به آن چسبیده باشد (نام کوتاه و بی‌معنی یا نام یک نسخهٔ دیگر)
+  const heardNames = [name];
+  if (!versionClip) {
+    for (const rest of [heard.artist, ...heard.artist.split(/\s+[-–—:,/]\s+|\s+-/u)].map((part) => part.trim()).filter(Boolean)) {
+      const tokens = songTokens(rest);
+      if (!tokens.length || isPersianText(rest) || isOwnSinger(requests, rest) || resolvePersianArtistAlias(rest) || persianArtistNames().includes(rest.toLowerCase())) continue;
+      if (tokens.length === 1 || songVariants(rest).size) heardNames.push(`${rest} ${name}`);
+    }
+  }
+  const heardArtistTokens = heardNames.length > 1 ? songTokens(heard.artist) : [];
+  const everything = [...songTokens(name), ...heardArtistTokens];
+  const latinHeard = !isPersianText(heard.artist);
   // هر برداشت جدا سنجیده می‌شود: در برداشتِ برعکسِ متن، «Bohemian Rhapsody» جای خواننده نشسته است
-  const readings = target.requests.map((request) => ({
+  const readings = requests.map((request) => ({
     singer: request.singers.some((singer) => coverage(singer, everything, request.persian).some(Boolean)) ||
-      isSameKnownSinger(request.singerName, heard.artist),
-    song: request.songs.some((song) => ratio(coverage(song, title, request.persian)) >= 0.6),
+      isSameKnownSinger(request.singerName, heard.artist) ||
+      (latinHeard && request.singers.some((singer) => isSameTransliteration(singer.join(" "), heard.artist, true))) ||
+      (heardArtistTokens.length > 0 && request.persian && request.singers.some((singer) => isSameTransliteration(singer.join(" "), heardArtistTokens.join(" "), true))),
+    song: heardNames.some((text) => request.songs.some((song) => ratio(coverage(song, songTokens(text), request.persian)) >= 0.6)),
   }));
   const songHeard = readings.some(({ song }) => song);
+  const persian = requests.some((request) => request.persian);
+  // آهنگ در آن نام نیست و هیچ‌کس آن را خوانندهٔ خواسته‌شده نمی‌نامد: کاور نیست
+  const unrelated = () => {
+    // «چرا رفتی» در شزم «Why Did You Leave Me?» است: نام دیگر از همان خواننده شاید فقط ترجمه باشد
+    if (persian) return readings.some(({ singer }) => singer) ? "unknown" : "unrelated";
+    // «Группа крови» با «Gruppa krovi» قابل مقایسه نیست
+    const wanted = requests.flatMap((request) => [...request.songs, ...request.singers].flat());
+    return [...wanted, ...everything].every((token) => LATIN_TOKEN.test(token)) ? "unrelated" : "unknown";
+  };
   if (otherVersion) return songHeard && !own ? "cover" : "unrelated";
+  // خودِ خواننده، همین آهنگ با نامی جز نام آن («Mohsen Yeganeh - BhgsT - Behet Ghol Midam (Live Version - Single)»):
+  // نسخهٔ دیگری از همین آهنگ است؛ با جای تکه‌ها رد می‌شود، وگرنه چیزی ثابت نیست
+  if (!songHeard) {
+    // نامِ ترجمه‌شده از خودِ خوانندهٔ فارسی، آهنگِ دیگری را ثابت نمی‌کند («چرا رفتی» ← Why Did You Leave Me?)
+    if (readings.some(({ singer }) => singer) && !leadingName(requests, heard)) return "unknown";
+    return unrelated();
+  }
+  // خودِ خواننده، همین آهنگ با نامی جز نام آن و یک نسخهٔ خواسته‌نشده («… Live Version - Single»، «(Remix)»): با جای
+  // تکه‌ها رد می‌شود؛ بدون آن، اگر خودِ نام آهنگ گفته شده چیزی ثابت نیست
+  if (otherVersion && own) return versionClip ? "unrelated" : "unknown";
+  if (leadingName(requests, heard)) return "unrelated";
   if (readings.some(({ singer, song }) => singer && song)) return "unknown";
-  if (songHeard) return "cover";
-  const persian = target.requests.some((request) => request.persian);
-  // «چرا رفتی» در شزم «Why Did You Leave Me?» است: نام دیگر از همان خواننده شاید فقط ترجمه باشد
-  if (persian) return readings.some(({ singer }) => singer) ? "unknown" : "unrelated";
-  // «Группа крови» با «Gruppa krovi» قابل مقایسه نیست
-  const wanted = target.requests.flatMap((request) => [...request.songs, ...request.singers].flat());
-  return [...wanted, ...everything].every((token) => LATIN_TOKEN.test(token)) ? "unrelated" : "unknown";
+  return "cover";
+}
+
+/**
+ * نامی که برای همین آهنگ آمده و در آن خوانندهٔ دیگری جز خودِ آهنگ نام برده شده: «Hello (Adele Cover)»، «Hello by
+ * Adele»، «Billie Jean — Dj Ale». چیزی که خوانندهٔ شناخته‌شده نیست («Billie Jean LoLo mix») حساب نیست.
+ */
+function namesOtherSinger(request: SongRequest, text: string): boolean {
+  if (isPersianText(text)) return false;
+  const parts = text.split(/\s+[-–—]\s+|[()[\]{}|,;:/]|\s+\b(?:cover(?:ed)?\s+by|by|covered)\b\s+/iu).map((part) => part.trim()).filter(Boolean);
+  const rest = parts.filter((part) => !namesSong(request, part) && !songTokens(part).every((token) => BARE_NAME_NOISE.has(token) || isVariantWord(token)));
+  return rest.some((part) => !isOwnSinger([request], part) && artistIsKnown(part));
+}
+
+/** نام آهنگ در این متن هست؟ لاتین‌نویسی نام فارسی هم حساب است («کعبه» ← Kabeh). */
+const namesSong = (request: SongRequest, text: string) =>
+  request.songs.some((song) => ratio(coverage(song, songTokens(text), request.persian)) >= 0.6) ||
+  (!isPersianText(text) && request.songs.some((song) => isSameTransliteration(song.join(" "), text)));
+
+/**
+ * نامی که خودِ خواننده نگفته: همان آهنگ با اجرای کس دیگری، یا بی‌ربط؟ خوانندهٔ خواسته‌شده در نام نباشد و
+ * نامی جز آن در اول باشد («Dj Ale - Billie Jean»، «The Piano Guys - Hello»، «Billie Jean Cover») یا نامِ
+ * خوانندهٔ شناخته‌شده‌ای دیگر باشد، اجرای دیگری است. فقط وقتی خواننده در متن کاربر معلوم نیست («Billie Jean»)؛
+ * با خوانندهٔ معلوم، نام دیگری هم می‌تواند ترجمه باشد («چرا رفتی» ← Why Did You Leave Me?).
+ */
+function otherSingerKind(requests: SongRequest[], heard: Pick<HeardClip, "title" | "artist">, coverNamesSong: boolean): "cover" | "unrelated" {
+  if (!heard.artist.trim() || isOwnSinger(requests, heard.artist)) return "unrelated";
+  const ownTitle = requests.some((request) => namesSong(request, heard.title) && !isOwnSinger(requests, `${heard.artist} ${heard.title}`));
+  if (!ownTitle || leadingName(requests, heard)) return "unrelated";
+  return coverNamesSong ? "cover" : "unrelated";
+}
+
+/** نامِ یک خوانندهٔ شناخته‌شده (ثبت‌شده یا خودِ خوانندهٔ متن کاربر)؛ «Dj Ale» نیست */
+const isKnownArtist = (requests: SongRequest[], name: string) => Boolean(resolvePersianArtistAlias(name)) || isOwnSinger(requests, name);
+
+/**
+ * هر تکه اجرای همین آهنگ با هنرمندی دیگر است: همهٔ تکه‌ها نام همین آهنگ را دارند (لاتین‌نویسی نام فارسی هم) و
+ * خودِ خواننده نیستند («Dj Ale - Billie Jean»، «Ameritz - Karaoke - Billie Jean»). خواننده‌ای در متن کاربر نیست
+ * («Billie Jean»). سه چیز لازم است تا «آهنگِ همنامِ کس دیگر» خودِ آهنگ حساب نشود: نامی که خوانندهٔ شناخته‌شده‌ای
+ * دیگر است یا با نام آهنگ شروع می‌شود (خودِ آهنگ با همان نام چند بار در شزم هست)، بیش از یک نام، و در نام
+ * آهنگ جز خودِ نام آهنگ و «کاور/کارائوکه» هیچ‌کس دیگری نیامده باشد («Hello (Adele Cover)» از خودِ Adele است).
+ */
+/**
+ * وقتی کاربر فقط نام آهنگ را نوشته، matchSong برای هر هنرمندی «same» می‌دهد. اگر کنار آن، شزم دست‌کم یک تکه را
+ * کاور همین آهنگ نامیده و همهٔ سه تکه نام همین آهنگ را دارند، با هم کاور بودن را ثابت می‌کنند؛ نام‌های متفاوت لازم نیست.
+ */
+function allClipsCoverOfSong(requests: SongRequest[], clips: HeardClip[]): boolean {
+  const [first] = requests;
+  if (!first || clips.length < 3 || requests.some((request) => request.singers.length || request.variants.size)) return false;
+  if (clips.some((clip) => clip.fromArtwork || !clip.artist.trim() || !namesSong(first, clip.title))) return false;
+  if (new Set(clips.map((clip) => songTokens(clip.artist).join(" "))).size < 2) return false;
+  const kinds = clips.map((clip) => judgeHeardNameOf(requests, clip));
+  return kinds.some((kind) => kind === "cover") && kinds.every((kind) => kind === "same" || kind === "cover");
+}
+
+export function everyClipOtherSinger(requests: SongRequest[], clips: HeardClip[]): boolean {
+  const [first] = requests;
+  if (!first || !clips.length || requests.some((request) => request.singers.length || request.variants.size) || clips.length < 3) return false;
+  if (clips.some((clip) => clip.fromArtwork || !clip.artist.trim() || isOwnSinger(requests, `${clip.artist} ${clip.title}`) || !namesSong(first, clip.title))) return false;
+  const artists = clips.map((clip) => clip.artist.trim());
+  if (new Set(artists.map((artist) => songTokens(artist).join(" "))).size < 2) return false;
+  if (clips.some((clip) => namesOtherSinger(first, `${clip.artist} ${clip.title}`))) return false;
+  return artists.some((artist, i) => isKnownArtist(requests, artist) || startsWithTyped(first, artist) || leadingName(requests, clips[i]));
+}
+
+/** شزم خوانندهٔ فارسی را لاتین گفته («Moein - Kabeh» به‌جای «معین - کعبه»): null یعنی این نام فارسیِ لاتین‌نوشته نیست. */
+function judgeHeardLatin(requests: SongRequest[], heard: Pick<HeardClip, "title" | "artist">): HeardKind | null {
+  const latinArtist = heard.artist.trim();
+  const latinTitle = !isPersianText(heard.title) ? heard.title.replace(PLAIN_RELEASE, " ") : "";
+  if (!latinArtist || !latinTitle.trim() || isPersianText(latinArtist)) return null;
+  if (!requests.some((request) => request.persian)) return null;
+  const plain = !songVariants(`${latinArtist} ${latinTitle}`).size && !creditsOtherPeople(requests[0], `${latinArtist} ${latinTitle}`);
+  const titleTokens = songTokens(latinTitle);
+  // نامِ آهنگِ فارسی هم با املاهای فینگلیش سنجیده می‌شود؛ این استثناء فقط به
+  // عنوان محدود می‌ماند و خوانندهٔ ناشناس را به‌جای خوانندهٔ خواسته‌شده نمی‌شناسد.
+  const songMatchesLatin = (song: string[], latin: string) => {
+    const actual = songTokens(latin);
+    return isSameTransliteration(song.join(" "), latin) ||
+      (song.length === actual.length && song.every((token, i) => isPersianText(token) && finglishPattern(token).test(actual[i])));
+  };
+  const creditsSinger = (request: SongRequest) => request.singers.length
+    ? request.singers.some((singer) => isSameTransliteration(singer.join(" "), latinArtist, true))
+    : request.songs.some((song) => isSameTransliteration(song.join(" "), latinArtist, true));
+  if (plain && titleTokens.length && requests.some((request) =>
+    request.persian && creditsSinger(request) && request.songs.some((song) => songMatchesLatin(song, latinTitle)))) return "same";
+  // «Googoosh - Pol (Live)»: خودِ خواننده، نسخهٔ دیگر
+  if (isOwnSinger(requests, latinArtist)) return "unrelated";
+  const artistTokens = songTokens(latinArtist);
+  // «Ahmet Kilic - Kabeh»: آهنگِ فارسیِ خواسته‌شده با نام لاتینش و هنرمندی دیگر
+  const artistNamesSong = requests.some((request) => request.persian && request.songs.some((song) => isSameTransliteration(song.join(" "), latinArtist, true)));
+  const songHeard = artistNamesSong || (titleTokens.length > 0 && requests.some((request) => request.persian &&
+    request.songs.some((song) => songMatchesLatin(song, latinTitle))));
+  // اگر فقط نامِ لاتینِ آهنگِ فارسی با نام فارسی یکی شده باشد، هنوز نمی‌توان
+  // گفت این اجرای دیگری است؛ عنوان ترجمه/فینگلیش ممکن است همان ضبط اصلی باشد.
+  if (songHeard) return "unknown";
+  const singerHeard = artistTokens.length > 0 && requests.some((request) => request.persian &&
+    [...request.singers, ...(request.singers.length ? [] : request.songs)].some((group) => isSameTransliteration(group.join(" "), latinArtist, true)));
+  if (singerHeard) return "unknown";
+  // نامِ لاتینِ بی‌ربط برای آهنگِ فارسی هم کاور نیست؛ با جای تکه‌ها می‌تواند ضبط دیگری را رد کند.
+  return "unrelated";
 }
 
 /** سکوت یا مقدمهٔ اضافه در اول فایل؛ بیشتر از این یعنی فقط تکه‌ای از آن ضبط در فایل هست (ریمیکس، میکس دی‌جی) */
 const HEARD_SHIFT_SEC = 10;
+
+/**
+ * نامِ متنی که کاربر نوشته، بدون «دانلود آهنگ» و «(Lyrics)»: «Billie Jean»، «Adele Hello». شناسایی‌ای که از جستجو
+ * آمده نامش را از خودِ فایل گرفته است؛ آن نباید جای متن کاربر را بگیرد.
+ */
+export function typedSongName(rawQuery: string | null | undefined): string {
+  const raw = rawQuery?.trim();
+  if (!raw || /https?:\/\//i.test(raw)) return "";
+  const input = classifyUserInput(raw);
+  if (input.kind === "lyrics") return "";
+  return input.cleanQuery || raw;
+}
+
+/** آنچه خودِ فایل یا آپلودش دربارهٔ هنرمند و آهنگ می‌گوید؛ سایت‌های فارسی عنوان پست را دارند نه تگ را */
+export interface CreditedFile {
+  title?: string;
+  /** تگ هنرمندِ خود فایل */
+  artist?: string;
+  /** خواننده‌ای که آپلودکننده خودش نوشته */
+  claimedArtist?: string | null;
+  /** تگ‌ها و هنرمندِ انتشار را SoundCloud و کاتالوگ داده‌اند، نه نام کانالِ شخصیِ یوتیوب */
+  publisher?: boolean;
+  /** عنوان پستِ سایت فارسی */
+  postTitle?: string;
+}
+
+/**
+ * هنرمندِ فایل؛ null یعنی فایل چیزی نگفته. اول ناشر یا آپلودکننده («Adele»، «Hello Adele»)، بعد عنوانی که
+ * «خواننده - آهنگ» است، بعد عنوان پست یا آپلودِ بی‌خط تیره («معین کعبه») و آخر تگ خودِ فایل؛ نام کانالِ شخصی
+ * یا کانالِ یک نسخهٔ دیگر (پiano Covers، Live) مدرک نیست.
+ * nameFirst: نام خواننده در متن کاربر معلوم نیست («Billie Jean»، «Hello»)؛ هنرمندِ فایل را خودِ نام فایل می‌گوید.
+ */
+export function creditOfFile(target: SongTarget, file: CreditedFile, nameFirst = false): { artist: string; title: string } | null {
+  const named = (text: string | null | undefined): text is string => Boolean(text?.trim() && !isGenericMusicArtist(text));
+  const split = (text: string) => {
+    const parts = text.split(/\s+[-–—|]\s+/u).map((part) => part.trim()).filter(Boolean);
+    return parts.length >= 2 && parts.every((part) => songTokens(part).length) ? [parts[0], parts.slice(1).join(" ")] : null;
+  };
+  const singerGroups = () => target.requests.filter((request) => request.singers.length).flatMap((request) => request.singers);
+  /** خوانندهٔ خواسته‌شده درست اولِ نام آمده و بعدش نام آهنگ هست («معین کعبه»)، نه وسط یک نام دیگر */
+  const singerFirst = (text: string) => {
+    const tokens = songTokens(text);
+    return singerGroups().some((group) => group.length < tokens.length &&
+      (group.every((token, i) => sameToken(token, tokens[i], true)) || isSameTransliteration(group.join(" "), tokens.slice(0, group.length).join(" "), true)));
+  };
+  const headingFirst = (heading: string) => {
+    const tokens = songTokens(heading);
+    if (tokens.length < 2) return null;
+    const known = persianArtistNames().find((name) => {
+      const parts = songTokens(name);
+      return parts.length < tokens.length && parts.every((part, i) => sameToken(part, tokens[i], true));
+    });
+    return known ?? (singerFirst(heading) ? heading : null);
+  };
+  const plainTitle = file.title ?? "";
+  if (named(file.claimedArtist)) return { artist: file.claimedArtist!.trim(), title: plainTitle };
+  // ناشر خودش آهنگ و خواننده را جدا نوشته (تگ انتشار): همین است، «Billie Jean» از Dj Ale؛ «Hello - Karaoke Hits» عنوانی با خط تیره است
+  if (file.publisher) return null;
+  const own = titleOfFile(target, plainTitle);
+  if (own) return own;
+  const titled = split(plainTitle);
+  if (titled && named(titled[0])) return { artist: titled[0], title: titled[1] };
+  // «Michael Jackson - Billie Jean»، «Adele - Hello»: خوانندهٔ ثبت‌شده، بدون هیچ چیز دیگری
+  if (titled && artistIsKnown(titled[0]) && !target.requests.some((request) => request.songs.some((song) => song.join(" ") === songTokens(titled[1]).join(" ")))) {
+    return { artist: titled[0], title: target.requests.length && !nameFirst ? (target.requests[0]?.display?.title ?? titled[1]) : titled[1] };
+  }
+  if (nameFirst && !file.publisher && !file.postTitle?.trim()) {
+    const plain = plainNameOfFile(target, plainTitle) ?? singerFirstPlain(plainTitle.trim().split(/\s+/u));
+    if (plain) return plain;
+  }
+  if (file.postTitle?.trim()) {
+    const heading = cleanMediaTitle(file.postTitle) || file.postTitle.trim();
+    const dashed = split(heading);
+    if (dashed && named(dashed[0])) return { artist: dashed[0], title: dashed[1] };
+    const singer = headingFirst(heading);
+    if (singer) return { artist: singer, title: heading };
+  } else if ((!file.artist || isGenericMusicArtist(file.artist)) && singerFirst(file.title ?? "")) {
+    return { artist: (file.title ?? "").trim(), title: (file.title ?? "").trim() };
+  }
+  const tag = file.artist?.trim();
+  if (named(tag) && !file.publisher && !songVariants(tag).size && !songVariants(file.title ?? "").size) return { artist: tag, title: file.title ?? "" };
+  return null;
+}
+
+/**
+ * نام خواننده‌ای که کاربر خودش کنار نام آهنگ نوشته و خط تیره ندارد: «Billie Jean Michael Jackson»، «Hello Adele».
+ * نام آهنگ است و بعدش واژه‌هایی که همه با حرف بزرگ شروع شده‌اند و نام یک خوانندهٔ شناخته‌شده‌اند؛ یا اول نام
+ * خوانندهٔ ثبت‌شده و بعدش نام آهنگ. وگرنه هیچ.
+ */
+function singerTypedWithTitle(words: string[]): string[] {
+  const bare = words.map((word) => word.toLowerCase());
+  if (words.length < 3 || words.some(isPersianText)) return [];
+  for (let from = 1; from < words.length; from++) {
+    const name = bare.slice(from).join(" ");
+    if (listedSinger(name) && !listedSinger(bare.slice(0, from).join(" "))) return songTokens(name);
+    if (!listedSinger(name) && listedSinger(bare[0]) && listedSinger(bare.slice(1).join(" ")) && bare[0] !== bare.slice(1).join(" ")) return songTokens(bare[0]);
+  }
+  return [];
+}
+
+/** یک نام خوانندهٔ ثبت‌شده (لاتین)؛ نام‌های فارسی اینجا نه، آن‌ها را عنوان پست و «خواننده - آهنگ» می‌گوید */
+const listedSinger = (name: string) => name.length >= 3 && !isPersianText(name) ? resolvePersianArtistAlias(name) : null;
+/** واژه‌هایی که با حرف بزرگ شروع شده‌اند: نام‌های خاص («Adele»، «Michael Jackson») */
+const capitalised = (word: string) => /^\p{Lu}/u.test(word);
+
+/** فایلی که با نام خوانندهٔ شناخته‌شده‌ای شروع می‌شود و بعدش نام آهنگ («Adele Hello») */
+function singerFirstPlain(words: string[]): { artist: string; title: string } | null {
+  if (words.length < 2 || words.some((word) => isPersianText(word)) || !listedSinger(words[0].toLowerCase()) || listedSinger(words.slice(1).join(" ").toLowerCase())) return null;
+  return { artist: words[0], title: words.slice(1).join(" ") };
+}
+
+/**
+ * نام فایلی بدون خط تیره (خواننده در متن کاربر معلوم نیست، پس هنرمندِ فایل را خودِ نامش می‌گوید): اولِ نام خودِ
+ * خوانندهٔ ثبت‌شده است و بعدش نام آهنگ («Hello Adele»)، یا اولِ نام، نام آهنگِ خواسته است و آخرش نامِ حرف‌بزرگ‌دار
+ * کس دیگری («Billie Jean Michael Jackson»).
+ */
+function plainNameOfFile(target: SongTarget, title: string): { artist: string; title: string } | null {
+  const words = title.trim().split(/\s+/u);
+  if (words.length < 2 || words.length > 8 || words.some((word) => isPersianText(word))) return null;
+  const first = singerFirstPlain(words);
+  if (first) return first;
+  const [request] = target.requests;
+  const song = request?.songs[0] ?? [];
+  const bare = words.map((word) => word.toLowerCase());
+  if (!song.length || !song.every((token, i) => sameToken(token, bare[i] ?? "", false))) return null;
+  for (let from = song.length; from < words.length; from++) {
+    const name = bare.slice(from).join(" ");
+    if (listedSinger(name) && !listedSinger(bare.slice(0, from).join(" "))) return { artist: words.slice(from).join(" "), title: words.slice(0, from).join(" ") };
+    // نامی که خودِ خواننده نیست: واژه‌هایش با حرف بزرگ شروع شده‌اند و چیزی جز نام آهنگ است
+    const own = songTokens(request.singerName).join(" ");
+    if (own && own !== bare.slice(from).join(" ") && own !== bare.slice(0, from).join(" ") && words.slice(from).every(capitalised) && !songVariants(name).size) {
+      return { artist: words.slice(from).join(" "), title: words.slice(0, from).join(" ") };
+    }
+  }
+  return null;
+}
+
+/**
+ * آهنگِ خودِ فایل با ترتیب «آهنگ - خواننده» («Billie Jean - Michael Jackson»، «Hello - Adele»): همان کسی خواننده است
+ * که نامش خوانندهٔ ثبت‌شده است و بخش دیگر نام آهنگِ خواسته است. فقط وقتی خواننده در متن کاربر معلوم نیست.
+ */
+function titleOfFile(target: SongTarget, title: string): { artist: string; title: string } | null {
+  const swapped = /^(.+?)\s+[-–—]\s+(.+)$/u.exec(title.trim());
+  const [request] = target.requests;
+  if (!swapped || !request || isPersianText(title) || target.requests.some((one) => one.singers.length)) return null;
+  const first = swapped[1].trim();
+  const second = swapped[2].trim();
+  if (!request.songs.length) return null;
+  const isSong = (text: string) => {
+    const tokens = songTokens(text);
+    return request.songs.some((song) => song.length > 0 && song.every((token, i) => sameToken(token, tokens[i] ?? "", false)));
+  };
+  if (listedSinger(first.toLowerCase())) return null;
+  if (listedSinger(second.toLowerCase()) && isSong(first)) return { artist: second, title: first };
+  // «Hello - Adele»، «Hello - Karaoke Hits» در عنوانِ خودِ فایل (تگ MP3): همین نام، همان‌طور که هست
+  return isSong(first) ? null : { artist: first, title: second };
+}
+
+/** هنرمند و آهنگِ فایل همان خواننده و آهنگِ خواسته‌شده است؟ لاتین‌نویسی نام فارسی هم حساب است. */
+export function creditedAsSinger(target: SongTarget, credited: { artist: string; title: string } | null, nameFirst = false): boolean {
+  if (!credited || !songTokens(credited.title).length) return false;
+  const artist = credited.artist.trim();
+  const title = credited.title.trim();
+  const artistTokens = songTokens(artist);
+  const titleTokens = songTokens(title);
+  const latinArtist = !isPersianText(artist) ? artist : "";
+  const latinTitle = !isPersianText(title) ? title.replace(PLAIN_RELEASE, " ") : "";
+  return target.requests.some((request) => {
+    if (!request.songs.length) return false;
+    const singerName = request.singerName || request.songs[0].join(" ");
+    const ownSinger = isSameKnownSinger(singerName, artist) || isSameKnownSinger(singerName, `${artist} ${title}`) ||
+      [...request.singers, ...request.songs].some((group) => group.every((token) => artistTokens.some((actual) => sameToken(token, actual, true))) ||
+        Boolean(latinArtist && isSameTransliteration(group.join(" "), latinArtist, true)));
+    if (request.singers.length) {
+      return ownSinger && request.songs.some((song) =>
+        titleTokens.some((actual) => song.some((token) => sameToken(token, actual, true))) || Boolean(latinTitle && isSameTransliteration(song.join(" "), latinTitle)));
+    }
+    // خواننده‌ای در متن کاربر نیست («Hello»): هنرمندی دیگر در نام نیست و خودِ آهنگ در نام هست
+    if (leadingName([request], { artist, title }, ownSinger) || (!ownSinger && startsWithTyped(request, artist))) return false;
+    if (namesSong(request, title) || namesSong(request, `${artist} ${title}`)) return true;
+    // هنرمندِ فایل (تگ خودِ فایل، حساب آپلودکننده) کسی دیگر است؛ اسم خودِ آهنگ هم که خوانندهٔ آن نیست
+    if (nameFirst && !namesTypedByUser(request, artist, title, singerName)) return false;
+    // «Hello - Adele»، «Hello Adele»: متن کاربر همین است — خودِ خوانندهٔ شناخته‌شده کنار نام آهنگ، بدون هیچ چیز دیگری
+    const bare = request.typed ?? [];
+    const whole = songTokens(`${artist} ${title}`);
+    const shownSinger = singerName.trim().toLowerCase();
+    return bare.length >= 2 && !songVariants(`${artist} ${title}`).size && isPersianText(singerName) === request.persian &&
+      shownSinger.length >= 3 && bare.includes(shownSinger) && whole.join(" ") === bare.join(" ");
+  });
+}
+
+/**
+ * متن کاربر «Hello Adele» یا «Billie Jean Michael Jackson» است (همین حروف بزرگ و کوچک) و نام فایل هم همین: کاربر
+ * خودش خواننده را کنار نام آهنگ نوشته است و چیز دیگری در نام نیست.
+ */
+function namesTypedByUser(request: SongRequest, artist: string, title: string, singerName: string): boolean {
+  const words = request.typedWords ?? [];
+  const bare = words.map((word) => word.toLowerCase());
+  const name = artist.toLowerCase();
+  const song = title.toLowerCase().replace(PLAIN_RELEASE, " ").replace(/\s+/gu, " ").trim();
+  const own = singerName.trim().toLowerCase();
+  // «Hello Adele» یا «Adele Hello»: همان حروف بزرگ و کوچک
+  if (words.length < 2 || words.length > 6 || own.length < 3 || own !== name || songTokens(name).join(" ") === songTokens(song).join(" ")) return false;
+  const nameWords = songTokens(name).join(" ").split(" ");
+  const songWords = songTokens(song).join(" ").split(" ");
+  const songFirst = words[songWords.length] === artist && songWords.every((token, i) => bare[i] === token) && bare.slice(songWords.length).join(" ") === nameWords.join(" ");
+  if (bare.join(" ") === song || songFirst) return true;
+  // «Adele Hello»: اول نام خواننده (با همان حروف)، بعد نام آهنگ
+  return words[0] === artist && nameWords.every((token, i) => bare[i] === token) && bare.slice(nameWords.length).join(" ") === songWords.join(" ");
+}
+
+/** «Hello Adele»، «Billie Jean - Dj Ale»، «معین کعبه»: نام هنرمند با همان متن کاربر شروع می‌شود و هنرمندِ دیگری در آن هست */
+function startsWithTyped(request: SongRequest, artist: string): boolean {
+  const typed = request.typed ?? [];
+  if (!typed.length) return false;
+  const bare = songTokens(artist).filter((token) => !BARE_NAME_NOISE.has(token));
+  const whole = songTokens(artist);
+  const starts = (tokens: string[]) => tokens.length > typed.length && typed.every((token, i) => sameToken(token, tokens[i] ?? "", request.persian));
+  if (!starts(bare) && !starts(whole)) return false;
+  return typed.length === 1 || !songVariants([...bare.slice(typed.length), ...whole.slice(typed.length)].join(" ")).size;
+}
+
+/**
+ * آهنگِ همنام («Hello» و «Billie Jean»): خواننده‌ای معلوم نیست و شزم هر سه تکه را اجرای کس دیگری نامیده. خودِ
+ * فایل نام خواننده را می‌گوید، پس همان هم پذیرفته است. ریمیکسِ خودِ خواننده را هم می‌گوید که در شزم زیر نام‌های
+ * مختلفی با عنوان همین آهنگ هست («Diamonds»)، برای همین فقط در این حالت.
+ */
+export function heardAllCoversOfSong(target: SongTarget, heard: HeardClip[], credited?: CreditedFile | null): boolean {
+  if (!allClipsCoverOfSong(target.requests, heard) && !everyClipOtherSinger(target.requests, heard)) return false;
+  if (!credited) return false;
+  const credit = creditOfFile(target, credited, true);
+  // اگر خودِ فایل همان هنرمندی را گفته که شزم کاورش نامیده، این مدرکِ رد است؛ حتی وقتی تگ ناشر دارد.
+  const parts = (text?: string | null) => (text ?? "").split(/\s+[-–—|]\s+/u).map((part) => songTokens(part).join(" ")).filter(Boolean);
+  const fileNames = [credited.claimedArtist, credited.artist, credited.title, credited.postTitle].flatMap(parts);
+  const heardNames = heard.map((clip) => songTokens(clip.artist).join(" ")).filter(Boolean);
+  if (fileNames.some((name) => heardNames.includes(name))) return true;
+  return Boolean(credit) && !creditedAsSinger(target, credit, true);
+}
 
 /**
  * فایل فقط وقتی رد می‌شود که خودِ ضبطِ دیگری باشد: چند تکه همان نام را بگیرند و جای هرکدام در آن ضبط
@@ -707,25 +1229,60 @@ const HEARD_SHIFT_SEC = 10;
  * ریمیکسِ خودِ خواننده صدای مشترک دارد («Diamonds») و در شزم انتشارهای قلابی با نام بی‌ربط روی ضبط اصلی
  * هست («Take Me To Church» → «Rangdari Pe Raj»).
  */
-export function judgeHeard(target: SongTarget, clips: HeardClip[]): { verdict: HeardVerdict; heard?: HeardClip } {
+export interface HeardJudgement {
+  verdict: HeardVerdict;
+  heard?: HeardClip;
+  /** همان تکه‌هایی که داوری شدند */
+  clips?: HeardClip[];
+  /** رد شدن فقط به این دلیل که هر سه تکه کاورِ همین آهنگ‌اند، نه یک ضبطِ معلوم با نام ثابت */
+  coversOnly?: boolean;
+}
+
+export function judgeHeard(target: SongTarget, clips: HeardClip[]): HeardJudgement {
   // کاور یا کنسرت را خودِ کاربر خواسته؛ شزم معمولاً نام نسخهٔ اصلی را می‌گوید
-  if (target.requests[0]?.variants.size) return { verdict: "unknown" };
+  if (target.requests[0]?.variants.size) return { verdict: "unknown", clips };
   const judged = clips.map((clip) => ({ clip, kind: judgeHeardName(target, clip) }));
+  // بدون خوانندهٔ معلوم، یک تکهٔ «same» به‌تنهایی کافی نیست: سه تکهٔ هم‌نام با دست‌کم یک کاورِ صریح، فایل را رد می‌کند
+  if (allClipsCoverOfSong(target.requests, clips)) return { verdict: "unknown", heard: judged[0].clip, coversOnly: true, clips };
   const same = judged.find(({ kind }) => kind === "same");
-  if (same) return { verdict: "same", heard: same.clip };
+  // خواننده در متن کاربر نیست («Billie Jean») و هر سه تکه اجرای کس دیگری از همین آهنگ است: فایل همان آهنگ است؛
+  // خودِ فایل باید بگوید هنرمندش کیست (heardAllCoversOfSong)
+  if (same) return { verdict: "same", heard: same.clip, clips };
+  // خواننده در متن کاربر نیست («Billie Jean») و هر سه تکه اجرای کس دیگری از همین آهنگ است: کدام خواننده است را
+  // نه شزم گفت و نه کاربر؛ خودِ فایل باید بگوید هنرمندش کیست (heardAllCoversOfSong). اگر شزم برای خودِ این
+  // درخواست یک نامِ خوانندهٔ شناخته‌شده گفته باشد، همان خواننده است: آهنگِ خودش
+  if (everyClipOtherSinger(target.requests, clips)) {
+    const named = plainSingerNamed(target.requests, clips);
+    return named ? { verdict: "same", heard: { ...judged[0].clip, artist: named }, clips } : { verdict: "unknown", heard: judged[0].clip, coversOnly: true, clips };
+  }
   const name = (clip: HeardClip) => songTokens(`${clip.artist} ${clip.title}`).join(" ");
+  const covers = judged.length >= 3 && judged.every(({ kind }) => kind === "cover");
   // تکه‌ای بریده از یک کاور («Lose Yourself» از GranDimez): هر سه تکه همان نام و همه با یک جابه‌جایی
   const cutCover = () => {
     const shifts = judged.map(({ clip }) => (clip.offsetSec ?? NaN) - clip.atSec);
-    return judged.length >= 3 && judged.every(({ clip, kind }) => kind === "cover" && name(clip) === name(judged[0].clip)) &&
+    return covers && judged.every(({ clip }) => name(clip) === name(judged[0].clip)) &&
       Math.max(...shifts) - Math.min(...shifts) <= HEARD_SHIFT_SEC ? judged[0] : undefined;
   };
   const others = judged.filter(({ clip, kind }) =>
     kind !== "unknown" && clip.offsetSec !== null && Math.abs(clip.offsetSec - clip.atSec) <= HEARD_SHIFT_SEC);
   const wrong = others.find(({ clip, kind }) =>
     others.filter((other) => name(other.clip) === name(clip)).length >= (kind === "cover" ? 2 : 3)) ?? cutCover();
-  return wrong ? { verdict: "other", heard: wrong.clip } : { verdict: "unknown" };
+  if (wrong) return { verdict: "other", heard: wrong.clip, clips };
+  // چند اجرای متفاوت از یک آهنگ، اگر جای تکه‌ها با هم نخوانند، فایلِ مرکبی از کاورهاست.
+  // اما یک کاور با جابه‌جاییِ نامنظم (ریمیکس) یا بدون جای تکه‌ها هنوز «نامعلوم» می‌ماند.
+  const coverNames = new Set(judged.map(({ clip }) => name(clip)));
+  const coverShifts = judged.map(({ clip }) => clip.offsetSec === null ? null : clip.offsetSec - clip.atSec);
+  const coverAligned = coverShifts.every((shift) => shift !== null) &&
+    Math.max(...coverShifts) - Math.min(...coverShifts) <= HEARD_SHIFT_SEC;
+  if (covers && coverNames.size > 1 && !coverAligned && target.requests.some((request) => request.singers.length)) {
+    return { verdict: "other", heard: judged[0].clip, coversOnly: true };
+  }
+  return covers ? { verdict: "unknown", heard: judged[0].clip, coversOnly: true, clips } : { verdict: "unknown", clips };
 }
+
+/** سه تکه، هر سه کاورِ همین آهنگ، ولی نام خواننده در متن کاربر معلوم نیست: هنرمندِ فایل باید سنجیده شود. */
+export const heardAllCoversWithoutSinger = (judgement: HeardJudgement): boolean => Boolean(judgement.coversOnly && judgement.verdict === "unknown");
+
 
 type RankedSong = Pick<SourcedMp3, "match" | "kbps">;
 
@@ -755,6 +1312,47 @@ function reversesIdentity(target: SongTarget, hit: Pick<SourcedMp3, "artist" | "
 /** نام و کاورِ یوتیوب روی این فایل نمی‌نشیند: ویدیوی یوتیوب نسخهٔ دیگری بود (بی‌کلام، کنسرت) یا نام‌ها برعکس بودند. */
 export const identityMislabels = (target: SongTarget, hit: Pick<SourcedMp3, "artist" | "title">): boolean =>
   target.identityIsOtherVersion || reversesIdentity(target, hit);
+
+/**
+ * خواننده‌ای در متن کاربر نیست («Hello») و هنرمندی که فایل نام می‌کند خوانندهٔ شناخته‌شده‌ای نیست و همان متن
+ * کاربر نیست: فایل آهنگِ همنامِ کس دیگری است (کاور). نامِ فرستاده‌شده نباید با نام خوانندهٔ آن فایل برود.
+ */
+export function artistGuessedFromFile(target: SongTarget, shownArtist: string): boolean {
+  const named = shownArtist.trim();
+  if (!songTokens(named).length || isKnownArtist(target.requests, named)) return false;
+  return target.requests.length > 0 && target.requests.every((request) => !request.singers.length && !request.persian) &&
+    !target.requests.some((request) => songTokens(named).join(" ") === (request.typed ?? []).join(" "));
+}
+
+/** نامی که از خودِ فایل آمده و خوانندهٔ شناخته‌شده‌ای نیست («someuser»، «Justrumental») */
+export const artistIsUnknown = (target: SongTarget, name: string): boolean => songTokens(name).length > 0 && !isKnownArtist(target.requests, name);
+
+/** خوانندهٔ شناخته‌شده‌ای که کاربر ننوشته: خودِ فایل یا شزم نامش را گفته */
+/** خواننده‌ای که کاربر ننوشته و خودِ فایل نامش را گفته (بیلی آیلیش، ادل، مایکل جکسون): با همین نام فرستاده می‌شود */
+export const artistIsKnown = (name: string): boolean => Boolean(resolvePersianArtistAlias(name) || knownSingerIn(songTokens(name)).length);
+
+/**
+ * خواننده در متن کاربر نیست («Hello») و شناخته هم نشد: تنها فایلی که شزم آهنگِ همین خواننده‌ای نامید (یک نام، یک
+ * خوانندهٔ شناخته‌شده، جای تکه‌ها همان) همان آهنگ است، اگر خودِ فایل هم هنرمندش را همان خواننده بگوید. وگرنه: none.
+ */
+/** خواننده در متن کاربر نیست و شزم خودش یک خوانندهٔ شناخته‌شده را نامیده: هر تکه همین آهنگ، همه با نام او، جای تکه‌ها همان */
+function plainSingerNamed(requests: SongRequest[], clips: HeardClip[]): string | null {
+  const [first] = requests;
+  const name = clips[0]?.artist.trim() ?? "";
+  if (!first || !artistIsKnown(name) || requests.some((request) => request.singers.length) || clips.length < 2) return null;
+  if (clips.some((clip) => clip.fromArtwork || clip.offsetSec === null || !isOwnSinger(requests, clip.artist) || !namesSong(first, clip.title))) return null;
+  return name;
+}
+
+export function singerNamedByShazam(target: SongTarget, judgement: HeardJudgement, file: CreditedFile): string | "none" | null {
+  if (!heardAllCoversWithoutSinger(judgement) || !judgement.heard) return "none";
+  const name = plainSingerNamed(target.requests, judgement.clips ?? []);
+  if (!name) return "none";
+  const credit = creditOfFile(target, file, true);
+  // هنرمندی که خودِ فایل می‌گوید باید همان خواننده باشد (لاتین‌نویسی نام فارسی هم): «someuser» یا نامی دیگر نه
+  const says = [file.claimedArtist, file.publisher ? null : file.artist, credit?.artist, credit ? `${credit.artist} ${credit.title}` : null];
+  return says.some((said) => said && isSameKnownSinger(name, said.trim())) ? name : "none";
+}
 
 /** نامی که به کاربر نشان داده می‌شود؛ نام کانالِ آپلودکننده جای خواننده را نمی‌گیرد. */
 export function displayIdentity(target: SongTarget, hit: Pick<SourcedMp3, "artist" | "title">): { artist: string; title: string } {

@@ -863,6 +863,12 @@ async function resolveSoundCloudStreamFromItem(
         coverUrl: isSafeHttpUrl(rawArtwork) ? rawArtwork : undefined,
         coverThumbUrl: toSmallCoverUrl(rawArtwork),
         releaseDate,
+        credit: {
+          title: item.title ?? undefined,
+          artist: item.user?.username ?? undefined,
+          claimedArtist: item.publisher_metadata?.artist ?? undefined,
+          publisher: true,
+        },
       });
     } catch (error) {
       attempts.push(musicErrorAttempt(attemptName, error, { optional: true }));
@@ -1021,7 +1027,21 @@ export async function searchSoundCloudMp3(
     for (let i = from; i < best.length; i++) {
       if (from === 0 && signal?.aborted) break;
       const resolved = await resolveSoundCloudStreamFromItem(best[i].item, openClientId);
-      if (resolved) return { ...resolved, match: best[i].match, next: () => openFrom(i + 1) };
+      if (resolved) {
+        // عنوان و نام حساب همان است که در فهرست جستجو بود؛ استریم آن‌ها را ندارد
+        const item = best[i].item;
+        return {
+          ...resolved,
+          credit: resolved.credit ?? {
+            title: item.title ?? undefined,
+            artist: item.user?.username ?? undefined,
+            claimedArtist: item.publisher_metadata?.artist ?? undefined,
+            publisher: true,
+          },
+          match: best[i].match,
+          next: () => openFrom(i + 1),
+        };
+      }
     }
     return null;
   };
