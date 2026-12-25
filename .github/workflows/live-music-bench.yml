@@ -83,7 +83,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           BENCH_NAME: ${{ matrix.name }}
-        run: node scripts/publish-music-bench-results.mjs
+        run: node new/scripts/publish-music-bench-results.mjs
 
   # اجرای دستیِ هدفمند؛ در push این job اجرا نمی‌شود و مقایسهٔ کامل بالا کافی است.
   fallback:
@@ -119,4 +119,4 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           BENCH_NAME: ${{ matrix.name }}
-        run: node scripts/publish-music-bench-results.mjs
+        run: node new/scripts/publish-music-bench-results.mjs
