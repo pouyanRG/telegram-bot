@@ -1700,13 +1700,16 @@ try {
     createCache();
     const mb = 1024 * 1024;
     const [highVideo, highAudio] = directAdaptivePair({ videoBytes: 20 * mb, audioBytes: 4 * mb });
+    const audioBytes = Buffer.from("test-aac-audio");
+    const highAudioBytes = Buffer.concat([audioBytes, Buffer.from("high")]);
+    highAudio.contentLength = highAudioBytes.length;
     const lowVideo = directFormat({
       ...highVideo, itag: 134, width: 640, height: 360, qualityLabel: "360p",
       contentLength: MP4.length, url: URLS.directVideo.replace("direct-video", "low-video"),
     });
     const lowAudio = directFormat({
       ...highAudio, itag: 139, audioBitrate: 64, bitrate: 64_000, averageBitrate: 64_000,
-      audioSampleRate: 22050, contentLength: Buffer.byteLength("test-aac-audio"),
+      audioSampleRate: 22050, contentLength: audioBytes.length,
       url: URLS.directAudio.replace("direct-audio", "low-audio"),
     });
     const stalledStream = () => {
@@ -1715,11 +1718,20 @@ try {
       stream.once("close", () => clearInterval(keepAlive));
       return stream;
     };
+    const delayedStream = (bytes) => Readable.from((async function* () {
+      await new Promise((resolve) => setTimeout(resolve, 5_000));
+      yield bytes;
+    })());
     const network = installNetwork({
       direct: {
         client: "invidious:test",
         formats: [highVideo, lowVideo, highAudio, lowAudio],
-        payloads: { 135: stalledStream(), 140: stalledStream() },
+        payloads: {
+          135: stalledStream(),
+          140: Readable.from([highAudioBytes]),
+          134: delayedStream(MP4),
+          139: delayedStream(audioBytes),
+        },
         muxOutput: ALT_MP4,
       },
     });
@@ -1735,7 +1747,10 @@ try {
     assert.equal(downloads.length, 2);
     assert.equal(downloads[0].status, "failure");
     assert.equal(downloads[0].failureReason, "timeout");
+    assert.ok(downloads[0].elapsedMs < 8_000, "the stalled first attempt must yield budget promptly");
+    assert.equal(downloads[0].receivedBytes, highAudioBytes.length);
     assert.equal(downloads[1].status, "success");
+    assert.ok(downloads[1].elapsedMs >= 4_000, "the last plan must be allowed to use the remaining budget");
     assert.equal(downloads[1].videoItag, 134);
     assert.equal(downloads[1].audioItag, 139);
     const validations = diagnostic.events.filter((event) => event.event === "spotify_music_video_mp4_validation");

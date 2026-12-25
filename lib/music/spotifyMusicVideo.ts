@@ -55,29 +55,47 @@ const ADAPTIVE_DOWNLOAD_RESERVE_MS = 3_000;
 const ADAPTIVE_PROGRESS_SAMPLE_MS = 4_000;
 const ADAPTIVE_PROGRESS_CHECK_MS = 1_000;
 
+interface AdaptiveStreamProgress {
+  bytes: number;
+  lastProgressAt: number;
+  targetBytes: number | null;
+  ended: boolean;
+}
+
 /**
- * Observe bytes without changing the plan or its byte accounting. The wrapper
- * also destroys both ends of a stalled stream when its attempt is aborted.
+ * Observe each adaptive input without changing the plan or its byte accounting.
+ * The wrapper also destroys both ends of a stalled stream when its attempt is
+ * aborted. Per-stream callbacks prevent a fast audio stream from hiding a stalled
+ * video stream behind an aggregate byte count.
  */
 function observeAdaptivePlan(
   plan: DirectYoutubePlan,
-  onBytes: (count: number) => void,
+  onBytes: (itag: number, count: number) => void,
+  onEnd: (itag: number) => void,
   signal: AbortSignal
 ): DirectYoutubePlan {
   const client: YoutubeDirectClient = {
     getInfo: (video, options) => plan.client.getInfo(video, options),
     download: (info, options) => {
+      const itag = Number(options?.format?.itag ?? 0);
       const source = plan.client.download(info, options);
+      let ended = false;
+      const finish = () => {
+        if (ended) return;
+        ended = true;
+        onEnd(itag);
+      };
       const output = Readable.from((async function* () {
         try {
           for await (const chunk of source) {
             const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
-            onBytes(buffer.length);
+            onBytes(itag, buffer.length);
             if (signal.aborted) throw signal.reason;
             yield chunk;
           }
         } finally {
           source.destroy();
+          finish();
         }
       })());
       const abort = () => output.destroy(signal.reason);
@@ -85,6 +103,7 @@ function observeAdaptivePlan(
       else signal.addEventListener("abort", abort, { once: true });
       output.once("close", () => {
         source.destroy();
+        finish();
         signal.removeEventListener("abort", abort);
       });
       return output;
@@ -156,10 +175,14 @@ export async function downloadYoutubeMusicVideo(
       usesSabr: plan.usesSabr,
     };
 
-    // Only adaptive relay-style fallbacks get a slow-attempt watchdog. Direct
-    // progressive downloads retain the existing single shared-deadline behavior.
+    // Earlier adaptive relay attempts get a slow-attempt watchdog. The last
+    // adaptive plan keeps the existing shared deadline so it can use the budget
+    // left by an earlier stalled attempt. Direct progressive downloads are never
+    // given a new watchdog.
+    const hasLaterAdaptivePlan = resolution.plans.slice(index + 1)
+      .some((candidate) => candidate.mode === "adaptive_mux");
     const adaptiveFallback = plan.mode === "adaptive_mux" && adaptivePlanCount > 1 &&
-      String(plan.info.client).startsWith("invidious:");
+      hasLaterAdaptivePlan && String(plan.info.client).startsWith("invidious:");
     const attemptController = adaptiveFallback ? new AbortController() : null;
     const attemptSignal = attemptController
       ? AbortSignal.any([downloadDeadline, attemptController.signal])
@@ -169,28 +192,77 @@ export async function downloadYoutubeMusicVideo(
     const rawTargetBytes = plan.estimatedBytes === null
       ? null
       : Math.max(1, plan.estimatedBytes - MAX_MUX_HEADROOM_BYTES);
+    const targetBytesFor = (format: DirectYoutubePlan["video"]): number | null => {
+      if (typeof format.contentLength === "number" && Number.isSafeInteger(format.contentLength) &&
+          format.contentLength > 0) return format.contentLength;
+      const bitrate = Number(format.averageBitrate ?? format.bitrate);
+      const durationMs = Number(format.approxDurationMs ?? ((resolution.durationSec ?? 0) * 1000));
+      return bitrate > 0 && durationMs > 0 ? Math.max(1, Math.ceil((bitrate * durationMs) / 8000)) : null;
+    };
+    const streamProgress = new Map<number, AdaptiveStreamProgress>();
+    if (attemptController) {
+      for (const format of [plan.video, plan.audio].filter((format) => format !== undefined)) {
+        streamProgress.set(Number(format.itag), {
+          bytes: 0,
+          lastProgressAt: attemptStartedAt,
+          targetBytes: targetBytesFor(format),
+          ended: false,
+        });
+      }
+    }
     let observedBytes = 0;
     let downloadFinished = false;
     let progressTimer: NodeJS.Timeout | null = null;
+    const abortSlowAttempt = () => {
+      if (!attemptController || attemptController.signal.aborted) return;
+      // Abort only this attempt. The overall signal remains active, so a smaller
+      // adaptive plan can use the remaining bounded budget.
+      attemptController.abort(new DOMException("adaptive download exceeded shared deadline", "TimeoutError"));
+    };
     const checkProgress = () => {
       if (!attemptController || downloadFinished || downloadDeadline.aborted ||
-          attemptController.signal.aborted || rawTargetBytes === null) return;
+          attemptController.signal.aborted) return;
       const elapsedMs = Date.now() - attemptStartedAt;
-      if (elapsedMs < ADAPTIVE_PROGRESS_SAMPLE_MS || observedBytes >= rawTargetBytes) return;
-      const projectedEnd = observedBytes === 0
-        ? Number.POSITIVE_INFINITY
-        : attemptStartedAt + (elapsedMs * rawTargetBytes) / observedBytes;
-      if (projectedEnd > throughputDeadlineAt) {
-        // This aborts only the current attempt. The overall signal remains active,
-        // so the smaller plan can use the remaining bounded budget.
-        attemptController.abort(new DOMException("adaptive download exceeded shared deadline", "TimeoutError"));
+      if (elapsedMs < ADAPTIVE_PROGRESS_SAMPLE_MS) return;
+      const states = [...streamProgress.values()];
+      if (states.length === 0 || states.every((state) => state.ended ||
+          (state.targetBytes !== null && state.bytes >= state.targetBytes))) return;
+      const now = Date.now();
+      for (const state of states) {
+        if (state.ended || (state.targetBytes !== null && state.bytes >= state.targetBytes)) continue;
+        // A stream that has stopped producing bytes is stalled even when another
+        // stream has already completed and made the aggregate average look good.
+        if (now - state.lastProgressAt >= ADAPTIVE_PROGRESS_SAMPLE_MS ||
+            state.bytes === 0 || state.targetBytes === null) {
+          abortSlowAttempt();
+          return;
+        }
+        const projectedEnd = attemptStartedAt + (elapsedMs * state.targetBytes) / state.bytes;
+        if (projectedEnd > throughputDeadlineAt) {
+          abortSlowAttempt();
+          return;
+        }
+      }
+      if (rawTargetBytes !== null && observedBytes < rawTargetBytes) {
+        const projectedEnd = observedBytes === 0
+          ? Number.POSITIVE_INFINITY
+          : attemptStartedAt + (elapsedMs * rawTargetBytes) / observedBytes;
+        if (projectedEnd > throughputDeadlineAt) abortSlowAttempt();
       }
     };
     if (attemptController) progressTimer = setInterval(checkProgress, ADAPTIVE_PROGRESS_CHECK_MS);
     const observedPlan = attemptController
-      ? observeAdaptivePlan(plan, (count) => {
+      ? observeAdaptivePlan(plan, (itag, count) => {
           observedBytes += count;
+          const state = streamProgress.get(itag);
+          if (state) {
+            state.bytes += count;
+            state.lastProgressAt = Date.now();
+          }
           checkProgress();
+        }, (itag) => {
+          const state = streamProgress.get(itag);
+          if (state) state.ended = true;
         }, attemptSignal)
       : plan;
 
@@ -210,7 +282,7 @@ export async function downloadYoutubeMusicVideo(
     } catch (error) {
       const directError = error instanceof DirectYoutubeVideoError ? error : null;
       const safe = directError ?? extractSafeError(error, "direct_download_failed");
-      trace.receivedBytes = directError?.receivedBytes ?? 0;
+      trace.receivedBytes = directError?.receivedBytes ?? observedBytes;
       trace.failureReason = safe.failureReason;
       trace.errorType = safe.errorType;
       trace.cause = directError?.cause ?? error;
