@@ -16,7 +16,6 @@ import {
   type YoutubeSearchTrace,
 } from "./spotifyMusicVideoDiagnostics";
 import { emitMusicEvent, emitMusicFailure } from "./musicDiagnostics";
-import { isStrictMatchEnabled } from "./qualityProbe";
 import {
   buildTrackCacheKey,
   classifyUserInput,
@@ -26,6 +25,7 @@ import {
   isPersianText,
   isSafeHttpUrl,
   isDurationWithinTolerance,
+  isStrictMatchEnabled,
   normalizeMusicText,
   normalizeTrackIdentity,
   parseArtistAndTitle,
@@ -33,6 +33,8 @@ import {
 } from "./types";
 
 const YT_SEARCH_TIMEOUT_MS = 9_000;
+/** تلاش دوباره فقط وقتی جستجو خطا داده؛ کمتر از اولی، تا هنوز برای ساندکلاد و ارسال فایل وقت بماند */
+const YT_SEARCH_RETRY_MS = 5_000;
 /** حداقل امتیاز برای پذیرش کاندیدای یوتیوب به‌عنوان ترک قطعی (W-01) */
 const YT_MIN_ACCEPT_SCORE = 20;
 /**
@@ -88,7 +90,7 @@ export function scoreCandidate(
   rejectionReason: string | null;
 } {
   const none = { score: 0, matchedTokens: 0, titleMatchedTokens: 0, expectedTitleMatched: 0, rejectionReason: null as string | null };
-  // گام ۴: آیا تطبیق سخت‌گیرانه فعال است (MUSIC_MATCH_STRICT + MUSIC_QUALITY_PROBE=on)؟
+  // گام ۴: آیا تطبیق سخت‌گیرانه فعال است (MUSIC_MATCH_STRICT)؟
   const strictMatch = isStrictMatchEnabled();
   if (!video.id || !video.title) return { ...none, score: -10_000, rejectionReason: "missing_id_or_title" };
   if (video.live) return { ...none, score: -10_000, rejectionReason: "live_upload" };
@@ -627,6 +629,7 @@ export async function searchYoutubeTrack(
     : classification.kind === "lyrics" && !SONG_WORD_RE.test(cleaned)
       ? `${cleaned} song`
       : cleaned;
+  const plainQuery = classification.cleanQuery || cleaned;
 
   if (options?.preferMusicVideo && options.expectedTitle) {
     const result = await searchSpotifyMusicVideoCandidates(queryForSearch, searchFn, {
@@ -642,14 +645,58 @@ export async function searchYoutubeTrack(
 
   let videos: YoutubeVideoLike[] = [];
   const searchLimit = options?.preferMusicVideo ? 10 : options?.identifiedByShazam ? 12 : 6;
-  try {
+  const callerAborted = () => Boolean(options?.signal?.aborted);
+  /** مهلت سیگنال را خودِ youtube-sr نمی‌بیند؛ اگر جواب ندهد، منتظرش نمی‌مانیم */
+  const searchOnce = async (query: string, limit: number, timeoutMs: number): Promise<YoutubeVideoLike[]> => {
     trace.searchAttempts += 1;
-    videos = await searchFn(queryForSearch, {
-      type: "video",
-      limit: searchLimit,
-      safeSearch: false,
-      requestOptions: { signal: combineSignals(options?.signal) },
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => reject(Object.assign(new Error("YouTube search timeout"), { name: "TimeoutError" })), timeoutMs);
     });
+    try {
+      const response = await Promise.race([
+        searchFn(query, {
+          type: "video",
+          limit,
+          safeSearch: false,
+          requestOptions: { signal: combineSignals(options?.signal, timeoutMs) },
+        }),
+        timeout,
+      ]);
+      return Array.isArray(response) ? response : [];
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  // یوتیوب گاهی یک‌بار خطا می‌دهد و درست بعدی جواب می‌دهد؛ همان جستجو فقط یک بار دیگر
+  const retryOnce = async (query: string, limit: number): Promise<void> => {
+    if (callerAborted()) return;
+    emitMusicEvent({
+      event: "music_resolve", stage: "youtube_search", status: "success",
+      details: { operation: "searchYoutubeTrack_retry", attempt: trace.searchAttempts + 1, query: normalizeTrackIdentity(query) },
+    });
+    try {
+      videos = await searchOnce(query, limit, YT_SEARCH_RETRY_MS);
+      trace.searchError = undefined;
+      emitMusicEvent({
+        event: "music_resolve", stage: "youtube_search", status: videos.length ? "success" : "empty",
+        details: { operation: "searchYoutubeTrack_retry_result", resultCount: videos.length },
+      });
+    } catch (retryError) {
+      trace.searchError = retryError;
+      if (!observer) console.warn("youtube-sr retry error:", retryError instanceof Error ? retryError.message : "unknown");
+      emitMusicFailure({
+        event: "music_resolve",
+        stage: "youtube_search",
+        error: retryError,
+        signal: options?.signal,
+        failureReason: classifyFetchError(retryError, options?.signal).failureReason,
+        details: { operation: "searchYoutubeTrack_retry", attempt: trace.searchAttempts },
+      });
+    }
+  };
+  try {
+    videos = await searchOnce(queryForSearch, searchLimit, YT_SEARCH_TIMEOUT_MS);
   } catch (err) {
     trace.searchError = err;
     if (!observer) console.warn("youtube-sr search error:", err instanceof Error ? err.message : "unknown");
@@ -662,51 +709,52 @@ export async function searchYoutubeTrack(
       failureReason: searchSafe.failureReason,
       details: { operation: "searchYoutubeTrack", attempt: trace.searchAttempts, observer: Boolean(observer) },
     });
-    if (!options?.identifiedByShazam || options._fallbackAttempt || options.signal?.aborted) {
+    if (searchSafe.failureReason === "aborted" || callerAborted()) {
       return finish(null, searchSafe.failureReason);
     }
-    // youtube-sr may throw while parsing a malformed/missing channel browseId.
-    // Treat that as a failed query, not a failed Shazam resolution: try the
-    // remaining bounded query variants before giving up.
-    const artist = shazamArtistSearchText(options.expectedArtist || "");
-    const title = (options.expectedTitle || "").trim();
-    const recoveryQueries = [
-      `${artist} ${title} official audio`.trim(),
-      `${title} ${artist} lyrics`.trim(),
-      title,
-    ].filter(Boolean);
-    for (let index = 0; index < recoveryQueries.length; index++) {
-      if (options.signal?.aborted) break;
-      fallbackSearched = true;
-      emitMusicEvent({
-        event: "music_resolve", stage: "youtube_search", status: "success",
-        details: { operation: "searchYoutubeTrack_fallback", fallbackSearched: true, fallbackIndex: index + 1, afterSearchError: true, query: normalizeTrackIdentity(recoveryQueries[index]) },
-      });
-      try {
-        trace.searchAttempts += 1;
-        videos = await searchFn(recoveryQueries[index], {
-          type: "video", limit: 12, safeSearch: false,
-          requestOptions: { signal: combineSignals(options.signal) },
-        });
-        trace.searchError = undefined;
-        if (videos?.length) break;
-      } catch (fallbackError) {
-        trace.searchError = fallbackError;
-      }
+    await retryOnce(queryForSearch, searchLimit);
+    if (!videos.length) {
+      const retrySafe = trace.searchError ? classifyFetchError(trace.searchError, options?.signal) : searchSafe;
+      if (retrySafe.failureReason === "aborted" || callerAborted()) return finish(null, retrySafe.failureReason);
+      if (!options?.identifiedByShazam || options._fallbackAttempt) return finish(null, retrySafe.failureReason);
     }
-    if (!videos?.length) return finish(null, trace.searchError ? classifyFetchError(trace.searchError, options.signal).failureReason : searchSafe.failureReason);
+    if (!videos.length) {
+      // youtube-sr may throw while parsing a malformed/missing channel browseId.
+      // Treat that as a failed query, not a failed Shazam resolution: try the
+      // remaining bounded query variants before giving up.
+      const artist = shazamArtistSearchText(options?.expectedArtist || "");
+      const title = (options?.expectedTitle || "").trim();
+      const recoveryQueries = [
+        `${artist} ${title} official audio`.trim(),
+        `${title} ${artist} lyrics`.trim(),
+        title,
+      ].filter(Boolean);
+      for (let index = 0; index < recoveryQueries.length; index++) {
+        if (callerAborted() || !options) break;
+        fallbackSearched = true;
+        emitMusicEvent({
+          event: "music_resolve", stage: "youtube_search", status: "success",
+          details: { operation: "searchYoutubeTrack_fallback", fallbackSearched: true, fallbackIndex: index + 1, afterSearchError: true, query: normalizeTrackIdentity(recoveryQueries[index]) },
+        });
+        try {
+          videos = await searchOnce(recoveryQueries[index], 12, YT_SEARCH_TIMEOUT_MS);
+          trace.searchError = undefined;
+          if (videos.length) break;
+        } catch (fallbackError) {
+          trace.searchError = fallbackError;
+        }
+      }
+      if (!videos.length) return finish(null, trace.searchError ? classifyFetchError(trace.searchError, options?.signal).failureReason : searchSafe.failureReason);
+    }
   }
 
-  // Fallback to exact query if adding "song" yielded nothing
-  if ((!videos || videos.length === 0) && queryForSearch !== cleaned) {
+  // جستجوی موفق بدون نتیجه: عبارتی که کاربر با آن نوشته (بدون پسوند «song» یا عبارت پاک‌شده) پرسیده می‌شود
+  if (!videos.length && queryForSearch !== plainQuery) {
+    // لغو شدن بین دو جستجو هم باید همان‌جا متوقف شود؛ جستجوی جایگزین هم «تلاش دوباره» است.
+    if (callerAborted()) return finish(null, "aborted");
     try {
-      trace.searchAttempts += 1;
-      videos = await searchFn(cleaned, {
-        type: "video",
-        limit: searchLimit,
-        safeSearch: false,
-        requestOptions: { signal: combineSignals(options?.signal) },
-      });
+      videos = await searchOnce(plainQuery, searchLimit, YT_SEARCH_TIMEOUT_MS);
+      trace.searchError = undefined;
     } catch (err) {
       trace.searchError = err;
       videos = [];
@@ -718,6 +766,11 @@ export async function searchYoutubeTrack(
         failureReason: "youtube_fallback_search_failed",
         details: { operation: "searchYoutubeTrack", fallbackQuery: true, attempt: trace.searchAttempts },
       });
+      if (classifyFetchError(err, options?.signal).failureReason === "aborted" || callerAborted()) {
+        return finish(null, trace.searchError ? classifyFetchError(trace.searchError, options?.signal).failureReason : "aborted");
+      }
+      await retryOnce(plainQuery, searchLimit);
+      if (!videos.length) return finish(null, trace.searchError ? classifyFetchError(trace.searchError, options?.signal).failureReason : "no_results");
     }
   }
 

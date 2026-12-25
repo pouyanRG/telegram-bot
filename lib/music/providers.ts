@@ -11,7 +11,6 @@ import {
   safeFetchErrorFields,
   withinMusicScope,
 } from "./musicDiagnostics";
-import { attachMeasuredQuality, getQualityEarlyWinKbps, getQualityProbeMode, getQualityTargetKbps, probeCandidateQuality, probeCandidatesTopN, qualityCompositeScore } from "./qualityProbe";
 import {
   classifyFetchError,
   diagnosticElapsedMs,
@@ -27,17 +26,28 @@ import {
   type VideoProviderTrace,
 } from "./spotifyMusicVideoDiagnostics";
 import {
+  buildSongTarget,
+  compareSongs,
+  identitySearchQueries,
+  inferQueryIdentity,
+  isSameKnownSinger,
+  judgeSong,
+  learnDurations,
+  type SongTarget,
+} from "./songMatch";
+import {
   buildTrackCacheKey,
   classifyUserInput,
   cleanMediaTitle,
   cleanTrackQuery,
   extractYoutubeVideoId,
+  isGenericMusicArtist,
   isLikelyPersianTrack,
   isPersianText,
   isSafeHttpUrl,
   isDurationWithinTolerance,
+  normalizeIsrc,
   normalizeMusicText,
-  normalizeTrackIdentity,
   normalizeReleaseDate,
   parseArtistAndTitle,
   resolvePersianArtistAlias,
@@ -46,6 +56,7 @@ import {
   type IdentifiedTrack,
   type MusicAudioExtension,
   type ParsedMusicLink,
+  type SongVerdict,
   type SourcedMp3,
 } from "./types";
 
@@ -95,23 +106,9 @@ function isTransientDnsBusy(error: unknown): boolean {
   return value.cause ? isTransientDnsBusy(value.cause) : false;
 }
 
-async function fetchWithTransientRetry(fetcher: FetchLike, url: string, init?: RequestInit): Promise<Response> {
-  const delays = [0, 200, 500];
-  let lastError: unknown;
-  for (const delay of delays) {
-    if (delay) await sleep(delay);
-    try { return await fetcher(url, init); }
-    catch (error) {
-      lastError = error;
-      if (!isTransientDnsBusy(error) || delay === delays[delays.length - 1]) throw error;
-    }
-  }
-  throw lastError;
-}
-
 function simplifiedMusicSearchQuery(artist: string, title: string): string {
   const simplified = (value: string) => cleanMediaTitle(value)
-    .replace(/\s*(?:\(|\[)?\s*(?:feat(?:uring)?|ft)\.?\s+.*$/iu, " ")
+    .replace(/(?<![\p{L}\p{N}])(?:feat(?:uring)?|ft)\.?\s+.*$/iu, " ")
     .replace(/\([^)]*\)|\[[^\]]*\]/g, " ")
     .replace(/\b(?:official|audio|lyrics?|visualizer|remix)\b/giu, " ")
     .replace(/[^\p{L}\p{N}]+/gu, " ").replace(/\s+/g, " ").trim();
@@ -269,7 +266,7 @@ function decodeBasicEntities(val: string): string {
 }
 
 // ============================================================================
-// ۱) SaveTube Direct YouTube -> MP3 Extractor (AES-128-CBC)
+// ۱) SaveTube helpers (فقط موزیک‌ویدیو)
 // ============================================================================
 
 const SAVETUBE_DEFAULT_SECRET_HEX = "C5D58EF67A7584E4A29F6C35BBC4EB12";
@@ -319,9 +316,6 @@ function isSafeCdnHostname(cdnHost: unknown): cdnHost is string {
 // SaveTube runs in parallel with the other audio providers inside the shared
 // resolution window. An unresponsive random-cdn endpoint or CDN must never eat
 // most of that budget, so every step is capped and the total is bounded.
-const SAVETUBE_MP3_BUDGET_MS = 10_000;
-const SAVETUBE_RANDOM_CDN_TIMEOUT_MS = 2_500;
-const SAVETUBE_MIN_STEP_MS = 1_200;
 
 // Retry only transient transport/HTTP failures, never indefinitely or past the caller's deadline.
 function saveTubeFetch(base: FetchLike): FetchLike {
@@ -354,183 +348,6 @@ function saveTubeFetch(base: FetchLike): FetchLike {
       }
     }
   };
-}
-
-export async function fetchSaveTubeMp3(youtubeUrl: string): Promise<SourcedMp3 | null> {
-  return withinMusicScope(async () => {
-  const startedAt = Date.now();
-  const attempts: DiagnosticAttempt[] = [];
-  const finish = (result: SourcedMp3 | null) => {
-    emitProviderOutcome({
-      provider: "savetube",
-      startedAt,
-      attempts,
-      result,
-      details: { resolver: "fetchSaveTubeMp3" },
-    });
-    return result;
-  };
-  const videoId = extractYoutubeVideoId(youtubeUrl);
-  if (!videoId) {
-    attempts.push({ attempt: "validate", status: "empty", failureReason: "invalid_youtube_url" });
-    return finish(null);
-  }
-
-  const doFetch = saveTubeFetch(getFetch());
-  const canonicalUrl = `https://www.youtube.com/watch?v=${videoId}`;
-  const deadlineAt = Date.now() + SAVETUBE_MP3_BUDGET_MS;
-  const stepSignal = (wantedMs: number): AbortSignal | null => {
-    const remaining = deadlineAt - Date.now();
-    return remaining >= SAVETUBE_MIN_STEP_MS
-      ? AbortSignal.timeout(Math.min(wantedMs, remaining))
-      : null;
-  };
-
-  const cdnCandidates: string[] = [];
-  const cdnSignal = stepSignal(SAVETUBE_RANDOM_CDN_TIMEOUT_MS);
-  if (cdnSignal) {
-    try {
-      const cdnRes = await doFetch("https://media.savetube.vip/api/random-cdn", {
-        headers: { Accept: "application/json", "User-Agent": BROWSER_UA },
-        signal: cdnSignal,
-      });
-      if (cdnRes.ok) {
-        const cdnData = (await cdnRes.json()) as { cdn?: string };
-        if (isSafeCdnHostname(cdnData?.cdn)) {
-          cdnCandidates.push(cdnData.cdn.trim().toLowerCase());
-        }
-      } else {
-        attempts.push(musicHttpAttempt("random_cdn", cdnRes, "http_error", { optional: true }));
-      }
-    } catch (error) {
-      // saveTubeFetch logged a sanitized diagnostic; fallback CDNs remain available.
-      attempts.push(musicErrorAttempt("random_cdn", error, { optional: true }));
-    }
-  }
-
-  for (const fallback of SAVETUBE_FALLBACK_CDNS) {
-    if (!cdnCandidates.includes(fallback)) cdnCandidates.push(fallback);
-  }
-
-  const headers = {
-    Accept: "application/json, */*",
-    "Content-Type": "application/json",
-    Origin: "https://yt.savetube.me",
-    Referer: "https://yt.savetube.me/",
-    "User-Agent": BROWSER_UA,
-  };
-
-  for (const cdn of cdnCandidates.slice(0, 2)) {
-    try {
-      const infoSignal = stepSignal(6_500);
-      if (!infoSignal) break;
-      const infoRes = await doFetch(`https://${cdn}/v2/info`, {
-        method: "POST",
-        headers,
-        body: JSON.stringify({ url: canonicalUrl }),
-        signal: infoSignal,
-      });
-      if (!infoRes.ok) {
-        attempts.push(musicHttpAttempt("video_info", infoRes));
-        continue;
-      }
-
-      let infoJson: { data?: string } | null = null;
-      let infoParseFailed = false;
-      infoJson = (await infoRes.json().catch((error: unknown) => {
-        void error;
-        infoParseFailed = true;
-        return null;
-      })) as { data?: string } | null;
-      if (infoParseFailed) {
-        attempts.push({ attempt: "video_info", status: "failure", failureReason: "json_parse_error", httpStatus: infoRes.status });
-        continue;
-      }
-      if (typeof infoJson?.data !== "string" || !infoJson.data) {
-        attempts.push({
-          attempt: "video_info",
-          status: "empty",
-          failureReason: "missing_encrypted_info",
-          httpStatus: infoRes.status,
-          responseShape: inspectSafeJsonResponseShape(infoJson),
-        });
-        continue;
-      }
-
-      const meta = decryptSaveTubePayload(infoJson.data);
-      if (!meta?.key) {
-        attempts.push({ attempt: "decrypt_info", status: "failure", failureReason: "missing_download_key", httpStatus: infoRes.status });
-        continue;
-      }
-      attempts.push({ attempt: "video_info", status: "success", httpStatus: infoRes.status });
-
-      for (const quality of ["320", "128"] as const) {
-        const dlSignal = stepSignal(6_500);
-        if (!dlSignal) break;
-        const dlRes = await doFetch(`https://${cdn}/download`, {
-          method: "POST",
-          headers,
-          body: JSON.stringify({
-            downloadType: "audio",
-            quality,
-            key: meta.key,
-          }),
-          signal: dlSignal,
-        });
-        if (!dlRes.ok) {
-          attempts.push(musicHttpAttempt("download_url", dlRes));
-          continue;
-        }
-
-        let dlParseFailed = false;
-        const dlJson = (await dlRes.json().catch((error: unknown) => {
-          attempts.push(musicErrorAttempt("download_json", error));
-          dlParseFailed = true;
-          return null;
-        })) as {
-          data?: { downloadUrl?: string; url?: string };
-          downloadUrl?: string;
-          url?: string;
-        } | null;
-        if (dlParseFailed) {
-          attempts.push({ attempt: "download_url", status: "failure", failureReason: "json_parse_error", httpStatus: dlRes.status });
-          continue;
-        }
-        const directUrl =
-          dlJson?.data?.downloadUrl ||
-          dlJson?.data?.url ||
-          dlJson?.downloadUrl ||
-          dlJson?.url;
-
-        if (isSafeHttpUrl(directUrl)) {
-          attempts.push({ attempt: "download_url", status: "success", httpStatus: dlRes.status });
-          return finish({
-            mp3Url: directUrl,
-            source: "savetube",
-            qualityLabel: quality === "320" ? "320kbps" : "128kbps",
-            fileExtension: "mp3",
-            durationSec: typeof meta.duration === "number" && meta.duration > 0 ? meta.duration : undefined,
-            requestHeaders: {
-              Referer: "https://yt.savetube.me/",
-              Origin: "https://yt.savetube.me",
-            },
-          });
-        }
-        attempts.push({
-          attempt: "download_url",
-          status: directUrl ? "failure" : "empty",
-          failureReason: directUrl ? "invalid_output_url" : "missing_download_url",
-          httpStatus: dlRes.status,
-        });
-      }
-    } catch (err) {
-      attempts.push(musicErrorAttempt("resolver", err));
-      console.warn("savetube resolver failed", classifyFetchError(err));
-    }
-  }
-
-  return finish(null);
-  });
 }
 
 function classifySaveTubeInfoFailure(payload: unknown): {
@@ -916,120 +733,38 @@ function pickSoundCloudReleaseDate(item: SoundCloudTrackItem): string | undefine
   );
 }
 
-/**
- * آیا نام خوانندهٔ هدف با متن کاندیدا از طریق نگاشت لاتین↔فارسی هم‌ارز است؟
- * (مثلاً هدف «شایع» و کاندیدای لاتینِ «Shayea») — برای الزام تطابق خواننده بدون جریمهٔ ناعادلانه.
- */
-function isAliasEquivalentArtist(targetArtistClean: string, candidateTextLower: string): boolean {
-  if (!targetArtistClean) return false;
-  const targetNorm = normalizeMusicText(targetArtistClean).toLowerCase();
-  // خوانندهٔ هدف لاتین است و معادل فارسی‌اش در کاندیدا آمده
-  const targetFa = resolvePersianArtistAlias(targetArtistClean);
-  if (targetFa && candidateTextLower.includes(normalizeMusicText(targetFa).toLowerCase())) {
-    return true;
-  }
-  // کاندیدا لاتین است و معادل فارسیِ خوانندهٔ داخل آن با هدف برابر است
-  const candidateFa = resolvePersianArtistAlias(candidateTextLower);
-  if (candidateFa && normalizeMusicText(candidateFa).toLowerCase() === targetNorm) {
-    return true;
-  }
-  return false;
-}
-
-function scoreSoundCloudCandidate(
-  item: SoundCloudTrackItem,
-  targetArtist: string,
-  targetTitle: string,
-  rawQuery?: string,
-  expectedDurationSec?: number
-): number {
-  if (!item.title || item.policy === "BLOCK" || item.policy === "SNIP" || item.streamable === false) {
-    return -10_000;
-  }
+/** فایل کامل و قابل پخش است؟ پیش‌نمایش ۳۰ثانیه‌ای Go+ و ویدیوی چندساعته نه. */
+function isPlayableSoundCloudItem(item: SoundCloudTrackItem): boolean {
+  if (!item.title || item.policy === "BLOCK" || item.policy === "SNIP" || item.streamable === false) return false;
   const durMs = Number(item.duration ?? 0);
   const fullDurMs = Number(item.full_duration ?? durMs);
-  if (durMs > 0 && (durMs < 15_000 || durMs > 20 * 60 * 1000)) return -10_000;
-  // Reject 30-second Go+ snipped previews
-  if (fullDurMs > 0 && durMs > 0 && fullDurMs > durMs + 5_000) return -10_000;
-
-  const transcodings = (item.media?.transcodings ?? []).filter((t) => !t.snipped && t.url);
-  if (transcodings.length === 0) return -10_000;
-
-  const candidateText = normalizeMusicText(
-    `${item.publisher_metadata?.artist ?? ""} ${item.user?.username ?? ""} ${item.title}`
-  ).toLowerCase();
-  const cleanTitleStr = cleanTrackQuery("", targetTitle);
-  const cleanArtistStr =
-    targetArtist && targetArtist !== "Unknown Artist" ? cleanTrackQuery(targetArtist, "") : "";
-  const queryContext = normalizeMusicText(`${cleanArtistStr} ${cleanTitleStr} ${rawQuery ?? ""}`).toLowerCase();
-
-  const titleTokens = extractTokens(cleanTitleStr || targetTitle);
-  const artistTokens = cleanArtistStr ? extractTokens(cleanArtistStr) : [];
-
-  let matchedTitle = 0;
-  for (const tok of titleTokens) {
-    if (candidateText.includes(tok)) matchedTitle++;
-  }
-  let matchedArtist = 0;
-  for (const tok of artistTokens) {
-    if (candidateText.includes(tok)) matchedArtist++;
-  }
-
-  let matchedRaw = 0;
-  const rawTokens =
-    rawQuery && classifyUserInput(rawQuery).kind !== "lyrics"
-      ? extractTokens(cleanTrackQuery("", rawQuery) || rawQuery)
-      : [];
-  for (const tok of rawTokens) {
-    if (candidateText.includes(tok)) matchedRaw++;
-  }
-
-  // A matching artist/raw query must never substitute for the requested title.
-  const titleWords = extractTokens(item.title);
-  const exactTitleMatches = titleTokens.filter((t) => titleWords.includes(t)).length;
-  if (titleTokens.length && exactTitleMatches / titleTokens.length < 0.8) return -5_000;
-
-  // الزام تطابق خواننده (W-03): اگر خوانندهٔ هدف معلوم است، کاندیدای بدون هیچ تطابق
-  // خواننده‌ای (و بدون هم‌ارزی لاتین/فارسی) رد می‌شود تا همنامِ خوانندهٔ دیگر نیاید.
-  if (
-    artistTokens.length > 0 &&
-    matchedArtist === 0 &&
-    !isAliasEquivalentArtist(cleanArtistStr, candidateText)
-  ) {
-    return -5_000;
-  }
-
-  let score = matchedTitle * 30 + matchedArtist * 20 + matchedRaw * 15;
-  if (titleTokens.length > 0 && matchedTitle === titleTokens.length) score += 35;
-  if (artistTokens.length > 0 && matchedArtist === artistTokens.length) score += 20;
-
-  const hasProgressiveMp3 = transcodings.some(
-    (t) => t.format?.protocol === "progressive" && (t.format?.mime_type ?? "").includes("audio/mpeg")
-  );
-  if (hasProgressiveMp3) score += 25;
-
-  // An independently known recording duration is a hard match signal; a
-  // different/full-length upload must not win on text alone.
-  if (expectedDurationSec && expectedDurationSec > 0) {
-    const candidateDurationSec = durMs > 0 ? durMs / 1000 : undefined;
-    if (!isDurationWithinTolerance(candidateDurationSec, expectedDurationSec, 45, 0.25)) {
-      return -5_000;
-    }
-    const diffSec = Math.abs(candidateDurationSec! - expectedDurationSec);
-    if (diffSec <= 5) score += 45;
-    else if (diffSec <= 15) score += 25;
-    else if (diffSec > 30) score -= 25;
-  }
-
-  const penalties = ["slowed", "nightcore", "8d", "karaoke", "cover", "remix", "live"];
-  for (const p of penalties) {
-    if (candidateText.includes(p) && !queryContext.includes(p)) {
-      score -= 10;
-    }
-  }
-
-  return score;
+  if (durMs > 0 && (durMs < 15_000 || durMs > 20 * 60 * 1000)) return false;
+  if (fullDurMs > 0 && durMs > 0 && fullDurMs > durMs + 5_000) return false;
+  return playableTranscodings(item).length > 0;
 }
+
+const playableTranscodings = (item: SoundCloudTrackItem) =>
+  (item.media?.transcodings ?? []).filter(
+    (t) => !t.snipped && typeof t.url === "string" && isSafeHttpUrl(t.url) &&
+      (t.format?.protocol === "progressive" || t.format?.protocol === "hls")
+  );
+
+/** بیت‌ریت اعلام‌شدهٔ استریم؛ فقط برای انتخاب. کپشن از سنجش فایل نهایی می‌آید. */
+function soundCloudKbps(t: SoundCloudTranscoding): number {
+  const preset = t.preset ?? "";
+  const named = /(?:^|_)(\d{2,3})k/.exec(preset);
+  if (named) return Number(named[1]);
+  const mime = t.format?.mime_type ?? "";
+  if (preset.startsWith("abr") || mime.includes("mpegurl")) return 0;
+  if (/ogg|opus/.test(mime)) return 64;
+  if (t.quality === "hq") return 256;
+  return mime.includes("mpeg") ? 128 : 96;
+}
+
+/** بیشترین بیت‌ریت اول؛ در تساوی، فایل یک‌تکه بهتر از HLS است. */
+const byStreamQuality = (a: SoundCloudTranscoding, b: SoundCloudTranscoding) =>
+  soundCloudKbps(b) - soundCloudKbps(a) ||
+  Number(b.format?.protocol === "progressive") - Number(a.format?.protocol === "progressive");
 
 async function resolveSoundCloudStreamFromItem(
   item: SoundCloudTrackItem,
@@ -1048,39 +783,17 @@ async function resolveSoundCloudStreamFromItem(
     return result;
   };
   const doFetch = getFetch();
-  const transcodings = (item.media?.transcodings ?? []).filter(
-    (t) => !t.snipped && typeof t.url === "string" && isSafeHttpUrl(t.url)
-  );
-  if (transcodings.length === 0) {
+  const ranked = playableTranscodings(item).sort(byStreamQuality);
+  if (ranked.length === 0) {
     attempts.push({ attempt: "validate", status: "empty", failureReason: "no_transcodings" });
     return finish(null);
   }
-
-  const ranked = [...transcodings].sort((a, b) => {
-    const rank = (t: SoundCloudTranscoding) => {
-      const proto = t.format?.protocol ?? "";
-      const mime = t.format?.mime_type ?? "";
-      let s = 0;
-      if (proto === "progressive" && mime.includes("audio/mpeg")) s += 100;
-      else if (proto === "progressive") s += 80;
-      else if (proto === "hls" && mime.includes("audio/mpeg")) s += 60;
-      else if (proto === "hls") s += 40;
-      else return -100;
-      if (t.quality === "hq") s += 15;
-      return s;
-    };
-    return rank(b) - rank(a);
-  });
 
   let transcodingIndex = 0;
   for (const t of ranked) {
     const proto = t.format?.protocol ?? "";
     const mime = t.format?.mime_type ?? "";
     const attemptName = `transcoding_${++transcodingIndex}`;
-    if (proto !== "progressive" && proto !== "hls") {
-      attempts.push({ attempt: attemptName, status: "empty", failureReason: "unsupported_protocol", optional: true });
-      continue;
-    }
 
     try {
       const endpoint = new URL(t.url!);
@@ -1142,6 +855,7 @@ async function resolveSoundCloudStreamFromItem(
         mp3Url: streamJson.url,
         source: "soundcloud",
         qualityLabel: t.quality === "hq" ? "256kbps" : "MP3",
+        kbps: soundCloudKbps(t) || undefined,
         fileExtension: fileExt,
         preferStreamUpload: isHls,
         title: parsedMeta.title,
@@ -1150,6 +864,12 @@ async function resolveSoundCloudStreamFromItem(
         coverUrl: isSafeHttpUrl(rawArtwork) ? rawArtwork : undefined,
         coverThumbUrl: toSmallCoverUrl(rawArtwork),
         releaseDate,
+        credit: {
+          title: item.title ?? undefined,
+          artist: item.user?.username ?? undefined,
+          claimedArtist: item.publisher_metadata?.artist ?? undefined,
+          publisher: true,
+        },
       });
     } catch (error) {
       attempts.push(musicErrorAttempt(attemptName, error, { optional: true }));
@@ -1160,9 +880,32 @@ async function resolveSoundCloudStreamFromItem(
   return finish(null);
 }
 
+/** اول متن خود کاربر، بعد هویت شناسایی‌شده. */
+function soundCloudQueries(track: Pick<IdentifiedTrack, "artist" | "title" | "identifiedBy">, target: SongTarget, rawQuery?: string): string[] {
+  const queries = target.requests[0]?.basis === "text" && rawQuery
+    ? [(cleanTrackQuery("", rawQuery) || normalizeMusicText(rawQuery)).replace(/\s+[-–—]\s+/g, " ")]
+    : [];
+  const artist = track.identifiedBy === "shazam"
+    ? track.artist.replace(/\s+(?:music|official|topic|vevo)$/iu, "").trim()
+    : track.artist;
+  queries.push(...identitySearchQueries({ artist, title: track.title }));
+  queries.push(simplifiedMusicSearchQuery(isGenericMusicArtist(artist) ? "" : artist, track.title));
+  const seen = new Set<string>();
+  return queries.filter((query) => {
+    const key = normalizeMusicText(query).toLowerCase();
+    return key && !seen.has(key) && Boolean(seen.add(key));
+  }).slice(0, 3);
+}
+
+/** بالاترین بیت‌ریتی که در آزمایش‌ها از ساندکلاد گرفته‌ایم؛ با رسیدن به آن جستجوی بعدی لازم نیست. */
+const SOUNDCLOUD_TOP_KBPS = 160;
+const SOUNDCLOUD_MAX_STREAMS = 4;
+
 export async function searchSoundCloudMp3(
-  track: Pick<IdentifiedTrack, "artist" | "title" | "durationSec"> & { identifiedBy?: IdentifiedTrack["identifiedBy"] },
-  rawQuery?: string
+  track: Pick<IdentifiedTrack, "artist" | "title" | "durationSec"> &
+    Partial<Pick<IdentifiedTrack, "identifiedBy" | "youtubeMusicTrack">>,
+  rawQuery?: string,
+  signal?: AbortSignal
 ): Promise<SourcedMp3 | null> {
   return withinMusicScope(async () => {
   const startedAt = Date.now();
@@ -1185,34 +928,55 @@ export async function searchSoundCloudMp3(
   }
 
   const doFetch = getFetch();
+  let target = buildSongTarget(track, rawQuery);
+  let queryIdentity: ReturnType<typeof inferQueryIdentity> = null;
+  let queryHintIdentity: ReturnType<typeof inferQueryIdentity> = null;
+  const searchSignal = () => signal
+    ? AbortSignal.any([signal, AbortSignal.timeout(PROVIDER_TIMEOUT_MS)])
+    : AbortSignal.timeout(PROVIDER_TIMEOUT_MS);
+  const items = new Map<string, SoundCloudTrackItem>();
+  type JudgedItem = { item: SoundCloudTrackItem; match: SongVerdict; kbps: number };
+  let judged: JudgedItem[] = [];
+  /** بعد از هر جستجو همه دوباره داوری می‌شوند، چون مدت نسخهٔ رسمی شاید تازه معلوم شده باشد. */
+  const judgeAll = () => {
+    // A query-only request has no independent length until a locked item
+    // establishes it. Do not let a long upload validate itself by its own tag.
+    const unresolvedQueryDuration = track.identifiedBy === "query" &&
+      !target.requests.some((request) => request.persian) &&
+      !target.durationSec && target.officialDurations.length === 0;
+    return [...items.values()].flatMap((item): JudgedItem[] => {
+      if (unresolvedQueryDuration || !isPlayableSoundCloudItem(item)) return [];
+      const match = judgeSong(target, {
+        title: item.title ?? "",
+        artists: [item.user?.username],
+        claimedArtist: item.publisher_metadata?.artist,
+        durationSec: item.duration ? item.duration / 1000 : undefined,
+      });
+      return match ? [{ item, match, kbps: soundCloudKbps(playableTranscodings(item).sort(byStreamQuality)[0]) }] : [];
+    }).sort(compareSongs);
+  };
+
+  // Identity can be reconstructed from a locked SoundCloud item after the first
+  // search. Rebuild the queries from that evidence instead of keeping the
+  // original generic query list for the whole resolution.
   const queries: string[] = [];
-  const searchArtist = "identifiedBy" in track && track.identifiedBy === "shazam"
-    ? track.artist.replace(/\s+(?:music|official|topic|vevo)$/iu, "").trim()
-    : track.artist;
-  const primary = cleanTrackQuery(searchArtist, track.title);
-  if (primary) queries.push(primary);
-
-  const simplifiedQuery = simplifiedMusicSearchQuery(searchArtist, track.title);
-  if (simplifiedQuery && !queries.includes(simplifiedQuery)) queries.push(simplifiedQuery);
-
-  const persianAlias = resolvePersianArtistAlias(searchArtist);
-  if (persianAlias && track.title) {
-    const pq = cleanTrackQuery(persianAlias, track.title);
-    if (pq && !queries.includes(pq)) queries.push(pq);
-  }
-  if (
-    rawQuery &&
-    classifyUserInput(rawQuery).kind !== "lyrics" &&
-    !/^https?:\/\//i.test(rawQuery.trim())
-  ) {
-    const rq = cleanTrackQuery("", rawQuery) || normalizeMusicText(rawQuery);
-    if (rq && !queries.includes(rq)) queries.push(rq);
-  }
-
-  for (const q of queries.slice(0, 2)) {
+  const queuedQueries = new Set<string>();
+  const queueQueries = (next: string[]) => {
+    for (const query of next) {
+      const key = normalizeMusicText(query).toLowerCase();
+      if (key && !queuedQueries.has(key)) {
+        queuedQueries.add(key);
+        queries.push(query);
+      }
+    }
+  };
+  queueQueries(soundCloudQueries({ ...track, identifiedBy: track.identifiedBy ?? "catalog" }, target, rawQuery));
+  for (let queryIndex = 0; queryIndex < queries.length; queryIndex++) {
+    const q = queries[queryIndex];
+    if (signal?.aborted) break;
     try {
       const buildSearchUrl = (cid: string) =>
-        `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(q)}&limit=10&client_id=${encodeURIComponent(cid)}`;
+        `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(q)}&limit=20&client_id=${encodeURIComponent(cid)}`;
 
       let res = await doFetch(buildSearchUrl(clientId), {
         headers: {
@@ -1221,7 +985,7 @@ export async function searchSoundCloudMp3(
           "User-Agent": BROWSER_UA,
           Accept: "application/json",
         },
-        signal: AbortSignal.timeout(PROVIDER_TIMEOUT_MS),
+        signal: searchSignal(),
       });
 
       if ((res.status === 401 || res.status === 403) && !process.env.SOUNDCLOUD_CLIENT_ID) {
@@ -1236,7 +1000,7 @@ export async function searchSoundCloudMp3(
               "User-Agent": BROWSER_UA,
               Accept: "application/json",
             },
-            signal: AbortSignal.timeout(PROVIDER_TIMEOUT_MS),
+            signal: searchSignal(),
           });
         }
       }
@@ -1254,705 +1018,106 @@ export async function searchSoundCloudMp3(
         attempts.push({ attempt: "search", status: "failure", failureReason: "json_parse_error", httpStatus: res.status });
         continue;
       }
-      const items = Array.isArray(json?.collection) ? json.collection : [];
-      if (items.length === 0) {
+      const found = Array.isArray(json?.collection) ? json.collection : [];
+      if (found.length === 0) {
         attempts.push({ attempt: "search", status: "empty", failureReason: "no_results", httpStatus: res.status });
         continue;
       }
 
-      const scored = items
-        .map((item) => ({
-          item,
-          score: scoreSoundCloudCandidate(
-            item,
-            track.artist,
-            track.title,
-            rawQuery,
-            track.durationSec
-          ),
-        }))
-        .filter((x) => x.score > -1_000)
-        .sort((a, b) => b.score - a.score);
-
-      for (const candidate of scored.slice(0, 3)) {
-        const resolved = await resolveSoundCloudStreamFromItem(candidate.item, clientId);
-        if (resolved) return finish(resolved);
+      for (const item of found) {
+        const key = String(item.id ?? item.permalink_url ?? items.size);
+        if (items.has(key)) continue;
+        items.set(key, item);
+        // آهنگ‌های شرکت‌های بزرگ فقط رمزگذاری‌شده پخش می‌شوند: دانلود نمی‌شوند، ولی مدت درست را می‌گویند
+        learnDurations(target, {
+          title: item.title ?? "",
+          uploader: item.user?.username ?? undefined,
+          durationSec: Number(item.full_duration ?? item.duration ?? 0) / 1000,
+          locked: !isPlayableSoundCloudItem(item),
+        });
       }
-      attempts.push({ attempt: "search", status: "empty", failureReason: "no_stream_resolved", httpStatus: res.status });
+      if (!queryIdentity && !queryHintIdentity && rawQuery && (!track.identifiedBy || track.identifiedBy === "query") && isGenericMusicArtist(track.artist)) {
+        const allItems = [...items.values()];
+        const evidenceOf = (item: SoundCloudTrackItem) => ({
+          title: item.title ?? "",
+          uploader: item.user?.username ?? undefined,
+          claimedArtist: item.publisher_metadata?.artist ?? undefined,
+          durationSec: Number(item.full_duration ?? item.duration ?? 0) / 1000,
+        });
+        const inferred = inferQueryIdentity(rawQuery, allItems
+          .filter((item) => !isPlayableSoundCloudItem(item))
+          .map(evidenceOf));
+        if (inferred) {
+          queryIdentity = inferred;
+          const inferredTrack = { ...track, ...inferred, identifiedBy: track.identifiedBy ?? "query" };
+          target = buildSongTarget(inferredTrack, rawQuery);
+          queueQueries(soundCloudQueries(inferredTrack, target, rawQuery));
+          // با مرزِ تازه، مدتِ رسمیِ همان آیتم قفل‌شده هم باید دوباره یاد گرفته شود.
+          for (const item of items.values()) {
+            if (isPlayableSoundCloudItem(item)) continue;
+            learnDurations(target, {
+              title: item.title ?? "",
+              uploader: item.user?.username ?? undefined,
+              durationSec: Number(item.full_duration ?? item.duration ?? 0) / 1000,
+              locked: true,
+            });
+          }
+        } else {
+          // A playable upload can hint at a better query, but it cannot become
+          // the target identity or a duration reference without locked evidence.
+          const hinted = inferQueryIdentity(rawQuery, allItems.map(evidenceOf));
+          if (hinted) {
+            queryHintIdentity = hinted;
+            const hintTrack = { ...track, artist: hinted.artist, title: hinted.title, identifiedBy: "query" as const };
+            queueQueries(soundCloudQueries(hintTrack, target, rawQuery));
+          }
+        }
+      }
+      judged = judgeAll();
+      const [best] = judged;
+      if (track.identifiedBy === "query" && best?.match.confidence !== 2) {
+        const artist = queryIdentity?.artist ?? queryHintIdentity?.artist ?? target.identity?.singerName;
+        if (artist && !isGenericMusicArtist(artist)) queueQueries([artist]);
+      }
+      if (best?.match.basis === target.requests[0]?.basis && best.match.confidence === 2 && best.kbps >= SOUNDCLOUD_TOP_KBPS) break;
+      if (!best) attempts.push({ attempt: "search", status: "empty", failureReason: "no_matching_song", httpStatus: res.status });
     } catch (err) {
       attempts.push(musicErrorAttempt("search", err));
       console.warn("soundcloud search error:", err instanceof Error ? err.message : "unknown");
     }
   }
 
+  const best = judged.slice(0, SOUNDCLOUD_MAX_STREAMS);
+  const openClientId = clientId;
+  /** لینک استریم زود منقضی می‌شود؛ هر نتیجه همان وقتی باز می‌شود که لازم است. */
+  const openFrom = async (from: number): Promise<SourcedMp3 | null> => {
+    for (let i = from; i < best.length; i++) {
+      if (from === 0 && signal?.aborted) break;
+      const resolved = await resolveSoundCloudStreamFromItem(best[i].item, openClientId);
+      if (resolved) {
+        // عنوان و نام حساب همان است که در فهرست جستجو بود؛ استریم آن‌ها را ندارد
+        const item = best[i].item;
+        return {
+          ...resolved,
+          credit: resolved.credit ?? {
+            title: item.title ?? undefined,
+            artist: item.user?.username ?? undefined,
+            claimedArtist: item.publisher_metadata?.artist ?? undefined,
+            publisher: true,
+          },
+          match: best[i].match,
+          queryIdentity: queryIdentity ?? undefined,
+          next: () => openFrom(i + 1),
+        };
+      }
+    }
+    return null;
+  };
+  const hit = await openFrom(0);
+  if (hit) return finish(hit);
+  if (judged.length) attempts.push({ attempt: "stream", status: "empty", failureReason: "no_stream_resolved" });
   return finish(null);
   });
-}
-
-// ============================================================================
-// ۳) JioSaavn Resolver (Official generateAuthToken + Public APIs + Pure-TS Fallback)
-// ============================================================================
-
-const DES_PC1 = [
-  57, 49, 41, 33, 25, 17, 9, 1, 58, 50, 42, 34, 26, 18, 10, 2,
-  59, 51, 43, 35, 27, 19, 11, 3, 60, 52, 44, 36, 63, 55, 47, 39,
-  31, 23, 15, 7, 62, 54, 46, 38, 30, 22, 14, 6, 61, 53, 45, 37,
-  29, 21, 13, 5, 28, 20, 12, 4,
-];
-const DES_PC2 = [
-  14, 17, 11, 24, 1, 5, 3, 28, 15, 6, 21, 10, 23, 19, 12, 4,
-  26, 8, 16, 7, 27, 20, 13, 2, 41, 52, 31, 37, 47, 55, 30, 40,
-  51, 45, 33, 48, 44, 49, 39, 56, 34, 53, 46, 42, 50, 36, 29, 32,
-];
-const DES_SHIFTS = [1, 1, 2, 2, 2, 2, 2, 2, 1, 2, 2, 2, 2, 2, 2, 1];
-const DES_IP = [
-  58, 50, 42, 34, 26, 18, 10, 2, 60, 52, 44, 36, 28, 20, 12, 4,
-  62, 54, 46, 38, 30, 22, 14, 6, 64, 56, 48, 40, 32, 24, 16, 8,
-  57, 49, 41, 33, 25, 17, 9, 1, 59, 51, 43, 35, 27, 19, 11, 3,
-  61, 53, 45, 37, 29, 21, 13, 5, 63, 55, 47, 39, 31, 23, 15, 7,
-];
-const DES_FP = [
-  40, 8, 48, 16, 56, 24, 64, 32, 39, 7, 47, 15, 55, 23, 63, 31,
-  38, 6, 46, 14, 54, 22, 62, 30, 37, 5, 45, 13, 53, 21, 61, 29,
-  36, 4, 44, 12, 52, 20, 60, 28, 35, 3, 43, 11, 51, 19, 59, 27,
-  34, 2, 42, 10, 50, 18, 58, 26, 33, 1, 41, 9, 49, 17, 57, 25,
-];
-const DES_E = [
-  32, 1, 2, 3, 4, 5, 4, 5, 6, 7, 8, 9,
-  8, 9, 10, 11, 12, 13, 12, 13, 14, 15, 16, 17,
-  16, 17, 18, 19, 20, 21, 20, 21, 22, 23, 24, 25,
-  24, 25, 26, 27, 28, 29, 28, 29, 30, 31, 32, 1,
-];
-const DES_P = [
-  16, 7, 20, 21, 29, 12, 28, 17, 1, 15, 23, 26, 5, 18, 31, 10,
-  2, 8, 24, 14, 32, 27, 3, 9, 19, 13, 30, 6, 22, 11, 4, 25,
-];
-const DES_S_BOXES = [
-  [
-    14, 4, 13, 1, 2, 15, 11, 8, 3, 10, 6, 12, 5, 9, 0, 7,
-    0, 15, 7, 4, 14, 2, 13, 1, 10, 6, 12, 11, 9, 5, 3, 8,
-    4, 1, 14, 8, 13, 6, 2, 11, 15, 12, 9, 7, 3, 10, 5, 0,
-    15, 12, 8, 2, 4, 9, 1, 7, 5, 11, 3, 14, 10, 0, 6, 13,
-  ],
-  [
-    15, 1, 8, 14, 6, 11, 3, 4, 9, 7, 2, 13, 12, 0, 5, 10,
-    3, 13, 4, 7, 15, 2, 8, 14, 12, 0, 1, 10, 6, 9, 11, 5,
-    0, 14, 7, 11, 10, 4, 13, 1, 5, 8, 12, 6, 9, 3, 2, 15,
-    13, 8, 10, 1, 3, 15, 4, 2, 11, 6, 7, 12, 0, 5, 14, 9,
-  ],
-  [
-    10, 0, 9, 14, 6, 3, 15, 5, 1, 13, 12, 7, 11, 4, 2, 8,
-    13, 7, 0, 9, 3, 4, 6, 10, 2, 8, 5, 14, 12, 11, 15, 1,
-    13, 6, 4, 9, 8, 15, 3, 0, 11, 1, 2, 12, 5, 10, 14, 7,
-    1, 10, 13, 0, 6, 9, 8, 7, 4, 15, 14, 3, 11, 5, 2, 12,
-  ],
-  [
-    7, 13, 14, 3, 0, 6, 9, 10, 1, 2, 8, 5, 11, 12, 4, 15,
-    13, 8, 11, 5, 6, 15, 0, 3, 4, 7, 2, 12, 1, 10, 14, 9,
-    10, 6, 9, 0, 12, 11, 7, 13, 15, 1, 3, 14, 5, 2, 8, 4,
-    3, 15, 0, 6, 10, 1, 13, 8, 9, 4, 5, 11, 12, 7, 2, 14,
-  ],
-  [
-    2, 12, 4, 1, 7, 10, 11, 6, 8, 5, 3, 15, 13, 0, 14, 9,
-    14, 11, 2, 12, 4, 7, 13, 1, 5, 0, 15, 10, 3, 9, 8, 6,
-    4, 2, 1, 11, 10, 13, 7, 8, 15, 9, 12, 5, 6, 3, 0, 14,
-    11, 8, 12, 7, 1, 14, 2, 13, 6, 15, 0, 9, 10, 4, 5, 3,
-  ],
-  [
-    12, 1, 10, 15, 9, 2, 6, 8, 0, 13, 3, 4, 14, 7, 5, 11,
-    10, 15, 4, 2, 7, 12, 9, 5, 6, 1, 13, 14, 0, 11, 3, 8,
-    9, 14, 15, 5, 2, 8, 12, 3, 7, 0, 4, 10, 1, 13, 11, 6,
-    4, 3, 2, 12, 9, 5, 15, 10, 11, 14, 1, 7, 6, 0, 8, 13,
-  ],
-  [
-    4, 11, 2, 14, 15, 0, 8, 13, 3, 12, 9, 7, 5, 10, 6, 1,
-    13, 0, 11, 7, 4, 9, 1, 10, 14, 3, 5, 12, 2, 15, 8, 6,
-    1, 4, 11, 13, 12, 3, 7, 14, 10, 15, 6, 8, 0, 5, 9, 2,
-    6, 11, 13, 8, 1, 4, 10, 7, 9, 5, 0, 15, 14, 2, 3, 12,
-  ],
-  [
-    13, 2, 8, 4, 6, 15, 11, 1, 10, 9, 3, 14, 5, 0, 12, 7,
-    1, 15, 13, 8, 10, 3, 7, 4, 12, 5, 6, 11, 0, 14, 9, 2,
-    7, 11, 4, 1, 9, 12, 14, 2, 0, 6, 10, 13, 15, 3, 5, 8,
-    2, 1, 14, 7, 4, 10, 8, 13, 15, 12, 9, 0, 3, 5, 6, 11,
-  ],
-];
-
-function desToBits(bytes: Uint8Array | number[]): number[] {
-  const bits: number[] = [];
-  for (const byte of bytes) {
-    for (let i = 7; i >= 0; i--) bits.push((byte >> i) & 1);
-  }
-  return bits;
-}
-
-function desPermute(bits: number[], table: number[]): number[] {
-  return table.map((pos) => bits[pos - 1]);
-}
-
-const JIOSAAVN_DES_SUBKEYS = (() => {
-  const keyBytes = Array.from("38346591", (c) => c.charCodeAt(0));
-  const cd = desPermute(desToBits(keyBytes), DES_PC1);
-  let c = cd.slice(0, 28);
-  let d = cd.slice(28);
-  return DES_SHIFTS.map((shift) => {
-    c = c.slice(shift).concat(c.slice(0, shift));
-    d = d.slice(shift).concat(d.slice(0, shift));
-    return desPermute(c.concat(d), DES_PC2);
-  });
-})();
-
-function desFeistel(right: number[], subkey: number[]): number[] {
-  const x = desPermute(right, DES_E).map((bit, i) => bit ^ subkey[i]);
-  const out: number[] = [];
-  for (let box = 0; box < 8; box++) {
-    const [b0, b1, b2, b3, b4, b5] = x.slice(box * 6, box * 6 + 6);
-    const val = DES_S_BOXES[box][((b0 << 1) | b5) * 16 + ((b1 << 3) | (b2 << 2) | (b3 << 1) | b4)];
-    out.push((val >> 3) & 1, (val >> 2) & 1, (val >> 1) & 1, val & 1);
-  }
-  return desPermute(out, DES_P);
-}
-
-/** Pure-TS DES-ECB fallback (never uses OpenSSL des-ecb cipher) */
-export function decryptJioSaavnMediaUrl(encryptedBase64: string): string | null {
-  try {
-    const raw = Buffer.from(encryptedBase64.trim(), "base64");
-    if (raw.length < 8 || raw.length % 8 !== 0) return null;
-
-    const outBytes: number[] = [];
-    for (let offset = 0; offset < raw.length; offset += 8) {
-      const block = raw.subarray(offset, offset + 8);
-      const permuted = desPermute(desToBits(block), DES_IP);
-      let left = permuted.slice(0, 32);
-      let right = permuted.slice(32);
-      for (let round = 15; round >= 0; round--) {
-        const f = desFeistel(right, JIOSAAVN_DES_SUBKEYS[round]);
-        const nextRight = left.map((bit, i) => bit ^ f[i]);
-        left = right;
-        right = nextRight;
-      }
-      const combined = desPermute(right.concat(left), DES_FP);
-      for (let b = 0; b < 8; b++) {
-        outBytes.push(combined.slice(b * 8, b * 8 + 8).reduce((acc, bit) => (acc << 1) | bit, 0));
-      }
-    }
-
-    const pad = outBytes[outBytes.length - 1] ?? 0;
-    if (pad >= 1 && pad <= 8) outBytes.length -= pad;
-
-    const url = Buffer.from(outBytes).toString("utf8").trim().replace(/^http:\/\//i, "https://");
-    return isSafeHttpUrl(url) ? url : null;
-  } catch {
-    return null;
-  }
-}
-
-type JioSaavnSongItem = {
-  id?: string;
-  title?: string;
-  subtitle?: string;
-  image?: string;
-  more_info?: {
-    encrypted_media_url?: string;
-    duration?: string | number;
-    release_date?: string;
-    release_year?: string | number;
-    "320kbps"?: string | boolean;
-    music?: string;
-    singers?: string;
-    artistMap?: {
-      primary_artists?: { name?: string }[];
-      artists?: { name?: string }[];
-    };
-  };
-};
-
-type PublicSaavnSongItem = {
-  name?: string;
-  title?: string;
-  duration?: string | number;
-  releaseDate?: string;
-  primaryArtists?: string;
-  artists?: { primary?: { name?: string }[]; all?: { name?: string }[] };
-  image?: ({ quality?: string; url?: string; link?: string } | string)[];
-  downloadUrl?: { quality?: string; url?: string; link?: string }[];
-};
-
-function scoreSaavnCandidate(
-  candidateTitle: string,
-  candidateArtists: string,
-  candidateDurationSec: number,
-  targetArtist: string,
-  targetTitle: string,
-  expectedDurationSec?: number,
-  rawQuery?: string,
-  allowArtistCreditedSingleWordTitle = false
-): number {
-  const sTitle = normalizeTrackIdentity(cleanTrackQuery("", decodeBasicEntities(candidateTitle)));
-  const sArtists = normalizeTrackIdentity(decodeBasicEntities(candidateArtists));
-  const titleTokens = extractTokens(normalizeTrackIdentity(cleanTrackQuery("", targetTitle) || targetTitle));
-  const cleanTargetArtist = targetArtist.replace(/\s+(?:music|official|topic|vevo)$/iu, "").trim();
-  const artistTokens =
-    cleanTargetArtist && cleanTargetArtist !== "Unknown Artist"
-      ? extractTokens(normalizeTrackIdentity(cleanTrackQuery(cleanTargetArtist, "")))
-      : [];
-  const queryLower = normalizeMusicText(`${targetArtist} ${targetTitle} ${rawQuery ?? ""}`).toLowerCase();
-
-  let matchedTitle = 0;
-  for (const tok of titleTokens) {
-    if (sTitle.includes(tok)) matchedTitle++;
-  }
-  const candidateTitleTokens = extractTokens(sTitle);
-  const exactTitleMatches = titleTokens.filter((t) => candidateTitleTokens.includes(t)).length;
-  if (titleTokens.length && exactTitleMatches / titleTokens.length < 0.8) return -1_000;
-
-  let matchedArtist = 0;
-  for (const tok of artistTokens) {
-    if (sArtists.includes(tok) || sTitle.includes(tok)) matchedArtist++;
-  }
-
-  // الزام تطابق خواننده (W-03): همنامِ خوانندهٔ دیگر رد می‌شود (با احتساب هم‌ارزی لاتین/فارسی)
-  if (artistTokens.length > 0 && matchedArtist === 0) {
-    const cleanArtistStr =
-      targetArtist && targetArtist !== "Unknown Artist" ? cleanTrackQuery(targetArtist, "") : "";
-    const haystack = normalizeMusicText(`${sArtists} ${sTitle}`).toLowerCase();
-    if (!isAliasEquivalentArtist(cleanArtistStr, haystack)) return -1_000;
-  }
-
-  if (titleTokens.length === 1 && candidateTitleTokens.length > 1) {
-    // Single-word titles are common (e.g. Babydoll). Permit the catalog title
-    // to include credited artist tokens only for acoustically identified Shazam
-    // tracks, while continuing to reject meaningful variants such as Remix.
-    const extras = candidateTitleTokens.filter((token) => token !== titleTokens[0]);
-    const targetArtistTokens = new Set(artistTokens);
-    if (!allowArtistCreditedSingleWordTitle || matchedArtist === 0 ||
-        extras.length === 0 || extras.some((token) => !targetArtistTokens.has(token))) {
-      return -1_000;
-    }
-  }
-
-  let score = matchedTitle * 30 + matchedArtist * 20;
-  if (titleTokens.length > 0 && matchedTitle === titleTokens.length) score += 25;
-
-  // Duration is an independent hard gate whenever the catalog supplied it.
-  if (expectedDurationSec && expectedDurationSec > 0) {
-    if (!isDurationWithinTolerance(candidateDurationSec, expectedDurationSec, 45, 0.25)) {
-      return -1_000;
-    }
-    const diff = Math.abs(candidateDurationSec - expectedDurationSec);
-    if (diff <= 5) score += 45;
-    else if (diff <= 15) score += 25;
-    else if (diff > 30) score -= 25;
-  }
-
-  if (sTitle.includes("karaoke") && !queryLower.includes("karaoke")) score -= 20;
-  if ((sTitle.includes("tribute") || sArtists.includes("tribute")) && !queryLower.includes("tribute")) score -= 20;
-
-  return score;
-}
-
-async function generateJioSaavnAuthUrl(encryptedMediaUrl: string): Promise<string | null> {
-  const doFetch = getFetch();
-  const authEndpoint = `https://www.jiosaavn.com/api.php?__call=song.generateAuthToken&url=${encodeURIComponent(encryptedMediaUrl)}&bitrate=320&api_version=4&_format=json&ctx=web6dot0&_marker=0`;
-  try {
-    const res = await doFetch(authEndpoint, {
-      headers: {
-        "User-Agent": BROWSER_UA,
-        Accept: "application/json",
-        Referer: "https://www.jiosaavn.com/",
-      },
-      signal: AbortSignal.timeout(5_000),
-    });
-    if (!res.ok) {
-      emitMusicEvent({
-        event: "music_provider",
-        stage: "provider_resolution",
-        status: "failure",
-        failureReason: "jiosaavn_auth_http_error",
-        details: {
-          provider: "jiosaavn",
-          operation: "generate_auth_token",
-          attempt: "auth_token",
-          httpStatus: res.status,
-          contentType: responseContentType(res),
-        },
-      });
-      return null;
-    }
-    let parseFailed = false;
-    const json = (await res.json().catch(() => {
-      parseFailed = true;
-      return null;
-    })) as { auth_url?: string; status?: string } | null;
-    if (parseFailed || !json) {
-      emitMusicEvent({
-        event: "music_provider",
-        stage: "provider_resolution",
-        status: "failure",
-        failureReason: "jiosaavn_auth_invalid_response",
-        details: {
-          provider: "jiosaavn",
-          operation: "generate_auth_token",
-          attempt: "auth_token_json",
-          httpStatus: res.status,
-        },
-      });
-      return null;
-    }
-    const raw = typeof json?.auth_url === "string" ? json.auth_url.trim().replace(/^http:\/\//i, "https://") : "";
-    if (!isSafeHttpUrl(raw)) {
-      emitMusicEvent({
-        event: "music_provider",
-        stage: "provider_resolution",
-        status: "empty",
-        failureReason: "jiosaavn_auth_url_missing",
-        details: {
-          provider: "jiosaavn",
-          operation: "generate_auth_token",
-          attempt: "auth_token_payload",
-          httpStatus: res.status,
-          responseShape: inspectSafeJsonResponseShape(json),
-        },
-      });
-      return null;
-    }
-    return raw;
-  } catch (error) {
-    emitMusicFailure({
-      event: "music_provider",
-      stage: "provider_resolution",
-      error,
-      failureReason: "jiosaavn_auth_request_failed",
-      details: { provider: "jiosaavn", operation: "generate_auth_token", attempt: "auth_token" },
-    });
-    return null;
-  }
-}
-
-async function searchJioSaavnPublicMirrors(
-  query: string,
-  track: Pick<IdentifiedTrack, "artist" | "title" | "durationSec"> & { identifiedBy?: IdentifiedTrack["identifiedBy"] },
-  rawQuery?: string
-): Promise<SourcedMp3 | null> {
-  const doFetch = getFetch();
-  const endpoints = [
-    `https://saavn.dev/api/search/songs?query=${encodeURIComponent(query)}`,
-    `https://jiosaavn-api-privatecvc2.vercel.app/search/songs?query=${encodeURIComponent(query)}`,
-  ];
-
-  let mirrorIndex = 0;
-  for (const endpoint of endpoints) {
-    const attemptName = `mirror_${++mirrorIndex}`;
-    try {
-      const res = await fetchWithTransientRetry(doFetch, endpoint, {
-        headers: { "User-Agent": BROWSER_UA, Accept: "application/json" },
-        signal: AbortSignal.timeout(5_500),
-      });
-      if (!res.ok) {
-        emitMusicEvent({
-          event: "music_provider",
-          stage: "provider_resolution",
-          status: "failure",
-          failureReason: "jiosaavn_mirror_http_error",
-          details: {
-            provider: "jiosaavn",
-            operation: "public_mirror_search",
-            attempt: attemptName,
-            httpStatus: res.status,
-            contentType: responseContentType(res),
-          },
-          level: "warn",
-        });
-        continue;
-      }
-
-      let parseFailed = false;
-      const json = (await res.json().catch(() => {
-        parseFailed = true;
-        return null;
-      })) as {
-        data?: { results?: PublicSaavnSongItem[] };
-        results?: PublicSaavnSongItem[];
-      } | null;
-      if (parseFailed || !json) {
-        emitMusicEvent({
-          event: "music_provider",
-          stage: "provider_resolution",
-          status: "failure",
-          failureReason: "jiosaavn_mirror_invalid_response",
-          details: {
-            provider: "jiosaavn",
-            operation: "public_mirror_search",
-            attempt: attemptName,
-            httpStatus: res.status,
-          },
-          level: "warn",
-        });
-        continue;
-      }
-      const items = json?.data?.results ?? json?.results ?? [];
-      if (!Array.isArray(items) || items.length === 0) {
-        emitMusicEvent({
-          event: "music_provider",
-          stage: "provider_resolution",
-          status: "empty",
-          failureReason: "jiosaavn_mirror_no_results",
-          details: {
-            provider: "jiosaavn",
-            operation: "public_mirror_search",
-            attempt: attemptName,
-            httpStatus: res.status,
-            responseShape: inspectSafeJsonResponseShape(json),
-          },
-        });
-        continue;
-      }
-
-      const ranked = items
-        .map((song) => {
-          const dlList = Array.isArray(song.downloadUrl) ? song.downloadUrl : [];
-          if (dlList.length === 0) return null;
-          const titleStr = song.name || song.title || "";
-          if (!titleStr) return null;
-          const artistsStr = [
-            song.primaryArtists ?? "",
-            ...(song.artists?.primary ?? []).map((a) => a.name ?? ""),
-            ...(song.artists?.all ?? []).map((a) => a.name ?? ""),
-          ].join(" ");
-          const durSec = Number(song.duration ?? 0);
-          const score = scoreSaavnCandidate(
-            titleStr,
-            artistsStr,
-            durSec,
-            track.artist,
-            track.title,
-            track.durationSec,
-            rawQuery,
-            track.identifiedBy === "shazam"
-          );
-          if (score < 0) return null;
-          return { song, dlList, titleStr, artistsStr, durSec, score };
-        })
-        .filter((x): x is NonNullable<typeof x> => Boolean(x))
-        .sort((a, b) => b.score - a.score);
-
-      for (const candidate of ranked.slice(0, 2)) {
-        const sortedUrls = [...candidate.dlList].sort((a, b) => {
-          const bitrate = (q?: string) => Number((q || "").replace(/[^\d]/g, "")) || 0;
-          return bitrate(b.quality) - bitrate(a.quality);
-        });
-        for (const item of sortedUrls) {
-          const rawUrl = (item.url || item.link || "").trim().replace(/^http:\/\//i, "https://");
-          if (!isSafeHttpUrl(rawUrl)) continue;
-          const qNum = Number((item.quality || "").replace(/[^\d]/g, "")) || 0;
-          const rawImg = Array.isArray(candidate.song.image)
-            ? candidate.song.image[candidate.song.image.length - 1]
-            : undefined;
-          const imgUrl =
-            typeof rawImg === "string"
-              ? rawImg
-              : rawImg?.url || rawImg?.link;
-          const safeCover = imgUrl?.replace(/^http:\/\//i, "https://");
-
-          return {
-            mp3Url: rawUrl,
-            source: "jiosaavn",
-            qualityLabel: qNum >= 320 ? "320kbps" : qNum >= 160 ? "160kbps" : "M4A",
-            fileExtension: /\.mp3(?:$|\?)/i.test(rawUrl) ? "mp3" : "m4a",
-            durationSec: candidate.durSec > 0 ? candidate.durSec : undefined,
-            coverUrl: isSafeHttpUrl(safeCover) ? safeCover : undefined,
-            coverThumbUrl: toSmallCoverUrl(safeCover),
-            releaseDate: normalizeReleaseDate(candidate.song.releaseDate),
-          };
-        }
-      }
-    } catch (error) {
-      emitMusicFailure({
-        event: "music_provider",
-        stage: "provider_resolution",
-        error,
-        failureReason: "jiosaavn_mirror_request_failed",
-        details: { provider: "jiosaavn", operation: "public_mirror_search", attempt: attemptName },
-      });
-      continue;
-    }
-  }
-
-  return null;
-}
-
-export async function searchJioSaavnMp3(
-  track: Pick<IdentifiedTrack, "artist" | "title" | "durationSec" | "isPersian"> & { identifiedBy?: IdentifiedTrack["identifiedBy"] },
-  rawQuery?: string
-): Promise<SourcedMp3 | null> {
-  return withinMusicScope(async () => {
-  const startedAt = Date.now();
-  const attempts: DiagnosticAttempt[] = [];
-  const finish = (result: SourcedMp3 | null, failureReason?: string) => {
-    emitProviderOutcome({
-      provider: "jiosaavn",
-      startedAt,
-      attempts,
-      result,
-      failureReason: failureReason ?? null,
-      details: { resolver: "searchJioSaavnMp3" },
-    });
-    return result;
-  };
-  const searchArtist = track.identifiedBy === "shazam"
-    ? track.artist.replace(/\s+(?:music|official|topic|vevo)$/iu, "").trim()
-    : track.artist;
-  let query = cleanTrackQuery(searchArtist, track.title);
-  if ((!query || isPersianText(query)) && rawQuery && !/^https?:\/\//i.test(rawQuery.trim())) {
-    const cleanedRaw = cleanTrackQuery("", rawQuery);
-    if (cleanedRaw && !isPersianText(cleanedRaw)) {
-      query = cleanedRaw;
-    }
-  }
-  if (!query || isPersianText(query)) {
-    attempts.push({ attempt: "validate", status: "empty", failureReason: "query_not_supported" });
-    return finish(null, "query_not_supported");
-  }
-
-  const doFetch = getFetch();
-  const apiUrl = new URL("https://www.jiosaavn.com/api.php");
-  apiUrl.searchParams.set("__call", "search.getResults");
-  apiUrl.searchParams.set("_format", "json");
-  apiUrl.searchParams.set("_marker", "0");
-  apiUrl.searchParams.set("api_version", "4");
-  apiUrl.searchParams.set("ctx", "web6dot0");
-  apiUrl.searchParams.set("n", "10");
-  apiUrl.searchParams.set("q", query);
-
-  try {
-    const res = await fetchWithTransientRetry(doFetch, apiUrl.toString(), {
-      headers: { "User-Agent": BROWSER_UA, Accept: "application/json" },
-      signal: AbortSignal.timeout(5_500),
-    });
-
-    if (res.ok) {
-      let parseFailed = false;
-      const data = (await res.json().catch(() => {
-        parseFailed = true;
-        return null;
-      })) as { results?: JioSaavnSongItem[] } | null;
-      if (parseFailed || !data) {
-        attempts.push({ attempt: "search", status: "failure", failureReason: "json_parse_error", httpStatus: res.status });
-        return finish(null, "jiosaavn_invalid_response");
-      }
-      const results = Array.isArray(data?.results) ? data.results : [];
-
-      const ranked = results
-        .map((song) => {
-          const enc = song.more_info?.encrypted_media_url;
-          if (!enc || !song.title) return null;
-          const primaryArtists = (song.more_info?.artistMap?.primary_artists ?? [])
-            .map((a) => a.name ?? "")
-            .join(" ");
-          const artistsStr = `${primaryArtists} ${song.more_info?.singers ?? ""} ${song.subtitle ?? ""}`;
-          const durSec = Number(song.more_info?.duration ?? 0);
-          const score = scoreSaavnCandidate(
-            song.title,
-            artistsStr,
-            durSec,
-            track.artist,
-            track.title,
-            track.durationSec,
-            rawQuery,
-            track.identifiedBy === "shazam"
-          );
-          if (score < 0) return null;
-          return { song, enc, durSec, score };
-        })
-        .filter((x): x is NonNullable<typeof x> => Boolean(x))
-        .sort((a, b) => b.score - a.score);
-
-      for (const candidate of ranked.slice(0, 2)) {
-        const has320 =
-          candidate.song.more_info?.["320kbps"] === "true" ||
-          candidate.song.more_info?.["320kbps"] === true;
-
-        // Method 1 (Official API): song.generateAuthToken — zero DES cipher needed
-        let directUrl = await generateJioSaavnAuthUrl(candidate.enc);
-
-        // Extra fallback via Pure-TS DES (OpenSSL-free) if generateAuthToken was unavailable
-        if (!directUrl) {
-          const decrypted = decryptJioSaavnMediaUrl(candidate.enc);
-          if (decrypted) {
-            const upgraded = decrypted.replace(
-              /_(?:12|48|96|160|320)(?=\.\w+(?:\?|$))/,
-              has320 ? "_320" : "_160"
-            );
-            if (isSafeHttpUrl(upgraded)) directUrl = upgraded;
-          }
-        }
-
-        if (!directUrl) {
-          attempts.push({ attempt: "auth_token", status: "empty", failureReason: "jiosaavn_stream_url_unavailable" });
-          continue;
-        }
-
-        const rawCover = candidate.song.image
-          ?.replace(/\d+x\d+/, "500x500")
-          .replace(/^http:\/\//i, "https://");
-
-        // JioSaavn more_info.release_date دقیقاً YYYY-MM-DD است (و release_year فقط سال)
-        const saavnReleaseDate =
-          normalizeReleaseDate(candidate.song.more_info?.release_date) ??
-          normalizeReleaseDate(candidate.song.more_info?.release_year);
-
-        attempts.push({ attempt: "search", status: "success", httpStatus: res.status });
-        return finish({
-          mp3Url: directUrl,
-          source: "jiosaavn",
-          qualityLabel: has320 ? "320kbps" : "160kbps",
-          fileExtension: "m4a",
-          durationSec: candidate.durSec > 0 ? candidate.durSec : undefined,
-          coverUrl: isSafeHttpUrl(rawCover) ? rawCover : undefined,
-          coverThumbUrl: toSmallCoverUrl(rawCover),
-          releaseDate: saavnReleaseDate,
-        });
-      }
-      attempts.push({ attempt: "ranking", status: "empty", failureReason: "no_ranked_candidate", httpStatus: res.status });
-    } else {
-      attempts.push(musicHttpAttempt("search", res));
-    }
-  } catch (err) {
-    attempts.push(musicErrorAttempt("search", err));
-    console.warn("jiosaavn search error:", err instanceof Error ? err.message : "unknown");
-  }
-
-  // Method 2 (Public mirrors backup): saavn.dev + jiosaavn-api-privatecvc2.vercel.app
-  const simpleQuery = simplifiedMusicSearchQuery(searchArtist, track.title);
-  const mirrorQueries = [...new Set([query, simpleQuery].filter(Boolean))];
-  let mirrorHit: SourcedMp3 | null = null;
-  for (let index = 0; index < mirrorQueries.length && !mirrorHit; index++) {
-    if (index > 0) emitMusicEvent({
-      event: "music_provider", stage: "provider_resolution", status: "success",
-      details: { provider: "jiosaavn", operation: "simplified_fallback_query", fallbackSearched: true, fallbackIndex: index },
-    });
-    mirrorHit = await searchJioSaavnPublicMirrors(mirrorQueries[index], track, rawQuery);
-  }
-  if (mirrorHit) {
-    attempts.push({ attempt: "public_mirror", status: "success" });
-    return finish(mirrorHit);
-  }
-  attempts.push({ attempt: "public_mirror", status: "empty", failureReason: "mirrors_empty" });
-  return finish(null);
-  });
-}
-
-/** Wrapper convenient for direct calls & unit tests */
-export async function fetchJioSaavnMp3(
-  artist: string,
-  title: string,
-  durationSec?: number,
-  rawQuery?: string
-): Promise<SourcedMp3 | null> {
-  return await searchJioSaavnMp3(
-    { artist, title, durationSec, isPersian: isPersianText(`${artist} ${title}`) },
-    rawQuery
-  );
 }
 
 /** Wrapper convenient for direct calls & unit tests */
@@ -1969,7 +1134,7 @@ export async function fetchSoundCloudMp3(
 }
 
 // ============================================================================
-// ۴) Direct YouTube Converters & Piped / InnerTube Audio Streams
+// ۴) YouTube video streams (فقط موزیک‌ویدیو؛ هیچ مسیر صوتی از یوتیوب وجود ندارد)
 // ============================================================================
 
 export async function fetchOceanSaverVideoUrl(
@@ -2087,436 +1252,6 @@ export async function fetchOceanSaverVideoUrl(
     }
     return null;
   });
-}
-
-export async function fetchOceanSaverMp3(canonicalYtUrl: string): Promise<SourcedMp3 | null> {
-  return withinMusicScope(async () => {
-    const startedAt = Date.now();
-    const attempts: DiagnosticAttempt[] = [];
-    const finish = (result: SourcedMp3 | null) => {
-      emitProviderOutcome({
-        provider: "oceansaver",
-        startedAt,
-        attempts,
-        result,
-        details: { resolver: "fetchOceanSaverMp3" },
-      });
-      return result;
-    };
-    const doFetch = getFetch();
-    try {
-      const initUrl = `https://p.oceansaver.in/ajax/download.php?format=mp3&url=${encodeURIComponent(canonicalYtUrl)}&api=dfcb6d76f2f6a9894gjkege8a4ab232222`;
-      const initRes = await doFetch(initUrl, {
-        headers: {
-          "User-Agent": BROWSER_UA,
-          Referer: "https://ddownr.com/",
-          Accept: "application/json",
-        },
-        signal: AbortSignal.timeout(5_500),
-      });
-      if (!initRes.ok) {
-        attempts.push(musicHttpAttempt("initialize", initRes));
-        return finish(null);
-      }
-
-      let initParseFailed = false;
-      const initJson = (await initRes.json().catch(() => {
-        initParseFailed = true;
-        return null;
-      })) as { success?: boolean | number; id?: string } | null;
-      if (initParseFailed) {
-        attempts.push({ attempt: "initialize", status: "failure", failureReason: "json_parse_error", httpStatus: initRes.status });
-        return finish(null);
-      }
-      if (!initJson?.id || initJson.success === false || initJson.success === 0) {
-        attempts.push({
-          attempt: "initialize",
-          status: initJson?.success === false || initJson?.success === 0 ? "failure" : "empty",
-          failureReason: initJson?.success === false || initJson?.success === 0
-            ? "provider_rejected_request"
-            : "missing_job_id",
-          httpStatus: initRes.status,
-        });
-        return finish(null);
-      }
-      attempts.push({ attempt: "initialize", status: "success", httpStatus: initRes.status });
-
-      const progressUrl = `https://p.oceansaver.in/ajax/progress.php?id=${encodeURIComponent(initJson.id)}`;
-      for (let i = 0; i < 10; i++) {
-        if (i > 0) await sleep(_oceanSaverPollDelayMs);
-        const attempt = `progress_${i + 1}`;
-        const progRes = await doFetch(progressUrl, {
-          headers: { "User-Agent": BROWSER_UA, Accept: "application/json" },
-          signal: AbortSignal.timeout(4_500),
-        });
-        if (!progRes.ok) {
-          attempts.push(musicHttpAttempt(attempt, progRes));
-          break;
-        }
-        let progParseFailed = false;
-        const prog = (await progRes.json().catch(() => {
-          progParseFailed = true;
-          return null;
-        })) as {
-          success?: number;
-          download_url?: string;
-          text?: string;
-        } | null;
-        if (progParseFailed) {
-          attempts.push({ attempt, status: "failure", failureReason: "json_parse_error", httpStatus: progRes.status });
-          break;
-        }
-        if (prog?.success === 1 && isSafeHttpUrl(prog.download_url)) {
-          attempts.push({ attempt, status: "success", httpStatus: progRes.status });
-          return finish({
-            mp3Url: prog.download_url,
-            source: "youtube-converter",
-            qualityLabel: "MP3",
-            fileExtension: "mp3",
-          });
-        }
-        if (typeof prog?.text === "string" && /\b(?:error|fail|unavailable)\b/i.test(prog.text)) {
-          attempts.push({ attempt, status: "failure", failureReason: "provider_reported_error", httpStatus: progRes.status });
-          break;
-        }
-        attempts.push({
-          attempt,
-          status: prog?.success === 1 ? "failure" : "empty",
-          failureReason: prog?.success === 1 ? "invalid_output_url" : "conversion_pending",
-          httpStatus: progRes.status,
-        });
-      }
-    } catch (error) {
-      attempts.push(musicErrorAttempt("resolver", error));
-    }
-    return finish(null);
-  });
-}
-
-export async function fetchCnvMp3(
-  canonicalYtUrl: string,
-  title?: string
-): Promise<SourcedMp3 | null> {
-  const videoId = extractYoutubeVideoId(canonicalYtUrl);
-  if (!videoId) return null;
-
-  const doFetch = getFetch();
-  const headers = {
-    Accept: "application/json, text/plain, */*",
-    "Content-Type": "application/json",
-    Origin: "https://cnvmp3.com",
-    Referer: "https://cnvmp3.com/",
-    "User-Agent": BROWSER_UA,
-  };
-
-  const extractCnvUrl = (json: Record<string, unknown> | null | undefined): string | null => {
-    if (!json || typeof json !== "object") return null;
-    if (json.success === false) return null;
-    const dataObj = (json.data ?? json.result ?? {}) as Record<string, unknown>;
-    const candidates = [
-      json.download_link,
-      json.download_url,
-      json.downloadUrl,
-      json.server_path,
-      json.url,
-      dataObj.download_link,
-      dataObj.download_url,
-      dataObj.downloadUrl,
-      dataObj.server_path,
-      dataObj.url,
-    ];
-    for (const c of candidates) {
-      if (typeof c === "string" && isSafeHttpUrl(c)) return c;
-    }
-    return null;
-  };
-
-  const startedAt = Date.now();
-  const attempts: DiagnosticAttempt[] = [];
-  const finish = (result: SourcedMp3 | null) => {
-    emitProviderOutcome({
-      provider: "cnvmp3",
-      startedAt,
-      attempts,
-      result,
-      details: { resolver: "fetchCnvMp3" },
-    });
-    return result;
-  };
-  try {
-    const checkRes = await fetchWithTransientRetry(doFetch, "https://cnvmp3.com/check_database.php", {
-      method: "POST",
-      headers,
-      body: JSON.stringify({ youtube_id: videoId, quality: 1, formatValue: 1 }),
-      signal: AbortSignal.timeout(5_000),
-    });
-    if (checkRes.ok) {
-      const checkJson = (await checkRes.json().catch(() => null)) as Record<string, unknown> | null;
-      const hit = extractCnvUrl(checkJson);
-      if (hit) {
-        attempts.push({ attempt: "check_database", status: "success", httpStatus: checkRes.status });
-        return finish({
-          mp3Url: hit,
-          source: "cnvmp3",
-          qualityLabel: "320kbps",
-          fileExtension: "mp3",
-          requestHeaders: { Referer: "https://cnvmp3.com/", Origin: "https://cnvmp3.com" },
-        });
-      }
-      attempts.push({
-        attempt: "check_database",
-        status: "empty",
-        failureReason: checkJson ? "missing_download_url" : "json_parse_error",
-        httpStatus: checkRes.status,
-      });
-    } else {
-      attempts.push(musicHttpAttempt("check_database", checkRes));
-    }
-
-    const dlRes = await fetchWithTransientRetry(doFetch, "https://cnvmp3.com/download_video_ucep.php", {
-      method: "POST",
-      headers,
-      body: JSON.stringify({
-        url: canonicalYtUrl,
-        youtube_id: videoId,
-        quality: 1,
-        title: (title ? cleanTrackQuery("", title) : "") || videoId,
-        formatValue: 1,
-      }),
-      signal: AbortSignal.timeout(8_000),
-    });
-    if (dlRes.ok) {
-      const dlJson = (await dlRes.json().catch(() => null)) as Record<string, unknown> | null;
-      const hit = extractCnvUrl(dlJson);
-      if (hit) {
-        attempts.push({ attempt: "download", status: "success", httpStatus: dlRes.status });
-        return finish({
-          mp3Url: hit,
-          source: "cnvmp3",
-          qualityLabel: "320kbps",
-          fileExtension: "mp3",
-          requestHeaders: { Referer: "https://cnvmp3.com/", Origin: "https://cnvmp3.com" },
-        });
-      }
-      attempts.push({
-        attempt: "download",
-        status: "empty",
-        failureReason: dlJson ? "missing_download_url" : "json_parse_error",
-        httpStatus: dlRes.status,
-      });
-    } else {
-      attempts.push(musicHttpAttempt("download", dlRes));
-    }
-  } catch (error) {
-    attempts.push(musicErrorAttempt("resolver", error));
-  }
-
-  return finish(null);
-}
-
-const DEFAULT_PIPED_INSTANCES = [
-  "https://pipedapi.kavin.rocks",
-  "https://api.piped.private.coffee",
-  "https://pipedapi.drgns.space",
-];
-
-type PipedAudioStream = {
-  url?: string;
-  mimeType?: string;
-  format?: string;
-  bitrate?: number;
-  quality?: string;
-  videoOnly?: boolean;
-};
-
-export async function fetchPipedAudio(
-  videoIdOrUrl: string,
-  options?: { youtubeMusic?: boolean }
-): Promise<SourcedMp3 | null> {
-  return withinMusicScope(async () => {
-  const startedAt = Date.now();
-  const attempts: DiagnosticAttempt[] = [];
-  const finish = (result: SourcedMp3 | null) => {
-    emitProviderOutcome({
-      provider: "piped",
-      startedAt,
-      attempts,
-      result,
-      details: { resolver: "fetchPipedAudio" },
-    });
-    return result;
-  };
-  const videoId = extractYoutubeVideoId(videoIdOrUrl) ?? videoIdOrUrl;
-  if (!videoId) return finish(null);
-  const doFetch = getFetch();
-
-  const customInstances = process.env.PIPED_API_URLS?.split(",")
-    .map((s) => s.trim().replace(/\/+$/, ""))
-    .filter((s) => isSafeHttpUrl(s));
-  const instances = customInstances?.length
-    ? [...new Set([...customInstances, ...DEFAULT_PIPED_INSTANCES])]
-    : DEFAULT_PIPED_INSTANCES;
-
-  let instanceIndex = 0;
-  for (const base of instances) {
-    const attemptName = `instance_${++instanceIndex}`;
-    try {
-      const res = await fetchWithTransientRetry(doFetch, `${base}/streams/${encodeURIComponent(videoId)}`, {
-        headers: { Accept: "application/json", "User-Agent": BROWSER_UA },
-        signal: AbortSignal.timeout(5_000),
-      });
-      if (!res.ok) {
-        attempts.push(musicHttpAttempt(attemptName, res));
-        continue;
-      }
-
-      let parseFailed = false;
-      const data = (await res.json().catch(() => {
-        parseFailed = true;
-        return null;
-      })) as {
-        audioStreams?: PipedAudioStream[];
-        duration?: number;
-        thumbnailUrl?: string;
-      } | null;
-      if (parseFailed || !data) {
-        attempts.push({ attempt: attemptName, status: "failure", failureReason: "json_parse_error", httpStatus: res.status });
-        continue;
-      }
-      const streams = (data?.audioStreams ?? []).filter(
-        (s) => !s.videoOnly && typeof s.url === "string" && isSafeHttpUrl(s.url)
-      );
-      if (streams.length === 0) {
-        attempts.push({ attempt: attemptName, status: "empty", failureReason: "no_audio_streams", httpStatus: res.status });
-        continue;
-      }
-
-      const ranked = [...streams].sort((a, b) => {
-        const score = (s: PipedAudioStream) => {
-          const mime = (s.mimeType ?? "").toLowerCase();
-          const fmt = (s.format ?? "").toLowerCase();
-          let baseScore = 0;
-          if (mime.includes("audio/mpeg") || fmt === "mp3") baseScore += 300;
-          else if (mime.includes("audio/mp4") || fmt === "m4a" || fmt === "mp4") baseScore += 200;
-          else if (mime.includes("audio/ogg") || fmt === "ogg") baseScore += 100;
-          else if (mime.includes("audio/webm") || fmt === "webm") baseScore += 50;
-          return baseScore + Math.min(99, Math.round(Number(s.bitrate ?? 0) / 3000));
-        };
-        return score(b) - score(a);
-      });
-
-      const best = ranked[0];
-      if (!best?.url) {
-        attempts.push({ attempt: attemptName, status: "empty", failureReason: "no_audio_streams", httpStatus: res.status });
-        continue;
-      }
-
-      const mime = (best.mimeType ?? "").toLowerCase();
-      const fmt = (best.format ?? "").toLowerCase();
-      const fileExt: MusicAudioExtension =
-        mime.includes("mpeg") || fmt === "mp3"
-          ? "mp3"
-          : mime.includes("mp4") || fmt === "m4a" || fmt === "mp4"
-            ? "m4a"
-            : mime.includes("ogg") || fmt === "ogg"
-              ? "ogg"
-              : mime.includes("webm") || fmt === "webm"
-                ? "webm"
-                : "m4a";
-
-      const kbps = best.bitrate ? `${Math.round(best.bitrate / 1000)}kbps` : undefined;
-
-      attempts.push({ attempt: attemptName, status: "success", httpStatus: res.status });
-      return finish({
-        mp3Url: best.url,
-        source: options?.youtubeMusic ? "youtube-music" : "piped",
-        qualityLabel: kbps || best.quality || fileExt.toUpperCase(),
-        fileExtension: fileExt,
-        preferStreamUpload: true,
-        durationSec: typeof data.duration === "number" && data.duration > 0 ? data.duration : undefined,
-        coverUrl: isSafeHttpUrl(data.thumbnailUrl) ? data.thumbnailUrl : undefined,
-      });
-    } catch (error) {
-      attempts.push(musicErrorAttempt(attemptName, error));
-      continue;
-    }
-  }
-
-  return finish(null);
-  });
-}
-
-async function fetchJsonConverterMp3(canonicalYtUrl: string): Promise<SourcedMp3 | null> {
-  const startedAt = Date.now();
-  const attempts: DiagnosticAttempt[] = [];
-  const finish = (result: SourcedMp3 | null) => {
-    emitProviderOutcome({
-      provider: "jsonconverter",
-      startedAt,
-      attempts,
-      result,
-      details: { resolver: "fetchJsonConverterMp3" },
-    });
-    return result;
-  };
-  const doFetch = getFetch();
-  const endpoints = [
-    `https://prexzyapis.com/download/ytmp3?url=${encodeURIComponent(canonicalYtUrl)}`,
-  ];
-
-  let endpointIndex = 0;
-  for (const endpoint of endpoints) {
-    const attemptName = `endpoint_${++endpointIndex}`;
-    try {
-      const res = await doFetch(endpoint, {
-        headers: { Accept: "application/json", "User-Agent": BROWSER_UA },
-        signal: AbortSignal.timeout(5_500),
-      });
-      if (!res.ok) {
-        attempts.push(musicHttpAttempt(attemptName, res));
-        continue;
-      }
-      let parseFailed = false;
-      const json = (await res.json().catch(() => {
-        parseFailed = true;
-        return null;
-      })) as Record<string, unknown> | null;
-      if (parseFailed || !json) {
-        attempts.push({ attempt: attemptName, status: "failure", failureReason: "json_parse_error", httpStatus: res.status });
-        continue;
-      }
-      const dataObj = (json?.data ?? json?.result ?? {}) as Record<string, unknown>;
-      const candidates = [
-        json?.downloadUrl,
-        json?.download_url,
-        json?.url,
-        dataObj?.downloadUrl,
-        dataObj?.download_url,
-        dataObj?.url,
-      ];
-      const hit = candidates.find((u): u is string => isSafeHttpUrl(u as string));
-      if (hit) {
-        attempts.push({ attempt: attemptName, status: "success", httpStatus: res.status });
-        return finish({
-          mp3Url: hit,
-          source: "youtube-converter",
-          qualityLabel: "MP3",
-          fileExtension: "mp3",
-        });
-      }
-      attempts.push({
-        attempt: attemptName,
-        status: "empty",
-        failureReason: "missing_download_url",
-        httpStatus: res.status,
-        responseShape: inspectSafeJsonResponseShape(json),
-      });
-    } catch (error) {
-      attempts.push(musicErrorAttempt(attemptName, error));
-      continue;
-    }
-  }
-  return finish(null);
 }
 
 /** Direct progressive MP4 YouTube rendition (video + audio in one stream), when available. */
@@ -2678,197 +1413,6 @@ export async function fetchYoutubeProgressiveVideoUrl(
       }
     }
     return null;
-  });
-}
-
-async function fetchYoutubeInnerTubeM4a(videoId: string): Promise<SourcedMp3 | null> {
-  const startedAt = Date.now();
-  const attempts: DiagnosticAttempt[] = [];
-  const finish = (result: SourcedMp3 | null) => {
-    emitProviderOutcome({
-      provider: "youtube-innertube",
-      startedAt,
-      attempts,
-      result,
-      details: { resolver: "fetchYoutubeInnerTubeM4a" },
-    });
-    return result;
-  };
-  const doFetch = getFetch();
-  const clients = [
-    {
-      clientName: "ANDROID_VR",
-      clientVersion: "1.60.19",
-      deviceMake: "Oculus",
-      deviceModel: "Quest 3",
-      androidSdkVersion: 32,
-      ua: "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
-    },
-    {
-      clientName: "IOS",
-      clientVersion: "19.45.4",
-      deviceMake: "Apple",
-      deviceModel: "iPhone16,2",
-      ua: "com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iOS 18_1_0 like Mac OS X;)",
-    },
-  ];
-
-  let clientIndex = 0;
-  for (const client of clients) {
-    const attemptName = `client_${++clientIndex}`;
-    try {
-      const res = await doFetch("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "User-Agent": client.ua,
-          Origin: "https://www.youtube.com",
-        },
-        body: JSON.stringify({
-          videoId,
-          contentCheckOk: true,
-          racyCheckOk: true,
-          context: {
-            client: {
-              clientName: client.clientName,
-              clientVersion: client.clientVersion,
-              deviceMake: client.deviceMake,
-              deviceModel: client.deviceModel,
-              ...(client.androidSdkVersion ? { androidSdkVersion: client.androidSdkVersion } : {}),
-              hl: "en",
-              gl: "US",
-            },
-          },
-        }),
-        signal: AbortSignal.timeout(5_500),
-      });
-      if (!res.ok) {
-        attempts.push(musicHttpAttempt(attemptName, res));
-        continue;
-      }
-
-      let parseFailed = false;
-      const data = (await res.json().catch(() => {
-        parseFailed = true;
-        return null;
-      })) as {
-        streamingData?: {
-          adaptiveFormats?: {
-            itag?: number;
-            url?: string;
-            mimeType?: string;
-            bitrate?: number;
-          }[];
-        };
-      } | null;
-      if (parseFailed || !data) {
-        attempts.push({ attempt: attemptName, status: "failure", failureReason: "json_parse_error", httpStatus: res.status });
-        continue;
-      }
-      const formats = data?.streamingData?.adaptiveFormats ?? [];
-      const m4a =
-        formats.find((f) => f.itag === 140 && isSafeHttpUrl(f.url)) ||
-        formats
-          .filter((f) => (f.mimeType ?? "").startsWith("audio/mp4") && isSafeHttpUrl(f.url))
-          .sort((a, b) => (b.bitrate ?? 0) - (a.bitrate ?? 0))[0];
-
-      if (m4a?.url && isSafeHttpUrl(m4a.url)) {
-        attempts.push({ attempt: attemptName, status: "success", httpStatus: res.status });
-        return finish({
-          mp3Url: m4a.url,
-          source: "youtube-direct",
-          qualityLabel: "128kbps",
-          fileExtension: "m4a",
-          preferStreamUpload: true,
-          requestHeaders: {
-            "User-Agent": client.ua,
-            Origin: "https://www.youtube.com",
-            Referer: "https://www.youtube.com/",
-          },
-        });
-      }
-      attempts.push({
-        attempt: attemptName,
-        status: "empty",
-        failureReason: formats.length ? "no_audio_stream" : "no_streaming_data",
-        httpStatus: res.status,
-      });
-    } catch (error) {
-      attempts.push(musicErrorAttempt(attemptName, error));
-      continue;
-    }
-  }
-  return finish(null);
-}
-
-export async function fetchSecondaryYoutubeMp3(
-  youtubeUrl: string,
-  title?: string
-): Promise<SourcedMp3[]> {
-  return withinMusicScope(async () => {
-    const startedAt = Date.now();
-    const attempts: DiagnosticAttempt[] = [];
-    const videoId = extractYoutubeVideoId(youtubeUrl);
-    if (!videoId) {
-      attempts.push({ attempt: "validate", status: "empty", failureReason: "invalid_youtube_url" });
-      emitProviderOutcome({
-        provider: "youtube-secondary",
-        stage: "provider_resolution",
-        startedAt,
-        attempts,
-        result: null,
-        aggregate: true,
-        details: { resolver: "fetchSecondaryYoutubeMp3", candidateCount: 0 },
-      });
-      return [];
-    }
-    const canonicalYtUrl = `https://www.youtube.com/watch?v=${videoId}`;
-
-    const providers: Array<{ name: string; task: Promise<SourcedMp3 | null> }> = [
-      { name: "cnvmp3", task: fetchCnvMp3(canonicalYtUrl, title) },
-      { name: "oceansaver", task: fetchOceanSaverMp3(canonicalYtUrl) },
-      { name: "piped", task: fetchPipedAudio(videoId) },
-      { name: "jsonconverter", task: fetchJsonConverterMp3(canonicalYtUrl) },
-      { name: "youtube-innertube", task: fetchYoutubeInnerTubeM4a(videoId) },
-    ];
-    const settled = await Promise.allSettled(providers.map((entry) => entry.task));
-
-    const hits: SourcedMp3[] = [];
-    settled.forEach((r, index) => {
-      const provider = providers[index].name;
-      if (r.status === "fulfilled" && r.value) {
-        hits.push(r.value);
-      } else if (r.status === "rejected") {
-        // Never drop a secondary-provider rejection silently.
-        attempts.push(musicErrorAttempt(provider, r.reason));
-      } else {
-        attempts.push({ attempt: provider, status: "empty", failureReason: "no_result", optional: true });
-      }
-    });
-    emitProviderOutcome({
-      provider: "youtube-secondary",
-      stage: "provider_resolution",
-      startedAt,
-      attempts,
-      // The aggregate event describes the waterfall, not a single MP3 source.
-      result: hits.length
-        ? { source: "youtube-secondary", fileExtension: hits[0].fileExtension }
-        : null,
-      aggregate: true,
-      failureReason: hits.length ? null : "secondary_providers_empty",
-      details: {
-        resolver: "fetchSecondaryYoutubeMp3",
-        candidateCount: hits.length,
-        fallbackSource: hits[0]?.source ?? null,
-        succeededProviders: settled
-          .map((r, index) => (r.status === "fulfilled" && r.value ? providers[index].name : null))
-          .filter(Boolean),
-        failedProviders: settled
-          .map((r, index) => (r.status === "rejected" ? providers[index].name : null))
-          .filter(Boolean),
-      },
-    });
-    return hits;
   });
 }
 
@@ -3860,6 +2404,7 @@ export interface SpotifyTrackRef {
   coverUrl?: string;
   spotifyUrl: string;
   popularity?: number;
+  isrc?: string;
 }
 
 let _spotifyToken: string | null = null;
@@ -4006,6 +2551,7 @@ interface SpotifyApiTrackItem {
   artists?: { name?: string }[];
   album?: { images?: { url?: string }[] };
   external_urls?: { spotify?: string };
+  external_ids?: { isrc?: string };
 }
 
 function mapSpotifyTrackItem(
@@ -4036,6 +2582,7 @@ function mapSpotifyTrackItem(
     coverUrl: isSafeHttpUrl(coverUrl) ? coverUrl : undefined,
     spotifyUrl: isSafeHttpUrl(spotifyUrl) ? spotifyUrl : `https://open.spotify.com/track/${id}`,
     popularity: typeof item.popularity === "number" ? item.popularity : undefined,
+    isrc: normalizeIsrc(item.external_ids?.isrc),
   };
 }
 
@@ -4196,7 +2743,7 @@ export function pickBestSpotifyTrack(
       if (
         artistTokens.length &&
         artistRatio < 0.5 &&
-        isAliasEquivalentArtist(expectedArtist, artistHay)
+        isSameKnownSinger(expectedArtist, artistHay)
       ) {
         artistRatio = 1;
       }
@@ -5315,339 +3862,4 @@ export async function fetchSpotifyArtistTracks(
     });
     return { artist: artistName, tracks: [...seen.values()].slice(0, maxTracks) };
   });
-}
-
-// ============================================================================
-// ۶) Orchestrator: Multi-Provider Audio Waterfall + Direct Catalog Fallback
-// ============================================================================
-
-/** رتبهٔ منابع صدا طبق ترتیب مرجع: ساندکلاد/کاتالوگ مستقیم ← کانورتورهای یوتیوب */
-export function multiProviderRank(c: SourcedMp3): number {
-  if (c.source === "soundcloud" && !c.preferStreamUpload) return 100;
-  if (c.source === "jiosaavn" && c.qualityLabel === "320kbps") return 95;
-  if (c.source === "jiosaavn") return 88;
-  if (c.source === "soundcloud") return 84;
-  if (c.source === "savetube") return 80;
-  if (c.source === "cnvmp3") return 78;
-  if (c.source === "youtube-music") return 90;
-  if (c.source === "piped") return 70;
-  return 50;
-}
-
-export async function resolveMultiProviderAudio(
-  track: IdentifiedTrack,
-  options?: { rawQuery?: string; instrumental?: boolean }
-): Promise<{ primary: SourcedMp3; fallbacks: SourcedMp3[] } | null> {
-  return withinMusicScope(async () => {
-  const startedAt = Date.now();
-  const attempts: DiagnosticAttempt[] = [];
-  const emitWaterfall = (
-    result: SourcedMp3 | null,
-    failureReason: string | null,
-    extra: Record<string, unknown> = {}
-  ) => {
-    emitProviderOutcome({
-      provider: "multi-provider-waterfall",
-      startedAt,
-      attempts,
-      result: result
-        ? { source: result.source, qualityLabel: result.qualityLabel, fileExtension: result.fileExtension }
-        : null,
-      failureReason,
-      aggregate: true,
-      details: {
-        resolver: "resolveMultiProviderAudio",
-        primaryWindowMs: 8_000,
-        candidateCount: candidates.length,
-        succeededProviders: [...providerNamesSucceeded],
-        failedProviders: [...providerNamesFailed],
-        ...extra,
-      },
-    });
-  };
-  const providerNamesSucceeded = new Set<string>();
-  const providerNamesFailed = new Set<string>();
-  const rawQuery = options?.rawQuery;
-
-  const primaryTasks: Array<{ name: string; task: Promise<SourcedMp3 | null> }> = [];
-  const musicMediaStrict = track.identifiedBy === "shazam" || track.youtubeMusicTrack === true || Boolean(track.youtubeUrl);
-  // گام ۶ («کیفیت مهم است، منبع نه»): در mode=on استخر کاندیدا برای شکار هدف ۳۲۰ باز می‌شود —
-  // جیوساون (منبع ۳۲۰ واقعی) + کانورتورهای مبتنی بر URL. در off/shadow رفتار #94 دست‌نخورده:
-  // فقط youtube-music + ساندکلاد (بدون جیوساون/کانورتور).
-  const qualityFirst = getQualityProbeMode() === "on";
-  if (track.youtubeUrl) {
-    const vid = extractYoutubeVideoId(track.youtubeUrl);
-    if (track.youtubeMusicTrack && vid) {
-      // A YouTube Music item is sourced only from the audio-stream API. Never
-      // pass an ordinary Shazam/YouTube result to a video-to-audio converter.
-      primaryTasks.push({ name: "youtube-music", task: fetchPipedAudio(vid, { youtubeMusic: true }) });
-    } else if (!musicMediaStrict || qualityFirst) {
-      primaryTasks.push({ name: "savetube", task: fetchSaveTubeMp3(track.youtubeUrl) });
-      primaryTasks.push({ name: "cnvmp3", task: fetchCnvMp3(track.youtubeUrl, track.title) });
-      if (vid) primaryTasks.push({ name: "piped", task: fetchPipedAudio(vid) });
-    }
-  }
-  primaryTasks.push({ name: "soundcloud", task: searchSoundCloudMp3(track, rawQuery) });
-  if (!musicMediaStrict || qualityFirst) primaryTasks.push({ name: "jiosaavn", task: searchJioSaavnMp3(track, rawQuery) });
-  const providerOfCandidate = new Map<SourcedMp3, string>();
-
-  // مسابقهٔ سرعت: هیت ساندکلاد مستقیم (رتبهٔ ۱۰۰) بلافاصله برمی‌گردد؛ وگرنه حداکثر
-  // ۸ ثانیه برای جمع‌شدن کاندیداهای سریع صبر می‌کنیم تا fallbackها کامل باشند.
-  // قبلاً allSettled یعنی انتظار برای کندترین سرویس (SaveTube تا ~۴۰ ثانیه) — علت اصلی کندی تحویل بود.
-  const candidates: SourcedMp3[] = [];
-  let windowTimedOut = false;
-  await new Promise<void>((resolve) => {
-    let remaining = primaryTasks.length;
-    let done = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const finish = () => {
-      if (!done) {
-        done = true;
-        if (timer) clearTimeout(timer);
-        resolve();
-      }
-    };
-    if (remaining === 0) {
-      finish();
-      return;
-    }
-    timer = setTimeout(() => {
-      if (candidates.length > 0) {
-        windowTimedOut = true;
-        finish();
-      }
-    }, 8_000);
-    for (const { name, task } of primaryTasks) {
-      task
-        .then((v) => {
-          if (v) {
-            candidates.push(v);
-            providerOfCandidate.set(v, name);
-            providerNamesSucceeded.add(name);
-            if (multiProviderRank(v) >= 100 && getQualityProbeMode() !== "on") {
-              finish(); // off/shadow: رفتار قبلی — رتبهٔ ≥۱۰۰ فوری برنده است.
-            } else if (getQualityProbeMode() === "on") {
-              // گام ۶: probe هر کاندیدا داخل پنجره؛ ≥ هدف (پیش‌فرض ۳۲۰) فارغ از rank
-              // فوری تمام می‌شود — کیفیت بر منبع. وگرنه قاعدهٔ قدیمی rank≥۱۰۰ با
-              // آستانهٔ برد زودهنگام. شکست probe → پنجره باز می‌ماند (fail-open).
-              void probeCandidateQuality(v)
-                .then((measured) => {
-                  if (!measured) return;
-                  const target = getQualityTargetKbps();
-                  if (target > 0 && measured.bitRateKbps >= target) {
-                    finish();
-                    return;
-                  }
-                  if (multiProviderRank(v) >= 100 && measured.bitRateKbps >= getQualityEarlyWinKbps()) finish();
-                })
-                .catch(() => {});
-            }
-          } else {
-            providerNamesFailed.add(name);
-          }
-        })
-        .catch((error: unknown) => {
-          providerNamesFailed.add(name);
-          const safe = classifyFetchError(error);
-          attempts.push({
-            attempt: `primary_${name}`,
-            status: "failure",
-            failureReason: safe.failureReason,
-            errorName: safe.errorName,
-            errorCode: safe.errorCode,
-            syscall: safe.syscall,
-            httpStatus: safe.httpStatus,
-            optional: true,
-          });
-        })
-        .finally(() => {
-          remaining -= 1;
-          if (remaining <= 0) finish();
-        });
-    }
-  });
-
-  candidates.sort((a, b) => multiProviderRank(b) - multiProviderRank(a));
-
-  if (candidates.length === 0 && track.youtubeUrl && !musicMediaStrict) {
-    const videoId = extractYoutubeVideoId(track.youtubeUrl);
-    const secondaryProviders: Array<{ name: string; task: Promise<SourcedMp3 | null> }> = [
-      { name: "oceansaver", task: fetchOceanSaverMp3(track.youtubeUrl) },
-      { name: "jsonconverter", task: fetchJsonConverterMp3(track.youtubeUrl) },
-      { name: "youtube-innertube", task: videoId ? fetchYoutubeInnerTubeM4a(videoId) : Promise.resolve(null) },
-    ];
-    const secondary = await Promise.allSettled(secondaryProviders.map((entry) => entry.task));
-    secondary.forEach((r, index) => {
-      const name = secondaryProviders[index].name;
-      if (r.status === "fulfilled" && r.value) {
-        candidates.push(r.value);
-        providerOfCandidate.set(r.value, name);
-        providerNamesSucceeded.add(name);
-      } else if (r.status === "rejected") {
-        providerNamesFailed.add(name);
-        const safe = classifyFetchError(r.reason);
-        attempts.push({
-          attempt: `secondary_${name}`,
-          status: "failure",
-          failureReason: safe.failureReason,
-          errorName: safe.errorName,
-          errorCode: safe.errorCode,
-          syscall: safe.syscall,
-          httpStatus: safe.httpStatus,
-          optional: true,
-        });
-      } else {
-        providerNamesFailed.add(name);
-      }
-    });
-  }
-
-  if (candidates.length === 0) {
-    emitWaterfall(null, "all_providers_empty", { windowTimedOut });
-    return null;
-  }
-
-  // فاز ۲، گام ۲/۳/۶: probe بی‌طرف — در shadow فقط رویداد claim-vs-measured؛
-  // در on همهٔ کاندیداها probe می‌شوند (تا کاندیدای ۳۲۰ِ کم‌رتبه از دست نرود) و
-  // بازتنظیم رتبه بر اساس کیفیت واقعی (تساوی و probe ناموفق → rank قدیمی).
-  const probeResults = await probeCandidatesTopN(
-    candidates,
-    getQualityProbeMode() === "on" ? Math.max(candidates.length, 3) : undefined
-  );
-  attachMeasuredQuality(probeResults); // برای خط Quality کپشن (گام ۵)؛ در کش ذخیره نمی‌شود.
-  if (getQualityProbeMode() === "on" && probeResults.size > 0) {
-    candidates.sort((a, b) => {
-      const byQuality = qualityCompositeScore(b, probeResults.get(b)) - qualityCompositeScore(a, probeResults.get(a));
-      return byQuality !== 0 ? byQuality : multiProviderRank(b) - multiProviderRank(a);
-    });
-  }
-
-  emitWaterfall(candidates[0], null, {
-    windowTimedOut,
-    selectedProvider: providerOfCandidate.get(candidates[0]) ?? null,
-    fallbackCount: candidates.length - 1,
-  });
-  return {
-    primary: candidates[0],
-    fallbacks: candidates.slice(1),
-  };
-  });
-}
-
-/** صدای مستقیم از کاتالوگ‌ها (ساندکلاد اول، بعد جیوساون) بدون نیاز به یوتیوب */
-export async function resolveDirectCatalogAudio(
-  track: IdentifiedTrack,
-  rawQuery?: string
-): Promise<{ primary: SourcedMp3; fallbacks: SourcedMp3[] } | null> {
-  return withinMusicScope(async () => {
-    const startedAt = Date.now();
-    const attempts: DiagnosticAttempt[] = [];
-    const soundcloudAndYoutubeMusicOnly = track.identifiedBy === "shazam" || track.youtubeMusicTrack === true || Boolean(track.youtubeUrl);
-    // گام ۶: در on همیشه جیوساون هم کاندیدا می‌شود (منبع ۳۲۰)؛ off رفتار قبلی.
-    const includeJiosaavn = !soundcloudAndYoutubeMusicOnly || getQualityProbeMode() === "on";
-    const names = includeJiosaavn ? ["soundcloud", "jiosaavn"] : ["soundcloud"];
-    const catalogTasks = includeJiosaavn
-      ? [searchSoundCloudMp3(track, rawQuery), searchJioSaavnMp3(track, rawQuery)]
-      : [searchSoundCloudMp3(track, rawQuery)];
-    const settled = await Promise.allSettled(catalogTasks);
-    settled.forEach((r, index) => {
-      if (r.status === "rejected") {
-        const safe = classifyFetchError(r.reason);
-        attempts.push({
-          attempt: `catalog_${names[index]}`,
-          status: "failure",
-          failureReason: safe.failureReason,
-          errorName: safe.errorName,
-          errorCode: safe.errorCode,
-          syscall: safe.syscall,
-          httpStatus: safe.httpStatus,
-          optional: true,
-        });
-      } else if (!r.value) {
-        attempts.push({
-          attempt: `catalog_${names[index]}`,
-          status: "empty",
-          failureReason: "no_result",
-          optional: true,
-        });
-      }
-    });
-    const hits = settled
-      .filter((r): r is PromiseFulfilledResult<SourcedMp3 | null> => r.status === "fulfilled")
-      .map((r) => r.value)
-      .filter((v): v is SourcedMp3 => Boolean(v));
-    emitProviderOutcome({
-      provider: "direct-catalog",
-      startedAt,
-      attempts,
-      result: hits[0] ?? null,
-      failureReason: hits.length ? null : "catalog_providers_empty",
-      aggregate: true,
-      details: {
-        resolver: "resolveDirectCatalogAudio",
-        candidateCount: hits.length,
-        rejectedProviders: settled
-          .map((r, index) => (r.status === "rejected" ? names[index] : null))
-          .filter(Boolean),
-      },
-    });
-    if (!hits.length) return null;
-    // فاز ۲، گام ۲/۳/۶: probe بی‌طرف و (در on) بازتنظیم رتبه — تساوی با ترتیب قدیمی.
-    const probeResults = await probeCandidatesTopN(
-      hits,
-      getQualityProbeMode() === "on" ? Math.max(hits.length, 3) : undefined
-    );
-    attachMeasuredQuality(probeResults);
-    if (getQualityProbeMode() === "on" && probeResults.size > 0) {
-      const legacyOrder = new Map(hits.map((candidate, index) => [candidate, index]));
-      hits.sort((a, b) => {
-        const byQuality = qualityCompositeScore(b, probeResults.get(b)) - qualityCompositeScore(a, probeResults.get(a));
-        return byQuality !== 0 ? byQuality : (legacyOrder.get(a) ?? 0) - (legacyOrder.get(b) ?? 0);
-      });
-    }
-    return { primary: hits[0], fallbacks: hits.slice(1) };
-  });
-}
-
-/**
- * Fallback برای حالتی که youtube-sr موقتاً در دسترس نباشد (مثلاً محدودیت نرخ یوتیوب روی سرور)،
- * تا همچنان آهنگ از طریق SoundCloud یا JioSaavn شناسایی و ارسال شود.
- */
-export async function searchDirectCatalogFallback(
-  rawQuery: string
-): Promise<{ track: IdentifiedTrack; mp3: SourcedMp3; fallbacks: SourcedMp3[] } | null> {
-  const clean = cleanTrackQuery("", rawQuery) || normalizeMusicText(rawQuery);
-  if (!clean) return null;
-
-  const parsed = parseArtistAndTitle(normalizeMusicText(rawQuery));
-  const probeTrack: IdentifiedTrack = {
-    title: parsed.title,
-    artist: parsed.artist,
-    cacheKey: buildTrackCacheKey(parsed.artist, parsed.title),
-    isPersian: isPersianText(rawQuery),
-    identifiedBy: "query",
-  };
-
-  const catalogHit = await resolveDirectCatalogAudio(probeTrack, clean);
-  if (!catalogHit) return null;
-
-  const hits = [catalogHit.primary, ...catalogHit.fallbacks];
-  const best = hits[0];
-  const finalArtist = best.artist || parsed.artist;
-  const finalTitle = best.title || parsed.title;
-
-  return {
-    track: {
-      title: finalTitle,
-      artist: finalArtist,
-      cacheKey: buildTrackCacheKey(finalArtist, finalTitle),
-      isPersian: isPersianText(`${finalArtist} ${finalTitle} ${rawQuery}`),
-      durationSec: best.durationSec,
-      coverUrl: best.coverUrl,
-      identifiedBy: "catalog",
-      confidence: "high",
-    },
-    mp3: best,
-    fallbacks: hits.slice(1),
-  };
 }

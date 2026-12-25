@@ -29,6 +29,7 @@ import {
   isDurationWithinTolerance,
   normalizeMusicText,
   type CachedMusicEntry,
+  type DeliveredQuality,
   type IdentifiedTrack,
 } from "./types";
 
@@ -37,10 +38,8 @@ const CURRENT_CACHE_VERSION = MUSIC_CACHE_VERSION;
 const MIN_CACHED_TRACK_DURATION_SEC = 35;
 const MAX_CACHED_TRACK_DURATION_SEC = 15 * 60;
 const DB_TRACK_MAX_AGE_MS = 90 * 24 * 60 * 60 * 1000;
-const VALID_AUDIO_SOURCES = new Set([
-  "persian", "cobalt", "savetube", "soundcloud", "jiosaavn", "piped", "cnvmp3",
-  "youtube-converter", "youtube-direct", "youtube-music",
-]);
+/** مسترها در music_deliveries هستند، نه این‌جا؛ ورودی‌های کانورتورهای حذف‌شده هم نامعتبرند. */
+const VALID_AUDIO_SOURCES = new Set(["persian", "soundcloud"]);
 // High-confidence identities map to score 3 (the conservative >=0.85 tier).
 // Medium-confidence YouTube/query guesses must not create a reusable alias.
 const ALIAS_MIN_QUALITY_SCORE = 3;
@@ -100,7 +99,7 @@ const RECORDING_VARIANT_TOKENS = new Set([
   "karaoke", "cover", "demo", "version", "unplugged",
 ]);
 
-function recordingVariantTokens(value: string): string[] {
+export function recordingVariantTokens(value: string): string[] {
   return queryTokens(value).filter((token) => RECORDING_VARIANT_TOKENS.has(token));
 }
 
@@ -171,7 +170,17 @@ type MusicTrackMeta = {
   spotifyId?: string | null;
   cacheVersion?: number | null;
   qualityScore?: number | null;
+  quality?: DeliveredQuality | null;
 };
+
+/** داده از Redis/jsonb می‌آید؛ شکل نامعتبر یعنی «کیفیت نامعلوم» و کپشن بدون خط Quality. */
+function coerceQuality(value: unknown): DeliveredQuality | null {
+  const raw = value as Partial<DeliveredQuality> | null | undefined;
+  if (!raw || typeof raw.codec !== "string" || !Number.isFinite(raw.kbps)) return null;
+  // origin = lossless فقط برای مستر معنی دارد و مستر در این کش ذخیره نمی‌شود.
+  if (raw.origin !== "reencoded" && raw.origin !== "unverified") return null;
+  return { codec: raw.codec.slice(0, 12), kbps: raw.kbps!, constantBitrate: raw.constantBitrate === true, origin: raw.origin };
+}
 
 function coerceDateString(value: unknown): string | null {
   if (typeof value !== "string") return null;
@@ -196,6 +205,7 @@ function coerceMetaObject(value: unknown): MusicTrackMeta | null {
       typeof raw.qualityScore === "number" && Number.isFinite(raw.qualityScore)
         ? raw.qualityScore
         : null,
+    quality: coerceQuality(raw.quality),
   };
   if (
     !meta.releaseDate && !meta.coverFileId && !meta.coverThumbUrl && !meta.spotifyId &&
@@ -308,6 +318,7 @@ function parseCachedPayload(raw: unknown): CachedMusicEntry | null {
     releaseDate: coerceDateString(candidate.releaseDate),
     cacheVersion: typeof candidate.cacheVersion === "number" ? candidate.cacheVersion : null,
     qualityScore: typeof candidate.qualityScore === "number" ? candidate.qualityScore : null,
+    quality: coerceQuality(candidate.quality),
   };
 }
 
@@ -678,6 +689,7 @@ export async function lookupMusicCache(params: {
       coverThumbUrl: meta?.coverThumbUrl ?? null,
       coverFileId: meta?.coverFileId ?? null,
       releaseDate: meta?.releaseDate ?? null,
+      quality: meta?.quality ?? null,
       cacheVersion: meta?.cacheVersion ?? null,
       qualityScore: meta?.qualityScore ?? null,
     };
@@ -908,6 +920,7 @@ export async function saveMusicCache(
     spotifyId: validatedEntry.spotifyId ?? null,
     cacheVersion: CURRENT_CACHE_VERSION,
     qualityScore,
+    quality: validatedEntry.quality ?? null,
   });
 
   const aliasAllowed = Boolean(

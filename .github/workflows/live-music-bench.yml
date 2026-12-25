@@ -1,0 +1,122 @@
+name: Live music comparison
+
+# مقایسهٔ زندهٔ دو نسخهٔ کد روی آهنگ‌های واقعی؛ نه deploy می‌کند و نه Secret می‌خواند.
+on:
+  push:
+    branches: ["arena/8e5668b3-telegram-bot"]
+    paths:
+      - ".github/workflows/live-music-bench.yml"
+      - "scripts/bench-live-music.mjs"
+      - "lib/music/songMatch.ts"
+  workflow_dispatch:
+    inputs:
+      focus:
+        description: "all runs the comparison; targets runs only the two fallback diagnostics"
+        required: true
+        default: "all"
+        type: choice
+        options: [all, targets]
+
+permissions:
+  contents: read
+  checks: write
+
+concurrency:
+  group: live-music-bench-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  compare:
+    if: github.event_name == 'push' || inputs.focus == 'all'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        # هر سه آهنگ روی رانر جدا و با فاصله، تا شزم (برای خارجی‌ها) و سایت‌های فارسی ۴۲۹ ندهند
+        include:
+          - { name: foreign-1, args: "--group foreign --shard 1/5 --passes 4 --gap 60" }
+          - { name: foreign-2, args: "--group foreign --shard 2/5 --passes 4 --gap 60" }
+          - { name: foreign-3, args: "--group foreign --shard 3/5 --passes 4 --gap 60" }
+          - { name: foreign-4, args: "--group foreign --shard 4/5 --passes 4 --gap 60" }
+          - { name: foreign-5, args: "--group foreign --shard 5/5 --passes 4 --gap 60" }
+          # تکرار برای کم‌کردن اثر شانس؛ سایت‌های فارسی خاموش‌اند تا فقط شناسایی و ساندکلاد سنجیده شود
+          - { name: ir-soundcloud-a, args: "--group iranian --shard 1/2 --passes 3 --no-persian 1" }
+          - { name: ir-soundcloud-b, args: "--group iranian --shard 2/2 --passes 3 --no-persian 1" }
+          - { name: ir-1-old, args: "--group iranian --shard 1/5 --versions old --gap 60" }
+          - { name: ir-2-old, args: "--group iranian --shard 2/5 --versions old --gap 60" }
+          - { name: ir-3-old, args: "--group iranian --shard 3/5 --versions old --gap 60" }
+          - { name: ir-4-old, args: "--group iranian --shard 4/5 --versions old --gap 60" }
+          - { name: ir-5-old, args: "--group iranian --shard 5/5 --versions old --gap 60" }
+          - { name: ir-1-new, args: "--group iranian --shard 1/5 --versions new --gap 60" }
+          - { name: ir-2-new, args: "--group iranian --shard 2/5 --versions new --gap 60" }
+          - { name: ir-3-new, args: "--group iranian --shard 3/5 --versions new --gap 60" }
+          - { name: ir-4-new, args: "--group iranian --shard 4/5 --versions new --gap 60" }
+          - { name: ir-5-new, args: "--group iranian --shard 5/5 --versions new --gap 60" }
+    env:
+      # همان پرچم‌های غیرمحرمانهٔ Production برای کد قدیم؛ کد جدید فقط MUSIC_MATCH_STRICT را می‌خواند.
+      MUSIC_QUALITY_PROBE: "on"
+      MUSIC_MATCH_STRICT: "1"
+      MUSIC_CAPTION_QUALITY: "1"
+      MUSIC_BENCH_NO_YOUTUBE: ${{ matrix.noYoutube || '' }}
+      OWNER_ID: "1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: new
+      - uses: actions/checkout@v7
+        with:
+          ref: a2fcb172366c7a947a8fddf8f92d856f94b6fdc9
+          path: old
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Install both versions from their own lockfiles
+        run: |
+          for v in old new; do
+            (cd $v && npm ci --no-audit --no-fund && node scripts/ensure-ffprobe-executable.mjs)
+          done
+      - name: Deliver real songs
+        run: node new/scripts/bench-live-music.mjs --old old --new new --out out --passes 1 ${{ matrix.args }}
+      - name: Publish results as check runs
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BENCH_NAME: ${{ matrix.name }}
+        run: node new/scripts/publish-music-bench-results.mjs
+
+  # اجرای دستیِ هدفمند؛ در push این job اجرا نمی‌شود و مقایسهٔ کامل بالا کافی است.
+  fallback:
+    if: github.event_name == 'workflow_dispatch' && inputs.focus == 'targets'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: fallback-nirvana, args: "--group foreign --only 8 --passes 4 --versions new --gap 60", noYoutube: "1" }
+          - { name: fallback-michael, args: "--group foreign --only 9 --passes 4 --versions new --gap 60", noYoutube: "1" }
+    env:
+      MUSIC_QUALITY_PROBE: "on"
+      MUSIC_MATCH_STRICT: "1"
+      MUSIC_CAPTION_QUALITY: "1"
+      MUSIC_BENCH_NO_YOUTUBE: ${{ matrix.noYoutube || '' }}
+      OWNER_ID: "1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: new
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Install the benchmark version
+        run: |
+          cd new && npm ci --no-audit --no-fund && node scripts/ensure-ffprobe-executable.mjs
+      - name: Deliver real songs
+        run: node new/scripts/bench-live-music.mjs --old new --new new --out out --passes 1 ${{ matrix.args }}
+      - name: Publish results as check runs
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BENCH_NAME: ${{ matrix.name }}
+        run: node new/scripts/publish-music-bench-results.mjs

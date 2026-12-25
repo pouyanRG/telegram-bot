@@ -1,5 +1,7 @@
 # AI-to-AI Report: Music Audio Quality Delivered to End Users
 
+> **Superseded.** This describes the multi-provider waterfall and quality probe that have since been removed. For the current master-based design see the music section of `README.md`.
+
 > **Handoff document.** Structured for machine/AI consumption. All claims are grounded in source code at the commit below; file/line references are exact.
 >
 > - **Repository:** `pouyanRG/telegram-bot`

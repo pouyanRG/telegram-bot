@@ -40,6 +40,7 @@ await writeFile(
   [
     `export * from ${JSON.stringify(join(root, "lib/music/types"))};`,
     `export * from ${JSON.stringify(join(root, "lib/music/persian"))};`,
+    `export * from ${JSON.stringify(join(root, "lib/music/songMatch"))};`,
     `export * from ${JSON.stringify(join(root, "lib/music/cobalt"))};`,
     `export * from ${JSON.stringify(join(root, "lib/music/providers"))};`,
     `export * from ${JSON.stringify(join(root, "lib/music/youtube"))};`,
@@ -48,8 +49,7 @@ await writeFile(
     `export * from ${JSON.stringify(join(root, "lib/music/cache"))};`,
     `export * from ${JSON.stringify(join(root, "lib/music/pipeline"))};`,
     `export * from ${JSON.stringify(join(root, "lib/music/musicDiagnostics"))};`,
-    `export * from ${JSON.stringify(join(root, "lib/music/qualityProbe"))};`,
-    `export { detectAudioContainerExt, hasValidAudioSignature, isBogusUpstreamPayload, fetchCoverBuffer, transcodeWebmToM4a, tagNonMp3Audio, tagNonMp3AudioOrKeepOriginal, AudioTagToolUnavailableError, sendMusicAudioMessage, setHandlerFfmpegForTests, buildMusicCaptionHtml, updateExistingCoverCaption, detectId3v2TagSize, stripId3v2Tag, buildId3v2Tag, applyId3v2ToMp3Buffer, inspectId3v23Output, prepareAudioThumbnail, scaleCoverToJpeg, createId3RewrittenMp3Stream } from ${JSON.stringify(join(root, "lib/music/handler"))};`,
+    `export { detectAudioContainerExt, hasValidAudioSignature, isBogusUpstreamPayload, fetchCoverBuffer, transcodeWebmToM4a, tagNonMp3Audio, tagNonMp3AudioOrKeepOriginal, AudioTagToolUnavailableError, sendMusicAudioMessage, setHandlerFfmpegForTests, buildMusicCaptionHtml, updateCoverCaption, detectId3v2TagSize, stripId3v2Tag, buildId3v2Tag, applyId3v2ToMp3Buffer, inspectId3v23Output, prepareAudioThumbnail, scaleCoverToJpeg, createId3RewrittenMp3Stream } from ${JSON.stringify(join(root, "lib/music/handler"))};`,
     `export { setFfmpegBinariesForTests } from ${JSON.stringify(join(root, "lib/ffmpeg"))};`,
     `export { setDbForTests } from ${JSON.stringify(join(root, "lib/db"))};`,
     `export { setRedisForTests } from ${JSON.stringify(join(root, "lib/rateLimit"))};`,
@@ -104,6 +104,9 @@ async function test(name, fn) {
     console.error("  ❌ " + name + "\n     " + (err?.stack || err?.message || err));
   }
 }
+
+/** همان هدفی که از متن خام کاربر، بدون شناسایی قبلی، ساخته می‌شود */
+const textTarget = (query) => m.buildSongTarget({ ...m.parseArtistAndTitle(query), identifiedBy: "query" }, query);
 
 // ---------- In-memory Redis & Drizzle mocks ----------
 function createMockRedis() {
@@ -319,8 +322,7 @@ await test("cheerio persian parser: جستجو و استخراج لینک 320kbp
     </body></html>
   `;
   const candidates = m.parseMusicFaSearchHtml(searchHtml, "https://music-fa.com", "محسن چاوشی کوه");
-  assert.equal(candidates.length, 2);
-  assert.equal(candidates[0].url, "https://music-fa.com/music/mohsen-chavoshi-kooh/");
+  assert.deepEqual(candidates.map((c) => c.url), ["https://music-fa.com/music/mohsen-chavoshi-kooh/"], "ریمیکس وقتی خواسته نشده اصلاً نامزد نیست");
 
   const postHtml = `
     <html><head>
@@ -409,6 +411,147 @@ await test("Shazam YouTube search continues with fallback queries after youtube-
   assert.equal(found.youtubeId, "shazamHit001");
   assert.ok(queries.length >= 2);
   assert.equal(queries[0], "danzo ell3ven Babydoll", "generic Shazam artist suffixes should not pollute the search query");
+  m.setYoutubeSearchForTests(null);
+});
+
+await test("یوتیوب یک بار خطا داد: همان جستجو فقط یک بار دیگر انجام می‌شود", async () => {
+  const babydoll = [{
+    id: "babydoll001",
+    title: "DANZO. & Ell3ven - Babydoll (Official Audio)",
+    url: "https://www.youtube.com/watch?v=babydoll001",
+    duration: 213000,
+    live: false,
+    shorts: false,
+    views: 1000,
+    channel: { name: "DANZO.", verified: true },
+    music: [{ title: "Babydoll", artist: "DANZO. & Ell3ven" }],
+  }];
+  const queries = [];
+  let trace;
+  const track = await m.searchYoutubeTrack("DANZO. & Ell3ven Babydoll", { musicVideoObserver: (value) => { trace = value; } });
+  assert.ok(track === null || track.youtubeId === "babydoll001");
+  m.setYoutubeSearchForTests(async (query) => {
+    queries.push(query);
+    if (queries.length === 1) throw new TypeError("fetch failed");
+    return babydoll;
+  });
+  const found = await m.searchYoutubeTrack("DANZO. & Ell3ven Babydoll", { musicVideoObserver: (value) => { trace = value; } });
+  assert.equal(found?.youtubeId, "babydoll001");
+  assert.deepEqual(queries, ["DANZO. & Ell3ven Babydoll", "DANZO. & Ell3ven Babydoll"], "همان جستجو، یک بار دیگر");
+  assert.equal(trace.searchAttempts, 2);
+  assert.equal(trace.searchError, undefined);
+  m.setYoutubeSearchForTests(null);
+});
+
+await test("یوتیوب همیشه خطا می‌دهد: یک تلاش دیگر و نه بیشتر؛ لغو درخواست تلاش دیگری ندارد", async () => {
+  let calls = 0;
+  m.setYoutubeSearchForTests(async () => { calls++; throw new TypeError("fetch failed"); });
+  const startedAt = Date.now();
+  let trace;
+  const track = await m.searchYoutubeTrack("Some Artist Some Song", { musicVideoObserver: (value) => { trace = value; } });
+  assert.equal(track, null);
+  assert.equal(calls, 2);
+  assert.equal(trace.searchAttempts, 2);
+  assert.equal(trace.failureReason, "network_error");
+  assert.ok(Date.now() - startedAt < 1_000);
+
+  const aborted = new AbortController();
+  aborted.abort();
+  calls = 0;
+  assert.equal(await m.searchYoutubeTrack("Some Artist Some Song", { signal: aborted.signal }), null);
+  assert.equal(calls, 1, "درخواست لغوشده دوباره جستجو نمی‌کند");
+
+  // جستجویی که هیچ‌وقت جواب نمی‌دهد: تلاش اول بعد از ۹ ثانیه و تلاش دوم بعد از ۵ ثانیه رها می‌شود
+  calls = 0;
+  m.setYoutubeSearchForTests(() => { calls++; return new Promise(() => {}); });
+  const hungAt = Date.now();
+  assert.equal(await m.searchYoutubeTrack("Some Artist Some Song"), null);
+  const hungMs = Date.now() - hungAt;
+  assert.equal(calls, 2);
+  assert.ok(hungMs >= 13_800 && hungMs < 8_000 + 5_000 + 1_500, `${hungMs}ms`);
+  m.setYoutubeSearchForTests(null);
+});
+
+await test("لغو بین جستجوی خالی و جستجوی جایگزین: تلاش دوباره انجام نمی‌شود", async () => {
+  const controller = new AbortController();
+  const queries = [];
+  m.setYoutubeSearchForTests(async (query) => {
+    queries.push(query);
+    controller.abort();
+    return [];
+  });
+  try {
+    assert.equal(await m.searchYoutubeTrack("hello adele (Lyrics)", { signal: controller.signal }), null);
+    assert.equal(queries.length, 1, "بعد از لغو نباید عبارت جایگزین هم پرسیده شود");
+  } finally {
+    m.setYoutubeSearchForTests(null);
+  }
+});
+
+await test("یوتیوب خطا می‌دهد: همان جستجو یک بار دیگر؛ جستجوی موفقِ خالی دوباره نمی‌شود و عبارتِ خودِ کاربر پرسیده می‌شود", async () => {
+  const hello = [{
+    id: "helloadele1",
+    title: "Adele - Hello (Official Audio)",
+    url: "https://www.youtube.com/watch?v=helloadele1",
+    duration: 295000,
+    live: false,
+    shorts: false,
+    views: 1000,
+    channel: { name: "Adele", verified: true },
+    music: [{ title: "Hello", artist: "Adele" }],
+  }];
+  const queries = [];
+  m.setYoutubeSearchForTests(async (query) => {
+    queries.push(query);
+    throw new TypeError("socket hang up");
+  });
+  assert.equal(await m.searchYoutubeTrack("hello adele (Lyrics)"), null);
+  assert.deepEqual(queries, ["hello adele (Lyrics)", "hello adele (Lyrics)"], "خطا: فقط همان جستجو، یک بار دیگر");
+
+  // جستجوی موفق بدون نتیجه دوباره نمی‌شود؛ عبارتِ خودِ کاربر، بدون «(Lyrics)»، پرسیده می‌شود
+  queries.length = 0;
+  m.setYoutubeSearchForTests(async (query) => { queries.push(query); return []; });
+  assert.equal(await m.searchYoutubeTrack("hello adele (Lyrics)"), null);
+  assert.deepEqual(queries, ["hello adele (Lyrics)", "hello adele"]);
+  // عبارتی که «song» به آن اضافه شده بود و نتیجه نداد: بدون آن پسوند یک بار دیگر
+  queries.length = 0;
+  m.setYoutubeSearchForTests(async (query) => { queries.push(query); return []; });
+  assert.equal(await m.searchYoutubeTrack("hello adele\nhello from the other side"), null);
+  assert.deepEqual(queries, ["hello adele hello from the other side song", "hello adele hello from the other side"]);
+  // ویدیویی که با عبارتِ خودِ کاربر پیدا شد
+  m.setYoutubeSearchForTests(async (query) => { queries.push(query); return query === "hello adele hello from the other side" ? hello : []; });
+  assert.equal((await m.searchYoutubeTrack("hello adele\nhello from the other side"))?.youtubeId, "helloadele1");
+  // اگر خودِ جستجوی پاک‌شده هم خطا داد، همان عبارت پاک‌شده یک بار دیگر تکرار می‌شود، نه جستجوی اولیه
+  queries.length = 0;
+  let plainAttempts = 0;
+  m.setYoutubeSearchForTests(async (query) => {
+    queries.push(query);
+    if (query === "hello adele") {
+      plainAttempts += 1;
+      if (plainAttempts === 1) throw new TypeError("fallback failed");
+      return hello;
+    }
+    return [];
+  });
+  assert.equal((await m.searchYoutubeTrack("hello adele (Lyrics)"))?.youtubeId, "helloadele1");
+  assert.deepEqual(queries, ["hello adele (Lyrics)", "hello adele", "hello adele"]);
+  // یوتیوب شزم: بعد از خطا، اول همان جستجو یک بار دیگر
+  queries.length = 0;
+  m.setYoutubeSearchForTests(async (query) => {
+    queries.push(query);
+    if (queries.length === 1) throw new TypeError("socket hang up");
+    return [{
+      id: "babydoll002",
+      title: "DANZO. & Ell3ven - Babydoll (Official Audio)",
+      url: "https://www.youtube.com/watch?v=babydoll002",
+      duration: 213000,
+      channel: { name: "DANZO.", verified: true },
+      music: [{ title: "Babydoll", artist: "DANZO. & Ell3ven" }],
+    }];
+  });
+  const fromShazam = await m.searchYoutubeTrack("DANZO. & Ell3ven Babydoll", { expectedTitle: "Babydoll", expectedArtist: "DANZO. & Ell3ven", identifiedByShazam: true });
+  assert.equal(fromShazam?.youtubeId, "babydoll002");
+  assert.deepEqual(queries, ["danzo ell3ven Babydoll", "danzo ell3ven Babydoll"], "پرس‌وجوهای بازیابی بعد از تلاش دوم‌اند");
   m.setYoutubeSearchForTests(null);
 });
 
@@ -624,77 +767,15 @@ await test("SaveTube video resolver requests a downloadable video rendition", as
   m.setProviderFetchForTests(null);
 });
 
-await test("SaveTube MP3: هدر نرفتن بودجه با random-cdn/CDN معلق؛ سقف کل ۱۰ ثانیه", async () => {
-  const encryptSaveTube = (obj) => {
-    const iv = randomBytes(16);
-    const key = Buffer.from("C5D58EF67A7584E4A29F6C35BBC4EB12", "hex");
-    const cipher = createCipheriv("aes-128-cbc", key, iv);
-    return Buffer.concat([iv, cipher.update(JSON.stringify(obj), "utf8"), cipher.final()]).toString("base64");
-  };
-  const hangUntilAborted = (init) =>
-    new Promise((_, reject) => {
-      const signal = init?.signal;
-      if (!signal) return; // would hang forever without a per-step signal
-      // AbortSignal.timeout timers are unref'd; keep the loop alive so the
-      // abort actually fires and can never leak past this helper.
-      const watchdog = setTimeout(() => reject(new Error("SaveTube step was never aborted")), 30_000);
-      const onAbort = () => { clearTimeout(watchdog); reject(new DOMException("aborted", "AbortError")); };
-      if (signal.aborted) { clearTimeout(watchdog); reject(new DOMException("aborted", "AbortError")); return; }
-      signal.addEventListener("abort", onAbort, { once: true });
-    });
-
-  // Every endpoint hangs: the whole call must reject fast and return null well
-  // inside the shared resolution window instead of waiting on stacked 6.5s steps.
-  const seen = [];
-  m.setProviderFetchForTests(async (url, init) => {
-    seen.push({ url, hasSignal: Boolean(init?.signal) });
-    return hangUntilAborted(init);
-  });
-  const startedAt = Date.now();
-  const none = await m.fetchSaveTubeMp3("https://www.youtube.com/watch?v=dQw4w9WgXcQ");
-  const elapsedMs = Date.now() - startedAt;
-  assert.equal(none, null);
-  assert.ok(elapsedMs < 12_000, "SaveTube معلق نباید بودجهٔ resolve را بخورد: " + elapsedMs + "ms");
-  assert.ok(seen.every((call) => call.hasSignal), "هر درخواست SaveTube باید signal داشته باشد");
-
-  // random-cdn hangs but the first fallback CDN answers within the remaining budget.
-  m.setProviderFetchForTests(async (url, init) => {
-    if (url === "https://media.savetube.vip/api/random-cdn") return hangUntilAborted(init);
-    if (url === "https://cdn51.savetube.su/v2/info") {
-      return new Response(JSON.stringify({ data: encryptSaveTube({ key: "k_fallback", duration: 213 }) }), { status: 200 });
-    }
-    if (url === "https://cdn51.savetube.su/download") {
-      return new Response(JSON.stringify({ data: { downloadUrl: "https://cdn51.savetube.su/dl/fallback.mp3" } }), { status: 200 });
-    }
-    return new Response("not found", { status: 404 });
-  });
-  const recovered = await m.fetchSaveTubeMp3("https://www.youtube.com/watch?v=dQw4w9WgXcQ");
-  assert.ok(recovered, "با برگشت CDN جایگزین باید نتیجه برگردد");
-  assert.equal(recovered.source, "savetube");
-  assert.equal(recovered.mp3Url, "https://cdn51.savetube.su/dl/fallback.mp3");
-  assert.equal(recovered.durationSec, 213);
-  m.setProviderFetchForTests(null);
-});
-
-await test("cobalt client: پشتیبانی از tunnel، picker، error و آدرس نسبی", async () => {
-  m.setCobaltFetchForTests(async () =>
-    new Response(
-      JSON.stringify({ status: "picker", audio: "/tunnel?id=abc123" }),
-      { status: 200, headers: { "content-type": "application/json" } }
-    )
-  );
-  const res1 = await m.fetchCobaltMp3("https://www.youtube.com/watch?v=dQw4w9WgXcQ");
-  assert.ok(res1);
-  assert.equal(res1.mp3Url, "https://api.cobalt.tools/tunnel?id=abc123");
-
+await test("cobalt client: فقط ویدیو — tunnel و error", async () => {
+  assert.equal(m.fetchCobaltMp3, undefined, "کبالت دیگر منبع صوت نیست؛ فقط موزیک‌ویدیو");
   m.setCobaltFetchForTests(async () =>
     new Response(JSON.stringify({ status: "error", error: { code: "error.api.link.invalid" } }), {
       status: 200,
       headers: { "content-type": "application/json" },
     })
   );
-  const res2 = await m.fetchCobaltMp3("https://www.youtube.com/watch?v=dQw4w9WgXcQ");
-  assert.equal(res2, null);
+  assert.equal(await m.fetchCobaltVideoUrl("https://www.youtube.com/watch?v=dQw4w9WgXcQ"), null);
   m.setCobaltFetchForTests(async (_url, init) => {
     const body = JSON.parse(String(init?.body ?? "{}"));
     assert.equal(body.downloadMode, "auto");
@@ -905,23 +986,15 @@ await test("persian redirect & finglish: رفع باگ ریدایرکت www و �
   assert.ok(builtQueries.some((q) => q.includes("محسن یگانه")));
 });
 
-await test("zero-config multi-provider: استخراج مستقیم MP3 از SaveTube، SoundCloud و JioSaavn بدون Cobalt", async () => {
+await test("zero-config: ساندکلاد تنها منبع خارجیِ غیر۳۲۰ است و هیچ کانورتوری صدا زده نمی‌شود", async () => {
   const redis = createMockRedis();
   const db = createMockDb();
   m.setRedisForTests(redis);
   m.setDbForTests(db);
   m.setCobaltFetchForTests(null); // Simulate zero-config Vercel where COBALT_API_URL is unset!
 
-  // Helper to encrypt SaveTube AES-128-CBC payload
-  const encryptSaveTube = (obj) => {
-    const iv = randomBytes(16);
-    const key = Buffer.from("C5D58EF67A7584E4A29F6C35BBC4EB12", "hex");
-    const cipher = createCipheriv("aes-128-cbc", key, iv);
-    const enc = Buffer.concat([cipher.update(JSON.stringify(obj), "utf8"), cipher.final()]);
-    return Buffer.concat([iv, enc]).toString("base64");
-  };
-
-  // 1) Foreign song via SaveTube 320kbps MP3 + SoundCloud fallback
+  // 1) Foreign song: SoundCloud only, no YouTube converter
+  const requestedHosts = new Set();
   m.setYoutubeSearchForTests(async () => [
     {
       id: "dQw4w9WgXcQ",
@@ -936,27 +1009,8 @@ await test("zero-config multi-provider: استخراج مستقیم MP3 از Sav
     },
   ]);
 
-  m.setProviderFetchForTests(async (url, init) => {
-    if (url === "https://media.savetube.vip/api/random-cdn") {
-      return new Response(JSON.stringify({ cdn: "cdn51.savetube.su" }), { status: 200 });
-    }
-    if (url === "https://cdn51.savetube.su/v2/info") {
-      return new Response(
-        JSON.stringify({
-          data: encryptSaveTube({ key: "st_key_daft", title: "Instant Crush", duration: 337 }),
-        }),
-        { status: 200 }
-      );
-    }
-    if (url === "https://cdn51.savetube.su/download") {
-      const body = JSON.parse(String(init?.body || "{}"));
-      if (body.quality === "320") {
-        return new Response(
-          JSON.stringify({ data: { downloadUrl: "https://cdn51.savetube.su/dl/instant-crush-320.mp3" } }),
-          { status: 200 }
-        );
-      }
-    }
+  m.setProviderFetchForTests(async (url) => {
+    requestedHosts.add(new URL(url).hostname);
     if (url === "https://m.soundcloud.com") {
       return new Response('<html><script>window.__sc={"clientId":"scClient1234567890abcdef"}</script></html>', {
         status: 200,
@@ -1020,10 +1074,13 @@ await test("zero-config multi-provider: استخراج مستقیم MP3 از Sav
 
   const foreignRes = await m.resolveMusicFromText("Daft Punk Instant Crush", { bypassCache: true });
   assert.equal(foreignRes.kind, "sourced");
-  // ترتیب مرجع جدید: ساندکلاد مستقیم (رتبهٔ اول) قبل از کانورتور یوتیوب (SaveTube)
   assert.equal(foreignRes.mp3.source, "soundcloud");
   assert.equal(foreignRes.mp3.mp3Url, "https://cf-media.sndcdn.com/instant-crush-full.128.mp3");
-  assert.ok(Array.isArray(foreignRes.fallbacks));
+  assert.equal(
+    [...requestedHosts].some((host) => /savetube|cnvmp3|piped|oceansaver|cobalt|saavn/i.test(host)),
+    false,
+    `converters must never be contacted, got: ${[...requestedHosts].join(", ")}`
+  );
 
   // 2) Persian rap/diaspora track missing on Persian WordPress sites -> resolves via SoundCloud!
   m.setPersianFetchForTests(async () => new Response("<html><body>یافت نشد</body></html>", { status: 200 }));
@@ -1146,126 +1203,8 @@ await test("types & links: cleanTrackQuery و تشخیص لینک‌های یو�
   assert.equal(m.parseMusicLink("https://example.com/music"), null);
 });
 
-await test("jiosaavn auth & mirrors + soundcloud widget: بدون des-ecb و با گیت مدت زمان", async () => {
-  // 1) Official JioSaavn search.getResults -> song.generateAuthToken (bitrate=320) with a bounded duration delta
-  m.setProviderFetchForTests(async (url) => {
-    if (url.includes("search.getResults")) {
-      return new Response(
-        JSON.stringify({
-          results: [
-            {
-              id: "js123",
-              title: "Calm Down",
-              subtitle: "Rema",
-              more_info: {
-                encrypted_media_url: "enc_token_value",
-                duration: "239",
-                "320kbps": "true",
-                singers: "Rema",
-                artistMap: { primary_artists: [{ name: "Rema" }] },
-              },
-            },
-          ],
-        }),
-        { status: 200 }
-      );
-    }
-    if (url.includes("song.generateAuthToken")) {
-      return new Response(
-        JSON.stringify({
-          auth_url: "https://aac.saavncdn.com/123/calm_down_320.mp4?Expires=9999",
-          type: "mp4",
-        }),
-        { status: 200 }
-      );
-    }
-    return new Response("not found", { status: 404 });
-  });
-
-  // 280s target vs 239s JioSaavn track => 41s / 14.6%, within the absolute and relative caps.
-  const jsAuth = await m.fetchJioSaavnMp3("Rema", "Calm Down (Official Video)", 280);
-  assert.ok(jsAuth);
-  assert.equal(jsAuth.source, "jiosaavn");
-  assert.equal(jsAuth.fileExtension, "m4a");
-  assert.equal(jsAuth.qualityLabel, "320kbps");
-  assert.ok(jsAuth.mp3Url.includes("calm_down_320.mp4"));
-
-  // A same-title catalog hit outside both duration caps must not be selected.
-  m.setProviderFetchForTests(async (url) => {
-    if (url.includes("search.getResults")) {
-      return new Response(JSON.stringify({ results: [{
-        id: "js_wrong_duration",
-        title: "Calm Down",
-        subtitle: "Rema",
-        more_info: { encrypted_media_url: "enc_wrong", duration: "340", singers: "Rema" },
-      }] }), { status: 200 });
-    }
-    return new Response("not found", { status: 404 });
-  });
-  assert.equal(await m.fetchJioSaavnMp3("Rema", "Calm Down", 280), null);
-
-  // Shazam single-word tracks may be indexed with artist credits appended to the title.
-  // Accept that shape only when the acoustic artist credit also matches.
-  let shazamSaavnQuery = "";
-  m.setProviderFetchForTests(async (url) => {
-    if (url.includes("search.getResults")) {
-      shazamSaavnQuery = new URL(String(url)).searchParams.get("q") || "";
-      return new Response(JSON.stringify({ results: [{
-        id: "babydoll_shazam",
-        title: "Babydoll - DANZO & Ell3ven",
-        subtitle: "DANZO & Ell3ven",
-        more_info: {
-          encrypted_media_url: "enc_babydoll",
-          duration: "213",
-          singers: "DANZO Ell3ven",
-          artistMap: { primary_artists: [{ name: "DANZO" }, { name: "Ell3ven" }] },
-        },
-      }] }), { status: 200 });
-    }
-    if (url.includes("song.generateAuthToken")) {
-      return new Response(JSON.stringify({ auth_url: "https://aac.saavncdn.com/babydoll_320.mp4" }), { status: 200 });
-    }
-    return new Response("not found", { status: 404 });
-  });
-  const shazamSaavn = await m.searchJioSaavnMp3({
-    artist: "DANZO. & Ell3ven music", title: "Babydoll", isPersian: false, identifiedBy: "shazam",
-  });
-  assert.ok(shazamSaavn, "single-word Shazam title with matching artist credit should be eligible");
-  assert.equal(shazamSaavn.source, "jiosaavn");
-  assert.match(shazamSaavnQuery, /DANZO.*Ell3ven.*Babydoll/i);
-  assert.doesNotMatch(shazamSaavnQuery, /\bmusic\b/i);
-
-  // 2) Fallback to saavn.dev mirror when official JioSaavn fails
-  m.setProviderFetchForTests(async (url) => {
-    if (url.startsWith("https://saavn.dev/api/search/songs")) {
-      return new Response(
-        JSON.stringify({
-          data: {
-            results: [
-              {
-                name: "Levitating",
-                duration: 203,
-                artists: { primary: [{ name: "Dua Lipa" }] },
-                downloadUrl: [
-                  { quality: "160kbps", url: "https://aac.saavncdn.com/lev_160.mp4" },
-                  { quality: "320kbps", url: "https://aac.saavncdn.com/lev_320.mp4" },
-                ],
-              },
-            ],
-          },
-        }),
-        { status: 200 }
-      );
-    }
-    return new Response("down", { status: 503 });
-  });
-
-  const jsMirror = await m.fetchJioSaavnMp3("Dua Lipa", "Levitating [Lyrics]", undefined);
-  assert.ok(jsMirror);
-  assert.equal(jsMirror.mp3Url, "https://aac.saavncdn.com/lev_320.mp4");
-  assert.equal(jsMirror.qualityLabel, "320kbps");
-
-  // 3) SoundCloud lightweight widget client_id scraping when m.soundcloud.com is blocked
+await test("soundcloud widget client_id: با گیت مدت زمان", async () => {
+  // SoundCloud lightweight widget client_id scraping when m.soundcloud.com is blocked
   m.setProviderFetchForTests(async (url) => {
     if (url === "https://m.soundcloud.com") return new Response("blocked", { status: 403 });
     if (url.startsWith("https://w.soundcloud.com/player/")) {
@@ -1348,34 +1287,8 @@ await test("jiosaavn auth & mirrors + soundcloud widget: بدون des-ecb و ب�
   m.setProviderFetchForTests(null);
 });
 
-await test("youtube extractors: OceanSaver (poll 10x), CnvMP3 و Piped audioStreams", async () => {
+await test("OceanSaver فقط برای موزیک‌ویدیو", async () => {
   m.setOceanSaverPollDelayForTests(0);
-  let pollCount = 0;
-
-  // 1) OceanSaver polling up to success === 1 after 4 pending polls
-  m.setProviderFetchForTests(async (url) => {
-    if (url.startsWith("https://p.oceansaver.in/ajax/download.php")) {
-      return new Response(JSON.stringify({ success: true, id: "os_job_99" }), { status: 200 });
-    }
-    if (url.startsWith("https://p.oceansaver.in/ajax/progress.php?id=os_job_99")) {
-      pollCount++;
-      if (pollCount < 4) {
-        return new Response(JSON.stringify({ success: 0, progress: pollCount * 250 }), { status: 200 });
-      }
-      return new Response(
-        JSON.stringify({ success: 1, download_url: "https://cdn.oceansaver.example/audio-os.mp3" }),
-        { status: 200 }
-      );
-    }
-    return new Response("not found", { status: 404 });
-  });
-
-  const osHit = await m.fetchOceanSaverMp3("https://www.youtube.com/watch?v=dQw4w9WgXcQ", "Test Track");
-  assert.ok(osHit);
-  assert.equal(osHit.source, "youtube-converter");
-  assert.equal(pollCount, 4);
-  assert.equal(osHit.mp3Url, "https://cdn.oceansaver.example/audio-os.mp3");
-
   m.setProviderFetchForTests(async (url) => {
     if (url.startsWith("https://p.oceansaver.in/ajax/download.php")) {
       assert.match(url, /format=480/);
@@ -1391,52 +1304,6 @@ await test("youtube extractors: OceanSaver (poll 10x), CnvMP3 و Piped audioStre
     "https://cdn.oceansaver.example/music-video.mp4"
   );
 
-  // 2) CnvMP3 check_database -> download_video_ucep.php
-  m.setProviderFetchForTests(async (url) => {
-    if (url === "https://cnvmp3.com/check_database.php") {
-      return new Response(JSON.stringify({ success: false }), { status: 200 });
-    }
-    if (url === "https://cnvmp3.com/download_video_ucep.php") {
-      return new Response(
-        JSON.stringify({ success: true, download_link: "https://dl.cnvmp3.com/files/dQw4w9WgXcQ.mp3" }),
-        { status: 200 }
-      );
-    }
-    return new Response("not found", { status: 404 });
-  });
-
-  const cnvHit = await m.fetchCnvMp3("https://www.youtube.com/watch?v=dQw4w9WgXcQ", "Test Track");
-  assert.ok(cnvHit);
-  assert.equal(cnvHit.source, "cnvmp3");
-  assert.equal(cnvHit.mp3Url, "https://dl.cnvmp3.com/files/dQw4w9WgXcQ.mp3");
-
-  // 3) Piped prefers audio/mp4 (m4a) over opus/webm at best bitrate
-  m.setProviderFetchForTests(async (url) => {
-    if (url === "https://pipedapi.kavin.rocks/streams/dQw4w9WgXcQ") {
-      return new Response(
-        JSON.stringify({
-          title: "Never Gonna Give You Up",
-          duration: 213,
-          audioStreams: [
-            { url: "https://piped-proxy.example/opus.webm", mimeType: "audio/webm", bitrate: 160000 },
-            { url: "https://piped-proxy.example/aac-low.m4a", mimeType: "audio/mp4", bitrate: 48000 },
-            { url: "https://piped-proxy.example/aac-hq.m4a", mimeType: "audio/mp4", bitrate: 130000 },
-          ],
-        }),
-        { status: 200 }
-      );
-    }
-    return new Response("not found", { status: 404 });
-  });
-
-  const pipedHit = await m.fetchPipedAudio("https://www.youtube.com/watch?v=dQw4w9WgXcQ");
-  assert.ok(pipedHit);
-  assert.equal(pipedHit.source, "piped");
-  assert.equal(pipedHit.fileExtension, "m4a");
-  assert.equal(pipedHit.mp3Url, "https://piped-proxy.example/aac-hq.m4a");
-  assert.equal(pipedHit.preferStreamUpload, true);
-
-  m.setOceanSaverPollDelayForTests(null);
   m.setProviderFetchForTests(null);
 });
 
@@ -1447,8 +1314,10 @@ await test("link inputs pipeline: لینک‌های YouTube Music، Spotify و S
   m.setDbForTests(db);
   m.setCobaltFetchForTests(null);
 
-  // 1) YouTube Music URL -> oembed + Piped audio stream
+  // 1) YouTube Music URL -> فقط هویت؛ صدای یوتیوب هرگز استخراج نمی‌شود
+  const ytHosts = new Set();
   m.setProviderFetchForTests(async (url) => {
+    ytHosts.add(new URL(url).hostname);
     if (url.startsWith("https://www.youtube.com/oembed")) {
       return new Response(
         JSON.stringify({
@@ -1459,26 +1328,14 @@ await test("link inputs pipeline: لینک‌های YouTube Music، Spotify و S
         { status: 200 }
       );
     }
-    if (url === "https://pipedapi.kavin.rocks/streams/1G4isv_Fylg") {
-      return new Response(
-        JSON.stringify({
-          duration: 278,
-          audioStreams: [
-            { url: "https://piped.example/paradise.m4a", mimeType: "audio/mp4", bitrate: 128000 },
-          ],
-        }),
-        { status: 200 }
-      );
-    }
     return new Response("not found", { status: 404 });
   });
 
   const ytLinkRes = await m.resolveMusicFromText("https://music.youtube.com/watch?v=1G4isv_Fylg&feature=share");
-  assert.equal(ytLinkRes.kind, "sourced");
+  assert.equal(ytLinkRes.kind, "not-found");
   assert.equal(ytLinkRes.track.artist, "Coldplay");
   assert.equal(ytLinkRes.track.title, "Paradise");
-  assert.equal(ytLinkRes.mp3.source, "youtube-music");
-  assert.equal(ytLinkRes.mp3.mp3Url, "https://piped.example/paradise.m4a");
+  assert.equal([...ytHosts].some((host) => /piped|savetube|cnvmp3/i.test(host)), false);
 
   // 2) Spotify Track URL -> metadata; a regular YouTube video is not an audio source
   m.setYoutubeSearchForTests(async (q) => {
@@ -1645,8 +1502,8 @@ await test("persian m4a & wp rest: پشتیبانی از لینک‌های m4a �
   assert.equal(wpHit.qualityLabel, "320kbps");
   assert.equal(wpHit.mp3Url, "https://dl.music-fa.com/Ali-Yasini-Mah-320.mp3");
 
-  // And searchPersianMp3 automatically falls back to WP REST when ?s= HTML has no match
-  const endToEndWp = await m.searchPersianMp3("علی یاسینی ماه");
+  // And findPersianSongs automatically falls back to WP REST when ?s= HTML has no match
+  const [endToEndWp] = await m.findPersianSongs(textTarget("علی یاسینی ماه"), ["علی یاسینی ماه"]);
   assert.ok(endToEndWp);
   assert.equal(endToEndWp.mp3Url, "https://dl.music-fa.com/Ali-Yasini-Mah-320.mp3");
 
@@ -1865,7 +1722,7 @@ await test("shazam 3 windows + cover download + webm->m4a transcode", async () =
     globalThis.fetch = origFetch;
   }
 
-  // 3) transcodeWebmToM4a uses -vn -c:a aac -b:a 192k and falls back safely when ffmpeg missing
+  // 3) transcodeWebmToM4a never raises the bitrate and falls back safely when ffmpeg missing
   let capturedArgs = null;
   m.setHandlerFfmpegForTests(async (args) => {
     capturedArgs = args;
@@ -1874,7 +1731,8 @@ await test("shazam 3 windows + cover download + webm->m4a transcode", async () =
   });
   const m4aOut = await m.transcodeWebmToM4a(Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0x01]));
   assert.ok(m4aOut);
-  assert.ok(capturedArgs.includes("-vn") && capturedArgs.includes("aac") && capturedArgs.includes("192k"));
+  assert.ok(capturedArgs.includes("-vn") && capturedArgs.includes("aac"));
+  assert.equal(capturedArgs[capturedArgs.indexOf("-b:a") + 1], "64k", "بیت‌ریتِ نامعلوم نباید به ۱۹۲ بالا برود");
 
   m.setHandlerFfmpegForTests(async () => {
     throw new Error("ffmpeg error");
@@ -2450,7 +2308,7 @@ await test("pipeline: غنی‌سازی تزئینی هویت و cacheKey را �
   m.setDbForTests(null);
 });
 
-await test("تاریخ انتشار از منابع موجود: Spotify، SoundCloud، JioSaavn، Shazam و سایت فارسی", async () => {
+await test("تاریخ انتشار از منابع موجود: Spotify، SoundCloud، Shazam و سایت فارسی", async () => {
   // 1) SoundCloud: release_date / display_date / created_at
   m.setProviderFetchForTests(async (url) => {
     if (url === "https://m.soundcloud.com") {
@@ -2494,44 +2352,6 @@ await test("تاریخ انتشار از منابع موجود: Spotify، SoundC
   assert.ok(sc);
   assert.equal(sc.releaseDate, "2013-02-28", "نخست release_date و بعد display_date/created_at خوانده می‌شود");
   assert.equal(sc.coverThumbUrl, "https://i1.sndcdn.com/artworks-000-abc-t300x300.jpg");
-  m.setProviderFetchForTests(null);
-
-  // 2) JioSaavn: more_info.release_date
-  m.setProviderFetchForTests(async (url) => {
-    if (url.includes("search.getResults")) {
-      return new Response(
-        JSON.stringify({
-          results: [
-            {
-              id: "js9",
-              title: "Calm Down",
-              subtitle: "Rema",
-              image: "https://aac.saavncdn.com/artists/500x500.jpg",
-              more_info: {
-                encrypted_media_url: "enc_token_value",
-                duration: "239",
-                release_date: "2022-05-04",
-                "320kbps": "true",
-                singers: "Rema",
-                artistMap: { primary_artists: [{ name: "Rema" }] },
-              },
-            },
-          ],
-        }),
-        { status: 200 }
-      );
-    }
-    if (url.includes("song.generateAuthToken")) {
-      return new Response(
-        JSON.stringify({ auth_url: "https://aac.saavncdn.com/123/calm_320.mp4", type: "mp4" }),
-        { status: 200 }
-      );
-    }
-    return new Response("nope", { status: 404 });
-  });
-  const js = await m.fetchJioSaavnMp3("Rema", "Calm Down", 239);
-  assert.ok(js);
-  assert.equal(js.releaseDate, "2022-05-04");
   m.setProviderFetchForTests(null);
 
   // 3) Spotify: موزیک‌تگ‌های صفحهٔ Embed و JSON درون‌خطی
@@ -3154,10 +2974,9 @@ await test("persian best-hit: بهترین پست برنده است، نه او�
     return new Response("not found", { status: 404 });
   });
 
-  const hit = await m.searchPersianMp3("محسن چاوشی کوه");
-  assert.ok(hit);
-  assert.equal(hit.mp3Url, "https://dl.musics-fa.com/kooh-320.mp3");
-  assert.ok((hit.matchScore ?? 0) > 110, `matchScore=${hit.matchScore}`);
+  const hits = await m.findPersianSongs(textTarget("محسن چاوشی کوه"), ["محسن چاوشی کوه"]);
+  assert.deepEqual(hits.map((hit) => hit.mp3Url), ["https://dl.musics-fa.com/kooh-320.mp3"]);
+  assert.equal(hits[0].match.confidence, 2);
   m.setPersianFetchForTests(null);
 });
 
@@ -4125,12 +3944,12 @@ await test("SaveTube retries a transient network error once and resolves success
       return Response.json({ cdn: "cdn51.savetube.su" });
     }
     if (url.endsWith("/v2/info")) return Response.json({ data });
-    return Response.json({ data: { downloadUrl: "https://example.com/audio.mp3" } });
+    return Response.json({ data: { downloadUrl: "https://example.com/clip.mp4" } });
   });
   try {
-    const result = await m.fetchSaveTubeMp3("https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+    const result = await m.fetchSaveTubeVideoUrl("https://www.youtube.com/watch?v=dQw4w9WgXcQ");
     assert.equal(attempts, 2);
-    assert.equal(result?.source, "savetube");
+    assert.equal(result, "https://example.com/clip.mp4");
   } finally { m.setProviderFetchForTests(null); }
 });
 
@@ -4165,8 +3984,8 @@ await test("SaveTube DNS and TLS failures are classified and bounded", async () 
         attempts++;
         throw Object.assign(new TypeError("fetch failed"), { cause: { code } });
       });
-      assert.equal(await m.fetchSaveTubeMp3("https://www.youtube.com/watch?v=dQw4w9WgXcQ"), null);
-      assert.equal(attempts, 3, "one random lookup and two fallback CDNs; no retries for permanent failures");
+      assert.equal(await m.fetchSaveTubeVideoUrl("https://www.youtube.com/watch?v=dQw4w9WgXcQ"), null);
+      assert.equal(attempts, 2, "one random lookup and one fallback CDN; no retries for permanent failures");
       assert.ok(logs.some(args => args[1]?.type === expected && args[1]?.code === code));
     }
   } finally { console.warn = warn; m.setProviderFetchForTests(null); }
@@ -4209,8 +4028,11 @@ await test("SoundCloud can source audio without extracting it from an ordinary Y
     return new Response("not found", { status: 404 });
   });
   try {
-    const result = await m.resolveMultiProviderAudio({ artist: "Daft Punk", title: "Instant Crush", durationSec: 337, youtubeUrl: "https://www.youtube.com/watch?v=dQw4w9WgXcQ" });
-    assert.equal(result?.primary.source, "soundcloud");
+    const result = await m.sourceMp3ForTrack({
+      artist: "Daft Punk", title: "Instant Crush", durationSec: 337, cacheKey: "track:yt:dQw4w9WgXcQ",
+      identifiedBy: "youtube", confidence: "high", youtubeUrl: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+    }, {});
+    assert.equal(result?.mp3.source, "soundcloud");
   } finally { m.setProviderFetchForTests(null); }
 });
 
@@ -4222,231 +4044,17 @@ await test("Shazam media never invokes ordinary YouTube video-to-audio providers
     return new Response("not found", { status: 404 });
   });
   try {
-    const result = await m.resolveMultiProviderAudio({
-      artist: "DANZO & Ell3ven", title: "Babydoll", identifiedBy: "shazam",
+    const result = await m.sourceMp3ForTrack({
+      artist: "DANZO & Ell3ven", title: "Babydoll", identifiedBy: "shazam", confidence: "high", cacheKey: "track:shazam:babydoll",
       youtubeUrl: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
-    });
+    }, {});
     assert.equal(result, null);
     assert.equal(requestedUrls.some((url) => /savetube|cnvmp3|pipedapi|youtube\.com\/youtubei/i.test(url)), false);
     assert.equal(requestedUrls.some((url) => /saavn/i.test(url)), false);
   } finally { m.setProviderFetchForTests(null); }
 });
 
-// ---------- Phase 2, step 2: shadow quality probing (بدون تغییر انتخاب) ----------
-await test("Phase 2 shadow: probe کیفیت top-N رویداد می‌دهد ولی انتخاب را عوض نمی‌کند؛ off = بدون probe", async () => {
-  const require = createRequire(import.meta.url);
-  const ffmpeg = require("@ffmpeg-installer/ffmpeg").path;
-  assert.ok(existsSync(ffmpeg), "real FFmpeg is required for this test");
-  const probeFixture = join(dir, "shadow-probe.mp3");
-  execFileSync(ffmpeg, ["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
-    "-c:a", "libmp3lame", "-b:a", "128k", probeFixture], { stdio: "pipe" });
-  const probeBytes = await readFile(probeFixture);
-
-  const providerMock = async (url) => {
-    const u = String(url);
-    if (/savetube|cnvmp3|pipedapi|youtube\.com\/youtubei|saavn/.test(u)) return new Response("not found", { status: 404 });
-    if (u === "https://m.soundcloud.com") return new Response('{"clientId":"scClient1234567890abcdef"}');
-    if (u.startsWith("https://api-v2.soundcloud.com/search/tracks")) return Response.json({ collection: [{
-      id: 2, title: "Daft Punk - Instant Crush", duration: 337000, full_duration: 337000,
-      policy: "ALLOW", streamable: true, user: { username: "Daft Punk" },
-      media: { transcodings: [{ url: "https://api-v2.soundcloud.com/media/prog1", format: { protocol: "progressive", mime_type: "audio/mpeg" } }] },
-    }] });
-    if (u.startsWith("https://api-v2.soundcloud.com/media/prog1")) return Response.json({ url: "https://cf-media.sndcdn.com/song.mp3" });
-    return new Response("not found", { status: 404 });
-  };
-  const probeFetches = [];
-  const probeFetch = async (url) => {
-    probeFetches.push(String(url));
-    return new Response(probeBytes, { status: 200, headers: { "content-type": "audio/mpeg", "content-length": String(probeBytes.length) } });
-  };
-  const track = { artist: "Daft Punk", title: "Instant Crush", durationSec: 337, youtubeUrl: "https://www.youtube.com/watch?v=dQw4w9WgXcQ" };
-
-  const runOnce = async (mode) => {
-    const lines = [];
-    const orig = { info: console.info, warn: console.warn, error: console.error };
-    const cap = (...args) => {
-      if (typeof args[0] === "string" && args[0].startsWith("{")) {
-        try { const parsed = JSON.parse(args[0]); if (parsed && typeof parsed.event === "string") lines.push(parsed); } catch { /* ignore */ }
-      }
-    };
-    console.info = cap; console.warn = cap; console.error = cap;
-    const savedMode = process.env.MUSIC_QUALITY_PROBE;
-    if (mode === undefined) delete process.env.MUSIC_QUALITY_PROBE; else process.env.MUSIC_QUALITY_PROBE = mode;
-    m.clearQualityProbeCacheForTests();
-    probeFetches.length = 0;
-    try {
-      m.setProviderFetchForTests(providerMock);
-      m.setQualityProbeFetchForTests(probeFetch);
-      const result = await m.resolveMultiProviderAudio(track);
-      return { result, probeEvents: lines.filter((l) => l.event === "music_quality_probe"), probeFetches: probeFetches.slice() };
-    } finally {
-      m.setProviderFetchForTests(null);
-      m.setQualityProbeFetchForTests(null);
-      if (savedMode === undefined) delete process.env.MUSIC_QUALITY_PROBE; else process.env.MUSIC_QUALITY_PROBE = savedMode;
-    }
-  };
-
-  const off = await runOnce(undefined); // پیش‌فرض = off
-  assert.equal(off.result?.primary.source, "soundcloud");
-  assert.equal(off.probeFetches.length, 0, "flag off must not issue any probe request");
-  assert.equal(off.probeEvents.length, 0, "flag off must not emit probe events");
-  assert.equal(off.result?.primary.measuredQuality, undefined, "flag off must not attach measured quality");
-
-  const shadow = await runOnce("shadow");
-  assert.equal(shadow.result?.primary.source, "soundcloud");
-  assert.equal(shadow.result?.primary.mp3Url, off.result?.primary.mp3Url, "shadow must not change the selection");
-  assert.equal(shadow.result?.primary.measuredQuality?.bitRateKbps, 128, "shadow must attach the measured quality for captions");
-  assert.ok(shadow.probeFetches.includes("https://cf-media.sndcdn.com/song.mp3"), "shadow must probe the selected candidate");
-  const ev = shadow.probeEvents.find((l) => l.status === "success");
-  assert.ok(ev, "shadow must emit a successful music_quality_probe event");
-  assert.equal(ev.bitRateKbps, 128, "measured bitrate must be real (128k fixture)");
-  assert.equal(ev.source, "soundcloud");
-  assert.ok(!JSON.stringify(ev).includes("cf-media.sndcdn.com"), "probe event must not leak the URL");
-});
-
-// ---------- Phase 2, step 3: selection by real quality + early-win redesign ----------
-{
-  const require = createRequire(import.meta.url);
-  const ffmpeg = require("@ffmpeg-installer/ffmpeg").path;
-  assert.ok(existsSync(ffmpeg), "real FFmpeg is required for phase-2 step-3 tests");
-  const phase3Fixture = (bitrate, name) => {
-    const path = join(dir, name);
-    execFileSync(ffmpeg, ["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
-      "-c:a", "libmp3lame", "-b:a", bitrate, path], { stdio: "pipe" });
-    return path;
-  };
-  const bytes128 = await readFile(phase3Fixture("128k", "phase3-128.mp3"));
-  const bytes320 = await readFile(phase3Fixture("320k", "phase3-320.mp3"));
-
-  // اجرا با پرچم/رفتار دلخواه؛ SoundCloud (رتبه ۱۰۰، واقعی ۱۲۸) در برابر JioSaavn (رتبه ۹۵، واقعی ۳۲۰)
-  const runSelection = async ({ mode, scBytes = bytes128, jsBytes = bytes320, jsQuality = "320", jsDelayMs = 0, jsEmpty = false, probeFails = false, scDelayMs = 0, withYoutubeUrl = false, target }) => {
-    const lines = [];
-    const orig = { info: console.info, warn: console.warn, error: console.error };
-    const cap = (...args) => {
-      if (typeof args[0] === "string" && args[0].startsWith("{")) {
-        try { const parsed = JSON.parse(args[0]); if (parsed && typeof parsed.event === "string") lines.push(parsed); } catch { /* ignore */ }
-      }
-    };
-    console.info = cap; console.warn = cap; console.error = cap;
-    const savedMode = process.env.MUSIC_QUALITY_PROBE;
-    const savedTarget = process.env.MUSIC_QUALITY_TARGET_KBPS;
-    if (mode === undefined) delete process.env.MUSIC_QUALITY_PROBE; else process.env.MUSIC_QUALITY_PROBE = mode;
-    if (target === undefined) delete process.env.MUSIC_QUALITY_TARGET_KBPS; else process.env.MUSIC_QUALITY_TARGET_KBPS = String(target);
-    m.clearQualityProbeCacheForTests();
-    try {
-      m.setProviderFetchForTests(async (url) => {
-        const u = String(url);
-        if (u.startsWith("https://www.jiosaavn.com/api.php")) return new Response("no", { status: 404 });
-        if (u.startsWith("https://saavn.dev/") || u.startsWith("https://jiosaavn-api-privatecvc2.vercel.app/")) {
-          if (jsDelayMs > 0 && u.startsWith("https://saavn.dev/")) await new Promise((r) => setTimeout(r, jsDelayMs));
-          if (jsEmpty) return new Response("no", { status: 404 });
-          return Response.json({ data: { results: [{
-            name: "Instant Crush", primaryArtists: "Daft Punk", duration: 337,
-            downloadUrl: [{ url: "https://cdn.jiosaavn.test/song_320.mp3", quality: jsQuality }],
-            image: [],
-          }] } });
-        }
-        if (u === "https://m.soundcloud.com") return new Response('{"clientId":"scClient1234567890abcdef"}');
-        if (u.startsWith("https://api-v2.soundcloud.com/search/tracks")) {
-          if (scDelayMs > 0) await new Promise((r) => setTimeout(r, scDelayMs));
-          return Response.json({ collection: [{
-          id: 2, title: "Daft Punk - Instant Crush", duration: 337000, full_duration: 337000,
-          policy: "ALLOW", streamable: true, user: { username: "Daft Punk" },
-          media: { transcodings: [{ url: "https://api-v2.soundcloud.com/media/prog1", format: { protocol: "progressive", mime_type: "audio/mpeg" } }] },
-        }] });
-        }
-        if (u.startsWith("https://api-v2.soundcloud.com/media/prog1")) return Response.json({ url: "https://cf-media.sndcdn.com/song.mp3" });
-        return new Response("not found", { status: 404 });
-      });
-      m.setQualityProbeFetchForTests(async (url) => {
-        if (probeFails) throw new TypeError("probe network down");
-        const bytes = String(url).includes("jiosaavn") ? jsBytes : scBytes;
-        return new Response(bytes, { status: 200, headers: { "content-type": "audio/mpeg", "content-length": String(bytes.length) } });
-      });
-      const started = Date.now();
-      const track = {
-        artist: "Daft Punk",
-        title: "Instant Crush",
-        durationSec: 337,
-        ...(withYoutubeUrl ? { youtubeUrl: "https://www.youtube.com/watch?v=dQw4w9WgXcQ" } : {}),
-      };
-      const result = await m.resolveMultiProviderAudio(track);
-      return { result, elapsed: Date.now() - started, probeEvents: lines.filter((l) => l.event === "music_quality_probe"), events: lines };
-    } finally {
-      m.setProviderFetchForTests(null);
-      m.setQualityProbeFetchForTests(null);
-      if (savedMode === undefined) delete process.env.MUSIC_QUALITY_PROBE; else process.env.MUSIC_QUALITY_PROBE = savedMode;
-      if (savedTarget === undefined) delete process.env.MUSIC_QUALITY_TARGET_KBPS; else process.env.MUSIC_QUALITY_TARGET_KBPS = savedTarget;
-    }
-  };
-
-  await test("Phase 2 on: SC واقعی ۱۲۸ در برابر JioSaavn واقعی ۳۲۰ — on عوض می‌کند، off/shadow نه", async () => {
-    const off = await runSelection({ mode: undefined });
-    assert.equal(off.result?.primary.source, "soundcloud", "off must keep the legacy pick (claim A behavior)");
-    const shadow = await runSelection({ mode: "shadow" });
-    assert.equal(shadow.result?.primary.source, "soundcloud", "shadow must keep the legacy pick");
-    const on = await runSelection({ mode: "on" });
-    assert.equal(on.result?.primary.source, "jiosaavn", "on must pick the genuinely better 320kbps candidate");
-    const measured = on.probeEvents.filter((e) => e.status === "success").map((e) => e.bitRateKbps);
-    assert.ok(measured.includes(128) && measured.includes(320), `both candidates must be measured, got [${measured}]`);
-  });
-
-  await test("Phase 2 on: برد زودهنگام فقط با اندازه ≥۲۵۶ — ۳۲۰ واقعی منتظر کند نمی‌ماند؛ off/shadow هم فوری‌اند", async () => {
-    const off = await runSelection({ mode: undefined, jsDelayMs: 1500 });
-    assert.equal(off.result?.primary.source, "soundcloud");
-    assert.ok(off.elapsed < 1400, `off keeps the instant rank>=100 finish, took ${off.elapsed}ms`);
-    const shadow = await runSelection({ mode: "shadow", jsDelayMs: 1500 });
-    assert.equal(shadow.result?.primary.source, "soundcloud");
-    assert.ok(shadow.elapsed < 1400, `shadow must be byte-for-byte as fast as before, took ${shadow.elapsed}ms`);
-    const on = await runSelection({ mode: "on", scBytes: bytes320, jsDelayMs: 1500 });
-    assert.equal(on.result?.primary.source, "soundcloud");
-    assert.ok(on.elapsed < 1400, `early win (320>=256) must not wait for the slow provider, took ${on.elapsed}ms`);
-  });
-
-  await test("Phase 2 on: کاندیدای زیر آستانه (۱۲۸<۲۵۶) برد زودهنگام ندارد و پنجره باز می‌ماند", async () => {
-    const on = await runSelection({ mode: "on", jsDelayMs: 1500, jsEmpty: true });
-    assert.equal(on.result?.primary.source, "soundcloud");
-    assert.ok(on.elapsed >= 1400, `sub-threshold must keep waiting for the window, took ${on.elapsed}ms`);
-  });
-
-  await test("Phase 2 on: شکست کامل probe → رفتار legacy بدون تغییر انتخاب (fail-open)", async () => {
-    const on = await runSelection({ mode: "on", probeFails: true });
-    assert.equal(on.result?.primary.source, "soundcloud", "failed probes must fall back to legacy ranking");
-    assert.equal(on.probeEvents.filter((e) => e.status === "success").length, 0, "no success events when probes fail");
-    assert.ok(on.probeEvents.length > 0, "failure events must still be logged for shadow observability");
-    assert.equal(on.result?.primary.measuredQuality, undefined, "failed probes must not attach measured quality");
-  });
-
-  await test("Phase 2 on: تساوی امتیاز واقعی → rank قدیمی تصمیم می‌گیرد (SC 100 > JioSaavn)", async () => {
-    // هر دو واقعی ۱۲۸ و بدون claim متمایز (quality=M4A) → امتیاز برابر → tie-break قدیمی
-    const on = await runSelection({ mode: "on", jsBytes: bytes128, jsQuality: "128" });
-    assert.equal(on.result?.primary.source, "soundcloud", "score tie must be broken by the legacy rank");
-    const measured = on.probeEvents.filter((e) => e.status === "success").map((e) => e.bitRateKbps);
-    assert.deepEqual([...new Set(measured)].sort((a, b) => a - b), [128], `both candidates must measure 128, got [${measured}]`);
-  });
-
-  await test("گام ۶: هدف ۳۲۰ — کاندیدای ۳۲۰ِ کم‌رتبه (جیوساون rank ۹۵) فارغ از rank فوری برنده می‌شود", async () => {
-    const on = await runSelection({ mode: "on", scDelayMs: 1500 });
-    assert.equal(on.result?.primary.source, "jiosaavn", "a measured-320 candidate must win regardless of legacy rank");
-    assert.ok(on.elapsed < 1400, `target-finish must not wait for the slow soundcloud, took ${on.elapsed}ms`);
-    // با MUSIC_QUALITY_TARGET_KBPS=0 قاعدهٔ قدیمی برگردد: فقط rank≥۱۰۰ فوری است → پنجره تا sc باز می‌ماند
-    const noTarget = await runSelection({ mode: "on", scDelayMs: 1500, target: 0 });
-    assert.ok(noTarget.elapsed >= 1400, `target=0 must keep waiting for the window, took ${noTarget.elapsed}ms`);
-  });
-
-  await test("گام ۶: در on با لینک یوتیوب هم جیوساون به استخر می‌آید؛ off رفتار #94 دست‌نخورده", async () => {
-    const on = await runSelection({ mode: "on", withYoutubeUrl: true });
-    const onWaterfall = on.events.find((e) => e.event === "music_provider" && e.resolver === "resolveMultiProviderAudio");
-    assert.ok(onWaterfall?.succeededProviders?.includes("jiosaavn"), `on must race jiosaavn even with a youtube url, got [${onWaterfall?.succeededProviders}]`);
-    assert.equal(on.result?.primary.source, "jiosaavn", "quality-first on-mode picks the real 320 over soundcloud 128");
-    const off = await runSelection({ mode: undefined, withYoutubeUrl: true });
-    const offWaterfall = off.events.find((e) => e.event === "music_provider" && e.resolver === "resolveMultiProviderAudio");
-    assert.ok(!offWaterfall?.succeededProviders?.includes("jiosaavn"), "off must keep the #94 pool (no jiosaavn with a youtube url)");
-    assert.equal(off.result?.primary.source, "soundcloud", "off must keep the legacy soundcloud pick");
-  });
-}
-
-// ---------- Phase 2, step 4: stricter matching (MUSIC_MATCH_STRICT) ----------
+// ---------- تطبیق سخت‌گیرانهٔ هویت (MUSIC_MATCH_STRICT) ----------
 {
   const withEnv = async (env, fn) => {
     const saved = {};
@@ -4468,7 +4076,7 @@ await test("Phase 2 shadow: probe کیفیت top-N رویداد می‌دهد و
     const candAt = (diff) => ({ artist: "Daft Punk", title: "Instant Crush", durationSec: 337 + diff });
     const cases = [[0, true], [12, true], [14, true], [16, false], [25, false], [35, false]];
 
-    await withEnv({ MUSIC_QUALITY_PROBE: "on", MUSIC_MATCH_STRICT: "1" }, async () => {
+    await withEnv({ MUSIC_MATCH_STRICT: "1" }, async () => {
       for (const [diff, shouldPass] of cases) {
         assert.equal(m.matchesRequestedTrack(candAt(diff), expected), shouldPass, `strict diff=+${diff}s`);
       }
@@ -4484,16 +4092,12 @@ await test("Phase 2 shadow: probe کیفیت top-N رویداد می‌دهد و
     });
 
     // on بدون strict → رفتار قدیمی ۳۰ثانیه/۲۰٪ (16 و 25 قبول، 35 رد)
-    await withEnv({ MUSIC_QUALITY_PROBE: "on" }, async () => {
+    await withEnv({ MUSIC_MATCH_STRICT: undefined }, async () => {
       for (const [diff] of cases) {
         assert.equal(m.matchesRequestedTrack(candAt(diff), expected), diff <= 30, `legacy(on) diff=+${diff}s`);
       }
     });
 
-    // strict=1 بدون on → اعمال نمی‌شود (rollback واحد: MUSIC_QUALITY_PROBE=off)
-    await withEnv({ MUSIC_MATCH_STRICT: "1" }, async () => {
-      assert.equal(m.matchesRequestedTrack(candAt(25), expected), true, "strict must require MUSIC_QUALITY_PROBE=on");
-    });
   });
 
   await test("Phase 2 strict: گیت variant در scoreCandidate و جریمه‌های −۶۰/−۳۰", async () => {
@@ -4504,7 +4108,7 @@ await test("Phase 2 shadow: probe کیفیت top-N رویداد می‌دهد و
     const expected = { titleTokens: ["instant", "crush"], artistTokens: ["daft", "punk"], expectedDurationSec: 337 };
     const query = "daft punk instant crush";
 
-    await withEnv({ MUSIC_QUALITY_PROBE: "on", MUSIC_MATCH_STRICT: "1" }, async () => {
+    await withEnv({ MUSIC_MATCH_STRICT: "1" }, async () => {
       const rejected = m.scoreCandidate(mkVideo("Daft Punk - Instant Crush (Remix)", 337_000), query, expected);
       assert.equal(rejected.rejectionReason, "variant_not_requested", "unrequested remix must be gated in strict");
       assert.ok(rejected.score <= -5000);
@@ -4512,7 +4116,7 @@ await test("Phase 2 shadow: probe کیفیت top-N رویداد می‌دهد و
       assert.notEqual(requested.rejectionReason, "variant_not_requested", "a requested remix must not be gated");
     });
 
-    await withEnv({ MUSIC_QUALITY_PROBE: "on" }, async () => {
+    await withEnv({ MUSIC_MATCH_STRICT: undefined }, async () => {
       const penalized = m.scoreCandidate(mkVideo("Daft Punk - Instant Crush (Remix)", 337_000), query, expected);
       assert.equal(penalized.rejectionReason, null, "without strict a remix is only penalized, not rejected");
       assert.ok(penalized.score > -5000);
@@ -4530,107 +4134,42 @@ await test("Phase 2 shadow: probe کیفیت top-N رویداد می‌دهد و
   });
 }
 
-// ---------- Phase 2, step 5: caption quality line (MUSIC_CAPTION_QUALITY) ----------
-await test("Phase 2 caption: خط Quality فقط با on+پرچم — خاموش = کپشن بایت‌به‌بایت قبلی", async () => {
-  const withEnv = async (env, fn) => {
-    const saved = {};
-    for (const [key, value] of Object.entries(env)) {
-      saved[key] = process.env[key];
-      if (value === undefined) delete process.env[key]; else process.env[key] = value;
-    }
-    try {
-      return await fn();
-    } finally {
-      for (const [key, value] of Object.entries(saved)) {
-        if (value === undefined) delete process.env[key]; else process.env[key] = value;
-      }
-    }
-  };
+// ---------- خط Quality فقط از سنجش فایل نهایی ----------
+await test("کپشن: خط Quality فقط با نتیجهٔ سنجش فایل نهایی، و ذکر منبع CC", async () => {
   const meta = { artist: "Daft Punk", title: "Instant Crush", releaseDate: "2011-06-14" };
-  const quality = { codec: "mp3", bitRateKbps: 320, estimated: false };
-  const baseline = m.buildMusicCaptionHtml(meta);
-  assert.ok(!baseline.includes("Quality"), "default caption must not contain a Quality line");
+  assert.equal(
+    m.buildMusicCaptionHtml(meta),
+    "<b>Artist : Daft Punk\nTrack : Instant Crush\n\nRelease date: 2011-06-14</b>",
+    "بدون سنجش، هیچ ادعایی دربارهٔ کیفیت نیست"
+  );
+  const quality = { codec: "MP3", kbps: 320, constantBitrate: true, origin: "lossless", masterCodec: "FLAC" };
+  assert.equal(
+    m.buildMusicCaptionHtml({ ...meta, quality, attribution: "Jamendo · CC BY-SA <3.0>" }),
+    "<b>Artist : Daft Punk\nTrack : Instant Crush\nQuality : MP3 320kbps (از FLAC)\nSource : Jamendo · CC BY-SA &lt;3.0&gt;\n\nRelease date: 2011-06-14</b>"
+  );
+});
 
-  // پرچم‌های خاموش: حتی با measuredQuality هم کپشن بایت‌به‌بایت قبلی
-  await withEnv({}, async () => {
-    assert.equal(m.buildMusicCaptionHtml({ ...meta, measuredQuality: quality }), baseline, "caption flag off = byte-identical");
-  });
-  await withEnv({ MUSIC_QUALITY_PROBE: "on" }, async () => {
-    assert.equal(m.buildMusicCaptionHtml({ ...meta, measuredQuality: quality }), baseline, "caption flag unset = byte-identical");
-  });
-  // پرچم on بدون MUSIC_QUALITY_PROBE=on اعمال نمی‌شود (rollback واحد)
-  await withEnv({ MUSIC_CAPTION_QUALITY: "1" }, async () => {
-    assert.equal(m.buildMusicCaptionHtml({ ...meta, measuredQuality: quality }), baseline, "caption requires probe=on");
-  });
-  await withEnv({ MUSIC_QUALITY_PROBE: "shadow", MUSIC_CAPTION_QUALITY: "1" }, async () => {
-    assert.equal(m.buildMusicCaptionHtml({ ...meta, measuredQuality: quality }), baseline, "caption requires probe=on (shadow not enough)");
-  });
-  // بدون اندازه‌گیری → بدون خط، حتی با پرچم روشن
-  await withEnv({ MUSIC_QUALITY_PROBE: "on", MUSIC_CAPTION_QUALITY: "1" }, async () => {
-    assert.equal(m.buildMusicCaptionHtml(meta), baseline, "no measurement = no line");
-    const withLine = m.buildMusicCaptionHtml({ ...meta, measuredQuality: quality });
-    assert.ok(withLine.includes("Quality : MP3 320kbps"), `exact format required, got: ${withLine}`);
-    assert.ok(withLine.indexOf("Track : Instant Crush") < withLine.indexOf("Quality :"), "Quality line goes after Track");
-    assert.ok(withLine.endsWith("</b>"), "caption stays bold");
-    // «≈» برای تخمین
-    const estimated = m.buildMusicCaptionHtml({
-      ...meta,
-      measuredQuality: { codec: "aac", bitRateKbps: 89, estimated: true },
-    });
-    assert.ok(estimated.includes("Quality : AAC ≈89kbps"), `estimate marker required, got: ${estimated}`);
-    // بدون codec → برچسب از extension/null اگر null باشد خط حذف می‌شود
-    const noCodec = m.buildMusicCaptionHtml({ ...meta, measuredQuality: { codec: null, bitRateKbps: 128, estimated: false } });
-    assert.ok(!noCodec.includes("Quality"), "null codec must not render a broken label");
-  });
+await test("ویرایش کپشن کاور: دکمه‌ها می‌مانند، کاور متنی با editMessageText، خطا بی‌اثر", async () => {
+  const calls = [];
+  const record = (method) => async (chatId, messageId, ...rest) => { calls.push({ method, chatId, messageId, rest }); };
+  const ctx = { chat: { id: 42 }, api: { editMessageCaption: record("caption"), editMessageText: record("text") } };
+  const meta = { artist: "X", title: "Y", quality: { codec: "AAC", kbps: 160, constantBitrate: false, origin: "unverified" } };
+  const replyMarkup = { inline_keyboard: [[{ text: "دانلود", callback_data: "x" }]] };
 
-  await test("گام ۶: کاور موجود → ویرایش کپشن با خط Quality (fail-open بدون پرتاب)", async () => {
-    const calls = [];
-    const okCtx = {
-      chat: { id: 42 },
-      api: {
-        editMessageCaption: async (chatId, messageId, other) => {
-          calls.push({ chatId, messageId, ...other });
-        },
-      },
-    };
-    const meta = {
-      artist: "X",
-      title: "Y",
-      measuredQuality: { codec: "aac", bitRateKbps: 160, estimated: false },
-    };
-    await withEnv({ MUSIC_QUALITY_PROBE: "on", MUSIC_CAPTION_QUALITY: "1" }, async () => {
-      await m.updateExistingCoverCaption(okCtx, 777, meta);
-    });
-    assert.equal(calls.length, 1, "edit must be attempted once");
-    assert.equal(calls[0].chatId, 42, "edit targets the callback chat");
-    assert.equal(calls[0].messageId, 777, "edit targets the existing cover message");
-    assert.equal(calls[0].parse_mode, "HTML", "caption must be HTML like fresh covers");
-    assert.ok(
-      calls[0].caption.includes("Quality : AAC 160kbps"),
-      `caption must carry the quality line, got: ${calls[0].caption}`
-    );
-    // fail-open: خطای edit نباید پرتاب شود (پیام قدیمی/شبکه/دسترسی)
-    const failingCtx = {
-      chat: { id: 42 },
-      api: {
-        editMessageCaption: async () => {
-          throw new Error("network down");
-        },
-      },
-    };
-    await m.updateExistingCoverCaption(failingCtx, 778, meta); // must not throw
-    // بدون اندازه‌گیری (کش/پرچم خاموش) → بدون خط Quality ولی ویرایش انجام می‌شود
-    calls.length = 0;
-    await withEnv({ MUSIC_QUALITY_PROBE: "on", MUSIC_CAPTION_QUALITY: "1" }, async () => {
-      await m.updateExistingCoverCaption(okCtx, 779, { artist: "X", title: "Y" });
-    });
-    assert.equal(calls.length, 1, "caption refresh happens even without measurement");
-    assert.ok(!calls[0].caption.includes("Quality"), "no measurement = no quality line");
-    // بدون chat → no-op بدون ویرایش
-    calls.length = 0;
-    await m.updateExistingCoverCaption({ api: okCtx.api }, 780, meta);
-    assert.equal(calls.length, 0, "no chat = skip edit");
-  });
+  await m.updateCoverCaption(ctx, { messageId: 777, replyMarkup }, meta);
+  assert.equal(calls[0].method, "caption");
+  assert.deepEqual([calls[0].chatId, calls[0].messageId], [42, 777]);
+  assert.match(calls[0].rest[0].caption, /Quality : AAC/);
+  assert.equal(calls[0].rest[0].parse_mode, "HTML");
+  assert.deepEqual(calls[0].rest[0].reply_markup, replyMarkup, "editing without reply_markup would strip the card's buttons");
+
+  await m.updateCoverCaption(ctx, { messageId: 778, isText: true }, meta);
+  assert.equal(calls[1].method, "text");
+  assert.match(calls[1].rest[0], /Quality : AAC/);
+
+  await m.updateCoverCaption({ chat: { id: 42 }, api: { editMessageCaption: async () => { throw new Error("network down"); } } }, { messageId: 779 }, meta);
+  await m.updateCoverCaption({ api: ctx.api }, { messageId: 780 }, meta);
+  assert.equal(calls.length, 2, "no chat = no edit");
 });
 
 // ---------- Music diagnostics structured logging ----------
@@ -4711,14 +4250,15 @@ await test("Music diagnostics: provider outcomes aggregate attempts and never le
   console.warn = capture();
   console.error = capture();
   try {
-    m.setProviderFetchForTests(async () => {
+    m.setProviderFetchForTests(async (url) => {
+      if (String(url) === "https://m.soundcloud.com") return new Response('{"clientId":"scClient1234567890abcdef"}');
       throw Object.assign(new TypeError("fetch failed"), {
         cause: { code: "ECONNRESET", message: "raw upstream body with secret-token=abc123 https://internal.example/audio.mp3" },
       });
     });
-    const result = await m.fetchSaveTubeMp3("https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+    const result = await m.fetchSoundCloudMp3("Daft Punk", "Instant Crush", 337);
     assert.equal(result, null);
-    const providerLine = lines.find((line) => line.event === "music_provider" && line.provider === "savetube");
+    const providerLine = lines.find((line) => line.event === "music_provider" && line.provider === "soundcloud" && line.resolver === "searchSoundCloudMp3");
     assert.ok(providerLine, "provider outcome event must be emitted");
     assert.equal(providerLine.status, "failure");
     assert.ok(Array.isArray(providerLine.attempts) && providerLine.attempts.length > 0);
@@ -4727,7 +4267,6 @@ await test("Music diagnostics: provider outcomes aggregate attempts and never le
       assert.ok(!JSON.stringify(attempt).includes("internal.example"), "internal URL must not leak");
     }
     assert.ok(!JSON.stringify(providerLine).includes("secret-token"));
-    assert.ok(!JSON.stringify(providerLine).includes("dQw4w9WgXcQ"), "youtube id must not be logged raw");
   } finally {
     Object.assign(console, orig);
     m.setProviderFetchForTests(null);
@@ -4745,6 +4284,756 @@ await test("Music diagnostics: logging failures stay fail-open", async () => {
   }
 });
 
+// ============================================================================
+// آهنگ درست، بعد کیفیت — داده‌ها از مقایسهٔ واقعی ۳۰ آهنگ آمده‌اند
+// ============================================================================
+
+/** نتیجهٔ ساندکلاد؛ kbps بیت‌ریت‌های AAC موجود است */
+const scItem = (title, uploader, durationSec, kbps = [160]) => {
+  const id = m.hashMusicIdentifier(`${title}|${uploader}|${durationSec}`);
+  return {
+    id, title, duration: durationSec * 1000, full_duration: durationSec * 1000, policy: "ALLOW", streamable: true,
+    track_authorization: "tok", user: { username: uploader },
+    media: { transcodings: kbps.map((rate) => ({
+      url: `https://api-v2.soundcloud.com/media/${id}/${rate}`, preset: `aac_${rate}k`, quality: "sq",
+      format: { protocol: "hls", mime_type: 'audio/mp4; codecs="mp4a.40.2"' },
+    })) },
+  };
+};
+
+/** یک MP3 معتبر (فقط فریم‌های خالی) با بیت‌ریت و مدت دلخواه برای خواندن هدر از راه دور */
+const mp3File = (kbps, durationSec) => {
+  const index = { 128: 9, 320: 14 }[kbps];
+  const frame = Buffer.alloc(Math.floor((144 * kbps * 1000) / 44100));
+  frame.set([0xff, 0xfb, index << 4, 0x64]);
+  return { head: Buffer.concat(Array.from({ length: 64 }, () => frame)), totalBytes: Math.round((durationSec * kbps * 1000) / 8) };
+};
+const rangeResponse = ({ head, totalBytes }) => new Response(head, {
+  status: 206, headers: { "content-range": `bytes 0-${head.length - 1}/${totalBytes}`, "content-type": "audio/mpeg" },
+});
+
+/**
+ * شبکهٔ ساختگی برای یک جستجو. search(q) نتیجهٔ ساندکلاد و post(q) پست سایت فارسی را می‌دهد؛
+ * هر دو کوئری را ثبت می‌کنند تا معلوم شود چه متنی واقعاً جستجو شده است.
+ */
+async function withSongs({ youtube = [], search = () => [], post = () => null, page = () => {} }, work) {
+  const soundCloudQueries = [], persianQueries = [];
+  m.setRedisForTests(createMockRedis());
+  m.setDbForTests(createMockDb());
+  m.setYoutubeSearchForTests(async () => youtube);
+  m.setProviderFetchForTests(async (input) => {
+    const url = new URL(String(input));
+    if (url.hostname === "m.soundcloud.com") return new Response('{"clientId":"scClient1234567890abcdef"}');
+    if (url.pathname === "/search/tracks") {
+      soundCloudQueries.push(url.searchParams.get("q"));
+      return Response.json({ collection: await search(url.searchParams.get("q")) });
+    }
+    if (url.pathname.startsWith("/media/")) return Response.json({ url: `https://cf-media.sndcdn.com${url.pathname}.m4a` });
+    return new Response("not found", { status: 404 });
+  });
+  m.setPersianFetchForTests(async (input, init) => {
+    const url = new URL(String(input));
+    if (url.hostname === "dl.example.ir") {
+      const [, kbps, seconds] = url.pathname.match(/-(\d+)-(\d+)s\.mp3$/);
+      return rangeResponse(mp3File(Number(kbps), Number(seconds)));
+    }
+    const query = url.searchParams.get("s");
+    if (query !== null) {
+      persianQueries.push(query);
+      const found = await post(query, url.hostname, init);
+      return new Response(found ? `<article><h2><a href="/p/?t=${encodeURIComponent(JSON.stringify(found))}">${found.title}</a></h2></article>` : "");
+    }
+    const found = url.searchParams.get("t") && JSON.parse(url.searchParams.get("t"));
+    if (found) await page(url.hostname, init);
+    return found ? new Response(`<h1>${found.title}</h1><a href="https://dl.example.ir/${found.file}">دانلود با کیفیت 320</a>`) : new Response("", { status: 404 });
+  });
+  try {
+    return await work({ soundCloudQueries, persianQueries });
+  } finally {
+    m.setYoutubeSearchForTests(null);
+    m.setProviderFetchForTests(null);
+    m.setPersianFetchForTests(null);
+    m.setRedisForTests(undefined);
+    m.setDbForTests(null);
+  }
+}
+const ytVideo = (title, channel, durationSec, music) => ({
+  id: `yt${m.hashMusicIdentifier(title)}`.slice(0, 11), title, url: `https://www.youtube.com/watch?v=${`yt${m.hashMusicIdentifier(title)}`.slice(0, 11)}`,
+  duration: durationSec * 1000, live: false, shorts: false, views: 900_000, channel: { name: channel, verified: true }, ...(music && { music: [music] }),
+});
+
+await test("آهنگ ۷ (Coldplay): کاور ویولن رد می‌شود، حتی با بیت‌ریت بالاتر یا وقتی تنها نتیجه است", async () => {
+  const violin = scItem("Mohit Jha - Viva la Vida Coldplay Original Violin impact ft. MJ", "Mohit Jha", 229, [256]);
+  const original = scItem("Coldplay - Viva la Vida", "Coldplay", 247, [96, 160]);
+  const youtube = [ytVideo("Coldplay - Viva La Vida (Official Video)", "Coldplay", 242, { title: "Viva La Vida", artist: "Coldplay" })];
+  await withSongs({ youtube, search: () => [violin, original] }, async () => {
+    const result = await m.resolveMusicFromText("Coldplay Viva La Vida", { bypassCache: true });
+    assert.equal(result.kind, "sourced", JSON.stringify(result));
+    assert.equal(result.mp3.durationSec, 247);
+    assert.equal(result.mp3.kbps, 160, "بین دو استریمِ همان آهنگ، بیت‌ریت بالاتر");
+    assert.equal(result.track.artist, "Coldplay");
+  });
+  await withSongs({ youtube, search: () => [violin] }, async () => {
+    assert.equal((await m.resolveMusicFromText("Coldplay Viva La Vida", { bypassCache: true })).kind, "not-found");
+  });
+  await withSongs({ youtube, search: () => [violin] }, async () => {
+    const asked = await m.resolveMusicFromText("Coldplay Viva La Vida violin", { bypassCache: true });
+    assert.equal(asked.kind, "sourced", "اگر کاربر خودش ویولن خواسته باشد همان را می‌گیرد");
+  });
+});
+
+await test("آهنگ ۱۷ (تقدیر): یوتیوب «سرنوشت» را بدهد هم آهنگِ متن کاربر می‌آید، نه «سرنوشت»", async () => {
+  const wrong = scItem("شادمهر عقیلی - سرنوشت", "Shadmehr Fans", 241);
+  const right = scItem("شادمهر عقیلی - تقدیر", "Vivid Nova Tv", 278);
+  const youtube = [ytVideo("شادمهر عقیلی - سرنوشت", "Shadmehr Aghili", 241, { title: "سرنوشت", artist: "شادمهر عقیلی" })];
+  await withSongs({ youtube, search: (q) => (q.includes("سرنوشت") ? [wrong] : [wrong, right]) }, async ({ soundCloudQueries }) => {
+    const result = await m.resolveMusicFromText("شادمهر عقیلی تقدیر", { bypassCache: true });
+    assert.equal(result.kind, "sourced", JSON.stringify(result));
+    assert.equal(result.mp3.durationSec, 278);
+    assert.match(result.track.title, /تقدیر/);
+    assert.equal(result.track.youtubeId, undefined, "شناسهٔ ویدیوی «سرنوشت» روی «تقدیر» نمی‌نشیند");
+    assert.equal(soundCloudQueries[0], "شادمهر عقیلی تقدیر", "اولین جستجو متن خود کاربر است");
+  });
+  await withSongs({ youtube, search: () => [wrong] }, async () => {
+    assert.equal((await m.resolveMusicFromText("شادمهر عقیلی تقدیر", { bypassCache: true })).kind, "not-found", "«پیدا نشد» از آهنگ اشتباه بهتر است");
+  });
+});
+
+await test("«کعبه» و «پوست شیر»: متن کاربر جستجو می‌شود، نه هویت دوزبانهٔ به‌هم‌ریخته", async () => {
+  const cases = [
+    {
+      query: "معین کعبه", youtube: ytVideo("Moein - Kabeh معین ـ کعبه", "Moein", 330, { title: "Kabeh معین ـ کعبه", artist: "Moein" }),
+      right: scItem("Moein - Kabeh | معین - کعبه", "Persian Classics", 332), wrong: [scItem("معین - همدم", "Moein", 330), scItem("معین زد - کعبه عشق (کاور)", "معین زد", 300, [256])],
+    },
+    {
+      query: "ابی پوست شیر", youtube: ytVideo("Ebi - Pooste Shir ابی پوست شیر", "Ebi", 300, { title: "Pooste Shir ابی پوست شیر", artist: "Ebi" }),
+      right: scItem("Ebi - Pooste Shir", "ebi_official", 301), wrong: [scItem("ابی - پوست شیر (اجرای زنده کنسرت)", "Ebi", 298, [256])],
+    },
+  ];
+  for (const { query, youtube, right, wrong } of cases) {
+    await withSongs({ youtube: [youtube], search: (q) => (q === query ? [...wrong, right] : []) }, async ({ soundCloudQueries, persianQueries }) => {
+      const result = await m.resolveMusicFromText(query, { bypassCache: true });
+      assert.equal(result.kind, "sourced", `${query}: ${JSON.stringify(result)}`);
+      assert.equal(result.mp3.durationSec, right.duration / 1000, query);
+      assert.equal(soundCloudQueries[0], query);
+      assert.equal(persianQueries[0], query);
+    });
+    await withSongs({ youtube: [youtube], search: () => wrong }, async () => {
+      assert.equal((await m.resolveMusicFromText(query, { bypassCache: true })).kind, "not-found", query);
+    });
+  }
+});
+
+await test("بین نسخه‌های درست بیت‌ریت بالاتر برنده است؛ آهنگ اشتباه با ۳۲۰ هم نه", async () => {
+  const youtube = [ytVideo("معین - کعبه", "Moein", 330)];
+  const search = () => [scItem("معین - کعبه", "Moein", 332)];
+  await withSongs({ youtube, search, post: () => ({ title: "دانلود آهنگ معین کعبه", file: "kabeh-320-331s.mp3" }) }, async () => {
+    const result = await m.resolveMusicFromText("معین کعبه", { bypassCache: true });
+    assert.deepEqual([result.mp3.source, result.mp3.kbps, result.mp3.durationSec], ["persian", 320, 331]);
+    assert.deepEqual(result.alternatives.map((hit) => hit.source).at(-1), "soundcloud", "نسخهٔ بعدی برای وقتی دانلود اول شکست بخورد");
+  });
+  await withSongs({ youtube, search, post: () => ({ title: "دانلود آهنگ معین کعبه", file: "kabeh-128-331s.mp3" }) }, async () => {
+    const result = await m.resolveMusicFromText("معین کعبه", { bypassCache: true });
+    assert.deepEqual([result.mp3.source, result.mp3.kbps], ["soundcloud", 160], "برچسب «۳۲۰» سایت مهم نیست؛ هدر فایل ۱۲۸ است");
+  });
+  await withSongs({ youtube, search, post: () => ({ title: "دانلود آهنگ معین زد عاشقی", file: "asheghi-320-331s.mp3" }) }, async () => {
+    const result = await m.resolveMusicFromText("معین کعبه", { bypassCache: true });
+    assert.equal(result.mp3.source, "soundcloud");
+  });
+});
+
+await test("نام و خواننده: ي/ك عربی، نیم‌فاصله، فینگلیش و خوانندهٔ دیگر", async () => {
+  const judge = (query, title, uploader = "Some Channel") => m.judgeSong(textTarget(query), { title, artists: [uploader] });
+  assert.ok(judge("شکیلا كوچه", "شكيلا - کوچه"));
+  assert.ok(judge("محسن یگانه می‌خوام", "محسن يگانه - میخوام"));
+  assert.ok(judge("شادمهر عقیلی تقدیر", "Shadmehr Aghili - Taghdir"));
+  assert.ok(judge("shadmehr taqdir", "شادمهر عقیلی - تقدیر"));
+  assert.equal(judge("معین کعبه", "محسن چاوشی - کعبه"), null, "خوانندهٔ دیگر");
+  assert.equal(judge("معین کعبه", "معین - همدم"), null, "نام آهنگ در عنوان نیست");
+});
+
+await test("متن کاربر جواب ندهد، یا لینک باشد: جستجو با عنوان و متادیتای آهنگ", async () => {
+  const track = { artist: "Coldplay", title: "Viva La Vida", durationSec: 242, identifiedBy: "spotify" };
+  const right = scItem("Coldplay - Viva la Vida", "Coldplay", 242);
+  await withSongs({ search: (q) => (q === "Coldplay Viva La Vida" ? [right] : []) }, async ({ soundCloudQueries }) => {
+    const hit = await m.searchSoundCloudMp3(track, "vivalavida کلدپلی");
+    assert.equal(hit?.match.basis, "identity");
+    assert.equal(soundCloudQueries.length >= 2 && soundCloudQueries[1], "Coldplay Viva La Vida");
+  });
+  await withSongs({ search: () => [right] }, async ({ soundCloudQueries }) => {
+    const hit = await m.searchSoundCloudMp3(track, "https://open.spotify.com/track/1mea3bSkSGXuIRvnydlB5b");
+    assert.equal(hit?.match.basis, "identity");
+    assert.equal(soundCloudQueries.some((q) => /http|spotify/.test(q)), false);
+  });
+});
+
+await test("سایت‌های فارسی هم‌زمان‌اند و سایت گیرکرده بقیه را نگه نمی‌دارد", async () => {
+  let running = 0, peak = 0;
+  const post = async (_query, host, init) => {
+    peak = Math.max(peak, ++running);
+    if (host === "music-fa.com") await new Promise((_, reject) => init.signal.addEventListener("abort", () => reject(init.signal.reason), { once: true }));
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    running--;
+    return host === "ganja2music.com" ? { title: "دانلود آهنگ معین کعبه", file: "kabeh-320-331s.mp3" } : null;
+  };
+  await withSongs({ post }, async () => {
+    const startedAt = Date.now();
+    const hits = await m.findPersianSongs(textTarget("معین کعبه"), ["معین کعبه"]);
+    assert.equal(hits[0]?.kbps, 320);
+    assert.equal(peak, 7);
+    assert.ok(Date.now() - startedAt < 2_000, `${Date.now() - startedAt}ms`);
+  });
+});
+
+await test("زمان جستجو تمام شود: همهٔ درخواست‌های باز قطع می‌شوند و پاسخ به‌موقع برمی‌گردد", async () => {
+  const signals = [];
+  const hang = (init) => new Promise((_, reject) => {
+    signals.push(init.signal);
+    init.signal.addEventListener("abort", () => reject(init.signal.reason), { once: true });
+  });
+  await withSongs({ youtube: [ytVideo("معین - کعبه", "Moein", 330)] }, async () => {
+    m.setProviderFetchForTests(async (url, init) => String(url) === "https://m.soundcloud.com"
+      ? new Response('{"clientId":"scClient1234567890abcdef"}')
+      : String(url).includes("/search/tracks") ? hang(init) : new Response("", { status: 404 }));
+    m.setPersianFetchForTests((_url, init) => hang(init));
+    const startedAt = Date.now();
+    const result = await m.resolveMusicFromText("معین کعبه", { bypassCache: true, deadlineMs: 400 });
+    assert.equal(result.kind, "not-found");
+    assert.ok(Date.now() - startedAt < 1_500, `${Date.now() - startedAt}ms`);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.ok(signals.length >= 8);
+    assert.equal(signals.every((signal) => signal.aborted), true);
+  });
+});
+
+await test("opus → m4a: بیت‌ریت خروجی از ورودی بالاتر نمی‌رود (ffmpeg واقعی)", async () => {
+  const require = createRequire(import.meta.url);
+  const ffmpeg = require("@ffmpeg-installer/ffmpeg").path;
+  const ffprobe = require("ffprobe-static").path;
+  const input = join(dir, "low.webm"), output = join(dir, "low.m4a");
+  execFileSync(ffmpeg, ["-v", "error", "-y", "-f", "lavfi", "-i", "anoisesrc=color=pink:duration=8:sample_rate=48000", "-ac", "2", "-c:a", "libopus", "-b:a", "64k", input]);
+  await writeFile(output, await m.transcodeWebmToM4a(await readFile(input)));
+  const kbps = (path) => Number(JSON.parse(execFileSync(ffprobe, ["-v", "error", "-show_entries", "format=bit_rate", "-of", "json", path], { encoding: "utf8" })).format.bit_rate) / 1000;
+  assert.ok(kbps(output) <= kbps(input) * 1.08, `${kbps(input)} → ${kbps(output)}`);
+});
+
+// ── نسخه‌های اشتباهی که اجرای واقعیِ 39f21f4 تحویل داد؛ عنوان‌ها و مدت‌ها واقعی‌اند ──
+
+/** نسخهٔ رسمیِ قفل: فقط استریم رمزگذاری‌شده دارد، پس دانلود نمی‌شود ولی مدت درست را می‌گوید */
+const lockedItem = (title, uploader, durationSec) => {
+  const item = scItem(title, uploader, durationSec);
+  for (const stream of item.media.transcodings) stream.format.protocol = "ctr-encrypted-hls";
+  return item;
+};
+const withClaim = (item, artist) => ({ ...item, publisher_metadata: { artist } });
+const pickFrom = (query, artist, title, listing, extra = {}) =>
+  withSongs({ search: () => listing }, () =>
+    m.searchSoundCloudMp3({ artist, title, identifiedBy: "youtube", ...extra }, query));
+
+await test("میکس چند آهنگ، ریمیک، «فقط وکال»، جَز و Treat نسخهٔ خواسته‌شده نیستند", async () => {
+  const wrong = [
+    ["The Weeknd Blinding Lights", "The Weeknd", "Blinding Lights", scItem("BLINDING LIGHTS x FLASHING LIGHTS", "Alexander Likens", 175)],
+    ["The Weeknd Blinding Lights", "The Weeknd", "Blinding Lights", scItem("The Weeknd - Blinding Lights (Coopex & EBEN & Tim Moyo)", "Amy Porterfield", 197)],
+    ["Ed Sheeran Shape of You", "Ed Sheeran", "Shape of You", scItem("Ed Sheeran & Sia - Shape of You / The Greatest / Cheap Thrills", "Antwan Atef", 236)],
+    ["Billie Eilish bad guy", "Billie Eilish", "bad guy", withClaim(scItem("bad guy (KTTK Treat)", "KTTK", 244), "Billie Eilish")],
+    ["هایده سوغاتی", "هایده", "سوغاتی", scItem("هایده - سوغاتی jazz version", "Noton Studio", 214)],
+    ["Coldplay Viva La Vida", "Coldplay", "Viva La Vida", scItem("𝖢𝗈𝗅𝖽𝗉𝗅𝖺𝗒 ➪ 𝗩𝗶𝘃𝗮 𝗟𝗮 𝗩𝗶𝗱𝗮 [RᴀᴜᴍGᴇʀᴀ̈ᴜsᴄʜ Eᴅɪᴛ]", "RaumGeräusch", 468)],
+    ["ابی پوست شیر", "ابی", "پوست شیر", withClaim(scItem("Pooste Shir- Vocals only", "Mikey", 184), "Ebi")],
+    ["هیچکس اختلاف", "هیچکس", "اختلاف", scItem("Hichkas - Ekhtelaf [Remake Iman Raeisi]", "Iman Raeisi", 228)],
+  ];
+  for (const [query, artist, title, item] of wrong) {
+    assert.equal(await pickFrom(query, artist, title, [item]), null, item.title);
+  }
+  // همان جستجوها وقتی نسخهٔ درست هم در فهرست هست
+  assert.equal((await pickFrom("Billie Eilish bad guy", "Billie Eilish", "bad guy", [wrong[3][3], scItem("Bad Guy - Billie Eilish", "Persia Holder", 193)]))?.durationSec, 193);
+  assert.equal((await pickFrom("هیچکس اختلاف", "هیچکس", "اختلاف", [wrong[6][3], scItem("Hichkas - Ekhtelaf HQ No one knows about persian cats-اختلاف سروش هیچکس", "marvelo", 178)]))?.durationSec, 178);
+  assert.equal((await pickFrom("ابی پوست شیر", "ابی", "پوست شیر", [wrong[5][3], scItem("ابی پوست شیر", "mitra a", 200)]))?.durationSec, 200);
+});
+
+await test("نام‌هایی که نسخهٔ دیگر نیستند رد نمی‌شوند: دو خواننده، Original/Radio و feat", async () => {
+  const judge = (query, title, uploader = "Some Channel") => m.judgeSong(textTarget(query), { title, artists: [uploader] });
+  assert.ok(judge("Post Malone - Sunflower", "Post Malone x Swae Lee - Sunflower"));
+  assert.ok(judge("Post Malone - Sunflower", "Sunflower (Post Malone & Swae Lee) - Post Malone"));
+  assert.ok(judge("Daft Punk - Get Lucky", "Get Lucky [Original Version] - Daft Punk"));
+  assert.ok(judge("Daft Punk - Get Lucky", "Daft Punk - Get Lucky (Radio Edit)"));
+  assert.ok(judge("Dua Lipa - Levitating", "Dua Lipa - Levitating (feat. DaBaby)"));
+  assert.ok(judge("The Weeknd - Blinding Lights remix", "The Weeknd - Blinding Lights (Major Lazer Remix)"), "کاربر خودش ریمیکس خواسته");
+});
+
+await test("خوانندهٔ نوشته‌شده توسط آپلودکننده، رسمی بودن را ثابت نمی‌کند", async () => {
+  // آهنگ ۶: عنوان خواننده را نمی‌گوید و نسخهٔ رسمی ۳۲۰ ثانیه است
+  assert.equal(await pickFrom("Eminem Lose Yourself", "Eminem", "Lose Yourself", [
+    lockedItem("Lose Yourself", "Eminem", 320), withClaim(scItem("Lose Yourself clean 50s Soul", "Sean Duffy", 293), "Eminem"),
+  ]), null);
+  // آهنگ ۱۴: بیت‌ریت بالاتر جای آپلودی را نمی‌گیرد که خواننده را می‌گوید و مدتش می‌خواند
+  const church = await pickFrom("Hozier Take Me to Church", "Hozier", "Take Me To Church", [
+    lockedItem("Take Me to Church", "Hozier", 241),
+    withClaim(scItem("Take Me To Church", "craig crossan", 225, [160]), "Hozier"),
+    scItem("Hozier - Take Me To Church", "xmusicx", 241, [96]),
+  ]);
+  assert.equal(church?.durationSec, 241);
+  // بدون نسخهٔ رسمی در فهرست هم همین‌طور: ادعای آپلودکننده با بیت‌ریت بالاتر برنده نمی‌شود
+  assert.equal((await pickFrom("Hozier Take Me to Church", "Hozier", "Take Me To Church", [
+    withClaim(scItem("Take Me To Church", "craig crossan", 225, [160]), "Hozier"), scItem("Hozier - Take Me To Church", "xmusicx", 241, [96]),
+  ]))?.durationSec, 241);
+  // کاربر «ابی» را نوشته؛ هویتِ بدون خواننده راهِ دور زدنِ شرط خواننده نیست
+  assert.equal(await pickFrom("ابی پوست شیر", "Unknown Artist", "پوست شیر", [scItem("پوست شیر", "Neda Danesh", 201)]), null);
+  // آهنگ ۸ و ۹: گروه یادبود و «آهنگ (خوانندهٔ اصلی)» در کانال دیگران؛ شزم در هیچ‌کدام نسخهٔ اصلی را نشناخت
+  const jean = (...items) => pickFrom("Michael Jackson Billie Jean", "Michael Jackson", "Billie Jean", [lockedItem("Billie Jean", "Michael Jackson", 294), ...items]);
+  const rockers = scItem("Billie Jean (Michael Jackson)", "Old School Rockers", 291, [160]);
+  assert.equal(await jean(rockers), null);
+  // یوتیوب گاهی برعکس می‌گوید: خواننده «Billie Jean»، آهنگ «Michael Jackson»
+  assert.equal(await pickFrom("Michael Jackson Billie Jean", "Billie Jean", "Michael Jackson", [rockers]), null);
+  assert.equal((await jean(rockers, scItem("Michael Jackson - Billie Jean", "Mena Swift", 299, [96])))?.durationSec, 299);
+  assert.equal(await pickFrom("Nirvana Smells Like Teen Spirit", "Nirvana", "Smells Like Teen Spirit", [
+    lockedItem("Smells Like Teen Spirit", "Nirvana", 302), scItem("Smells Like Teen Spirit", "Lithium/Nirvana", 292),
+  ]), null);
+  // آهنگ ۲۰ و ۲۱: آپلودکننده خودش را اجراکننده معرفی کرده؛ آپلود خودِ خواننده با همین شکل قبول است
+  assert.equal(await pickFrom("ابی پوست شیر", "Unknown Artist", "اجرایی زیبا از آهنگ پوست شیر با صدای ابی", [withClaim(scItem("ابی (پوست شیر ) یزدان", "yazdan3", 414), "yazdan3")]), null);
+  assert.equal(await pickFrom("گوگوش پل", "گوگوش", "پل", [withClaim(scItem("پل (گوگوش)", "yazdan3", 429), "yazdan3")]), null);
+  assert.ok(await pickFrom("گوگوش پل", "گوگوش", "پل", [scItem("پل (گوگوش)", "Some Fan", 349)]));
+  assert.ok(await pickFrom("حامد همایون چتر خیس", "حامد همایون", "چتر خیس", [withClaim(scItem("Hamed Homayoun - Chatre Khis", "HamedHomayoun", 232), "Hamed Homayoun")]));
+  assert.equal(await pickFrom("محسن چاوشی سنگ صبور", "محسن چاوشی", "سنگ صبور", [withClaim(scItem("محسن چاوشی/سنگ صبور", "Mehdi Jamaati", 284), "Remix Elham 364")]), null);
+});
+
+await test("fallback بدون هویت یوتیوب: مرز خواننده از آیتم قفل‌شده بازسازی می‌شود و کاور رد می‌ماند", async () => {
+  const query = "Nirvana Smells Like Teen Spirit";
+  const official = lockedItem("Smells Like Teen Spirit", "Nirvana", 302);
+  await withSongs({ youtube: [], search: () => [official, scItem("Smells Like Teen Spirit", "Lithium/Nirvana", 292)] }, async () => {
+    const result = await m.resolveMusicFromText(query, { bypassCache: true });
+    assert.equal(result.kind, "not-found", JSON.stringify(result));
+  });
+  await withSongs({ youtube: [], search: () => [official, scItem("Nirvana - Smells Like Teen Spirit", "Nirvana", 302)] }, async () => {
+    const result = await m.resolveMusicFromText(query, { bypassCache: true });
+    assert.equal(result.kind, "sourced", JSON.stringify(result));
+    assert.equal(result.track.artist, "Nirvana");
+    assert.equal(result.track.title, "Smells Like Teen Spirit");
+    assert.equal(result.track.durationSec, 302);
+    assert.equal(result.mp3.queryIdentity?.artist, "Nirvana");
+  });
+
+  const michaelQuery = "Michael Jackson Billie Jean";
+  assert.equal(m.inferQueryIdentity(michaelQuery, [
+    { title: "Billie Jean - Michael Jackson", uploader: "Michael Jackson", durationSec: 294 },
+  ]), null, "عنوانِ برعکس با حسابِ همان خواننده، هویتِ برعکس نمی‌سازد");
+  assert.equal(m.inferQueryIdentity(michaelQuery, [
+    { title: "Billie Jean", uploader: "Michael Jackson", durationSec: 294 },
+  ])?.artist, "Michael Jackson");
+  await withSongs({ youtube: [], search: () => [
+    lockedItem("Billie Jean", "Michael Jackson", 294),
+    scItem("Billie Jean (Michael Jackson)", "Old School Rockers", 291),
+  ] }, async () => {
+    const result = await m.resolveMusicFromText(michaelQuery, { bypassCache: true });
+    assert.equal(result.kind, "not-found", JSON.stringify(result));
+  });
+});
+
+await test("fallback بعد از بازسازی هویت، کوئری canonical را هم جستجو می‌کند", async () => {
+  const nirvanaQuery = "Nirvana Smells Like Teen Spirit";
+  const nirvanaOfficial = lockedItem("Smells Like Teen Spirit", "Nirvana", 302);
+  await withSongs({
+    youtube: [],
+    search: (q) => q === "Smells Like Teen Spirit"
+      ? [nirvanaOfficial, scItem("Nirvana - Smells Like Teen Spirit", "Nirvana", 302)]
+      : [nirvanaOfficial, scItem("Smells Like Teen Spirit", "Lithium/Nirvana", 292)],
+  }, async ({ soundCloudQueries }) => {
+    const result = await m.resolveMusicFromText(nirvanaQuery, { bypassCache: true });
+    assert.equal(result.kind, "sourced", JSON.stringify(result));
+    assert.equal(result.mp3.durationSec, 302);
+    assert.ok(soundCloudQueries.includes("Smells Like Teen Spirit"), "canonical title query must follow inferred identity");
+  });
+
+  const michaelQuery = "Michael Jackson Billie Jean";
+  const michaelOfficial = lockedItem("Billie Jean", "Michael Jackson", 294);
+  await withSongs({
+    youtube: [],
+    search: (q) => q === "Michael Jackson"
+      ? [michaelOfficial, scItem("Michael Jackson - Billie Jean", "Mena Swift", 299)]
+      : [michaelOfficial, scItem("Billie Jean (Michael Jackson)", "Old School Rockers", 291)],
+  }, async ({ soundCloudQueries }) => {
+    const result = await m.resolveMusicFromText(michaelQuery, { bypassCache: true });
+    assert.equal(result.kind, "sourced", JSON.stringify(result));
+    assert.equal(result.mp3.durationSec, 299);
+    assert.ok(soundCloudQueries.includes("Billie Jean"), "canonical title query must follow inferred identity");
+    assert.ok(soundCloudQueries.includes("Michael Jackson"), "artist query must be the final fallback");
+  });
+
+  await withSongs({
+    youtube: [],
+    search: () => [scItem("Billie Jean | Michael Jackson", "Michael Jackson", 882)],
+  }, async () => {
+    const result = await m.resolveMusicFromText(michaelQuery, { bypassCache: true });
+    assert.equal(result.kind, "not-found", "an upload must not validate its own unknown duration");
+  });
+});
+
+await test("نام روی فایل: ویدیوی بی‌کلام یا نامِ برعکسِ یوتیوب روی آهنگ نمی‌نشیند (آهنگ ۲۷ و ۹)", async () => {
+  const named = async (query, video, item) => withSongs({ youtube: [video], search: () => [item] }, async () => {
+    const result = await m.resolveMusicFromText(query, { bypassCache: true });
+    assert.equal(result.kind, "sourced", JSON.stringify(result));
+    return result.track;
+  });
+  const rap = await named("هیچکس اختلاف", ytVideo("Hichkas - Ekhtelaf Instrumental / هیچکس - اختلاف بیت", "Some Beats", 172), scItem("Hichkas - Ekhtelaf", "A$hkan", 172));
+  assert.deepEqual([rap.artist, rap.title], ["Hichkas", "Ekhtelaf"]);
+  assert.equal(rap.youtubeId, undefined, "شناسهٔ ویدیوی بی‌کلام هم روی آهنگ نمی‌ماند");
+  const jean = await named("Michael Jackson Billie Jean", ytVideo("Billie Jean - Michael Jackson", "Some Channel", 295), scItem("Michael Jackson - Billie Jean", "Mena Swift", 299));
+  assert.deepEqual([jean.artist, jean.title], ["Michael Jackson", "Billie Jean"]);
+  // «Bad Guy - Billie Eilish»: فقط عنوان فایل برعکس است؛ یوتیوب و متن کاربر هم‌نظرند
+  const guy = await named("Billie Eilish bad guy", ytVideo("Billie Eilish - bad guy (Official Music Video)", "Billie Eilish", 206), scItem("Bad Guy - Billie Eilish", "Persia Holder", 193));
+  assert.deepEqual([guy.artist, guy.title], ["Billie Eilish", "bad guy"]);
+  const right = await named("Coldplay Viva La Vida", ytVideo("Coldplay - Viva La Vida (Official Video)", "Coldplay", 242), scItem("Coldplay - Viva La Vida", "someone", 241));
+  assert.equal(right.artist, "Coldplay");
+  assert.ok(right.youtubeId, "وقتی یوتیوب درست گفته، هویتش می‌ماند");
+});
+
+await test("آهنگ ۳۰: عنوان یوتیوب نام لاتین آهنگ را نداشته باشد، فهرست خودِ خواننده جستجو می‌شود", async () => {
+  const right = withClaim(scItem("Hamed Homayoun - Chatre Khis", "HamedHomayoun", 232), "Hamed Homayoun");
+  const other = withClaim(scItem("Hamed Homayoun - Divane", "HamedHomayoun", 210), "Hamed Homayoun");
+  await withSongs({
+    youtube: [ytVideo("Hamed Homayoun - OFFICIAL TRACK حامد همایون -چتر خیس", "Hamed Homayoun", 232)],
+    search: (q) => (q === "Hamed Homayoun" ? [other, right] : []),
+  }, async () => {
+    const result = await m.resolveMusicFromText("حامد همایون چتر خیس", { bypassCache: true });
+    assert.equal(result.kind, "sourced", JSON.stringify(result));
+    assert.equal(result.mp3.durationSec, 232);
+  });
+});
+
+await test("آهنگ ۲۴: ساندکلاد چیزی ندارد و سایت فارسی کند است؛ تا ۱۴ ثانیه منتظر می‌مانیم، ولی با اولین نسخهٔ درست تمام می‌شود", async () => {
+  const wait = (ms, signal) => new Promise((resolve, reject) => {
+    const timer = setTimeout(resolve, ms);
+    signal?.addEventListener("abort", () => { clearTimeout(timer); reject(signal.reason); }, { once: true });
+  });
+  const query = "سیروان خسروی قاب عکس خالی";
+  // هر درخواست زیر سقف ۶٫۵ ثانیه است، ولی جستجو و صفحهٔ پست با هم از ۹ ثانیه می‌گذرند
+  await withSongs({
+    post: async (_q, host, init) => {
+      const slowest = !host.includes("rozmusic");
+      await wait(slowest ? 6_300 : 5_000, init?.signal);
+      return { title: `دانلود آهنگ ${query}`, file: slowest ? "ghab-320-279s.mp3" : "ghab-128-279s.mp3" };
+    },
+    page: (host, init) => wait(host.includes("rozmusic") ? 5_000 : 6_300, init?.signal),
+  }, async () => {
+    const startedAt = Date.now();
+    const result = await m.resolveMusicFromText(query, { bypassCache: true });
+    const tookSec = (Date.now() - startedAt) / 1000;
+    assert.equal(result.kind, "sourced", JSON.stringify(result));
+    assert.equal(result.mp3.source, "persian");
+    assert.ok(tookSec > 9 && tookSec < 12, `${tookSec}s`);
+  });
+});
+
+await test("مدت نسخهٔ رسمیِ قفل مرجع است: نزدیک جلوتر می‌آید، کمی دورتر آخرین چاره است، خیلی دور رد می‌شود", async () => {
+  const official = lockedItem("Viva La Vida", "coldplayofficial", 242);
+  const pick = (...items) => pickFrom("Coldplay Viva La Vida", "Coldplay", "Viva La Vida", [official, ...items]);
+  const near = scItem("Coldplay - Viva La Vida", "someone", 241, [96]);
+  const far = scItem("Coldplay - Viva La Vida", "coldplay songs", 220, [160]);
+  assert.equal((await pick(far, near))?.durationSec, 241, "درستی قبل از بیت‌ریت");
+  const last = await pick(far);
+  assert.equal(last?.durationSec, 220, "تنها گزینه‌ای که خواننده و آهنگ را دقیق می‌گوید می‌ماند");
+  assert.equal(last?.match.confidence, 0);
+  assert.equal(await pick(scItem("Coldplay - Viva La Vida", "someone", 170)), null);
+  // آهنگ ۱۱: «Fixed Version» همان ضبط است (شزم تأیید کرد) و با ۶٪ اختلاف آخرین چاره می‌ماند
+  assert.equal((await pickFrom("Dua Lipa Levitating", "Dua Lipa", "Levitating", [
+    lockedItem("Levitating", "Dua Lipa", 204), scItem("Dua Lipa - Levitating (Fixed Version)", "Loveblonde", 191),
+  ]))?.durationSec, 191);
+  // نسخهٔ feat رسمی مرجع نسخهٔ اصلی نیست
+  assert.ok(await pickFrom("Imagine Dragons Believer", "Imagine Dragons", "Believer", [
+    lockedItem("Believer (feat. Lil Wayne)", "Imagine Dragons", 260), scItem("Imagine Dragons - Believer", "Evolution", 199),
+  ]));
+});
+
+await test("آهنگ ۱۶: کنسرتِ بدون برچسب از روی مدتِ کنسرت‌های برچسب‌دار شناخته می‌شود", async () => {
+  const concerts = [
+    scItem("Mohsen Yeganeh - Behet Ghol Midam (Live) محسن یگانه - بهت قول میدم", "Shakar Faylasoof", 286),
+    scItem("بهت قول میدم-کنسرت محسن یگانه-LIVE", "miinaa_hatef", 286),
+    scItem("Mohsen Yeganeh - Behet Ghol Midam (محسن یگانه - بهت قول میدم)", "Bastoni A1", 285, [160]),
+  ];
+  const studio = scItem("بهت قول میدم، محسن یگانه", "Songs of Loving", 217, [96]);
+  const identity = ["محسن یگانه", "Behet Ghol Midam concert کنسرت محسن یگانه بهت قول میدم"];
+  const pick = (query) => pickFrom(query, ...identity, [...concerts, studio], { durationSec: 286 });
+  assert.equal((await pick("محسن یگانه بهت قول میدم"))?.durationSec, 217);
+  // یوتیوب همان کنسرت را بدون برچسب و با چند ثانیه مقدمه داده؛ کنسرت رد می‌شود، نه این‌که فقط عقب برود
+  const plainIdentity = (...items) => pickFrom("محسن یگانه بهت قول میدم", "محسن یگانه", "بهت قول میدم", items, { durationSec: 291 });
+  const chosen = await plainIdentity(...concerts, studio);
+  assert.equal(chosen?.durationSec, 217);
+  assert.equal(chosen?.match.confidence, 1, "مدت کنسرت اطمینان به نسخهٔ استودیویی را کم نمی‌کند");
+  assert.equal(await plainIdentity(...concerts), null);
+  const alone = await pickFrom("محسن یگانه بهت قول میدم", ...identity, [studio], { durationSec: 286 });
+  assert.equal(alone?.match.confidence, 1, "مدت ویدیوی کنسرت مرجع نسخهٔ استودیویی نیست");
+  assert.ok((await pick("محسن یگانه بهت قول میدم کنسرت"))?.durationSec >= 285, "کاربر خودش کنسرت خواسته");
+});
+
+await test("آهنگ ۱۷: کپشن نام آهنگ را نشان می‌دهد، نه دو بار نام خواننده را", async () => {
+  await withSongs({
+    youtube: [ytVideo("شادمهر عقیلی - سرنوشت", "Shadmehr Aghili", 241)],
+    search: () => [withClaim(scItem("شادمهر عقیلی | تقدیر", "NavaMusic", 281), "Shadmehr Aghili")],
+  }, async () => {
+    const result = await m.resolveMusicFromText("شادمهر عقیلی تقدیر", { bypassCache: true });
+    assert.equal(result.kind, "sourced");
+    assert.match(result.track.title, /تقدیر/);
+    assert.match(result.track.artist, /شادمهر/);
+  });
+});
+
+
+/** سه تکه در ۲۵، ۴۵ و ۷۰٪ آهنگ؛ جای هر تکه در ضبط مرجع به‌طور پیش‌فرض همان جای فایل است */
+const hearing = (names, { shift = 0, offsets } = {}) => names.flatMap((name, i) => {
+  if (!name) return [];
+  const [artist, ...title] = name.split(" - ");
+  const atSec = [70, 126, 196][i];
+  return [{ atSec, artist, title: title.join(" - "), offsetSec: offsets ? offsets[i] : atSec + shift }];
+});
+const listen = (query, artist, title, names, options) =>
+  m.judgeHeard(m.buildSongTarget({ artist, title, identifiedBy: "youtube" }, query), hearing(names, options)).verdict;
+
+const judge = (query, artist, title, names, options) =>
+  m.judgeHeard(m.buildSongTarget({ artist, title, identifiedBy: "youtube" }, query), hearing(names, options));
+
+await test("شزم: تکه‌ای بریده از یک کاور هم رد می‌شود، ولی فقط وقتی هر سه تکه با یک جابه‌جایی بخوانند (آهنگ ۶)", () => {
+  const cover = Array(3).fill("GranDimez - Lose Yourself");
+  const verdict = (names, options) => listen("Eminem Lose Yourself", "Eminem", "Lose Yourself", names, options);
+  const at = hearing(cover).map(({ atSec }) => atSec);
+  assert.equal(verdict(cover, { shift: 40 }), "other");
+  assert.equal(verdict(cover, { offsets: at.map((sec, i) => sec + 40 + i * 15) }), "unknown", "ریمیکس ترتیب بخش‌ها را عوض می‌کند");
+  assert.equal(verdict([null, ...cover.slice(1)], { shift: 40 }), "unknown", "دو تکهٔ جابه‌جا کافی نیست");
+  assert.equal(verdict([...cover.slice(1), "Someone Else - Lose Yourself"], { shift: 40 }), "unknown", "دو نام مختلف");
+  assert.equal(verdict([null, ...cover.slice(1)], { offsets: [null, null, null] }), "unknown", "دو تکه بدون جای معلوم");
+  assert.equal(verdict(Array(3).fill("Someone Else - Another Song"), { shift: 40 }), "unknown", "نام بی‌ربط با جابه‌جایی مدرک نیست");
+  assert.equal(verdict(cover, { offsets: [null, null, null] }), "unknown", "بدون جای تکه‌ها");
+  assert.equal(judge("Eminem Lose Yourself", "Eminem", "Lose Yourself", cover, { shift: 40 }).coversOnly, undefined, "کاورِ بریدهٔ یک ضبطِ معلوم");
+  assert.equal(judge("Eminem Lose Yourself", "Eminem", "Lose Yourself", [null, ...cover.slice(1)], { shift: 40 }).coversOnly, undefined);
+});
+
+await test("شزم: هر سه تکه کاورِ همین آهنگ‌اند، حتی با نام‌های مختلف یا جای بی‌ربط: فایل رد می‌شود (آهنگ ۹)", () => {
+  // فایل ۲۹۹ ثانیه‌ایِ Billie Jean: شزم هر تکه را کاورِ دیگری نامید و جای تکه‌ها در آن‌ها با هم نمی‌خواند
+  const billie = (names, offsets) => judge("Michael Jackson Billie Jean", "Michael Jackson", "Billie Jean", names, { offsets });
+  const covers = ["Dj Ale - Billie Jean", "Ameritz - Karaoke - Billie Jean (In The Style Of Michael Jackson)", "Dj Ale - Billie Jean"];
+  assert.deepEqual(billie(covers, [74, 89.5, 209]), {
+    verdict: "other", heard: { atSec: 70, artist: "Dj Ale", title: "Billie Jean", offsetSec: 74 }, coversOnly: true,
+  });
+  assert.equal(billie(covers, [null, null, null]).verdict, "other", "بی‌جای تکه‌ها هم");
+  // کاربر فقط نام آهنگ را نوشته: خواننده معلوم نیست و «Dj Ale - Billie Jean» هم اجرای کس دیگری است؛ خودِ فایل تصمیم می‌گیرد
+  const noSinger = m.buildSongTarget({ artist: "Unknown Artist", title: "Billie Jean", identifiedBy: "query" }, "Billie Jean");
+  assert.ok(noSinger.requests.every((request) => !request.singers.length), "فقط نام آهنگ؛ خواننده‌ای شناخته نشده");
+  const clipOf = (name, i, offsetSec) => {
+    const dash = name.indexOf(" - ");
+    return { atSec: [70, 126, 196][i], artist: name.slice(0, dash), title: name.slice(dash + 3), offsetSec };
+  };
+  const different = ["Dj Ale - Billie Jean", "Ameritz - Karaoke - Billie Jean", "Karaoke Hits - Billie Jean (Karaoke Version)"].map((name, i) => clipOf(name, i, [74, 89.5, 209][i]));
+  const creditedFile = (file) => m.heardAllCoversOfSong(noSinger, different, file);
+  const heardAsCovers = m.judgeHeard(noSinger, different);
+  assert.equal(heardAsCovers.verdict, "unknown", "بدون خوانندهٔ معلوم");
+  assert.equal(m.heardAllCoversWithoutSinger(heardAsCovers), true);
+  assert.equal(creditedFile({ title: "Billie Jean", claimedArtist: "Michael Jackson", publisher: true }), false, "فایل خودش Michael Jackson را گفته: کاور نیست");
+  assert.equal(creditedFile({ title: "Michael Jackson - Billie Jean", artist: "someuser", publisher: true }), false);
+  assert.equal(creditedFile({ title: "Billie Jean", artist: "Michael Jackson" }), false, "تگ خودِ فایل");
+  assert.equal(creditedFile({ title: "Billie Jean", claimedArtist: "Dj Ale", publisher: true }), true, "هنرمندی دیگر");
+  assert.equal(creditedFile({ title: "Dj Ale - Billie Jean", artist: "someuser", publisher: true }), true);
+  assert.equal(creditedFile({ title: "Billie Jean", artist: "Unknown Artist" }), false, "فایل چیزی نگفته: رد نمی‌شود");
+  assert.equal(creditedFile({ title: "Billie Jean", artist: "someuser", publisher: true }), false, "نام حسابِ ساندکلاد خواننده را نمی‌گوید");
+  assert.equal(creditedFile({ title: "Billie Jean Cover", artist: "someuser", publisher: true }), false, "خودش گفته کاور است: همان");
+  assert.equal(creditedFile({ title: "Billie Jean" }), false);
+  assert.equal(m.judgeHeard(noSinger, different.slice(0, 2)).coversOnly, undefined, "دو تکه کافی نیست");
+  assert.equal(m.judgeHeard(noSinger, [...different.slice(0, 2), clipOf("LoLo - FERNET HIELO", 2, 209)]).coversOnly, undefined, "تکهٔ سوم چیز دیگری است");
+  const twoDj = covers.map((name, i) => clipOf(name, i, [74, 89.5, 209][i]));
+  assert.equal(m.heardAllCoversWithoutSinger(m.judgeHeard(noSinger, twoDj)), true, "همان دو نام کاورِ شناخته‌شده‌اند");
+  assert.equal(m.heardAllCoversOfSong(noSinger, twoDj, { title: "Billie Jean", claimedArtist: "Michael Jackson", publisher: true }), false);
+  assert.equal(billie(["Dj Ale - Billie Jean", "Michael Jackson - Billie Jean", "Ameritz - Karaoke - Billie Jean"], [74, 89.5, 209]).verdict, "same", "یک تکه خودِ آهنگ بر همه مقدم است");
+  assert.equal(billie([null, covers[0], covers[1]], [null, 89.5, 209]).verdict, "unknown", "دو تکه کاور؛ سومی بی‌جواب، شاید خودِ آهنگ");
+  assert.equal(billie([...covers.slice(0, 2), "LoLo - FERNET HIELO"], [74, 89.5, 209]).verdict, "unknown", "تکهٔ سوم چیز دیگری است");
+  assert.equal(billie([...covers.slice(0, 2), null], [74, 89.5, null]).verdict, "unknown");
+  assert.equal(listen("Michael Jackson Billie Jean karaoke", "Michael Jackson", "Billie Jean", covers), "unknown", "کاربر خودش کاراوکه خواسته");
+  // شزم آهنگ فارسی را با نام انگلیسی یا لاتینش می‌گوید؛ نام خواننده معلوم است
+  const yeganeh = ["Mohsen Yeganeh - Behet Ghol Midam (Live Version)", "Mohsen Yeganeh - Behet Ghol Midam (Karaoke Version)", "Karaoke Hits - Behet Ghol Midam (Karaoke Version)"];
+  assert.equal(listen("محسن یگانه بهت قول میدم", "محسن یگانه", "بهت قول میدم", yeganeh, { offsets: [90, 140, 260] }), "unknown", "خودِ خواننده با نسخهٔ دیگر: ریمیکس ضبط اصلی را کنار نمی‌زند");
+  const otherSinger = ["Mohsen Yeganeh - Behet Ghol Midam (Live Version)", "Mohsen Yeganeh - Behet Ghol Midam (Karaoke)", "Karaoke Hits - Behet Ghol Midam (Karaoke Version)"];
+  assert.equal(listen("محسن یگانه بهت قول میدم", "محسن یگانه", "بهت قول میدم", otherSinger, { offsets: [90, 140, 260] }), "unknown", "دو نسخهٔ خودِ خواننده و یک نام دیگر: ضبط اصلی را کنار نمی‌زند");
+  assert.equal(listen("محسن یگانه بهت قول میدم", "محسن یگانه", "بهت قول میدم", [...yeganeh.slice(0, 1), "Mohsen Yeganeh - Behet Ghol Midam", ...yeganeh.slice(1)], { offsets: [90, 140, 260] }), "same");
+  // ریمیکسِ خودِ خواننده: ضبط اصلی صدای مشترک دارد و شزم با جای تکه‌ها جدایش می‌کند؛ بی‌خوانندهٔ معلوم این مدرک نمی‌شود
+  const remix = Array(3).fill("Rihanna - Diamonds (Remix) [feat. Kanye West]");
+  assert.equal(listen("Rihanna Diamonds", "Rihanna", "Diamonds", remix, { offsets: [70, 126, 196] }), "other");
+  assert.equal(listen("Diamonds", "Rihanna", "Diamonds", remix, { offsets: [122, 178, 300] }), "unknown", "بدون خوانندهٔ معلوم؛ heardAllCoversOfSong با هنرمندِ فایل تصمیم می‌گیرد");
+});
+
+await test("شزم: فایلی که صریحاً کاور، کنسرت یا آهنگ دیگری نامیده شده رد می‌شود", () => {
+  const cover = "Justrumental - Hello Instrumental Version Adele Cover";
+  assert.equal(listen("Adele Hello", "Adele", "Hello", [null, cover, cover]), "other", "آهنگ ۱");
+  assert.equal(listen("Adele Hello", "Adele", "Hello", [cover, cover, cover], { shift: -3 }), "other", "سکوت اول فایل فرق می‌کند");
+  assert.equal(listen("Ed Sheeran Shape of You", "Ed Sheeran", "Shape of You", Array(3).fill("精彩強Sir - Shape of You Remix")), "other", "آهنگ ۳");
+  assert.equal(listen("Queen Bohemian Rhapsody", "Queen", "Bohemian Rhapsody", Array(3).fill("Valensia - Bohemian Rhapsody")), "other", "آهنگ ۵");
+  assert.equal(listen("Michael Jackson Billie Jean", "Michael Jackson", "Billie Jean", Array(3).fill("Dj Ale - Billie Jean")), "other", "آهنگ ۹");
+  assert.equal(listen("Adele Hello", "Adele", "Hello", Array(3).fill("Adele - Someone Like You")), "other", "آهنگ دیگرِ همان خواننده");
+  assert.equal(listen("محسن یگانه بهت قول میدم", "محسن یگانه", "بهت قول میدم", Array(3).fill("Mohsen Yeganeh - Behet Ghol Midam Live Version - Single")), "other", "آهنگ ۱۶");
+  assert.equal(listen("محسن یگانه بهت قول میدم", "محسن یگانه", "بهت قول میدم", Array(3).fill("Mohsen Yeganeh - Behet Ghol Midam (Live)")), "other");
+  assert.equal(listen("محسن یگانه بهت قول میدم", "محسن یگانه", "بهت قول میدم", Array(3).fill("Mohsen Yeganeh - Behet Ghol Midam (Remix)")), "other");
+  assert.equal(listen("محسن یگانه بهت قول میدم", "محسن یگانه", "بهت قول میدم", Array(3).fill("Mohsen Yeganeh - Behet Ghol Midam")), "same");
+  assert.equal(listen("محسن یگانه بهت قول میدم", "محسن یگانه", "بهت قول میدم", Array(3).fill("Mohsen Yeganeh - Behet Ghol Midam (Live)")), "other", "نام لاتینِ همان خواننده، کنسرت");
+  assert.equal(listen("محسن یگانه بهت قول میدم کنسرت", "محسن یگانه", "بهت قول میدم", Array(3).fill("Mohsen Yeganeh - Behet Ghol Midam Live Version - Single")), "unknown", "کاربر خودش کنسرت خواسته");
+  assert.equal(listen("محسن یگانه بهت قول میدم", "محسن یگانه", "بهت قول میدم", Array(3).fill("محسن یگانه - بهت قول میدم (نسخه زنده)")), "other", "آهنگ ۱۶: کنسرت با نام فارسی");
+  assert.equal(listen("معین کعبه", "معین", "کعبه", Array(3).fill("Moein - Kabeh (Live)")), "other", "نام لاتینِ همان خوانندهٔ فارسی");
+  assert.equal(listen("گوگوش پل", "گوگوش", "پل", Array(3).fill("Googoosh - Pol (Live)")), "other");
+  assert.equal(listen("داریوش چشم من", "داریوش", "چشم من", Array(3).fill("Dariush - Cheshm Man (Karaoke)")), "other");
+  assert.equal(listen("ابی پوست شیر", "ابی", "پوست شیر", Array(3).fill("Ebi - Santa Monica 1 Part 1 Live")), "other", "آهنگ ۲۰");
+  assert.equal(listen("معین کعبه", "معین", "کعبه", Array(3).fill("Ahmet Kilic - Living On My Own")), "other");
+  assert.equal(listen("معین کعبه", "معین", "کعبه", ["Moein - Kabeh", "Ahmet Kilic - Living On My Own", "Moein - Kabeh"]), "same", "همان یک تکهٔ بی‌ربط، کنار دو تکهٔ درست");
+});
+
+await test("شزم: خوانندهٔ فارسی را با نام لاتینش می‌شناسد (Moein - Kabeh، Googoosh - Pol)", () => {
+  assert.equal(listen("معین کعبه", "معین", "کعبه", Array(3).fill("Moein - Kabeh")), "same");
+  assert.equal(listen("معین کعبه", "معین", "کعبه", Array(3).fill("Moein - Kabe")), "same", "املای دیگر");
+  assert.equal(listen("گوگوش پل", "گوگوش", "پل", Array(3).fill("Googoosh - Pol")), "same");
+  assert.equal(listen("شادمهر عقیلی تقدیر", "شادمهر عقیلی", "تقدیر", Array(3).fill("Shadmehr Aghili - Taghdir")), "same");
+  assert.equal(listen("سیروان خسروی قاب عکس خالی", "سیروان خسروی", "قاب عکس خالی", ["Sirvan Khosravi - Ghabe Akse Khali", "DJ Fere - Weekend 2", "Sirvan Khosravi - Ghab Akse Khali"]), "same");
+  assert.equal(listen("محمدرضا شجریان مرغ سحر", "محمدرضا شجریان", "مرغ سحر", ["Mohammad Reza Shajarian - Morgh e Sahar", "Mohammadreza Shajarian - Morgh Sahar", "Mohammad Reza Shajarian - Morgh-e-Sahar"]), "same");
+  assert.equal(listen("حامد همایون چتر خیس", "حامد همایون", "چتر خیس", ["Hamed Homayoun - Chatre Khis", "Ahmet Kilic - Living On My Own", "Hamed Homayoun - Chatre Khis"]), "same");
+  assert.equal(listen("ابی پوست شیر", "ابی", "پوست شیر", Array(3).fill("Ebi - Pooste Shir")), "same", "نام ثبت‌شدهٔ «ابی» ← Ebi");
+  // کاورِ لاتین با نام لاتینِ آهنگِ فارسی: «Kabeh» همان «کعبه» است ولی نام‌هایش باهم قابل مقایسه نیستند؛ رد نمی‌شود
+  assert.equal(listen("معین کعبه", "معین", "کعبه", Array(3).fill("Ahmet Kilic - Kabeh"), { offsets: [100, 400, 800] }), "unknown");
+  // خودِ خوانندهٔ ایرانی با نام لاتینش و نسخهٔ دیگرِ همین آهنگ: ضبط اصلی را کنار نمی‌زند
+  assert.equal(listen("محسن یگانه بهت قول میدم", "محسن یگانه", "بهت قول میدم",
+    ["Mohsen Yeganeh - Behet Ghol Midam (Live Version)", "Mohsen Yeganeh - Behet Ghol Midam (Karaoke Version)", "Mohsen Yeganeh - Behet Ghol Midam (Remix)"], { offsets: [90, 140, 260] }), "unknown");
+  assert.equal(listen("محسن یگانه بهت قول میدم", "محسن یگانه", "بهت قول میدم",
+    ["Mohsen Yeganeh - Behet Ghol Midam (Live Version)", "Mohsen Yeganeh - Behet Ghol Midam (Karaoke Version)", "Karaoke Hits - Behet Ghol Midam (Karaoke Version)"], { offsets: [90, 140, 260] }), "unknown",
+  "خودِ خواننده با نام لاتینش و نسخهٔ دیگر: ریمیکس ضبط اصلی را کنار نمی‌زند");
+  assert.equal(listen("محسن یگانه بهت قول میدم", "محسن یگانه", "بهت قول میدم",
+    ["Mohsen Yeganeh - Behet Ghol Midam Live Version - Single", "Mohsen Yeganeh - Behet Ghol Midam (Karaoke)", "Karaoke Hits - Behet Ghol Midam (Karaoke Version)"], { offsets: [90, 140, 260] }), "unknown",
+  "دو تکه نسخهٔ دیگرِ خودِ خواننده‌اند و سومی نامی لاتین است؛ ضبط اصلی را کنار نمی‌زند");
+  // نامی بین خواننده و نام آهنگ («BhgsT»): نسخهٔ دیگرِ خودِ خواننده است و جای تکه‌ها همان را نشان می‌دهد
+  const liveSingle = Array(3).fill("Mohsen Yeganeh - BhgsT - Behet Ghol Midam (Live Version - Single)");
+  assert.equal(listen("محسن یگانه بهت قول میدم", "محسن یگانه", "بهت قول میدم", liveSingle, { shift: 0 }), "other");
+  assert.equal(listen("محسن یگانه بهت قول میدم", "محسن یگانه", "بهت قول میدم", liveSingle, { offsets: [null, null, null] }), "unknown", "بدون جای تکه‌ها چیزی ثابت نیست");
+  assert.equal(listen("معین کعبه", "معین", "کعبه", Array(3).fill("Someone - Kabeh")), "unknown", "یک نام لاتین؛ ترجمه هم می‌تواند باشد");
+  // شزم خوانندهٔ فارسی را با نام لاتینش گفته، با آهنگِ دیگری: شاید ترجمهٔ نام آهنگ است
+  assert.equal(listen("شادمهر عقیلی تقدیر", "شادمهر عقیلی", "تقدیر", Array(3).fill("Shadmehr Aghili - Sarveshtam")), "unknown");
+});
+
+await test("شزم: عکس هنری به‌تنهایی فایل را تأیید یا رد نمی‌کند", () => {
+  const t = m.buildSongTarget({ artist: "Michael Jackson", title: "Billie Jean", identifiedBy: "youtube" }, "Michael Jackson Billie Jean");
+  const parts = (names) => names.flatMap((name, i) => name ? [{ atSec: [70, 126, 196][i], artist: name.slice(0, name.indexOf(" - ")), title: name.slice(name.indexOf(" - ") + 3), offsetSec: [74, 89.5, 209][i], fromArtwork: true }] : []);
+  const covers = ["Dj Ale - Billie Jean", "Ameritz - Karaoke - Billie Jean (In The Style Of Michael Jackson)", "Dj Ale - Billie Jean"];
+  assert.equal(m.judgeHeard(t, parts(covers)).verdict, "unknown", "عکس هنریِ آهنگِ اصلی روی کاورها");
+  assert.equal(m.judgeHeard(t, parts(["Michael Jackson - Billie Jean", "Michael Jackson - Billie Jean", "Michael Jackson - Billie Jean"])).verdict, "unknown");
+  assert.equal(m.judgeHeard(t, parts(["Michael Jackson - Billie Jean", "Michael Jackson - Billie Jean", null])).verdict, "unknown");
+  // همان نام‌ها و جای تکه‌ها، بدون عکس هنری: سه کاورِ همین آهنگ با خوانندهٔ معلوم رد می‌شوند
+  const plain = parts(covers).map(({ fromArtwork, ...clip }) => clip);
+  assert.equal(m.judgeHeard(t, plain).verdict, "other", "همان نام و جای تکه‌ها؛ بدون عکس هنری");
+  assert.equal(m.judgeHeard(t, plain).coversOnly, true);
+});
+
+await test("شزم: آهنگ درست با هیچ جوابِ ناقص، پرت یا ترجمه‌شده‌ای رد نمی‌شود", () => {
+  const dua = "Dua Lipa - Levitating";
+  assert.equal(listen("Dua Lipa Levitating", "Dua Lipa", "Levitating", [dua, dua, "Alejo Arda - Test Invalid FLAC Remix"]), "same", "آهنگ ۱۱");
+  assert.equal(listen("حامد همایون چتر خیس", "حامد همایون", "چتر خیس",
+    ["Hamed Homayoun - Chatre Khis", "Ahmet Kilic - Living On My Own", "Hamed Homayoun - Chatre Khis"]), "same", "آهنگ ۳۰");
+  assert.equal(listen("سیروان خسروی قاب عکس خالی", "سیروان خسروی", "قاب عکس خالی",
+    ["DJ Fere - Weekend 2", "Sirvan Khosravi - Ghabe Akse Khali", "Kahzad Tehrani - Nab Cast EP 78"]), "same", "آهنگ ۲۴");
+  assert.equal(listen("Coldplay Viva La Vida", "Coldplay", "Viva la Vida",
+    ["Vitamin String Quartet - Viva La Vida Violin Version", "Van Ripper - The Life", "Coldplay - Viva La Vida"]), "same", "آهنگ ۷");
+  assert.equal(listen("Billie Eilish bad guy", "Billie Eilish", "bad guy", ["Billie Eilish & Justin Bieber - bad guy"]), "same", "آهنگ ۴");
+  assert.equal(listen("هایده سوغاتی", "هایده", "سوغاتی", ["هایده - Soghati"]), "same", "آهنگ ۱۹");
+  assert.equal(listen("Daft Punk Get Lucky", "Daft Punk", "Get Lucky", ["Daft Punk Feat. Pharrell Williams & Nile Rodgers - Get Lucky (Radio Edit)"]), "same", "آهنگ ۱۲");
+
+  const translated = "Homayoun Shajarian & Tahmoures Pournazeri - Why Did You Leave Me?";
+  assert.equal(listen("همایون شجریان چرا رفتی", "همایون شجریان", "چرا رفتی", Array(3).fill(translated)), "unknown", "آهنگ ۲۵");
+  assert.equal(listen("Кино Группа крови", "Кино", "Группа крови", Array(3).fill("Viktor Tsoi - Gruppa krovi")), "unknown", "دو خط متفاوت");
+  assert.equal(listen("Imagine Dragons Believer", "Imagine Dragons", "Believer", ["Imagine Dragons - Believer (Live)", "Imagine Dragons - Thunder", "Imagine Dragons - Thunder"], { offsets: [100, 500, 900] }), "unknown", "آهنگ دیگرِ همان خواننده با جای نامعلوم تکه‌ها");
+  assert.equal(listen("Imagine Dragons Believer", "Imagine Dragons", "Believer", [null, "Kidomet - Believer", null]), "unknown", "یک تکه کافی نیست");
+  assert.equal(listen("Adele Hello", "Adele", "Hello", ["A - B", "C - D", "E - F"]), "unknown", "سه نام مختلف");
+  assert.equal(listen("Adele Hello", "Adele", "Hello", [null, null, null]), "unknown", "شزم چیزی نشناخت");
+});
+
+await test("شزم: ریمیکسِ خودِ خواننده که همان صدا را دارد، نسخهٔ اصلی را رد نمی‌کند", () => {
+  const remix = "Rihanna - Diamonds (Remix) [feat. Kanye West]";
+  const verdict = (names, offsets) => listen("Rihanna Diamonds", "Rihanna", "Diamonds", names, { offsets });
+  assert.equal(verdict([remix, remix, null], [122, 178, null]), "unknown", "۵۲ ثانیه جابه‌جا: فقط تکهٔ مشترک است");
+  assert.equal(verdict([remix, remix, null], [70, 126, null]), "unknown", "تکهٔ سوم بی‌جواب مانده؛ شاید نسخهٔ اصلی باشد");
+  assert.equal(verdict([remix, remix, remix], [70, 126, 196]), "other", "هر سه تکه ریمیکس است");
+  assert.equal(listen("سیروان خسروی قاب عکس خالی", "سیروان خسروی", "قاب عکس خالی",
+    Array(3).fill("Kahzad Tehrani - Nab Cast EP 78"), { shift: 1_400 }), "unknown", "پادکستی که این آهنگ وسطش پخش شده");
+});
+
+await test("شزم: انتشار دیگری از همان خواننده یا نام قلابی روی ضبط اصلی، دلیل رد نیست", () => {
+  for (const release of ["Take On Me (2015 Remastered Version)", 'Take On Me (1984 7" Version)', "Take On Me (Edit)"]) {
+    assert.equal(listen("a-ha Take On Me", "a-ha", "Take On Me", Array(3).fill(`a-ha - ${release}`)), "same", release);
+  }
+  assert.equal(listen("a-ha Take On Me", "a-ha", "Take On Me", Array(3).fill("a-ha - Take On Me (Live Version)")), "other");
+  assert.equal(listen("a-ha Take On Me", "a-ha", "Take On Me", Array(3).fill("a-ha - Take On Me (Karaoke Version)")), "other");
+  // هر دو فایل با پیش‌نمایش رسمی مقایسه شدند و ضبط اصلی بودند
+  const raj = "Raj Yadav - Rangdari Pe Raj";
+  assert.equal(listen("Hozier Take Me to Church", "Hozier", "Take Me to Church", [raj, null, raj]), "unknown");
+  assert.equal(listen("Coldplay Yellow", "Coldplay", "Yellow", ["DJ Aristocat - Yellow / I Need a Beat", "LoLo - FERNET HIELO", "LoLo - FERNET HIELO"]), "unknown");
+  // خواننده‌ای که اسمش در نام آهنگِ کاور آمده باز هم کاور است؛ دو تکه بس است
+  assert.equal(listen("Harry Styles As It Was", "Harry Styles", "As It Was", [null, "Ilse Houben - As it was", "Ilse Houben - As it was"]), "other");
+  assert.equal(listen("Sam Smith Stay With Me", "Sam Smith", "Stay With Me", ["Music Vault - Stay With Me (Oringially Performed by Sam Smith)", null, "Music Vault - Stay With Me (Oringially Performed by Sam Smith)"]), "other");
+});
+
+await test("شزم: کاربر خودش کاور یا کنسرت خواسته، نامِ نسخهٔ دیگر دلیل رد نیست", () => {
+  assert.equal(listen("Adele Hello instrumental", "Adele", "Hello", Array(3).fill("Justrumental - Hello Instrumental Version")), "unknown");
+  assert.equal(listen("محسن یگانه بهت قول میدم کنسرت", "محسن یگانه", "بهت قول میدم", Array(3).fill("Mohsen Yeganeh - Behet Ghol Midam Live Version")), "unknown");
+});
+
+await test("آهنگ ۱: بعد از رد شدن فایل اول، همان جستجو نتیجهٔ درستِ بعدی را هم می‌دهد", async () => {
+  const listing = [
+    lockedItem("Hello", "Adele", 296), scItem("ADELE - HELLO❤", "Mayra Oliveira", 282), scItem("Hello", "Hello Adele", 291),
+  ];
+  await withSongs({ search: () => listing }, async () => {
+    const first = await m.searchSoundCloudMp3({ artist: "Adele", title: "Hello", identifiedBy: "youtube" }, "Adele Hello");
+    assert.equal(first?.durationSec, 291);
+    const second = await first.next();
+    assert.equal(second?.durationSec, 282);
+    assert.equal(second.match.basis, "text");
+    assert.equal((await second.next()) ?? null, null);
+  });
+});
+
+await test("آهنگ ۱۲: مدتِ نسخهٔ بلندِ آلبوم در یوتیوب، تک‌آهنگِ رسمیِ همان خواننده را رد نمی‌کند", async () => {
+  const guests = "(feat. Pharrell Williams and Nile Rodgers)";
+  const album = lockedItem(`Get Lucky ${guests}`, "Daft Punk", 370);
+  const single = lockedItem("Get Lucky (Radio Edit - feat. Pharrell Williams and Nile Rodgers)", "Daft Punk", 248);
+  const upload = scItem("Get Lucky [Original Version] - Daft Punk", "DJ KB", 246);
+  const remix = scItem("Daft Punk - Get Lucky (Pretty Pink Edit) [Free Download]", "Pretty Pink", 249);
+  const pick = (durationSec, listing, extra) =>
+    pickFrom("Daft Punk Get Lucky", "Daft Punk", "Get Lucky ft. Pharrell Williams, Nile Rodgers", listing, { durationSec, ...extra });
+  for (const youtube of [248, 369]) {
+    const hit = await pick(youtube, [album, single, remix, upload]);
+    assert.equal(hit?.durationSec, 246, `یوتیوب ${youtube} ثانیه`);
+    assert.ok(hit.match.confidence >= 1);
+  }
+  assert.equal((await pick(369, [album, single, upload, scItem("Daft Punk - Get Lucky", "someone", 368, [96])]))?.durationSec, 368, "هم‌مدتِ یوتیوب جلوتر است");
+  assert.equal(await pick(369, [album, upload]), null, "بدون نسخهٔ رسمیِ کوتاه، فایل کوتاه بریده حساب می‌شود");
+  assert.equal(await pick(369, [album, single, upload], { identifiedBy: "spotify" }), null, "مدت اسپاتیفای دقیقاً همان ضبط است");
+});
+
+await test("ویدیوی خیلی بلندِ یوتیوب آهنگ را گم نمی‌کند وقتی مدت رسمی معلوم است (آهنگ ۳)", async () => {
+  const official = lockedItem("Shape of You", "Ed Sheeran", 234);
+  const upload = scItem("Ed Sheeran - Shape Of You (Original)", "M.A.P. videos", 218, [96]);
+  const long = scItem("Ed Sheeran - Shape Of You", "someone", 330, [160]);
+  const pick = (durationSec, listing) => pickFrom("Ed Sheeran Shape of You", "Ed Sheeran", "Shape of You", listing, { durationSec });
+  for (const durationSec of [234, 263, 320, 420, 700]) {
+    assert.equal((await pick(durationSec, [official, long, upload]))?.durationSec, 218, `یوتیوب ${durationSec} ثانیه`);
+  }
+  // بدون مدت رسمی فقط مدت یوتیوب را داریم؛ لینکِ دقیق هم مدت خودش را نگه می‌دارد
+  assert.equal(await pick(420, [upload]), null);
+  assert.equal(await pickFrom("Ed Sheeran Shape of You", "Ed Sheeran", "Shape of You", [official, upload], { durationSec: 320, identifiedBy: "spotify" }), null);
+  // آهنگ ایرانی با مدت رسمی رد نمی‌شود، پس سقفِ مدت یوتیوب باید برایش بماند
+  assert.equal(await pickFrom("گوگوش پل", "گوگوش", "پل", [lockedItem("پل", "گوگوش", 349), scItem("پل - گوگوش", "someone", 900)], { durationSec: 349 }), null);
+  // آهنگ ۲۰: ویدیوی یوتیوب اجرای تلویزیونیِ بلندی است؛ مدت و نام آن مرجع نیست
+  const lion = await pickFrom("ابی پوست شیر", "MBC PERSIA", "اجرایی زیبا از آهنگ پوست شیر با صدای ابی", [scItem("ابی پوست شیر", "mitra a", 200, [96])], { durationSec: 420 });
+  assert.equal(lion?.durationSec, 200);
+  // تیزر یک‌دقیقه‌ایِ خودِ خواننده مرجع مدت نیست
+  assert.equal((await pick(234, [lockedItem("Shape of You", "Ed Sheeran", 62), upload]))?.durationSec, 218);
+});
+
+await test("نام‌هایی مثل Daft Punk و Taylor Swift در جستجو نصفه نمی‌شوند", async () => {
+  const searches = [];
+  await withSongs({ youtube: [], search: (query) => { searches.push(query); return []; } }, async () => {
+    await m.searchSoundCloudMp3({ artist: "Daft Punk", title: "Get Lucky (feat. Pharrell Williams)", identifiedBy: "youtube" }, "Daft Punk Get Lucky");
+    await m.searchSoundCloudMp3({ artist: "Taylor Swift", title: "Shake It Off ft. Someone", identifiedBy: "youtube" });
+  });
+  assert.ok(searches.length >= 2);
+  for (const query of searches) assert.doesNotMatch(query, /^(?:Da|Taylor Swi) /, query);
+});
 
 } finally {
   rmSync(dir, { recursive: true, force: true });

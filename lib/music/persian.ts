@@ -1,4 +1,13 @@
 import * as cheerio from "cheerio";
+import { id3v2Size, readMp3Head } from "./deliveredQuality";
+import {
+  buildSongTarget,
+  compareSongs,
+  identitySearchQueries,
+  judgeSong,
+  matchSong,
+  type SongTarget,
+} from "./songMatch";
 import {
   classifyUserInput,
   cleanMediaTitle,
@@ -7,8 +16,8 @@ import {
   normalizeMusicText,
   normalizeReleaseDate,
   parseArtistAndTitle,
-  resolvePersianArtistAlias,
   toSmallCoverUrl,
+  type SongVerdict,
   type SourcedMp3,
 } from "./types";
 import {
@@ -20,6 +29,12 @@ import {
 import type { DiagnosticAttempt } from "./spotifyMusicVideoDiagnostics";
 
 const PERSIAN_SCRAPE_TIMEOUT_MS = 6_500;
+/** سقف هر سایت برای کل کارش (جستجو + صفحهٔ پست + هدر فایل)؛ سایت کند جلوی بقیه را نمی‌گیرد. */
+export const PERSIAN_SITE_TIMEOUT_MS = 14_000;
+/** بعد از این، اولین نسخهٔ درست کافی است و منتظر سایت‌های کندتر نمی‌مانیم */
+export const PERSIAN_FIRST_HIT_AFTER_MS = 9_000;
+const AUDIO_HEAD_BYTES = 64 * 1024;
+const MAX_ID3_SKIP_BYTES = 3 * 1024 * 1024;
 
 const DEFAULT_HEADERS = {
   "User-Agent":
@@ -28,14 +43,14 @@ const DEFAULT_HEADERS = {
   "Accept-Language": "fa-IR,fa;q=0.9,en-US;q=0.8,en;q=0.7",
 };
 
-const PERSIAN_SITE_WAVES: readonly (readonly string[])[] = [
-  ["https://music-fa.com", "https://upmusics.com", "https://ganja2music.com"],
-  [
-    "https://rozmusic.com",
-    "https://tabamusic.com",
-    "https://pop-music.ir",
-    "https://musics-fa.com",
-  ],
+const PERSIAN_SITES: readonly string[] = [
+  "https://music-fa.com",
+  "https://upmusics.com",
+  "https://ganja2music.com",
+  "https://rozmusic.com",
+  "https://tabamusic.com",
+  "https://pop-music.ir",
+  "https://musics-fa.com",
 ];
 
 type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
@@ -81,8 +96,12 @@ function safeHostLabel(url: string): string {
   }
 }
 
+const boundedSignal = (timeoutMs: number, signal?: AbortSignal) =>
+  signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs);
+
 async function fetchHtml(
-  url: string
+  url: string,
+  signal?: AbortSignal
 ): Promise<{ html: string; finalUrl: string } | null> {
   if (!isSafeHttpUrl(url)) return null;
   const doFetch: FetchLike = _fetchOverride ?? ((u, init) => fetch(u, init));
@@ -91,7 +110,7 @@ async function fetchHtml(
     const res = await doFetch(url, {
       headers: DEFAULT_HEADERS,
       redirect: "follow",
-      signal: AbortSignal.timeout(PERSIAN_SCRAPE_TIMEOUT_MS),
+      signal: boundedSignal(PERSIAN_SCRAPE_TIMEOUT_MS, signal),
     });
     if (!res.ok) {
       emitMusicEvent({
@@ -114,6 +133,7 @@ async function fetchHtml(
     const finalUrl = res.url && isSafeHttpUrl(res.url) ? res.url : url;
     return { html, finalUrl };
   } catch (err) {
+    if (signal?.aborted) return null; // خودمان متوقفش کردیم؛ خطای سایت نیست
     console.warn("persian fetchHtml error:", err instanceof Error ? err.message : "unknown");
     emitMusicFailure({
       event: "music_provider",
@@ -134,82 +154,21 @@ async function fetchHtml(
 export interface PersianSearchCandidate {
   url: string;
   title: string;
-  score: number;
+  match: SongVerdict;
 }
 
-const STOPWORDS = new Set([
-  "آهنگ",
-  "دانلود",
-  "جدید",
-  "موزیک",
-  "اهنگ",
-  "با",
-  "کیفیت",
-  "متن",
-  "و",
-  "از",
-  "به",
-  "نام",
-  "song",
-  "music",
-  "mp3",
-  "download",
-]);
+const targetFromQuery = (query: string): SongTarget =>
+  buildSongTarget({ ...parseArtistAndTitle(query), identifiedBy: "query" }, query);
 
-function extractMeaningfulTokens(query: string): string[] {
-  const tokens = normalizeMusicText(query)
-    .toLowerCase()
-    .split(/[\s\-–—_.,!؟?،()[\]|]+/)
-    .filter((t) => t.length >= 2);
-  const meaningful = tokens.filter((t) => !STOPWORDS.has(t));
-  return meaningful.length > 0 ? meaningful : tokens;
-}
-
-function scoreSearchPost(title: string, href: string, query: string): number {
-  const titleNorm = normalizeMusicText(title).toLowerCase();
-  let hrefDecoded = href.toLowerCase();
-  try {
-    hrefDecoded = decodeURIComponent(href).toLowerCase().replace(/[-_]+/g, " ");
-  } catch {
-    hrefDecoded = href.toLowerCase().replace(/[-_]+/g, " ");
-  }
-
-  const tokens = extractMeaningfulTokens(query);
-
-  let score = 0;
-  let matched = 0;
-  for (const token of tokens) {
-    if (titleNorm.includes(token) || hrefDecoded.includes(token)) {
-      matched++;
-      score += 30;
-    }
-  }
-  if (tokens.length > 0 && matched === 0) {
-    // برای کوئری شعری: کلمات شعر در عنوان پست نیستند ولی در متن کامل پست (که جستجوی
-    // وردپرس سایت ایندکس می‌کند) هستند؛ پس نبودِ match عنوانی نباید پست را رد کند.
-    // امتیاز ۰ یعنی «نامطمئن» — کاندیدا می‌ماند و در انتخاب نهایی با بقیه مقایسه می‌شود.
-    return classifyUserInput(query).kind === "lyrics" ? 0 : -100;
-  }
-  if (tokens.length >= 2 && matched < Math.min(2, Math.ceil(tokens.length * 0.5))) {
-    score -= 15;
-  }
-  if (tokens.length > 0 && matched === tokens.length) score += 40;
-
-  const queryNorm = normalizeMusicText(query).toLowerCase();
-  if (titleNorm.includes("ریمیکس") && !queryNorm.includes("ریمیکس") && !queryNorm.includes("remix")) {
-    score -= 20;
-  }
-  if (titleNorm.includes("آلبوم") && !queryNorm.includes("آلبوم")) score -= 15;
-  if (titleNorm.includes("موزیک ویدیو") || titleNorm.includes("تیزر")) score -= 25;
-  if (titleNorm.includes("دمو") && !queryNorm.includes("دمو")) score -= 25;
-
-  return score;
-}
+/** عنوان پست هم آهنگ را می‌گوید هم خواننده را؛ سایت خودش ناشر است نه کانال شخصی. */
+const judgePost = (target: SongTarget, title: string, durationSec?: number) =>
+  judgeSong(target, { title, artists: [title], durationSec, descriptiveTitle: true });
 
 export function parseMusicFaSearchHtml(
   html: string,
   baseUrl: string,
-  query: string
+  query: string,
+  target: SongTarget = targetFromQuery(query)
 ): PersianSearchCandidate[] {
   const $ = cheerio.load(html);
   const baseHost = new URL(baseUrl).hostname;
@@ -272,24 +231,25 @@ export function parseMusicFaSearchHtml(
       const title = normalizeMusicText(rawTitle);
       if (!title || title.length < 3) return;
 
-      seen.add(resolved);
-      const score = scoreSearchPost(title, resolved, query);
-      if (score >= 0) {
-        candidates.push({ url: resolved, title, score });
+      const match = judgePost(target, title);
+      if (match) {
+        seen.add(resolved);
+        candidates.push({ url: resolved, title, match });
       }
     });
   }
 
-  return candidates.sort((a, b) => b.score - a.score).slice(0, 5);
+  // با درستیِ یکسان، عنوان کوتاه‌تر چیز اضافه‌ای جز همین آهنگ ندارد
+  return candidates.sort((a, b) => compareSongs(a, b) || a.title.length - b.title.length).slice(0, 5);
 }
 
 export function parseMusicFaPostHtml(
   html: string,
   postUrl: string,
-  matchScore?: number
+  target?: SongTarget
 ): SourcedMp3 | null {
   const $ = cheerio.load(html);
-  const links: { url: string; label: string; score: number }[] = [];
+  const links: { url: string; label: string; score: number; named: boolean }[] = [];
   const seen = new Set<string>();
 
   const considerUrl = (rawHref: string | undefined, rawLabel: string) => {
@@ -332,7 +292,15 @@ export function parseMusicFaPostHtml(
       score -= 120;
     }
 
-    links.push({ url: resolved, label, score });
+    // نام فایل («Moein - Kabe (Remix) 320.mp3») لینکِ آهنگ‌های پیشنهادی و نسخه‌های دیگر را لو می‌دهد
+    let fileName = pathname.split("/").pop() ?? "";
+    try { fileName = decodeURIComponent(fileName); } catch { /* همان نام خام */ }
+    const matches = (target?.requests ?? []).map((request) =>
+      matchSong(request, { title: fileName.replace(/\.(?:mp3|m4a)$/i, "") }));
+    const named = matches.some((match) => match.ok);
+    if (!named && matches.some((match) => !match.ok && match.reason === "unwanted_variant")) return;
+
+    links.push({ url: resolved, label, score, named });
   };
 
   $("a[href]").each((_, el) => {
@@ -359,7 +327,8 @@ export function parseMusicFaPostHtml(
     }
   }
 
-  const validLinks = links.filter((l) => l.score >= 0);
+  const playable = links.filter((l) => l.score >= 0);
+  const validLinks = playable.some((l) => l.named) ? playable.filter((l) => l.named) : playable;
   if (validLinks.length === 0) return null;
 
   validLinks.sort((a, b) => b.score - a.score);
@@ -415,8 +384,69 @@ export function parseMusicFaPostHtml(
     coverUrl,
     coverThumbUrl: toSmallCoverUrl(coverUrl),
     releaseDate: metaReleaseDate,
-    ...(matchScore !== undefined ? { matchScore } : {}),
+    credit: { postTitle: rawHeading || undefined, title: parsedMeta?.title, artist: parsedMeta?.artist && parsedMeta.artist !== "Unknown Artist" ? parsedMeta.artist : undefined },
   };
+}
+
+/** فقط بایت‌های لازم؛ اگر سرور Range را نفهمد، بقیهٔ پاسخ خوانده نمی‌شود. */
+async function fetchAudioBytes(
+  url: string,
+  start: number,
+  signal?: AbortSignal
+): Promise<{ bytes: Buffer; totalBytes: number } | null> {
+  const doFetch: FetchLike = _fetchOverride ?? ((u, init) => fetch(u, init));
+  const res = await doFetch(url, {
+    headers: { "User-Agent": DEFAULT_HEADERS["User-Agent"], Range: `bytes=${start}-${start + AUDIO_HEAD_BYTES - 1}` },
+    redirect: "follow",
+    signal: boundedSignal(4_000, signal),
+  });
+  if (!res.ok || !res.body) return null;
+  const skip = res.status === 206 ? 0 : start;
+  const totalBytes = Number(
+    res.headers.get("content-range")?.match(/\/(\d+)$/)?.[1] ??
+    (res.status === 206 ? 0 : res.headers.get("content-length") ?? 0)
+  );
+  const reader = res.body.getReader();
+  const chunks: Buffer[] = [];
+  let received = 0;
+  while (received < skip + AUDIO_HEAD_BYTES) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(Buffer.from(value));
+    received += value.byteLength;
+  }
+  await reader.cancel().catch(() => {});
+  return { bytes: Buffer.concat(chunks).subarray(skip), totalBytes };
+}
+
+/** بیت‌ریت و مدتِ واقعی از هدر خود فایل؛ برچسب «۳۲۰» سایت این‌جا هیچ اعتباری ندارد. */
+async function probeRemoteMp3(url: string, signal?: AbortSignal): Promise<{ kbps: number; durationSec: number } | null> {
+  try {
+    const head = await fetchAudioBytes(url, 0, signal);
+    if (!head?.totalBytes) return null;
+    const tagBytes = id3v2Size(head.bytes);
+    if (tagBytes > MAX_ID3_SKIP_BYTES) return null;
+    const audio = tagBytes + 8_192 <= head.bytes.length
+      ? head.bytes.subarray(tagBytes)
+      : (await fetchAudioBytes(url, tagBytes, signal))?.bytes;
+    return audio ? readMp3Head(audio, head.totalBytes - tagBytes) : null;
+  } catch {
+    return null; // بیت‌ریت نامعلوم می‌ماند و نامزد بعد از نسخه‌های سنجیده‌شده قرار می‌گیرد
+  }
+}
+
+/** فایل پیداشده را با هدر خودش می‌سنجد و با مدت واقعی دوباره داوری می‌کند. */
+async function verifyHit(
+  hit: SourcedMp3 | null,
+  postTitle: string,
+  target: SongTarget,
+  signal?: AbortSignal
+): Promise<SourcedMp3 | null> {
+  if (!hit) return null;
+  const probe = hit.fileExtension === "mp3" ? await probeRemoteMp3(hit.mp3Url, signal) : null;
+  const durationSec = probe ? Math.round(probe.durationSec) : hit.durationSec;
+  const match = judgePost(target, postTitle, durationSec);
+  return match ? { ...hit, durationSec, kbps: probe?.kbps, match, credit: { ...hit.credit, postTitle } } : null;
 }
 
 type WpRestPost = {
@@ -429,7 +459,9 @@ type WpRestPost = {
 
 export async function searchSingleSiteWpRest(
   baseUrl: string,
-  query: string
+  query: string,
+  target: SongTarget = targetFromQuery(query),
+  signal?: AbortSignal
 ): Promise<SourcedMp3 | null> {
   const apiUrl = `${baseUrl}/wp-json/wp/v2/posts?search=${encodeURIComponent(query)}&per_page=5&_fields=link,date,modified,title,content`;
   if (!isSafeHttpUrl(apiUrl)) return null;
@@ -442,7 +474,7 @@ export async function searchSingleSiteWpRest(
         Accept: "application/json",
       },
       redirect: "follow",
-      signal: AbortSignal.timeout(5_000),
+      signal: boundedSignal(5_000, signal),
     });
     if (!res.ok) return null;
     const contentType = (res.headers.get("content-type") ?? "").toLowerCase();
@@ -456,41 +488,23 @@ export async function searchSingleSiteWpRest(
         const link = typeof post.link === "string" ? post.link : "";
         const rawTitle = cheerio.load(post.title?.rendered ?? "").text().trim();
         if (!isSafeHttpUrl(link) || !rawTitle) return null;
-        const score = scoreSearchPost(rawTitle, link, query);
-        if (score < 0) return null;
-        return { post, link, rawTitle, score };
+        const match = judgePost(target, rawTitle);
+        return match ? { post, link, rawTitle, match } : null;
       })
       .filter((x): x is NonNullable<typeof x> => Boolean(x))
-      .sort((a, b) => b.score - a.score);
+      .sort((a, b) => compareSongs(a, b) || a.rawTitle.length - b.rawTitle.length);
 
     // فیلد date در WP REST API تاریخ انتشار را به فرمت ISO برمی‌گرداند
     for (const item of scored.slice(0, 2)) {
-      const itemReleaseDate =
-        normalizeReleaseDate(item.post.date) ?? normalizeReleaseDate(item.post.modified);
-      const wpReleaseDate = itemReleaseDate;
+      const releaseDate = normalizeReleaseDate(item.post.date) ?? normalizeReleaseDate(item.post.modified);
       const renderedContent = item.post.content?.rendered ?? "";
-      if (renderedContent.includes(".mp3") || renderedContent.includes(".m4a")) {
-        const syntheticHtml = `<html><body><h1>${item.rawTitle}</h1><article>${renderedContent}</article></body></html>`;
-        const directHit = parseMusicFaPostHtml(syntheticHtml, item.link, item.score);
-        if (directHit) {
-          return {
-            ...directHit,
-            matchScore: directHit.matchScore ?? item.score,
-            releaseDate: directHit.releaseDate ?? itemReleaseDate ?? wpReleaseDate,
-          };
-        }
-      }
-      const postPage = await fetchHtml(item.link);
-      if (postPage) {
-        const parsed = parseMusicFaPostHtml(postPage.html, postPage.finalUrl, item.score);
-        if (parsed) {
-          return {
-            ...parsed,
-            matchScore: parsed.matchScore ?? item.score,
-            releaseDate: parsed.releaseDate ?? itemReleaseDate ?? wpReleaseDate,
-          };
-        }
-      }
+      const inline = renderedContent.includes(".mp3") || renderedContent.includes(".m4a")
+        ? parseMusicFaPostHtml(`<html><body><h1>${item.rawTitle}</h1><article>${renderedContent}</article></body></html>`, item.link, target)
+        : null;
+      const page = inline ? null : await fetchHtml(item.link, signal);
+      const parsed = inline ?? (page && parseMusicFaPostHtml(page.html, page.finalUrl, target));
+      const hit = await verifyHit(parsed, item.rawTitle, target, signal);
+      if (hit) return { ...hit, releaseDate: hit.releaseDate ?? releaseDate };
     }
   } catch (error) {
     // Site may disable WP REST API; HTML search handles it
@@ -505,168 +519,119 @@ export async function searchSingleSiteWpRest(
   return null;
 }
 
-async function searchSinglePersianSite(baseUrl: string, query: string): Promise<SourcedMp3 | null> {
-  const searchUrl = `${baseUrl}/?s=${encodeURIComponent(query)}`;
-  const searchPage = await fetchHtml(searchUrl);
-
-  if (searchPage) {
-    const candidates = parseMusicFaSearchHtml(searchPage.html, searchPage.finalUrl, query);
-    for (const candidate of candidates.slice(0, 2)) {
-      const postPage = await fetchHtml(candidate.url);
-      if (!postPage) continue;
-      const parsed = parseMusicFaPostHtml(postPage.html, postPage.finalUrl, candidate.score);
-      if (parsed) return parsed;
+/** یک سایت: برای هر کوئری اول جستجوی خود سایت، بعد WP REST؛ اولین فایلِ درست کافی است. */
+async function searchSite(
+  baseUrl: string,
+  queries: string[],
+  target: SongTarget,
+  signal: AbortSignal
+): Promise<SourcedMp3 | null> {
+  for (const query of queries) {
+    const searchPage = await fetchHtml(`${baseUrl}/?s=${encodeURIComponent(query)}`, signal);
+    const posts = searchPage ? parseMusicFaSearchHtml(searchPage.html, searchPage.finalUrl, query, target) : [];
+    for (const post of posts.slice(0, 2)) {
+      const page = await fetchHtml(post.url, signal);
+      const hit = await verifyHit(
+        page && parseMusicFaPostHtml(page.html, page.finalUrl, target), post.title, target, signal
+      );
+      if (hit) return hit;
     }
+    const wpHit = posts.length ? null : await searchSingleSiteWpRest(baseUrl, query, target, signal);
+    if (wpHit) return wpHit;
+    if (signal.aborted) return null;
   }
-
-  const wpHit = await searchSingleSiteWpRest(baseUrl, query);
-  if (wpHit) return wpHit;
-
   return null;
 }
 
+/** حداکثر دو کوئری: متن خود کاربر، بعد عنوان شناسایی‌شده (اول نوشتار فارسی، چون سایت‌ها فارسی‌اند). */
 export function buildPersianSearchQueries(params: {
   artist?: string;
   title?: string;
   rawQuery?: string;
 }): string[] {
-  const queries: string[] = [];
-  const pushUnique = (val?: string | null) => {
-    if (!val) return;
-    const clean = normalizeMusicText(val);
-    if (clean.length < 2) return;
-    if (!queries.includes(clean)) queries.push(clean);
-  };
-
-  const artist = params.artist && params.artist !== "Unknown Artist" ? params.artist : "";
-  const title = params.title && params.title !== "Unknown Track" ? params.title : "";
-  const raw = params.rawQuery ? normalizeMusicText(params.rawQuery) : "";
-
-  if (artist && title && isPersianText(`${artist} ${title}`)) {
-    pushUnique(`${artist} ${title}`);
-  }
-
-  // If Shazam/YouTube returned Latin artist name for an Iranian singer, add Persian alias + title
-  const persianAlias = artist ? resolvePersianArtistAlias(artist) : null;
-  if (persianAlias && title) {
-    pushUnique(`${persianAlias} ${title}`);
-  }
-
-  if (raw && isPersianText(raw) && classifyUserInput(raw).kind !== "lyrics") {
-    pushUnique(raw);
-  }
-
-  if (artist && title) {
-    pushUnique(`${artist} ${title}`);
-  }
-
-  if (title && isPersianText(title)) {
-    pushUnique(title);
-  }
-
-  if (raw && classifyUserInput(raw).kind !== "lyrics") {
-    pushUnique(raw);
-  }
-
-  return queries.slice(0, 3);
+  const typed = params.rawQuery && !/https?:\/\//i.test(params.rawQuery) && classifyUserInput(params.rawQuery).kind !== "lyrics"
+    ? classifyUserInput(params.rawQuery).cleanQuery || params.rawQuery
+    : "";
+  const identity = params.title && params.title !== "Unknown Track"
+    ? identitySearchQueries({ artist: params.artist ?? "", title: params.title })
+    : [];
+  const persianFirst = [typed, ...identity.filter(isPersianText)].filter(isPersianText);
+  // «-» در جستجوی وردپرس یعنی «بدون این واژه»
+  const clean = (value: string) => normalizeMusicText(value.replace(/[-–—|]+/g, " ")).replace(/\s+/g, " ").trim();
+  return [...new Set([...persianFirst, typed, ...identity].map(clean).filter((query) => query.length >= 2))].slice(0, 2);
 }
 
-export async function searchPersianMp3(
-  queryOrQueries: string | string[]
-): Promise<SourcedMp3 | null> {
+/**
+ * همهٔ سایت‌ها هم‌زمان، هر کدام با سقف زمان خودش. خروجی فقط نسخه‌های درست است، مرتب از
+ * بهترین. با abort شدن signal هرچه تا همان لحظه پیدا شده برمی‌گردد.
+ */
+export async function findPersianSongs(
+  target: SongTarget,
+  queries: string[],
+  signal?: AbortSignal
+): Promise<SourcedMp3[]> {
   return withinMusicScope(async () => {
-  const startedAt = Date.now();
-  const rawList = Array.isArray(queryOrQueries) ? queryOrQueries : [queryOrQueries];
-  const queries = [
-    ...new Set(rawList.map((q) => normalizeMusicText(q)).filter((q) => q.length >= 2)),
-  ];
-  if (queries.length === 0) return null;
+    if (queries.length === 0 || target.requests.length === 0) return [];
+    const startedAt = Date.now();
+    const sites = [...new Set([...getCustomBaseUrls(), ...PERSIAN_SITES])];
+    const stop = new AbortController();
+    const stopped = signal ? AbortSignal.any([signal, stop.signal]) : stop.signal;
+    const found: (SourcedMp3 | null)[] = sites.map(() => null);
+    const failures: DiagnosticAttempt[] = [];
 
-  // انتخاب بهترین هیت بین همهٔ کوئری‌ها/امواج/سایت‌ها بر اساس امتیاز تطابق عنوانی پست
-  // (به‌جای First-Hit-Wins). در تساوی امتیاز، هیت زودتر (ترتیب کوئری/موج/سایت) برنده است.
-  let best: SourcedMp3 | null = null;
-  let bestScore = -Infinity;
-  const consider = (hit: SourcedMp3 | null) => {
-    if (!hit) return;
-    const score = hit.matchScore ?? 0;
-    if (score > bestScore) {
-      best = hit;
-      bestScore = score;
-    }
-  };
-
-  // Deterministic sequential path when test mock is injected
-  if (_fetchOverride) {
-    const testBases = [
-      ...getCustomBaseUrls(),
-      "https://music-fa.com",
-      "https://musics-fa.com",
-    ];
-    const uniqueTestBases = [...new Set(testBases)];
-    for (const q of queries) {
-      for (const baseUrl of uniqueTestBases) {
-        consider(await searchSinglePersianSite(baseUrl, q));
+    const isSure = (hit: SourcedMp3 | null) => (hit?.match?.confidence ?? 0) > 0;
+    const enoughTimer = setTimeout(() => {
+      if (found.some(isSure)) stop.abort();
+    }, PERSIAN_FIRST_HIT_AFTER_MS);
+    const searches = sites.map(async (site, index) => {
+      const siteStop = new AbortController();
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const timedOut = new Promise<null>((resolve) => {
+        timer = setTimeout(() => {
+          siteStop.abort();
+          failures.push({ attempt: safeHostLabel(site), status: "failure", failureReason: "persian_site_timeout" });
+          resolve(null);
+        }, PERSIAN_SITE_TIMEOUT_MS);
+      });
+      try {
+        const hit = await Promise.race([
+          searchSite(site, queries, target, AbortSignal.any([stopped, siteStop.signal])),
+          timedOut,
+        ]);
+        found[index] = hit;
+        // نسخهٔ قطعی با ۳۲۰ پیدا شد؛ منتظر سایت‌های کندتر ماندن چیزی اضافه نمی‌کند
+        const best = hit?.match?.confidence === 2 && hit.match.basis === target.requests[0].basis && (hit.kbps ?? 0) >= 320;
+        if (best || (isSure(hit) && Date.now() - startedAt >= PERSIAN_FIRST_HIT_AFTER_MS)) stop.abort();
+      } catch (error) {
+        failures.push({
+          attempt: safeHostLabel(site),
+          status: "failure",
+          failureReason: "persian_site_rejected",
+          errorName: error instanceof Error ? error.name : null,
+        });
+      } finally {
+        clearTimeout(timer);
       }
-    }
+    });
+    await Promise.race([
+      Promise.all(searches),
+      new Promise<void>((resolve) => {
+        if (stopped.aborted) resolve();
+        else stopped.addEventListener("abort", () => resolve(), { once: true });
+      }),
+    ]);
+    clearTimeout(enoughTimer);
+
+    const hits = found.filter((hit): hit is SourcedMp3 => hit !== null).sort(compareSongs);
     emitProviderOutcome({
       provider: "persian",
       startedAt,
       aggregate: true,
-      result: best ? { source: "persian", qualityLabel: (best as SourcedMp3).qualityLabel, fileExtension: (best as SourcedMp3).fileExtension } : null,
-      failureReason: best ? null : "persian_sites_no_match",
-      details: { queryCount: queries.length, siteCount: uniqueTestBases.length, mockTransport: true },
+      attempts: failures,
+      result: hits[0] ? { source: "persian", qualityLabel: hits[0].qualityLabel, fileExtension: hits[0].fileExtension } : null,
+      failureReason: hits.length ? null : failures.length ? "persian_sites_failed" : "persian_sites_no_match",
+      details: { queryCount: queries.length, siteCount: sites.length, hitCount: hits.length, bestKbps: hits[0]?.kbps ?? null },
     });
-    return best;
-  }
-
-  const customUrls = getCustomBaseUrls();
-  const waves: string[][] = customUrls.length
-    ? [customUrls, ...PERSIAN_SITE_WAVES.map((w) => w.filter((u) => !customUrls.includes(u)))]
-    : PERSIAN_SITE_WAVES.map((w) => [...w]);
-
-  const rejectedSites: DiagnosticAttempt[] = [];
-  for (const q of queries) {
-    for (const wave of waves) {
-      if (wave.length === 0) continue;
-      const results = await Promise.allSettled(
-        wave.map((baseUrl) => searchSinglePersianSite(baseUrl, q))
-      );
-      results.forEach((r, index) => {
-        if (r.status === "fulfilled") {
-          consider(r.value);
-        } else {
-          const site = safeHostLabel(wave[index] ?? "");
-          rejectedSites.push({
-            attempt: site,
-            status: "failure",
-            failureReason: "persian_site_rejected",
-            errorName: r.reason instanceof Error ? r.reason.name : null,
-          });
-          emitMusicFailure({
-            event: "music_provider",
-            stage: "persian_search",
-            error: r.reason,
-            failureReason: "persian_site_rejected",
-            details: { provider: "persian", site, operation: "search_single_site", queryIndex: queries.indexOf(q) },
-          });
-        }
-      });
-    }
-  }
-
-  emitProviderOutcome({
-    provider: "persian",
-    startedAt,
-    aggregate: true,
-    attempts: rejectedSites,
-    result: best ? { source: "persian", qualityLabel: (best as SourcedMp3).qualityLabel, fileExtension: (best as SourcedMp3).fileExtension } : null,
-    failureReason: best ? null : rejectedSites.length > 0 ? "persian_sites_failed" : "persian_sites_no_match",
-    details: {
-      queryCount: queries.length,
-      waveCount: waves.length,
-      rejectedSiteCount: rejectedSites.length,
-    },
-  });
-  return best;
+    return hits;
   });
 }

@@ -263,7 +263,7 @@ const autoFetch = (input, init) => {
       })
     );
   }
-  if (url === "https://aac.saavncdn.example/rick_320.mp4") {
+  if (url === "https://cf-media.sndcdn.example/rick.m4a") {
     const ftypM4a = m4aFixture;
     return Promise.resolve(
       new Response(ftypM4a, {
@@ -301,8 +301,8 @@ const autoFetch = (input, init) => {
   }
   // MP3 carries valid album metadata plus provider-promo title/artist frames; only the ad identity is replaced.
   if (
-    url === "https://dl.cobalt.example/viva.mp3" ||
-    url === "https://dl.cobalt.example/duration-mismatch.mp3" ||
+    url === "https://cf-media.sndcdn.example/viva.mp3" ||
+    url === "https://cf-media.sndcdn.example/duration-mismatch.mp3" ||
     url === "https://dl.music-fa.com/taghdir-320.mp3"
   ) {
     const makeTextFrame = (id, value) => {
@@ -342,7 +342,7 @@ const autoFetch = (input, init) => {
   if (/itunes\.apple\.com|api\.deezer\.com/.test(url)) {
     return Promise.resolve(new Response("blocked in tests", { status: 404 }));
   }
-  if (url === "https://piped.example/opus-track.webm") {
+  if (url === "https://cf-media.sndcdn.example/opus-track.webm") {
     return Promise.resolve(
       new Response(webmFixture, {
         status: 200,
@@ -934,7 +934,7 @@ globalThis.__sql = (query, params) => {
     if (/from\s+"?music_cache"?/i.test(sqlText)) {
       const m = sqlText.match(/"cache_key"\s*=\s*\$(\d+)/);
       if (m) mem.musicCache.delete(p[Number(m[1]) - 1]);
-      else mem.musicCache.clear();
+      // حذف بدون کلید = housekeeping تصادفی؛ فقط ردیف‌های کهنه را پاک می‌کند و این‌جا ردیف کهنه‌ای نیست.
       return Promise.resolve([]);
     }
     if (/from\s+"?cache"?/i.test(sqlText)) {
@@ -945,7 +945,6 @@ globalThis.__sql = (query, params) => {
         mem.cache.delete(key);
         return Promise.resolve(asRows(sqlText, rec ? [{ key: rec.key, data: rec.data, updated_at: rec.updatedAt }] : []));
       }
-      mem.cache.clear();
       return Promise.resolve([]);
     }
     return Promise.resolve([]);
@@ -1313,8 +1312,22 @@ await test("خبر: پیمایش تازه‌ها بعد از خواندن خبر
   } finally { delete globalThis.__newsFeed; delete globalThis.__newsRead; delete globalThis.__unreadSession; }
 });
 
+/** ساندکلاد جعلی با یک نتیجه؛ null یعنی این URL به ساندکلاد ربطی ندارد. */
+function soundCloudResponse(url, { artist, title, durationSec, mediaUrl, mimeType = "audio/mpeg" }) {
+  if (url === "https://m.soundcloud.com") return new Response('{"clientId":"scBotTestClient1234567890"}');
+  if (url.startsWith("https://api-v2.soundcloud.com/search/tracks")) {
+    return Response.json({ collection: [{
+      id: 1, title: `${artist} - ${title}`, duration: durationSec * 1000, full_duration: durationSec * 1000,
+      policy: "ALLOW", streamable: true, user: { username: artist },
+      media: { transcodings: [{ url: "https://api-v2.soundcloud.com/media/one", format: { protocol: "progressive", mime_type: mimeType } }] },
+    }] });
+  }
+  if (url.startsWith("https://api-v2.soundcloud.com/media/one")) return Response.json({ url: mediaUrl });
+  return null;
+}
+
 await test("موتور موزیک: دو پیام متوالی (کاور با کپشن بولد، سپس صوت بدون کپشن با تگ و تامبنیل)", async () => {
-  let cobaltCalls = 0;
+  let audioLookups = 0;
   setYoutubeSearchForTests(async (query) => {
     if (query.includes("Bia To Migam") || query.includes("bayat")) {
       return [
@@ -1345,13 +1358,13 @@ await test("موتور موزیک: دو پیام متوالی (کاور با ک�
       },
     ];
   });
-  setCobaltFetchForTests(async () => {
-    cobaltCalls++;
-    return new Response(
-      JSON.stringify({ status: "tunnel", url: "https://dl.cobalt.example/viva.mp3" }),
-      { status: 200, headers: { "content-type": "application/json" } }
-    );
-  });
+  const vivaOnSoundCloud = async (url) => {
+    if (url.startsWith("https://api-v2.soundcloud.com/media/one")) audioLookups++;
+    return soundCloudResponse(url, {
+      artist: "Coldplay", title: "Viva La Vida", durationSec: 242, mediaUrl: "https://cf-media.sndcdn.example/viva.mp3",
+    }) ?? new Response("not found", { status: 404 });
+  };
+  setProviderFetchForTests(vivaOnSoundCloud);
   setShazamFactoryForTests(() => ({
     recognise: async () => ({
       matches: [{ id: "1", offset: 0, timeskew: 0, frequencyskew: 0 }],
@@ -1366,6 +1379,17 @@ await test("موتور موزیک: دو پیام متوالی (کاور با ک�
   const musicUser = USER_ID + 55;
   const enterBatch = await run(msg(musicUser, "🎧 دانلودر  Spotify & SoundCloud"));
   assert.match(textOf(sent(enterBatch)[0]), /موزیک رو پیدا کنم/);
+
+  // ── ۰) «فقط ۳۲۰ واقعی» با انتخاب خود کاربر: بدون مستر هیچ فایلی نمی‌رود و هیچ منبع lossy پرسیده نمی‌شود ──
+  await run(cb(musicUser, "music:quality:strict"));
+  const strictBatch = await run(msg(musicUser, "Coldplay Viva La Vida"));
+  assert.equal(strictBatch.some((c) => c.method === "sendAudio" || c.method === "sendPhoto"), false);
+  assert.equal(audioLookups, 0, "حالت ۳۲۰ نباید سراغ ساندکلاد برود");
+  const refusal = strictBatch.find((c) => c.method === "editMessageText" && textOf(c).includes("۳۲۰ موجود نیست"));
+  assert.ok(refusal, "پیام «۳۲۰ موجود نیست» ارسال نشد: " + q(strictBatch).join(" | "));
+  assert.match(JSON.stringify(kbOf(refusal)), /music:quality:best/);
+  const switched = await run(cb(musicUser, "music:quality:best"));
+  assert.ok(switched.some((c) => textOf(c)?.includes("بهترین نسخهٔ موجود")));
 
   // ── ۱) جستجوی متنی: پیام اول کاور با کپشن بولد، پیام دوم صوت بدون کپشن ──
   const searchBatch = await run(msg(musicUser, "Coldplay Viva La Vida"));
@@ -1396,7 +1420,7 @@ await test("موتور موزیک: دو پیام متوالی (کاور با ک�
 
   const audio = searchBatch[audioIdx];
   assert.ok(isUploadCall(audio), "بار اول باید با استریم/بافر InputFile آپلود شود، نه URL خام");
-  assert.ok(!String(audio.raw).includes("dl.cobalt.example"), "URL خام مبداء به تلگرام داده نمی‌شود");
+  assert.ok(!String(audio.raw).includes("cf-media.sndcdn.example"), "URL خام مبداء به تلگرام داده نمی‌شود");
   assert.equal(fieldOf(audio, "caption"), undefined, "فایل صوتی نباید کپشن داشته باشد");
   assert.equal(fieldOf(audio, "parse_mode"), undefined);
   assert.equal(fieldOf(audio, "title"), "Viva La Vida");
@@ -1431,7 +1455,7 @@ await test("موتور موزیک: دو پیام متوالی (کاور با ک�
   assert.equal(fieldOf(cachedAudio, "caption"), undefined);
   assert.equal(fieldOf(cachedAudio, "title"), "Viva La Vida");
   assert.equal(fieldOf(cachedAudio, "performer"), "Coldplay");
-  assert.equal(cobaltCalls, 1, "برای آهنگ کش‌شده نباید دوباره منبع صوتی گرفته شود");
+  assert.equal(audioLookups, 1, "برای آهنگ کش‌شده نباید دوباره منبع صوتی گرفته شود");
   assert.ok(
     !voiceBatch.slice(voiceBatch.indexOf(cachedAudio)).some((c) => c.method === "editMessageText"),
     "پیام جستجو نباید به خطا تبدیل شود"
@@ -1480,7 +1504,9 @@ await test("موتور موزیک: دو پیام متوالی (کاور با ک�
         { status: 200 }
       );
     }
-    return new Response("not found", { status: 404 });
+    return soundCloudResponse(url, {
+      artist: "Younes Bayat", title: "Bia To Migam", durationSec: 231, mediaUrl: "https://cf-media.sndcdn.example/viva.mp3",
+    }) ?? new Response("not found", { status: 404 });
   });
   const bayatBatch = await run(msg(musicUser, "Younes Bayat Bia To Migam"));
   const bayatPhoto = bayatBatch.find((c) => c.method === "sendPhoto");
@@ -1550,7 +1576,7 @@ await test("موتور موزیک: دو پیام متوالی (کاور با ک�
   setYoutubeSearchForTests(null);
   setCobaltFetchForTests(null);
   setShazamFactoryForTests(null);
-  assert.ok(cobaltCalls >= 2);
+  assert.equal(audioLookups, 2, "فقط بار اول و پس از انقضای file_id");
 });
 
 await test("تحویل تلگرام: حذف صوتی که اختلاف مدت آن از حد هویت قفل‌شده بیشتر است", async () => {
@@ -1566,11 +1592,9 @@ await test("تحویل تلگرام: حذف صوتی که اختلاف مدت آ
     channel: { name: "Example Artist", verified: true },
     music: [{ title: "Safe Song", artist: "Example Artist" }],
   }]);
-  setCobaltFetchForTests(async () => new Response(
-    JSON.stringify({ status: "tunnel", url: "https://dl.cobalt.example/duration-mismatch.mp3" }),
-    { status: 200, headers: { "content-type": "application/json" } }
-  ));
-  setProviderFetchForTests(async () => new Response("not found", { status: 404 }));
+  setProviderFetchForTests(async (url) => soundCloudResponse(url, {
+    artist: "Example Artist", title: "Safe Song", durationSec: 210, mediaUrl: "https://cf-media.sndcdn.example/duration-mismatch.mp3",
+  }) ?? new Response("not found", { status: 404 }));
   await run(msg(mismatchUser, "🎧 دانلودر  Spotify & SoundCloud"));
 
   globalThis.__overrideTelegramAudioDurationOnce = 250;
@@ -1734,23 +1758,11 @@ await test("موتور موزیک: منبع خراب، استریم webm و کش
         { status: 200 }
       );
     }
-    if (url.startsWith("https://saavn.dev/api/search/songs")) {
-      return new Response(
-        JSON.stringify({
-          data: {
-            results: [
-              {
-                name: "Never Gonna Give You Up",
-                duration: 213,
-                artists: { primary: [{ name: "Rick Astley" }] },
-                downloadUrl: [{ quality: "320kbps", url: "https://aac.saavncdn.example/rick_320.mp4" }],
-              },
-            ],
-          },
-        }),
-        { status: 200 }
-      );
-    }
+    const soundCloud = soundCloudResponse(url, {
+      artist: "Rick Astley", title: "Never Gonna Give You Up", durationSec: 213,
+      mediaUrl: "https://cf-media.sndcdn.example/rick.m4a", mimeType: "audio/mp4",
+    });
+    if (soundCloud) return soundCloud;
     return new Response("not found", { status: 404 });
   });
   const spotifyTrackId = "4cOdK2wGLETKBW3PvgPWqT";
@@ -2003,9 +2015,9 @@ await test("موتور موزیک: منبع خراب، استریم webm و کش
   // ۳) استریم webm → تبدیل به .m4a + قرارگیری کاور روی تامبنیل
   setYoutubeSearchForTests(async () => [
     {
-      id: "piped_webm1",
+      id: "voyager_yt",
       title: "Daft Punk - Voyager",
-      url: "https://www.youtube.com/watch?v=piped_webm1",
+      url: "https://www.youtube.com/watch?v=voyager_yt",
       duration: 227_000,
       live: false,
       shorts: false,
@@ -2014,18 +2026,9 @@ await test("موتور موزیک: منبع خراب، استریم webm و کش
       thumbnail: { url: "https://cdn.example/album-cover.jpg" },
     },
   ]);
-  setProviderFetchForTests(async (url) => {
-    if (url === "https://pipedapi.kavin.rocks/streams/piped_webm1") {
-      return new Response(
-        JSON.stringify({
-          duration: 227,
-          audioStreams: [{ url: "https://piped.example/opus-track.webm", mimeType: "audio/webm", bitrate: 160000 }],
-        }),
-        { status: 200 }
-      );
-    }
-    return new Response("not found", { status: 404 });
-  });
+  setProviderFetchForTests(async (url) => soundCloudResponse(url, {
+    artist: "Daft Punk", title: "Voyager", durationSec: 227, mediaUrl: "https://cf-media.sndcdn.example/opus-track.webm",
+  }) ?? new Response("not found", { status: 404 }));
   const webmBatch = await run(msg(musicUser, "Daft Punk Voyager"));
   const webmAudio = webmBatch.find((c) => c.method === "sendAudio");
   assert.ok(webmAudio, "استریم webm باید پس از تبدیل ارسال شود: " + q(webmBatch).join(" | "));
