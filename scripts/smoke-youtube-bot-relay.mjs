@@ -425,6 +425,9 @@ try {
         deliveryMode: e.deliveryMode ?? null,
         declaredBytes: e.declaredBytes ?? null,
         receivedBytes: e.receivedBytes ?? null,
+        estimatedBytes: e.estimatedBytes ?? null,
+        videoItag: e.videoItag ?? null,
+        audioItag: e.audioItag ?? null,
         elapsedMs: e.elapsedMs ?? null,
       })),
     });

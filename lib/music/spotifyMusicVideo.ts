@@ -1,4 +1,5 @@
 import { GrammyError, InputFile, type Context } from "grammy";
+import { Readable } from "node:stream";
 import { UserError } from "../errors";
 import {
   invalidateYoutubeMusicVideoFile,
@@ -28,8 +29,11 @@ import {
 import type { MusicVideoExpectation } from "./musicVideoRules";
 import {
   DirectYoutubeVideoError,
+  MAX_MUX_HEADROOM_BYTES,
   downloadDirectYoutubePlan,
   resolveDirectYoutubeVideo,
+  type DirectYoutubePlan,
+  type YoutubeDirectClient,
 } from "./youtubeDirectVideo";
 
 /**
@@ -44,6 +48,49 @@ export function isMp4VideoBuffer(buffer: Buffer): boolean {
 export interface DownloadedYoutubeMusicVideo {
   buffer: Buffer;
   verification: VerifiedMusicVideoMedia;
+}
+
+const DOWNLOAD_TOTAL_TIMEOUT_MS = 25_000;
+const ADAPTIVE_DOWNLOAD_RESERVE_MS = 3_000;
+const ADAPTIVE_PROGRESS_SAMPLE_MS = 4_000;
+const ADAPTIVE_PROGRESS_CHECK_MS = 1_000;
+
+/**
+ * Observe bytes without changing the plan or its byte accounting. The wrapper
+ * also destroys both ends of a stalled stream when its attempt is aborted.
+ */
+function observeAdaptivePlan(
+  plan: DirectYoutubePlan,
+  onBytes: (count: number) => void,
+  signal: AbortSignal
+): DirectYoutubePlan {
+  const client: YoutubeDirectClient = {
+    getInfo: (video, options) => plan.client.getInfo(video, options),
+    download: (info, options) => {
+      const source = plan.client.download(info, options);
+      const output = Readable.from((async function* () {
+        try {
+          for await (const chunk of source) {
+            const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
+            onBytes(buffer.length);
+            if (signal.aborted) throw signal.reason;
+            yield chunk;
+          }
+        } finally {
+          source.destroy();
+        }
+      })());
+      const abort = () => output.destroy(signal.reason);
+      if (signal.aborted) abort();
+      else signal.addEventListener("abort", abort, { once: true });
+      output.once("close", () => {
+        source.destroy();
+        signal.removeEventListener("abort", abort);
+      });
+      return output;
+    },
+  };
+  return { ...plan, client };
 }
 
 export function isStaleTelegramVideoFileId(error: unknown): boolean {
@@ -88,7 +135,9 @@ export async function downloadYoutubeMusicVideo(
   }
 
   let lastSizeError: UserError | null = null;
-  const downloadDeadline = AbortSignal.timeout(25_000);
+  const downloadStartedAt = Date.now();
+  const downloadDeadline = AbortSignal.timeout(DOWNLOAD_TOTAL_TIMEOUT_MS);
+  const adaptivePlanCount = resolution.plans.filter((plan) => plan.mode === "adaptive_mux").length;
   for (let index = 0; index < resolution.plans.length; index++) {
     const plan = resolution.plans[index];
     const attempt = index + 1;
@@ -107,9 +156,48 @@ export async function downloadYoutubeMusicVideo(
       usesSabr: plan.usesSabr,
     };
 
+    // Only adaptive relay-style fallbacks get a slow-attempt watchdog. Direct
+    // progressive downloads retain the existing single shared-deadline behavior.
+    const adaptiveFallback = plan.mode === "adaptive_mux" && adaptivePlanCount > 1 &&
+      String(plan.info.client).startsWith("invidious:");
+    const attemptController = adaptiveFallback ? new AbortController() : null;
+    const attemptSignal = attemptController
+      ? AbortSignal.any([downloadDeadline, attemptController.signal])
+      : downloadDeadline;
+    const attemptStartedAt = Date.now();
+    const throughputDeadlineAt = downloadStartedAt + DOWNLOAD_TOTAL_TIMEOUT_MS - ADAPTIVE_DOWNLOAD_RESERVE_MS;
+    const rawTargetBytes = plan.estimatedBytes === null
+      ? null
+      : Math.max(1, plan.estimatedBytes - MAX_MUX_HEADROOM_BYTES);
+    let observedBytes = 0;
+    let downloadFinished = false;
+    let progressTimer: NodeJS.Timeout | null = null;
+    const checkProgress = () => {
+      if (!attemptController || downloadFinished || downloadDeadline.aborted ||
+          attemptController.signal.aborted || rawTargetBytes === null) return;
+      const elapsedMs = Date.now() - attemptStartedAt;
+      if (elapsedMs < ADAPTIVE_PROGRESS_SAMPLE_MS || observedBytes >= rawTargetBytes) return;
+      const projectedEnd = observedBytes === 0
+        ? Number.POSITIVE_INFINITY
+        : attemptStartedAt + (elapsedMs * rawTargetBytes) / observedBytes;
+      if (projectedEnd > throughputDeadlineAt) {
+        // This aborts only the current attempt. The overall signal remains active,
+        // so the smaller plan can use the remaining bounded budget.
+        attemptController.abort(new DOMException("adaptive download exceeded shared deadline", "TimeoutError"));
+      }
+    };
+    if (attemptController) progressTimer = setInterval(checkProgress, ADAPTIVE_PROGRESS_CHECK_MS);
+    const observedPlan = attemptController
+      ? observeAdaptivePlan(plan, (count) => {
+          observedBytes += count;
+          checkProgress();
+        }, attemptSignal)
+      : plan;
+
     let videoBuffer: Buffer;
     try {
-      const downloaded = await downloadDirectYoutubePlan(plan, undefined, downloadDeadline);
+      const downloaded = await downloadDirectYoutubePlan(observedPlan, undefined, attemptSignal);
+      downloadFinished = true;
       videoBuffer = downloaded.buffer;
       trace.receivedBytes = downloaded.receivedBytes;
       diagnostics?.recordVideoDownload({
@@ -138,6 +226,8 @@ export async function downloadYoutubeMusicVideo(
         lastSizeError = new UserError("📦 حجم این فایل از سقف تلگرام بیشتره.");
       }
       continue;
+    } finally {
+      if (progressTimer) clearInterval(progressTimer);
     }
 
     diagnostics?.enterStage("mp4_validation");

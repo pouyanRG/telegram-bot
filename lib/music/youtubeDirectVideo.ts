@@ -69,7 +69,7 @@ const MIN_SESSION_ESCALATION_MS = 2_000;
 const MIN_ANONYMOUS_RETRY_MS = 3_000;
 const ANONYMOUS_RETRY_TIMEOUT_MS = 6_000;
 const MAX_VIDEO_HEIGHT = 480;
-const MAX_MUX_HEADROOM_BYTES = 128 * 1024;
+export const MAX_MUX_HEADROOM_BYTES = 128 * 1024;
 const MAX_PLANS_PER_MODE = 2;
 
 export type DirectYoutubeDeliveryMode = "progressive" | "adaptive_mux";
@@ -337,6 +337,7 @@ export function planDirectYoutubeFormats(
     else oversize.push(plan);
   }
 
+  const adaptiveAlternatives: DirectYoutubePlan[] = [];
   if (highestAudio) {
     for (const video of adaptiveVideos) {
       const videoBytes = estimatedFormatBytes(video, durationSec);
@@ -356,16 +357,36 @@ export function planDirectYoutubeFormats(
           usesSabr: video.url === undefined || audio.url === undefined,
         };
         if (!smallest || (estimatedBytes ?? Number.MAX_SAFE_INTEGER) < (smallest.estimatedBytes ?? Number.MAX_SAFE_INTEGER)) smallest = plan;
-        if (estimatedBytes === null || estimatedBytes <= maxBytes) { selected = plan; break; }
+        if (estimatedBytes === null || estimatedBytes <= maxBytes) {
+          adaptiveAlternatives.push(plan);
+          // Keep the existing quality preference for the first plan. A separate
+          // smallest-byte alternative is added below for bounded slow-download
+          // fallback; low-bitrate audio is not hidden behind the byte cap.
+          if (!selected) selected = plan;
+        }
       }
       if (selected) fittingAdaptive.push(selected);
       else if (smallest) oversize.push(smallest);
     }
   }
 
+  const adaptivePlans: DirectYoutubePlan[] = [];
+  const adaptiveKeys = new Set<string>();
+  const addAdaptivePlan = (plan: DirectYoutubePlan) => {
+    const key = `${plan.video.itag}:${plan.audio?.itag ?? ""}`;
+    if (adaptiveKeys.has(key) || adaptivePlans.length >= MAX_PLANS_PER_MODE) return;
+    adaptiveKeys.add(key);
+    adaptivePlans.push(plan);
+  };
+  if (fittingAdaptive[0]) addAdaptivePlan(fittingAdaptive[0]);
+  const smallestAlternatives = adaptiveAlternatives.toSorted((a, b) =>
+    (a.estimatedBytes ?? Number.MAX_SAFE_INTEGER) - (b.estimatedBytes ?? Number.MAX_SAFE_INTEGER)
+  );
+  for (const plan of [...smallestAlternatives, ...fittingAdaptive.slice(1)]) addAdaptivePlan(plan);
+
   const plans = [
     ...fittingProgressive.slice(0, MAX_PLANS_PER_MODE),
-    ...fittingAdaptive.slice(0, MAX_PLANS_PER_MODE),
+    ...adaptivePlans,
   ];
   if (plans.length > 0) return plans;
   // Keep one known-oversize plan so the existing user-facing size error is

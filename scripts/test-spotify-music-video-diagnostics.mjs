@@ -1696,6 +1696,54 @@ try {
     assert.ok(network.direct.downloadSignals.every((signal) => signal?.aborted));
   });
 
+  await test("یکپارچه: adaptive relay slow plan به کوچک‌ترین H.264/AAC fallback می‌رود", async () => {
+    createCache();
+    const mb = 1024 * 1024;
+    const [highVideo, highAudio] = directAdaptivePair({ videoBytes: 20 * mb, audioBytes: 4 * mb });
+    const lowVideo = directFormat({
+      ...highVideo, itag: 134, width: 640, height: 360, qualityLabel: "360p",
+      contentLength: MP4.length, url: URLS.directVideo.replace("direct-video", "low-video"),
+    });
+    const lowAudio = directFormat({
+      ...highAudio, itag: 139, audioBitrate: 64, bitrate: 64_000, averageBitrate: 64_000,
+      audioSampleRate: 22050, contentLength: Buffer.byteLength("test-aac-audio"),
+      url: URLS.directAudio.replace("direct-audio", "low-audio"),
+    });
+    const stalledStream = () => {
+      const stream = new Readable({ read() {} });
+      const keepAlive = setInterval(() => {}, 1_000);
+      stream.once("close", () => clearInterval(keepAlive));
+      return stream;
+    };
+    const network = installNetwork({
+      direct: {
+        client: "invidious:test",
+        formats: [highVideo, lowVideo, highAudio, lowAudio],
+        payloads: { 135: stalledStream(), 140: stalledStream() },
+        muxOutput: ALT_MP4,
+      },
+    });
+    const diagnostic = collectDiagnostics();
+    const logger = m.createSpotifyMusicVideoDiagnostics({ trackId: TRACK_ID, sink: diagnostic.sink });
+    const startedAt = Date.now();
+    const result = await m.downloadYoutubeMusicVideo(YT_ID, YT_URL, logger);
+    const elapsed = Date.now() - startedAt;
+    assert.ok(result, "the smaller adaptive plan must be verified and returned");
+    assert.ok(elapsed < 12_000, `slow attempt should hand off promptly, got ${elapsed}ms`);
+    assert.deepEqual(network.direct.downloads, [135, 140, 134, 139]);
+    const downloads = diagnostic.events.filter((event) => event.event === "spotify_music_video_download");
+    assert.equal(downloads.length, 2);
+    assert.equal(downloads[0].status, "failure");
+    assert.equal(downloads[0].failureReason, "timeout");
+    assert.equal(downloads[1].status, "success");
+    assert.equal(downloads[1].videoItag, 134);
+    assert.equal(downloads[1].audioItag, 139);
+    const validations = diagnostic.events.filter((event) => event.event === "spotify_music_video_mp4_validation");
+    assert.equal(validations.length, 1);
+    assert.equal(validations[0].mediaVerified, true);
+    assert.equal(validations[0].packetStreamVerified, true);
+  });
+
   await test("یکپارچه: Direct Stream بایت‌های قبل از ECONNRESET و سقف حجم را دقیق حفظ می‌کند", async () => {
     const partialError = Object.assign(new TypeError(`socket ${SECRET_TOKEN} ${URLS.progressive}`), { code: "ECONNRESET" });
     const partialPayload = (async function* () {
