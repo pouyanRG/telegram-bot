@@ -2,12 +2,6 @@ name: Live music comparison
 
 # مقایسهٔ زندهٔ دو نسخهٔ کد روی آهنگ‌های واقعی؛ نه deploy می‌کند و نه Secret می‌خواند.
 on:
-  push:
-    branches: ["arena/8e5668b3-telegram-bot"]
-    paths:
-      - ".github/workflows/live-music-bench.yml"
-      - "scripts/bench-live-music.mjs"
-      - "lib/music/songMatch.ts"
   workflow_dispatch:
 
 permissions:
@@ -27,24 +21,7 @@ jobs:
       matrix:
         # هر سه آهنگ روی رانر جدا و با فاصله، تا شزم (برای خارجی‌ها) و سایت‌های فارسی ۴۲۹ ندهند
         include:
-          - { name: foreign-1, args: "--group foreign --shard 1/5 --passes 4 --gap 60" }
-          - { name: foreign-2, args: "--group foreign --shard 2/5 --passes 4 --gap 60" }
-          - { name: foreign-3, args: "--group foreign --shard 3/5 --passes 4 --gap 60" }
-          - { name: foreign-4, args: "--group foreign --shard 4/5 --passes 4 --gap 60" }
-          - { name: foreign-5, args: "--group foreign --shard 5/5 --passes 4 --gap 60" }
-          # تکرار برای کم‌کردن اثر شانس؛ سایت‌های فارسی خاموش‌اند تا فقط شناسایی و ساندکلاد سنجیده شود
-          - { name: ir-soundcloud-a, args: "--group iranian --shard 1/2 --passes 3 --no-persian 1" }
-          - { name: ir-soundcloud-b, args: "--group iranian --shard 2/2 --passes 3 --no-persian 1" }
-          - { name: ir-1-old, args: "--group iranian --shard 1/5 --versions old --gap 60" }
-          - { name: ir-2-old, args: "--group iranian --shard 2/5 --versions old --gap 60" }
-          - { name: ir-3-old, args: "--group iranian --shard 3/5 --versions old --gap 60" }
-          - { name: ir-4-old, args: "--group iranian --shard 4/5 --versions old --gap 60" }
-          - { name: ir-5-old, args: "--group iranian --shard 5/5 --versions old --gap 60" }
-          - { name: ir-1-new, args: "--group iranian --shard 1/5 --versions new --gap 60" }
-          - { name: ir-2-new, args: "--group iranian --shard 2/5 --versions new --gap 60" }
-          - { name: ir-3-new, args: "--group iranian --shard 3/5 --versions new --gap 60" }
-          - { name: ir-4-new, args: "--group iranian --shard 4/5 --versions new --gap 60" }
-          - { name: ir-5-new, args: "--group iranian --shard 5/5 --versions new --gap 60" }
+          - { name: diagnostic, args: "--group foreign --only 8,9 --passes 4 --gap 5" }
     env:
       # همان پرچم‌های غیرمحرمانهٔ Production برای کد قدیم؛ کد جدید فقط MUSIC_MATCH_STRICT را می‌خواند.
       MUSIC_QUALITY_PROBE: "on"
@@ -57,7 +34,7 @@ jobs:
           path: new
       - uses: actions/checkout@v7
         with:
-          ref: a2fcb172366c7a947a8fddf8f92d856f94b6fdc9
+          ref: df13409d5b917c9d785c13aa49f5bbba9a9e3419
           path: old
       - uses: actions/setup-node@v7
         with:

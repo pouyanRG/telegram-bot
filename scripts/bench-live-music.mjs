@@ -62,7 +62,7 @@ async function bundle(root, dir, files, extra = []) {
   return import(pathToFileURL(outfile).href);
 }
 
-function details({ event, correlationId, timestamp, stage, status, source, provider, failureReason, elapsedMs, attempts, ...rest }) {
+function details({ event, correlationId, timestamp, stage, status, source, provider, failureReason, elapsedMs, ...rest }) {
   return JSON.stringify(rest).slice(0, 500);
 }
 
@@ -78,6 +78,7 @@ async function child(root, outDir, blockPersian) {
   const searches = [];
   /** عنوانِ واقعی نزد منبع: برای داوری «آهنگ درست» باید معلوم باشد چه چیزی انتخاب و چه چیزی دیده شده */
   const seen = new Map();
+  const soundcloudItems = new Map();
   const picked = [];
   const persianPages = [];
   const realFetch = globalThis.fetch;
@@ -92,6 +93,20 @@ async function child(root, outDir, blockPersian) {
     if (isSearch && response.ok) {
       const { collection = [] } = await response.clone().json().catch(() => ({}));
       for (const item of collection) {
+        soundcloudItems.set(String(item.id ?? item.permalink_url ?? soundcloudItems.size), {
+          id: item.id ?? null,
+          title: item.title ?? null,
+          uploader: item.user?.username ?? null,
+          durationSec: Math.round((item.duration ?? 0) / 1000),
+          fullDurationSec: Math.round((item.full_duration ?? item.duration ?? 0) / 1000),
+          policy: item.policy ?? null,
+          streamable: item.streamable,
+          transcodings: (item.media?.transcodings ?? []).map((t) => ({
+            protocol: t.format?.protocol ?? null,
+            snipped: Boolean(t.snipped),
+            hasUrl: typeof t.url === "string",
+          })),
+        });
         const label = `${item.title} | ${item.user?.username} | ${Math.round((item.duration ?? 0) / 1000)}s | ${item.policy}` +
           `${item.publisher_metadata?.artist ? ` | by ${item.publisher_metadata.artist}` : ""}` +
           ` | ${[...new Set((item.media?.transcodings ?? []).map((t) => t.snipped ? "snip" : t.format?.protocol))].join(",")}` +
@@ -178,6 +193,7 @@ async function child(root, outDir, blockPersian) {
     events.length = 0;
     searches.length = picked.length = persianPages.length = 0;
     seen.clear();
+    soundcloudItems.clear();
     const user = 1000 + ++updateId;
     song = { key, user, calls: 0, texts: [], links: [], deleted: [], audios: [], startedAt: Date.now() };
     const current = song;
@@ -193,7 +209,7 @@ async function child(root, outDir, blockPersian) {
     // کار رهاشدهٔ درخواست قبلی (بعد از timeout) هنوز لاگ می‌نویسد؛ فقط رویدادهای همین درخواست
     const parsed = summary ? all.filter((event) => event.correlationId === summary.correlationId) : all;
     process.send({
-      key, audio, error, delivered: audio ? current.pickedAt : null, searches: [...searches], picked: [...picked], seen: [...new Set(seen.values())].slice(0, 45), persianPages: persianPages.slice(0, 40), totalMs: Date.now() - current.startedAt, texts: current.texts, links: [...new Set(current.links)],
+      key, audio, error, delivered: audio ? current.pickedAt : null, searches: [...searches], picked: [...picked], seen: [...new Set(seen.values())].slice(0, 45), soundcloudItems: [...soundcloudItems.values()], persianPages: persianPages.slice(0, 40), totalMs: Date.now() - current.startedAt, texts: current.texts, links: [...new Set(current.links)],
       source: summary?.delivery?.source ?? parsed.filter((event) => event.event === "music_delivery" && event.status === "success").at(-1)?.source ?? null,
       claim: current.texts.flatMap((text) => text.match(/Quality ?: ?([^\n<]+)/)?.[1] ?? []).at(-1) ?? null,
       trace: parsed.filter((event) => event.status !== "started").map((event) => [

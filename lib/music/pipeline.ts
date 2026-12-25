@@ -359,6 +359,7 @@ export async function sourceMp3ForTrack(
         startedAt,
         details: {
           operation: "sourceMp3ForTrack",
+          track: { artist: track.artist, title: track.title, durationSec: track.durationSec, identifiedBy: track.identifiedBy },
           masterOnly,
           preferredPersian: Boolean(preferPersian),
           instrumental,
