@@ -9,6 +9,13 @@ on:
       - "scripts/bench-live-music.mjs"
       - "lib/music/songMatch.ts"
   workflow_dispatch:
+    inputs:
+      focus:
+        description: "all runs the comparison; targets runs only the two fallback diagnostics"
+        required: true
+        default: "all"
+        type: choice
+        options: [all, targets]
 
 permissions:
   contents: read
@@ -20,6 +27,7 @@ concurrency:
 
 jobs:
   compare:
+    if: github.event_name == 'push' || inputs.focus == 'all'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
@@ -32,6 +40,10 @@ jobs:
           - { name: foreign-3, args: "--group foreign --shard 3/5 --passes 4 --gap 60" }
           - { name: foreign-4, args: "--group foreign --shard 4/5 --passes 4 --gap 60" }
           - { name: foreign-5, args: "--group foreign --shard 5/5 --passes 4 --gap 60" }
+          # چهار بار اجرای واقعی برای شرایط fallback قبلی: یوتیوب خالی، ساندکلاد/تحویل واقعی.
+          # این flag فقط به worker نسخهٔ new داده می‌شود؛ مقایسهٔ عمومی نسخه‌ها دست‌نخورده می‌ماند.
+          - { name: fallback-nirvana, args: "--group foreign --only 8 --passes 4 --versions new --gap 60", noYoutube: "1" }
+          - { name: fallback-michael, args: "--group foreign --only 9 --passes 4 --versions new --gap 60", noYoutube: "1" }
           # تکرار برای کم‌کردن اثر شانس؛ سایت‌های فارسی خاموش‌اند تا فقط شناسایی و ساندکلاد سنجیده شود
           - { name: ir-soundcloud-a, args: "--group iranian --shard 1/2 --passes 3 --no-persian 1" }
           - { name: ir-soundcloud-b, args: "--group iranian --shard 2/2 --passes 3 --no-persian 1" }
@@ -50,6 +62,7 @@ jobs:
       MUSIC_QUALITY_PROBE: "on"
       MUSIC_MATCH_STRICT: "1"
       MUSIC_CAPTION_QUALITY: "1"
+      MUSIC_BENCH_NO_YOUTUBE: ${{ matrix.noYoutube || '' }}
       OWNER_ID: "1"
     steps:
       - uses: actions/checkout@v7
@@ -82,4 +95,46 @@ jobs:
               '{name:$name, head_sha:$sha, status:"completed", conclusion:"neutral",
                 output:{title:"results.json.gz (base64)", summary:"data chunk", text:$text}}' |
               gh api -X POST "repos/$GITHUB_REPOSITORY/check-runs" --input - --jq .name
-          done
+
+  # اجرای دستیِ هدفمند؛ در push این job اجرا نمی‌شود و مقایسهٔ کامل بالا کافی است.
+  fallback:
+    if: github.event_name == 'workflow_dispatch' && inputs.focus == 'targets'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: fallback-nirvana, args: "--group foreign --only 8 --passes 4 --versions new --gap 60", noYoutube: "1" }
+          - { name: fallback-michael, args: "--group foreign --only 9 --passes 4 --versions new --gap 60", noYoutube: "1" }
+    env:
+      MUSIC_QUALITY_PROBE: "on"
+      MUSIC_MATCH_STRICT: "1"
+      MUSIC_CAPTION_QUALITY: "1"
+      MUSIC_BENCH_NO_YOUTUBE: ${{ matrix.noYoutube || '' }}
+      OWNER_ID: "1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: new
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Install the benchmark version
+        run: |
+          cd new && npm ci --no-audit --no-fund && node scripts/ensure-ffprobe-executable.mjs
+      - name: Deliver real songs
+        run: node new/scripts/bench-live-music.mjs --old new --new new --out out --passes 1 ${{ matrix.args }}
+      - name: Publish results as check runs
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test -s out/results.json || exit 0
+          gzip -9c out/results.json | base64 -w0 > out/results.b64
+          split -b 60000 -d out/results.b64 out/part-
+          for part in out/part-*; do
+            jq -n --rawfile text "$part" --arg name "bench-${{ matrix.name }}-$(basename "$part")" --arg sha "$GITHUB_SHA" \
+              '{name:$name, head_sha:$sha, status:"completed", conclusion:"neutral",
+                output:{title:"results.json.gz (base64)", summary:"data chunk", text:$text}}' |
+              gh api -X POST "repos/$GITHUB_REPOSITORY/check-runs" --input - --jq .name

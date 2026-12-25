@@ -118,6 +118,7 @@ async function child(root, outDir, blockPersian) {
   ]);
   const m = await bundle(root, dir, ["lib/music/handler"], [
     `export { setDbForTests } from ${JSON.stringify(join(root, "lib/db"))};`,
+    `export { setYoutubeSearchForTests } from ${JSON.stringify(join(root, "lib/music/youtube"))};`,
     `export { runFfprobeJson } from ${JSON.stringify(join(root, "lib/ffmpeg"))};`,
     `export * as schema from ${JSON.stringify(join(root, "lib/schema"))};`,
   ]);
@@ -132,6 +133,8 @@ async function child(root, outDir, blockPersian) {
   }
   // مثل production: migration 0004 اجرا نشده و MASTER_STORE_* هم نیست
   m.setDbForTests(drizzle(pg));
+  // در تستِ هدفمندِ fallback، فقط جستجوی یوتیوب خالی می‌شود؛ ساندکلاد و تحویل واقعی می‌مانند.
+  if (process.env.MUSIC_BENCH_NO_YOUTUBE) m.setYoutubeSearchForTests(async () => []);
 
   let song = null;
   const bot = new Bot("1:TEST", { botInfo: { id: 1, is_bot: true, first_name: "b", username: "b_bot", can_join_groups: true, can_read_all_group_messages: false, supports_inline_queries: false, can_connect_to_business: false, has_main_web_app: false } });
@@ -256,7 +259,10 @@ async function main() {
 
   const workers = {};
   const start = (name) => new Promise((ready, fail) => {
-    const worker = fork(fileURLToPath(import.meta.url), ["--child", roots[name], join(out, "audio"), arg("no-persian", "")], { cwd: roots[name] });
+    const env = { ...process.env };
+    // flag فقط به worker نسخهٔ new می‌رسد؛ worker قدیم حتی محیط یکسانی نمی‌گیرد.
+    if (name !== "new") delete env.MUSIC_BENCH_NO_YOUTUBE;
+    const worker = fork(fileURLToPath(import.meta.url), ["--child", roots[name], join(out, "audio"), arg("no-persian", "")], { cwd: roots[name], env });
     worker.on("message", (message) => message.ready && ready(worker));
     worker.on("exit", (code) => fail(new Error(`${name} worker exited (${code})`)));
     workers[name] = worker;
