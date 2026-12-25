@@ -4628,6 +4628,36 @@ await test("fallback بدون هویت یوتیوب: مرز خواننده از 
   });
 });
 
+await test("fallback بعد از بازسازی هویت، کوئری canonical را هم جستجو می‌کند", async () => {
+  const nirvanaQuery = "Nirvana Smells Like Teen Spirit";
+  const nirvanaOfficial = lockedItem("Smells Like Teen Spirit", "Nirvana", 302);
+  await withSongs({
+    youtube: [],
+    search: (q) => q === "Smells Like Teen Spirit"
+      ? [nirvanaOfficial, scItem("Nirvana - Smells Like Teen Spirit", "Nirvana", 302)]
+      : [nirvanaOfficial, scItem("Smells Like Teen Spirit", "Lithium/Nirvana", 292)],
+  }, async ({ soundCloudQueries }) => {
+    const result = await m.resolveMusicFromText(nirvanaQuery, { bypassCache: true });
+    assert.equal(result.kind, "sourced", JSON.stringify(result));
+    assert.equal(result.mp3.durationSec, 302);
+    assert.ok(soundCloudQueries.includes("Smells Like Teen Spirit"), "canonical title query must follow inferred identity");
+  });
+
+  const michaelQuery = "Michael Jackson Billie Jean";
+  const michaelOfficial = lockedItem("Billie Jean", "Michael Jackson", 294);
+  await withSongs({
+    youtube: [],
+    search: (q) => q === "Billie Jean"
+      ? [michaelOfficial, scItem("Michael Jackson - Billie Jean", "Mena Swift", 299)]
+      : [michaelOfficial, scItem("Billie Jean (Michael Jackson)", "Old School Rockers", 291)],
+  }, async ({ soundCloudQueries }) => {
+    const result = await m.resolveMusicFromText(michaelQuery, { bypassCache: true });
+    assert.equal(result.kind, "sourced", JSON.stringify(result));
+    assert.equal(result.mp3.durationSec, 299);
+    assert.ok(soundCloudQueries.includes("Billie Jean"), "canonical title query must follow inferred identity");
+  });
+});
+
 await test("نام روی فایل: ویدیوی بی‌کلام یا نامِ برعکسِ یوتیوب روی آهنگ نمی‌نشیند (آهنگ ۲۷ و ۹)", async () => {
   const named = async (query, video, item) => withSongs({ youtube: [video], search: () => [item] }, async () => {
     const result = await m.resolveMusicFromText(query, { bypassCache: true });

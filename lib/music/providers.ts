@@ -948,7 +948,23 @@ export async function searchSoundCloudMp3(
     return match ? [{ item, match, kbps: soundCloudKbps(playableTranscodings(item).sort(byStreamQuality)[0]) }] : [];
   }).sort(compareSongs);
 
-  for (const q of soundCloudQueries({ ...track, identifiedBy: track.identifiedBy ?? "catalog" }, target, rawQuery)) {
+  // Identity can be reconstructed from a locked SoundCloud item after the first
+  // search. Rebuild the queries from that evidence instead of keeping the
+  // original generic query list for the whole resolution.
+  const queries: string[] = [];
+  const queuedQueries = new Set<string>();
+  const queueQueries = (next: string[]) => {
+    for (const query of next) {
+      const key = normalizeMusicText(query).toLowerCase();
+      if (key && !queuedQueries.has(key)) {
+        queuedQueries.add(key);
+        queries.push(query);
+      }
+    }
+  };
+  queueQueries(soundCloudQueries({ ...track, identifiedBy: track.identifiedBy ?? "catalog" }, target, rawQuery));
+  for (let queryIndex = 0; queryIndex < queries.length; queryIndex++) {
+    const q = queries[queryIndex];
     if (signal?.aborted) break;
     try {
       const buildSearchUrl = (cid: string) =>
@@ -1024,7 +1040,9 @@ export async function searchSoundCloudMp3(
         const inferred = inferQueryIdentity(rawQuery, lockedEvidence);
         if (inferred) {
           queryIdentity = inferred;
-          target = buildSongTarget({ ...track, ...inferred, identifiedBy: track.identifiedBy ?? "query" }, rawQuery);
+          const inferredTrack = { ...track, ...inferred, identifiedBy: track.identifiedBy ?? "query" };
+          target = buildSongTarget(inferredTrack, rawQuery);
+          queueQueries(soundCloudQueries(inferredTrack, target, rawQuery));
           // با مرزِ تازه، مدتِ رسمیِ همان آیتم قفل‌شده هم باید دوباره یاد گرفته شود.
           for (const item of items.values()) {
             if (isPlayableSoundCloudItem(item)) continue;
