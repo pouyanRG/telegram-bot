@@ -4656,6 +4656,14 @@ await test("fallback بعد از بازسازی هویت، کوئری canonical 
     assert.equal(result.mp3.durationSec, 299);
     assert.ok(soundCloudQueries.includes("Billie Jean"), "canonical title query must follow inferred identity");
   });
+
+  await withSongs({
+    youtube: [],
+    search: () => [scItem("Billie Jean | Michael Jackson", "Michael Jackson", 882)],
+  }, async () => {
+    const result = await m.resolveMusicFromText(michaelQuery, { bypassCache: true });
+    assert.equal(result.kind, "not-found", "an upload must not validate its own unknown duration");
+  });
 });
 
 await test("نام روی فایل: ویدیوی بی‌کلام یا نامِ برعکسِ یوتیوب روی آهنگ نمی‌نشیند (آهنگ ۲۷ و ۹)", async () => {

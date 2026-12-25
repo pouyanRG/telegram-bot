@@ -930,6 +930,7 @@ export async function searchSoundCloudMp3(
   const doFetch = getFetch();
   let target = buildSongTarget(track, rawQuery);
   let queryIdentity: ReturnType<typeof inferQueryIdentity> = null;
+  let queryHintIdentity: ReturnType<typeof inferQueryIdentity> = null;
   const searchSignal = () => signal
     ? AbortSignal.any([signal, AbortSignal.timeout(PROVIDER_TIMEOUT_MS)])
     : AbortSignal.timeout(PROVIDER_TIMEOUT_MS);
@@ -937,16 +938,23 @@ export async function searchSoundCloudMp3(
   type JudgedItem = { item: SoundCloudTrackItem; match: SongVerdict; kbps: number };
   let judged: JudgedItem[] = [];
   /** بعد از هر جستجو همه دوباره داوری می‌شوند، چون مدت نسخهٔ رسمی شاید تازه معلوم شده باشد. */
-  const judgeAll = () => [...items.values()].flatMap((item): JudgedItem[] => {
-    if (!isPlayableSoundCloudItem(item)) return [];
-    const match = judgeSong(target, {
-      title: item.title ?? "",
-      artists: [item.user?.username],
-      claimedArtist: item.publisher_metadata?.artist,
-      durationSec: item.duration ? item.duration / 1000 : undefined,
-    });
-    return match ? [{ item, match, kbps: soundCloudKbps(playableTranscodings(item).sort(byStreamQuality)[0]) }] : [];
-  }).sort(compareSongs);
+  const judgeAll = () => {
+    // A query-only request has no independent length until a locked item
+    // establishes it. Do not let a long upload validate itself by its own tag.
+    const unresolvedQueryDuration = track.identifiedBy === "query" &&
+      !target.requests.some((request) => request.persian) &&
+      !target.durationSec && target.officialDurations.length === 0;
+    return [...items.values()].flatMap((item): JudgedItem[] => {
+      if (unresolvedQueryDuration || !isPlayableSoundCloudItem(item)) return [];
+      const match = judgeSong(target, {
+        title: item.title ?? "",
+        artists: [item.user?.username],
+        claimedArtist: item.publisher_metadata?.artist,
+        durationSec: item.duration ? item.duration / 1000 : undefined,
+      });
+      return match ? [{ item, match, kbps: soundCloudKbps(playableTranscodings(item).sort(byStreamQuality)[0]) }] : [];
+    }).sort(compareSongs);
+  };
 
   // Identity can be reconstructed from a locked SoundCloud item after the first
   // search. Rebuild the queries from that evidence instead of keeping the
@@ -1028,16 +1036,17 @@ export async function searchSoundCloudMp3(
           locked: !isPlayableSoundCloudItem(item),
         });
       }
-      if (!queryIdentity && rawQuery && (!track.identifiedBy || track.identifiedBy === "query") && isGenericMusicArtist(track.artist)) {
-        const lockedEvidence = [...items.values()]
+      if (!queryIdentity && !queryHintIdentity && rawQuery && (!track.identifiedBy || track.identifiedBy === "query") && isGenericMusicArtist(track.artist)) {
+        const allItems = [...items.values()];
+        const evidenceOf = (item: SoundCloudTrackItem) => ({
+          title: item.title ?? "",
+          uploader: item.user?.username ?? undefined,
+          claimedArtist: item.publisher_metadata?.artist ?? undefined,
+          durationSec: Number(item.full_duration ?? item.duration ?? 0) / 1000,
+        });
+        const inferred = inferQueryIdentity(rawQuery, allItems
           .filter((item) => !isPlayableSoundCloudItem(item))
-          .map((item) => ({
-            title: item.title ?? "",
-            uploader: item.user?.username ?? undefined,
-            claimedArtist: item.publisher_metadata?.artist ?? undefined,
-            durationSec: Number(item.full_duration ?? item.duration ?? 0) / 1000,
-          }));
-        const inferred = inferQueryIdentity(rawQuery, lockedEvidence);
+          .map(evidenceOf));
         if (inferred) {
           queryIdentity = inferred;
           const inferredTrack = { ...track, ...inferred, identifiedBy: track.identifiedBy ?? "query" };
@@ -1052,6 +1061,15 @@ export async function searchSoundCloudMp3(
               durationSec: Number(item.full_duration ?? item.duration ?? 0) / 1000,
               locked: true,
             });
+          }
+        } else {
+          // A playable upload can hint at a better query, but it cannot become
+          // the target identity or a duration reference without locked evidence.
+          const hinted = inferQueryIdentity(rawQuery, allItems.map(evidenceOf));
+          if (hinted) {
+            queryHintIdentity = hinted;
+            const hintTrack = { ...track, artist: hinted.artist, title: hinted.title, identifiedBy: "query" as const };
+            queueQueries(soundCloudQueries(hintTrack, target, rawQuery));
           }
         }
       }
